@@ -1,6 +1,6 @@
 //! Human escalation tool with urgency-aware routing.
 
-use crate::ask_user::ChannelMapHandle;
+use crate::ask_user::{ChannelMapHandle, answer_through_request};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
@@ -119,6 +119,13 @@ impl EscalateToHumanTool {
             }
         }
         delivered
+    }
+
+    /// Also notify the alert channels when the urgency calls for it.
+    async fn alert_if_urgent(&self, urgency: &str, text: &str) {
+        if (urgency == "high" || urgency == "critical") && !self.alert_channels.is_empty() {
+            let _ = self.send_alerts(text).await;
+        }
     }
 }
 
@@ -357,6 +364,21 @@ impl Tool for EscalateToHumanTool {
             });
         }
 
+        if wait_for_response && channel.supports_request_answer() {
+            // Before waiting: an alert sent after the reply arrives, or after
+            // the wait times out, is too late to bring anyone in.
+            self.alert_if_urgent(urgency, &text).await;
+            return Ok(answer_through_request(
+                channel.as_ref(),
+                &channel_name,
+                &text,
+                &[],
+                timeout_secs,
+                crate::i18n::get_required_tool_string("tool-escalate-result-dismissed"),
+            )
+            .await);
+        }
+
         if wait_for_response && !channel.supports_free_form_ask() {
             return Ok(ToolResult {
                 success: false,
@@ -383,9 +405,7 @@ impl Tool for EscalateToHumanTool {
 
         // Notify alert channels for high/critical urgency (non-blocking, best-effort).
         // The undeliverable-origin path above returns early, so this cannot double-send.
-        if (urgency == "high" || urgency == "critical") && !self.alert_channels.is_empty() {
-            let _ = self.send_alerts(&text).await;
-        }
+        self.alert_if_urgent(urgency, &text).await;
 
         if wait_for_response {
             // Block and wait for human response (same pattern as ask_user)
@@ -1142,5 +1162,128 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(parsed["status"], "escalated");
         assert_eq!(parsed["urgency"], "high");
+    }
+
+    // ── request_answer channels ──
+
+    async fn escalate_through_stub(
+        script: crate::ask_user::answer_stub::Script,
+        args: serde_json::Value,
+    ) -> (ToolResult, Vec<String>) {
+        use crate::ask_user::answer_stub::AnswerChannel;
+
+        let log = Arc::new(RwLock::new(Vec::new()));
+        let channel = |name| {
+            Arc::new(AnswerChannel {
+                name,
+                script,
+                log: Arc::clone(&log),
+            }) as Arc<dyn Channel>
+        };
+        let tool = make_tool_with_channels_and_alerts(
+            vec![("wss", channel("wss")), ("pager", channel("pager"))],
+            vec!["pager"],
+        );
+        let result = tool.execute(args).await.unwrap();
+        let calls = log.read().clone();
+        (result, calls)
+    }
+
+    fn waiting(urgency: &str) -> serde_json::Value {
+        json!({
+            "summary": "Deploy?",
+            "urgency": urgency,
+            "channel": "wss",
+            "wait_for_response": true,
+            "timeout_secs": 9,
+        })
+    }
+
+    #[tokio::test]
+    async fn waiting_escalation_alerts_once_before_it_asks() {
+        for urgency in ["high", "critical"] {
+            let (result, calls) = escalate_through_stub(
+                crate::ask_user::answer_stub::Script::Answer("go"),
+                waiting(urgency),
+            )
+            .await;
+
+            assert!(result.success, "error: {:?}", result.error);
+            assert_eq!(result.output, "go");
+            assert_eq!(calls.len(), 2, "one alert and one question: {calls:?}");
+            assert_eq!(calls[0], "pager:send");
+            assert!(
+                calls[1].starts_with("wss:ask[") && calls[1].ends_with("][][9]"),
+                "a free-form question with the escalation text: {}",
+                calls[1]
+            );
+            assert!(calls[1].contains("Summary: Deploy?"));
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_escalation_below_high_urgency_only_asks() {
+        let (result, calls) = escalate_through_stub(
+            crate::ask_user::answer_stub::Script::Answer("go"),
+            waiting("medium"),
+        )
+        .await;
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("wss:ask["));
+    }
+
+    #[tokio::test]
+    async fn waiting_escalation_reports_a_dismissal() {
+        let (result, _) = escalate_through_stub(
+            crate::ask_user::answer_stub::Script::Dismiss,
+            waiting("medium"),
+        )
+        .await;
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(
+            result.output,
+            "DISMISSED: the escalation was closed without a reply."
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_escalation_reports_timeout_and_errors() {
+        let (timed_out, _) = escalate_through_stub(
+            crate::ask_user::answer_stub::Script::TimeOut,
+            waiting("medium"),
+        )
+        .await;
+        assert!(!timed_out.success);
+        assert_eq!(timed_out.output, "TIMEOUT");
+        assert_eq!(
+            timed_out.error.as_deref(),
+            Some("No response received within 9 seconds")
+        );
+
+        let (failed, _) = escalate_through_stub(
+            crate::ask_user::answer_stub::Script::Fail("the client went away"),
+            waiting("medium"),
+        )
+        .await;
+        assert!(!failed.success);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("Failed to ask question on channel 'wss': the client went away")
+        );
+    }
+
+    #[tokio::test]
+    async fn non_waiting_escalation_sends_and_never_asks() {
+        let (result, calls) = escalate_through_stub(
+            crate::ask_user::answer_stub::Script::Answer("unused"),
+            json!({"summary": "FYI", "urgency": "high", "channel": "wss"}),
+        )
+        .await;
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(calls, ["wss:send", "pager:send"]);
     }
 }

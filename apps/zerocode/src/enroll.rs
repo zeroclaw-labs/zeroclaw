@@ -101,6 +101,20 @@ pub async fn enroll_via_relay(relay: &crate::client::RelayDial, config_dir: &Pat
     cache_confirmed_response(config_dir, &trust.ca_chain_pem, &resp, &key_pem)
 }
 
+/// Bootstrap device admission after OIDC sign-in. The already-verified gateway
+/// HTTPS transport (not a pairing code or provisional enrollment TLS) conveys
+/// the daemon CA and signs this device's locally generated CSR.
+pub(crate) async fn enroll_with_oidc(
+    gateway: &crate::oidc_enroll::GatewayEnrollment,
+    alias: &str,
+    token: &str,
+    config_dir: &Path,
+) -> Result<()> {
+    let (csr, key) = software_csr("zerocode")?;
+    let response: EnrollResponse = gateway.certificate(alias, token, &csr).await?;
+    cache_materials(config_dir, &response, &key)
+}
+
 fn prepare_enrollment_request() -> Result<(String, String, zeroize::Zeroizing<String>)> {
     let code = prompt_line("Enter the daemon enrollment pairing code: ")?;
     let code = code.trim().to_string();
@@ -156,7 +170,7 @@ fn cache_confirmed_response(
 }
 
 /// Generate a CSR and its software private key. A mobile build can replace this
-/// call site with a hardware-keystore signer so the key is non-exportable (A5);
+/// call site with a hardware-keystore signer so the key is non-exportable;
 /// the desktop path expects an extractable software key it can persist to
 /// `client.key`.
 fn software_csr(subject_hint: &str) -> Result<(String, zeroize::Zeroizing<String>)> {
@@ -2132,11 +2146,13 @@ mod tests {
     }
 
     /// Echo the relay subprotocol so the client's handshake completes.
-    ///
-    /// The error type is tungstenite's `ErrorResponse`, which carries a whole
-    /// HTTP response and so trips the large-error lint; the signature is the
-    /// library's, and this handshake never takes the error path.
-    #[allow(clippy::result_large_err)]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "tungstenite's Callback fixes Err to ErrorResponse, a whole HTTP response"
+        )
+    )]
     fn echo_subprotocol(
         req: &tokio_tungstenite::tungstenite::handshake::server::Request,
         mut resp: tokio_tungstenite::tungstenite::handshake::server::Response,

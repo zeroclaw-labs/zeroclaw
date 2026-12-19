@@ -6,12 +6,14 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::channel::{
     Channel, ChannelMessage, ChannelModelPickerRequest, ListenerHealth, ProgressEvent, SendMessage,
 };
 use zeroclaw_config::schema::{
     Config, DEFAULT_MULTI_MESSAGE_DELAY_MS, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL,
+    TrustedGroupScope,
 };
 use zeroclaw_runtime::i18n;
 use zeroclaw_runtime::security::pairing::PairingGuard;
@@ -38,12 +40,23 @@ const POLL_HEALTH_STALE_AFTER: Duration = Duration::from_secs(90);
 /// notice is abandoned, not retried.
 const VOICE_DROP_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Ceiling on one `remove_reaction` clear. The clear runs while the
+/// orchestrator still holds the conversation permit, and
+/// `build_channel_proxy_client` sets no request timeout, so this bounds both
+/// the wait for an in-flight acknowledgement and the clear request itself
+/// (including its error-body read). A stalled Telegram must not pin the turn.
+const REACTION_CLEAR_TIMEOUT: Duration = Duration::from_secs(5);
+
 static ORPHAN_THINK_TAG_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"</?(?:redacted_)?think(?:ing)?>").expect("ORPHAN_THINK_TAG_RE must compile")
 });
 
 /// Telegram's maximum message length for text messages
 const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
+/// `sendRichMessage` text limit, in UTF-8 characters.
+const TELEGRAM_RICH_MAX_MESSAGE_LENGTH: usize = 32_768;
+/// Bot API rich tables accept at most this many columns.
+const TELEGRAM_RICH_MAX_TABLE_COLUMNS: usize = 20;
 
 /// Prefix for synthetic draft ids returned by `send_draft` in MultiMessage mode.
 const TELEGRAM_MULTI_MESSAGE_SYNTHETIC_PREFIX: &str = "multi_message_synthetic:";
@@ -61,7 +74,25 @@ struct MultiDraftKey {
 #[derive(Debug)]
 struct SendChunksError {
     delivered: usize,
+    /// HTML messages already accepted for `chunks[delivered]` after
+    /// `sendRichMessage` was rejected. A resume must continue that HTML
+    /// fallback instead of sending the rich chunk again.
+    html_fallback_skip: usize,
+    /// The chunk failed because Telegram is still flood-limiting this chat.
+    /// Callers must not resume or resend inside the penalty window.
+    rate_limited: bool,
     source: anyhow::Error,
+}
+
+impl SendChunksError {
+    fn at(delivered: usize, rate_limited: bool, source: anyhow::Error) -> Self {
+        Self {
+            delivered,
+            html_fallback_skip: 0,
+            rate_limited,
+            source,
+        }
+    }
 }
 
 impl std::fmt::Display for SendChunksError {
@@ -72,6 +103,45 @@ impl std::fmt::Display for SendChunksError {
             self.delivered, self.source
         )
     }
+}
+
+/// Longest `retry_after` the send path waits out inline before retrying the
+/// same request. A longer penalty fails the send instead of blocking the reply
+/// task for many minutes; either way no request is fired into an active limit.
+const TELEGRAM_MAX_INLINE_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// How many times one `sendMessage` request is retried after HTTP 429.
+const TELEGRAM_RATE_LIMIT_RETRIES: u32 = 2;
+
+/// Server-directed wait for a Telegram flood-limit response.
+///
+/// Returns `None` unless `status` is HTTP 429. Telegram reports the penalty in
+/// `parameters.retry_after` (seconds); a 429 without it waits one second.
+fn telegram_retry_after(status: reqwest::StatusCode, body: &str) -> Option<Duration> {
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let secs = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("parameters")?.get("retry_after")?.as_u64())
+        .unwrap_or(1);
+    Some(Duration::from_secs(secs))
+}
+
+/// Result of one logical `sendMessage` call after rate-limit handling.
+enum SendMessageAttempt {
+    Sent,
+    /// Still flood-limited after waiting, or the penalty was too long to wait.
+    /// Callers must not retry with a different format: that is another request
+    /// into the same limit.
+    RateLimited {
+        status: reqwest::StatusCode,
+        body: String,
+    },
+    Failed {
+        status: reqwest::StatusCode,
+        body: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +168,17 @@ struct MultiDraftState {
     /// split on the next flush before trusting `delivered_chunks` as a skip
     /// count, since tag-rewriting can change what the earlier chunks are.
     delivered_prefix: String,
+    /// HTML messages already accepted for the chunk at `delivered_chunks`
+    /// after `sendRichMessage` was rejected. The next flush resumes inside
+    /// that fallback instead of sending the accepted prefix again.
+    html_fallback_skip: usize,
+    /// Payload of the chunk `html_fallback_skip` belongs to. A mismatch on
+    /// the next flush drops the fallback position.
+    html_fallback_chunk: String,
+    /// Format used for the partial delivery that produced the progress above.
+    /// A resume must keep that format so chunk and HTML-fallback indexes stay
+    /// valid even if live `rich_messages` changes before the next flush.
+    delivery_rich: Option<bool>,
 }
 
 impl MultiDraftState {
@@ -110,6 +191,48 @@ impl MultiDraftState {
             last_sent_at: None,
             delivered_chunks: 0,
             delivered_prefix: String::new(),
+            html_fallback_skip: 0,
+            html_fallback_chunk: String::new(),
+            delivery_rich: None,
+        }
+    }
+
+    fn clear_delivery_progress(&mut self) {
+        self.delivered_chunks = 0;
+        self.delivered_prefix.clear();
+        self.html_fallback_skip = 0;
+        self.html_fallback_chunk.clear();
+        self.delivery_rich = None;
+    }
+
+    fn note_partial_delivery(
+        &mut self,
+        chunks: &[String],
+        rich: bool,
+        delivered: usize,
+        html_fallback_skip: usize,
+    ) {
+        self.delivered_chunks = delivered;
+        self.delivered_prefix = chunks
+            .iter()
+            .take(delivered)
+            .cloned()
+            .collect::<Vec<_>>()
+            .concat();
+        // Pin only when Telegram accepted something. A zero-progress failure
+        // must keep reading live config for the next attempt.
+        if delivered > 0 || html_fallback_skip > 0 {
+            self.delivery_rich = Some(rich);
+        } else {
+            self.delivery_rich = None;
+        }
+        if html_fallback_skip > 0 {
+            self.html_fallback_skip = html_fallback_skip;
+            self.html_fallback_chunk =
+                telegram_chunk_payload(chunks, delivered, rich).unwrap_or_default();
+        } else {
+            self.html_fallback_skip = 0;
+            self.html_fallback_chunk.clear();
         }
     }
 }
@@ -396,7 +519,11 @@ fn sanitize_telegram_command_name(raw: &str) -> String {
     if trimmed.len() <= TELEGRAM_COMMAND_NAME_MAX_LEN {
         trimmed.to_string()
     } else {
-        trimmed[..TELEGRAM_COMMAND_NAME_MAX_LEN]
+        // `result` holds only ASCII, so the first 32 chars are the first 32 bytes.
+        trimmed
+            .chars()
+            .take(TELEGRAM_COMMAND_NAME_MAX_LEN)
+            .collect::<String>()
             .trim_end_matches('_')
             .to_string()
     }
@@ -442,6 +569,1008 @@ fn fit_telegram_bot_commands_to_body_budget(commands: &mut Vec<serde_json::Value
     dropped
 }
 
+struct MarkdownTableSpan {
+    start: usize,
+    end: usize,
+    columns: usize,
+}
+
+fn is_fence_delimiter(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn table_cells(line: &str) -> Option<Vec<&str>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let mut body = trimmed;
+    if let Some(rest) = body.strip_prefix('|') {
+        body = rest;
+    }
+    if let Some(rest) = body.strip_suffix('|') {
+        body = rest;
+    }
+    let cells: Vec<&str> = body.split('|').collect();
+    if cells.is_empty() { None } else { Some(cells) }
+}
+
+fn is_separator_cell(cell: &str) -> bool {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let core = trimmed.trim_matches(':');
+    core.len() >= 3 && core.chars().all(|ch| ch == '-')
+}
+
+fn separator_column_count(line: &str) -> Option<usize> {
+    let cells = table_cells(line)?;
+    if cells.iter().all(|cell| is_separator_cell(cell)) {
+        Some(cells.len())
+    } else {
+        None
+    }
+}
+
+fn looks_like_table_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty() && trimmed.contains('|') && separator_column_count(trimmed).is_none()
+}
+
+fn markdown_lines(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut offset = 0usize;
+    let mut lines = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        let end = offset + line.len();
+        offset = end;
+        lines.push((start, end, line.trim_end_matches(['\r', '\n'])));
+    }
+    lines
+}
+
+/// GitHub-flavored tables that are not inside a fence.
+fn markdown_table_spans(text: &str) -> Vec<MarkdownTableSpan> {
+    let lines = markdown_lines(text);
+    let mut spans = Vec::new();
+    let mut in_fence = false;
+    let mut index = 0usize;
+    while index < lines.len() {
+        let (_, _, content) = lines[index];
+        if is_fence_delimiter(content) {
+            in_fence = !in_fence;
+            index += 1;
+            continue;
+        }
+        if !in_fence
+            && index + 1 < lines.len()
+            && looks_like_table_row(content)
+            && let Some(columns) = separator_column_count(lines[index + 1].2)
+        {
+            let start = lines[index].0;
+            let mut end = lines[index + 1].1;
+            let mut next = index + 2;
+            while next < lines.len() {
+                let row = lines[next].2;
+                if is_fence_delimiter(row) || !looks_like_table_row(row) {
+                    break;
+                }
+                end = lines[next].1;
+                next += 1;
+            }
+            spans.push(MarkdownTableSpan {
+                start,
+                end,
+                columns,
+            });
+            index = next;
+            continue;
+        }
+        index += 1;
+    }
+    spans
+}
+
+/// Fenced regions whose body contains a table separator.
+fn fenced_table_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let lines = markdown_lines(text);
+    let mut ranges = Vec::new();
+    let mut fence_start: Option<usize> = None;
+    let mut fence_has_separator = false;
+    for (start, end, content) in lines {
+        if is_fence_delimiter(content) {
+            if let Some(open) = fence_start.take() {
+                if fence_has_separator {
+                    ranges.push(open..end);
+                }
+                fence_has_separator = false;
+            } else {
+                fence_start = Some(start);
+            }
+            continue;
+        }
+        if fence_start.is_some() && separator_column_count(content).is_some() {
+            fence_has_separator = true;
+        }
+    }
+    ranges
+}
+
+fn protected_markdown_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = markdown_table_spans(text)
+        .into_iter()
+        .map(|span| span.start..span.end)
+        .collect();
+    ranges.extend(fenced_table_ranges(text));
+    ranges.sort_by_key(|range| range.start);
+    ranges.retain(|range| range.start < range.end);
+    ranges
+}
+
+/// Wrap tables wider than `max_columns` in a fence so they render as code.
+/// `max_columns == 0` wraps every table.
+fn wrap_markdown_tables(text: &str, max_columns: usize) -> String {
+    let spans = markdown_table_spans(text);
+    if spans
+        .iter()
+        .all(|span| max_columns > 0 && span.columns <= max_columns)
+    {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len() + spans.len() * 8);
+    let mut cursor = 0usize;
+    for span in spans {
+        // Spans are whole lines of `text`, in order.
+        let (Some(before), Some(raw)) =
+            (text.get(cursor..span.start), text.get(span.start..span.end))
+        else {
+            return text.to_string();
+        };
+        out.push_str(before);
+        if max_columns > 0 && span.columns <= max_columns {
+            out.push_str(raw);
+        } else {
+            let body = raw.trim_end_matches(['\n', '\r']);
+            let trailing = raw.strip_prefix(body).unwrap_or_default();
+            out.push_str("```\n");
+            out.push_str(body);
+            out.push('\n');
+            out.push_str("```");
+            out.push_str(trailing);
+        }
+        cursor = span.end;
+    }
+    out.push_str(text.get(cursor..).unwrap_or_default());
+    out
+}
+
+/// Split plain text at `limit`, closing and reopening a code fence that
+/// crosses a chunk boundary so the next message does not leave the fence.
+fn split_plain_keeping_fences(message: &str, limit: usize) -> Vec<String> {
+    let limit = limit.max(1);
+    if message.is_empty() {
+        return Vec::new();
+    }
+    if message.chars().count() <= limit {
+        return vec![message.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut remaining = message;
+    let mut in_code_block = false;
+    while !remaining.is_empty() {
+        let starts_in_code_block = in_code_block;
+        let reopen_len = if starts_in_code_block {
+            TELEGRAM_FENCE_REOPEN.chars().count()
+        } else {
+            0
+        };
+        if remaining.chars().count() + reopen_len <= limit {
+            chunks.push(build_telegram_chunk(remaining, starts_in_code_block, false));
+            break;
+        }
+        let close_reserve = TELEGRAM_FENCE_CLOSE.chars().count() + 1;
+        let room = limit
+            .saturating_sub(reopen_len)
+            .saturating_sub(close_reserve)
+            .max(1);
+        let hard = byte_index_after_chars(remaining, room.min(remaining.chars().count()));
+        let mut end = hard;
+        if let Some((before_newline, _)) = remaining
+            .get(..hard)
+            .and_then(|area| area.rsplit_once('\n'))
+        {
+            let candidate = before_newline.len() + '\n'.len_utf8();
+            if before_newline.chars().count() >= room / 2 && candidate > 0 {
+                end = candidate;
+            }
+        }
+        if end == 0 {
+            end = remaining.chars().next().map_or(1, char::len_utf8);
+        }
+        // `end` is a char boundary: from `byte_index_after_chars`, just past
+        // an ASCII `\n`, or the length of the first char.
+        let Some((raw, rest)) = remaining.split_at_checked(end) else {
+            chunks.push(build_telegram_chunk(remaining, starts_in_code_block, false));
+            break;
+        };
+        in_code_block = code_block_state_after(raw, starts_in_code_block);
+        chunks.push(build_telegram_chunk(
+            raw,
+            starts_in_code_block,
+            in_code_block,
+        ));
+        remaining = rest;
+    }
+    chunks
+}
+
+fn split_plain_for_limit(text: &str, limit: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let limit = limit.max(1);
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.chars().count() <= limit {
+            chunks.push(rest.to_string());
+            break;
+        }
+        let hard = byte_index_after_chars(rest, limit);
+        let mut end = hard;
+        if let Some((before_newline, _)) = rest.get(..hard).and_then(|area| area.rsplit_once('\n'))
+        {
+            let candidate = before_newline.len() + '\n'.len_utf8();
+            if before_newline.chars().count() >= limit / 2 && candidate > 0 {
+                end = candidate;
+            }
+        }
+        if end == 0 {
+            end = rest.chars().next().map_or(1, char::len_utf8);
+        }
+        // `end` is a char boundary: from `byte_index_after_chars`, just past
+        // an ASCII `\n`, or the length of the first char.
+        let Some((chunk, after)) = rest.split_at_checked(end) else {
+            chunks.push(rest.to_string());
+            break;
+        };
+        chunks.push(chunk.to_string());
+        rest = after;
+    }
+    chunks
+}
+
+fn merge_into_last(chunks: &mut [String], parts: &mut Vec<String>, limit: usize) {
+    if parts.is_empty() {
+        return;
+    }
+    if let Some(last) = chunks.last_mut()
+        && !last.is_empty()
+        && last.chars().count() + parts[0].chars().count() <= limit
+    {
+        last.push_str(&parts.remove(0));
+    }
+}
+
+/// Split `message`, keeping `protected` byte ranges intact when they fit in
+/// `limit`. A protected table that does not fit breaks between rows and
+/// repeats its header. Ranges must be char boundaries and non-overlapping.
+fn split_message_protecting(
+    message: &str,
+    limit: usize,
+    protected: &[std::ops::Range<usize>],
+) -> Vec<String> {
+    if protected.is_empty() {
+        let parts = split_plain_keeping_fences(message, limit);
+        return if parts.is_empty() {
+            vec![String::new()]
+        } else {
+            parts
+        };
+    }
+
+    let mut chunks = Vec::new();
+    let mut cursor = 0usize;
+    for range in protected {
+        if range.start < cursor || range.end > message.len() || range.start > range.end {
+            continue;
+        }
+        // A range off a char boundary is skipped like the malformed ones above.
+        let (Some(before), Some(piece)) = (
+            message.get(cursor..range.start),
+            message.get(range.start..range.end),
+        ) else {
+            continue;
+        };
+        if !before.is_empty() {
+            let mut parts = split_plain_keeping_fences(before, limit);
+            merge_into_last(&mut chunks, &mut parts, limit);
+            chunks.extend(parts);
+        }
+        append_limited_pieces(&mut chunks, piece, limit);
+        cursor = range.end;
+    }
+    if let Some(tail) = message.get(cursor..).filter(|tail| !tail.is_empty()) {
+        let mut parts = split_plain_keeping_fences(tail, limit);
+        merge_into_last(&mut chunks, &mut parts, limit);
+        chunks.extend(parts);
+    }
+    if chunks.is_empty() {
+        vec![String::new()]
+    } else {
+        chunks
+    }
+}
+
+fn append_plain_telegram_chunks(chunks: &mut Vec<String>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let mut parts = split_message_for_telegram(text);
+    let limit = TELEGRAM_MAX_MESSAGE_LENGTH
+        .saturating_sub(telegram_chunk_marker_len(true, true))
+        .max(1);
+    if let (Some(last), Some(first)) = (chunks.last(), parts.first()) {
+        let open_fence = code_block_state_after(last, false);
+        if !open_fence && !last.is_empty() && last.chars().count() + first.chars().count() <= limit
+        {
+            merge_into_last(chunks, &mut parts, limit);
+        }
+    }
+    chunks.extend(parts);
+}
+
+fn append_protected_piece(chunks: &mut Vec<String>, piece: &str) {
+    let limit = TELEGRAM_MAX_MESSAGE_LENGTH
+        .saturating_sub(telegram_chunk_marker_len(true, true))
+        .max(1);
+    append_limited_pieces(chunks, piece, limit);
+}
+
+fn append_limited_pieces(chunks: &mut Vec<String>, piece: &str, limit: usize) {
+    if piece.is_empty() {
+        return;
+    }
+    let parts = split_oversized_table(piece, limit);
+    for part in parts {
+        if let Some(last) = chunks.last_mut() {
+            let open_fence = code_block_state_after(last, false);
+            if !open_fence
+                && !last.is_empty()
+                && last.chars().count() + part.chars().count() <= limit
+            {
+                last.push_str(&part);
+                continue;
+            }
+        }
+        chunks.push(part);
+    }
+}
+
+/// Keep a markdown table intact when it fits in `limit`. Otherwise break it
+/// between rows and repeat the header and separator on each continuation.
+/// A single row that still does not fit is split as plain text so later rows
+/// are not dropped. A fenced table is split as code, closing and reopening
+/// the fence on each piece.
+fn split_oversized_table(table: &str, limit: usize) -> Vec<String> {
+    let limit = limit.max(1);
+    if table.chars().count() <= limit {
+        return vec![table.to_string()];
+    }
+    let Some((header, separator, rows)) = table_header_and_rows(table) else {
+        // An opening fence (a wide table wrapped as code, or a table the
+        // caller already fenced) is not a header row. Split that block as
+        // code so each piece closes and reopens the fence.
+        return split_plain_keeping_fences(table, limit);
+    };
+    let prefix = format!("{header}\n{separator}\n");
+    if prefix.chars().count() >= limit {
+        return split_plain_for_limit(table, limit);
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = prefix.clone();
+    let mut has_row = false;
+    for row in rows {
+        let row_line = format!("{row}\n");
+        if current.chars().count() + row_line.chars().count() <= limit {
+            current.push_str(&row_line);
+            has_row = true;
+            continue;
+        }
+        if has_row {
+            chunks.push(std::mem::take(&mut current));
+            current = prefix.clone();
+        }
+        if current.chars().count() + row_line.chars().count() <= limit {
+            current.push_str(&row_line);
+            has_row = true;
+            continue;
+        }
+        let mut oversized = current.clone();
+        oversized.push_str(&row_line);
+        chunks.extend(split_plain_for_limit(&oversized, limit));
+        current = prefix.clone();
+        has_row = false;
+    }
+    if has_row || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn table_header_and_rows(table: &str) -> Option<(String, String, Vec<String>)> {
+    let lines: Vec<&str> = table
+        .split_inclusive('\n')
+        .map(|line| line.trim_end_matches(['\r', '\n']))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() < 2 || !looks_like_table_row(lines[0]) {
+        return None;
+    }
+    let separator = lines[1];
+    separator_column_count(separator)?;
+    let rows = lines[2..].iter().map(|line| (*line).to_string()).collect();
+    Some((lines[0].to_string(), separator.to_string(), rows))
+}
+
+/// Like [`split_message_for_telegram`], but a markdown table is not broken
+/// mid-row. A table that exceeds Telegram's text limit continues on the next
+/// message with its header repeated.
+fn split_message_for_telegram_keeping_tables(message: &str) -> Vec<String> {
+    let spans = markdown_table_spans(message);
+    if spans.is_empty() {
+        return split_message_for_telegram(message);
+    }
+    let mut chunks = Vec::new();
+    let mut cursor = 0usize;
+    for span in spans {
+        // Spans are whole lines of `message`, in order.
+        let (Some(before), Some(table)) = (
+            message.get(cursor..span.start),
+            message.get(span.start..span.end),
+        ) else {
+            return split_message_for_telegram(message);
+        };
+        if !before.is_empty() {
+            append_plain_telegram_chunks(&mut chunks, before);
+        }
+        append_protected_piece(&mut chunks, table);
+        cursor = span.end;
+    }
+    if let Some(tail) = message.get(cursor..).filter(|tail| !tail.is_empty()) {
+        append_plain_telegram_chunks(&mut chunks, tail);
+    }
+    if chunks.is_empty() {
+        vec![String::new()]
+    } else {
+        chunks
+    }
+}
+
+fn neutralize_rich_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    let mut math_block: Option<String> = None;
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let newline = line.strip_prefix(content).unwrap_or_default();
+        if math_block.is_some() {
+            if content.trim() == "$$" {
+                let rendered = math_block.take().unwrap_or_default();
+                out.push_str(rendered.trim_end_matches(['\n', '\r']));
+                out.push_str(newline);
+            } else if let Some(body) = math_block.as_mut() {
+                body.push_str(line);
+            }
+            continue;
+        }
+        if is_fence_delimiter(content) {
+            in_fence = !in_fence;
+            out.push_str(line);
+            continue;
+        }
+        if in_fence {
+            out.push_str(line);
+            continue;
+        }
+        if content.trim() == "$$" {
+            math_block = Some(String::new());
+            continue;
+        }
+        out.push_str(&neutralize_rich_line(content));
+        out.push_str(newline);
+    }
+    if let Some(body) = math_block {
+        out.push_str("$$");
+        out.push('\n');
+        out.push_str(&body);
+    }
+    out
+}
+
+/// The char that starts at byte `index` of `text`; `None` at the end or off a
+/// char boundary. The byte scanners below only step by whole chars or past
+/// ASCII delimiters, so their `index` is always a boundary.
+fn char_at(text: &str, index: usize) -> Option<char> {
+    text.get(index..)?.chars().next()
+}
+
+fn neutralize_rich_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut index = 0usize;
+    while index < line.len() {
+        if bytes[index] == b'\\' {
+            let ch = char_at(line, index).unwrap_or('\\');
+            out.push(ch);
+            index += ch.len_utf8();
+            if index < line.len() {
+                let next = char_at(line, index).unwrap_or('\0');
+                out.push(next);
+                index += next.len_utf8();
+            }
+            continue;
+        }
+        if bytes[index] == b'`'
+            && let Some(span) = line
+                .get(index..)
+                .and_then(|rest| rest.get(..matching_backtick_span(rest)?))
+        {
+            out.push_str(span);
+            index += span.len();
+            continue;
+        }
+        if bytes[index] == b'!'
+            && let Some((len, replacement)) = line.get(index..).and_then(rewrite_markdown_image)
+        {
+            out.push_str(&replacement);
+            index += len;
+            continue;
+        }
+        if bytes[index] == b'$'
+            && let Some((len, inner)) = line.get(index..).and_then(take_math_span)
+        {
+            out.push_str(inner);
+            index += len;
+            continue;
+        }
+        let Some(ch) = char_at(line, index) else {
+            break;
+        };
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// Length of a backtick span whose closer is the same length as its opener.
+/// ``echo "$HOME$"`` is one span; a single backtick must not close it.
+fn matching_backtick_span(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if bytes.first() != Some(&b'`') {
+        return None;
+    }
+    let open = bytes.iter().take_while(|byte| **byte == b'`').count();
+    let mut search = open;
+    while search < bytes.len() {
+        if bytes[search] != b'`' {
+            search += 1;
+            continue;
+        }
+        let close = bytes[search..]
+            .iter()
+            .take_while(|byte| **byte == b'`')
+            .count();
+        if close == open {
+            return Some(search + close);
+        }
+        search += close;
+    }
+    None
+}
+
+fn take_math_span(line: &str) -> Option<(usize, &str)> {
+    if let Some(rest) = line.strip_prefix("$$") {
+        let end = find_unescaped(rest, "$$")?;
+        if end == 0 {
+            return None;
+        }
+        Some((end + 4, rest.get(..end)?))
+    } else if let Some(rest) = line.strip_prefix('$') {
+        let end = find_unescaped(rest, "$")?;
+        if end == 0 {
+            return None;
+        }
+        // `end` is the offset of the closing ASCII `$`.
+        let (inner, closing) = rest.split_at_checked(end)?;
+        // `$400 and $x^2$` must not become one span. A real inline span does not
+        // start or end with whitespace, and it does not close in front of a digit.
+        if inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace) {
+            return None;
+        }
+        if closing
+            .strip_prefix('$')?
+            .starts_with(|ch: char| ch.is_ascii_digit())
+        {
+            return None;
+        }
+        Some((end + 2, inner))
+    } else {
+        None
+    }
+}
+
+/// Byte index of `delimiter` whose first byte is not escaped.
+///
+/// `$a\$b$` closes on the final dollar. The `\$` stays inside the span.
+fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 1;
+            if index < bytes.len() {
+                let next = char_at(text, index).unwrap_or('\0');
+                index += next.len_utf8();
+            }
+            continue;
+        }
+        if text
+            .get(index..)
+            .is_some_and(|rest| rest.starts_with(delimiter))
+        {
+            return Some(index);
+        }
+        let ch = char_at(text, index).unwrap_or('\0');
+        index += ch.len_utf8();
+    }
+    None
+}
+
+fn rewrite_markdown_image(text: &str) -> Option<(usize, String)> {
+    let rest = text.strip_prefix("![")?;
+    let (alt, after_bracket) = rest.split_once(']')?;
+    let url_body = after_bracket.strip_prefix('(')?;
+    let paren_end = matching_paren_end(url_body)?;
+    let url = url_body.get(..paren_end)?;
+    if url.is_empty() {
+        return None;
+    }
+    let replacement = if alt.is_empty() {
+        url.to_string()
+    } else {
+        format!("[{alt}]({url})")
+    };
+    let len = 2 + alt.len() + 1 + 1 + paren_end + 1;
+    Some((len, replacement))
+}
+
+/// Byte index of the `)` that closes a markdown destination.
+///
+/// `![](https://example.com/a_(b).png)` keeps the parenthesis in the path.
+/// The wrapper's closer is the one that returns the depth to zero.
+fn matching_paren_end(body: &str) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut depth = 1usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 1;
+            if index < bytes.len() {
+                let next = char_at(body, index).unwrap_or('\0');
+                index += next.len_utf8();
+            }
+            continue;
+        }
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        let ch = char_at(body, index).unwrap_or('\0');
+        index += ch.len_utf8();
+    }
+    None
+}
+
+/// Markdown passed to `sendRichMessage`. Strips math delimiters and image
+/// embeds, and fences tables that exceed the 20-column limit.
+fn prepare_rich_markdown(text: &str) -> String {
+    let neutralized = neutralize_rich_markdown(text);
+    wrap_markdown_tables(&neutralized, TELEGRAM_RICH_MAX_TABLE_COLUMNS)
+}
+
+fn project_rich_message(value: &serde_json::Value) -> Option<String> {
+    let blocks = value.get("blocks")?.as_array()?;
+    let text = project_blocks(blocks);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Visible body of an inbound Telegram message.
+///
+/// A plain `text` string wins. Rich-only messages, and messages whose `text`
+/// is itself a RichText value (string, array, or typed object), become
+/// GitHub-flavored markdown. Models and the WebUI already consume that form.
+fn incoming_message_text(message: &serde_json::Value) -> Option<String> {
+    if let Some(text) = message.get("text") {
+        let rendered = match text {
+            serde_json::Value::String(text) if !text.is_empty() => text.clone(),
+            serde_json::Value::String(_) => String::new(),
+            other => project_rich_text(other),
+        };
+        let trimmed = rendered.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    message.get("rich_message").and_then(project_rich_message)
+}
+
+fn project_blocks(blocks: &[serde_json::Value]) -> String {
+    blocks
+        .iter()
+        .map(project_block)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn project_block(block: &serde_json::Value) -> String {
+    let kind = block
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "table" => project_table(block),
+        "list" => project_list(block),
+        "heading" => {
+            let size = block
+                .get("size")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            let level = usize::try_from(size).unwrap_or(1).clamp(1, 6);
+            let text = block.get("text").map(project_rich_text).unwrap_or_default();
+            format!("{} {text}", "#".repeat(level))
+        }
+        "pre" => {
+            let lang = block
+                .get("language")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let text = block.get("text").map(project_rich_text).unwrap_or_default();
+            format!("```{lang}\n{text}\n```")
+        }
+        "divider" => "---".to_string(),
+        "mathematical_expression" => block
+            .get("expression")
+            .map(project_rich_text)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| project_nested_content(block)),
+        "block_quotation" | "expandable_block_quotation" | "pull_quotation" => {
+            project_nested_content(block)
+                .lines()
+                .map(|line| format!("> {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        _ => project_nested_content(block),
+    }
+}
+
+fn project_nested_content(block: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(text) = block.get("text") {
+        let rendered = project_rich_text(text);
+        if !rendered.is_empty() {
+            parts.push(rendered);
+        }
+    }
+    if let Some(summary) = block.get("summary") {
+        let rendered = project_rich_text(summary);
+        if !rendered.is_empty() {
+            parts.push(rendered);
+        }
+    }
+    if let Some(caption) = block.get("caption") {
+        let rendered = project_rich_text(caption);
+        if !rendered.is_empty() {
+            parts.push(rendered);
+        }
+    }
+    if let Some(blocks) = block.get("blocks").and_then(serde_json::Value::as_array) {
+        let nested = project_blocks(blocks);
+        if !nested.is_empty() {
+            parts.push(nested);
+        }
+    }
+    parts.join("\n")
+}
+
+fn project_rich_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(items) => items.iter().map(project_rich_text).collect(),
+        serde_json::Value::Object(map) => project_rich_text_object(map),
+        _ => String::new(),
+    }
+}
+
+fn project_rich_text_object(map: &serde_json::Map<String, serde_json::Value>) -> String {
+    let kind = map
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let inner = map.get("text").map(project_rich_text).unwrap_or_default();
+    let formatted = match kind {
+        "bold" => wrap_markdown_affix("**", &inner, "**"),
+        "italic" => wrap_markdown_affix("*", &inner, "*"),
+        "strikethrough" => wrap_markdown_affix("~~", &inner, "~~"),
+        "code" => wrap_inline_code(&inner),
+        "url" | "text_link" | "email_address" | "phone_number" | "text_mention" => {
+            project_rich_link(map, &inner)
+        }
+        "mathematical_expression" => first_nonempty_field(map, &["expression", "latex", "source"])
+            .unwrap_or_else(|| inner.clone()),
+        "custom_emoji" => first_nonempty_field(map, &["alternative_text", "emoji"])
+            .unwrap_or_else(|| inner.clone()),
+        "button" => map
+            .get("button")
+            .map(project_rich_text)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| inner.clone()),
+        _ => String::new(),
+    };
+    let body = if !formatted.is_empty() {
+        formatted
+    } else if !inner.is_empty() {
+        inner
+    } else {
+        first_nonempty_field(
+            map,
+            &["source", "expression", "latex", "value", "alternative_text"],
+        )
+        .unwrap_or_default()
+    };
+    match map.get("credit").map(project_rich_text) {
+        Some(credit) if !credit.is_empty() && !body.is_empty() => format!("{body} {credit}"),
+        Some(credit) if !credit.is_empty() => credit,
+        _ => body,
+    }
+}
+
+fn wrap_markdown_affix(prefix: &str, text: &str, suffix: &str) -> String {
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}{text}{suffix}")
+    }
+}
+
+fn wrap_inline_code(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.contains('`') {
+        format!("`` {text} ``")
+    } else {
+        format!("`{text}`")
+    }
+}
+
+fn project_rich_link(map: &serde_json::Map<String, serde_json::Value>, inner: &str) -> String {
+    let href = first_nonempty_field(map, &["url", "email", "email_address", "phone_number"]);
+    match (inner.is_empty(), href) {
+        (true, Some(href)) => href,
+        (false, Some(href)) if href != inner => format!("[{inner}]({href})"),
+        _ => inner.to_string(),
+    }
+}
+
+fn first_nonempty_field(
+    map: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
+    keys.iter().find_map(|key| {
+        map.get(*key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn project_list(block: &serde_json::Value) -> String {
+    let Some(items) = block.get("items").and_then(serde_json::Value::as_array) else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    for item in items {
+        let has_checkbox = item
+            .get("has_checkbox")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let checked = item
+            .get("is_checked")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let label = item
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let marker = if has_checkbox {
+            if checked { "- [x]" } else { "- [ ]" }
+        } else if label.is_empty() {
+            "-"
+        } else {
+            label
+        };
+        let body = item
+            .get("blocks")
+            .and_then(serde_json::Value::as_array)
+            .map(|blocks| project_blocks(blocks))
+            .unwrap_or_default();
+        if body.is_empty() {
+            lines.push(marker.to_string());
+            continue;
+        }
+        let mut body_lines = body.lines();
+        if let Some(first) = body_lines.next() {
+            lines.push(format!("{marker} {first}"));
+            for extra in body_lines {
+                lines.push(format!("  {extra}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn project_table(block: &serde_json::Value) -> String {
+    let Some(rows) = block.get("cells").and_then(serde_json::Value::as_array) else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        let Some(cells) = row.as_array() else {
+            continue;
+        };
+        let rendered: Vec<String> = cells
+            .iter()
+            .map(|cell| {
+                cell.get("text")
+                    .map(project_rich_text)
+                    .unwrap_or_default()
+                    .replace('\n', " ")
+            })
+            .collect();
+        lines.push(format!("| {} |", rendered.join(" | ")));
+        if row_index == 0 {
+            let separator = vec!["---"; rendered.len()].join(" | ");
+            lines.push(format!("| {separator} |"));
+        }
+    }
+    if let Some(caption) = block.get("caption") {
+        let caption = project_rich_text(caption);
+        if !caption.is_empty() {
+            lines.push(caption);
+        }
+    }
+    lines.join("\n")
+}
+
 /// Split a message into chunks that respect Telegram's 4096 character limit.
 /// Tries to split at word boundaries when possible, and handles continuation.
 /// The split budget includes continuation markers and synthetic code fences
@@ -476,11 +1605,16 @@ fn split_message_for_telegram(message: &str) -> Vec<String> {
             has_previous,
         );
 
-        let raw_chunk = &remaining[..chunk_end];
+        // `chunk_end` is a char boundary: from `byte_index_after_chars` or
+        // just past an ASCII `\n` or ` `.
+        let Some((raw_chunk, rest)) = remaining.split_at_checked(chunk_end) else {
+            chunks.push(build_telegram_chunk(remaining, in_code_block, false));
+            break;
+        };
         let starts_in_code_block = in_code_block;
         in_code_block = code_block_state_after(raw_chunk, in_code_block);
         chunks.push(build_telegram_chunk(raw_chunk, starts_in_code_block, true));
-        remaining = &remaining[chunk_end..];
+        remaining = rest;
     }
 
     chunks
@@ -525,6 +1659,69 @@ fn format_telegram_text_chunk(chunk: &str, index: usize, total: usize) -> String
         format!("{TELEGRAM_CONTINUED_PREFIX}{chunk}")
     } else {
         format!("{TELEGRAM_CONTINUED_PREFIX}{chunk}{TELEGRAM_CONTINUES_SUFFIX}")
+    }
+}
+
+/// Chunk list `send_text_chunks_resuming` posts for `rich`.
+///
+/// Narration progress indexes this list. A skip computed from another
+/// splitter would drop or repeat text.
+fn delivery_chunks(message: &str, rich: bool) -> Vec<String> {
+    if !rich {
+        return split_message_for_telegram_keeping_tables(message);
+    }
+    let prepared = prepare_rich_markdown(message);
+    let budget = TELEGRAM_RICH_MAX_MESSAGE_LENGTH
+        .saturating_sub(telegram_chunk_marker_len(true, true))
+        .max(1);
+    split_message_protecting(&prepared, budget, &protected_markdown_ranges(&prepared))
+}
+
+/// Text actually handed to one send call for `chunks[index]`.
+fn telegram_chunk_payload(chunks: &[String], index: usize, rich: bool) -> Option<String> {
+    let chunk = chunks.get(index)?;
+    let marked = format_telegram_text_chunk(chunk, index, chunks.len());
+    let limit = if rich {
+        TELEGRAM_RICH_MAX_MESSAGE_LENGTH
+    } else {
+        TELEGRAM_MAX_MESSAGE_LENGTH
+    };
+    Some(if marked.chars().count() <= limit {
+        marked
+    } else {
+        chunk.clone()
+    })
+}
+
+/// `(skip_chunks, html_fallback_skip)` for a narration resume.
+///
+/// Complete chunks are trusted only when their concatenation still matches
+/// `prefix`. An HTML fallback position is trusted only when the chunk it
+/// belongs to is still the resume point.
+fn narration_resume_cursor(
+    chunks: &[String],
+    rich: bool,
+    delivered: usize,
+    prefix: &str,
+    html_fallback_skip: usize,
+    html_fallback_chunk: &str,
+) -> (usize, usize) {
+    let complete =
+        delivered > 0 && chunks.len() >= delivered && chunks[..delivered].concat() == prefix;
+    let skip = if complete { delivered } else { 0 };
+    if html_fallback_skip == 0 || html_fallback_chunk.is_empty() {
+        return (skip, 0);
+    }
+    let index = if delivered == 0 {
+        0
+    } else if complete {
+        delivered
+    } else {
+        return (0, 0);
+    };
+    match telegram_chunk_payload(chunks, index, rich) {
+        Some(payload) if payload == html_fallback_chunk => (index, html_fallback_skip),
+        _ => (skip, 0),
     }
 }
 
@@ -587,9 +1784,10 @@ fn max_nonfinal_telegram_raw_chars(
 
     for take in (1..=upper).rev() {
         let end = byte_index_after_chars(remaining, take);
-        if telegram_chunk_send_len(&remaining[..end], starts_in_code_block, has_previous, true)
-            <= TELEGRAM_MAX_MESSAGE_LENGTH
-        {
+        if remaining.get(..end).is_some_and(|prefix| {
+            telegram_chunk_send_len(prefix, starts_in_code_block, has_previous, true)
+                <= TELEGRAM_MAX_MESSAGE_LENGTH
+        }) {
             return take;
         }
     }
@@ -613,17 +1811,21 @@ fn preferred_telegram_split_end(
     starts_in_code_block: bool,
     has_previous: bool,
 ) -> usize {
-    let search_area = &remaining[..hard_split];
+    // `hard_split` comes from `byte_index_after_chars`; a miss finds no
+    // newline or space and keeps the hard split.
+    let search_area = remaining.get(..hard_split).unwrap_or_default();
     let candidate_fits = |end: usize| {
         end > 0
             && end < remaining.len()
-            && telegram_chunk_send_len(&remaining[..end], starts_in_code_block, has_previous, true)
-                <= TELEGRAM_MAX_MESSAGE_LENGTH
+            && remaining.get(..end).is_some_and(|prefix| {
+                telegram_chunk_send_len(prefix, starts_in_code_block, has_previous, true)
+                    <= TELEGRAM_MAX_MESSAGE_LENGTH
+            })
     };
 
-    if let Some(pos) = search_area.rfind('\n') {
-        let end = pos + '\n'.len_utf8();
-        if search_area[..pos].chars().count() >= max_take / 2 && candidate_fits(end) {
+    if let Some((before_newline, _)) = search_area.rsplit_once('\n') {
+        let end = before_newline.len() + '\n'.len_utf8();
+        if before_newline.chars().count() >= max_take / 2 && candidate_fits(end) {
             return end;
         }
     }
@@ -655,7 +1857,6 @@ fn pick_uniform_index(len: usize) -> usize {
     loop {
         let value = rand::random::<u64>();
         if value < reject_threshold {
-            #[allow(clippy::cast_possible_truncation)]
             return (value % upper) as usize;
         }
     }
@@ -678,6 +1879,241 @@ fn build_telegram_ack_reaction_request(
             "emoji": emoji
         }]
     })
+}
+
+/// Build the `setMessageReaction` body that withdraws the bot's reaction.
+///
+/// Telegram gives a bot a single reaction slot per message, so an empty
+/// `reaction` list clears whatever emoji the bot set there, whichever one it was.
+fn build_telegram_clear_reaction_request(chat_id: &str, message_id: i64) -> serde_json::Value {
+    serde_json::json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "reaction": []
+    })
+}
+
+/// Sends a Bot API request and strips the URL from any error it returns.
+///
+/// Every Telegram request URL carries the bot token in its path
+/// (`/bot<token>/<method>`, `/file/bot<token>/<path>`), and a reqwest transport
+/// error (refused connection, DNS failure, timeout, redirect) repeats that URL
+/// in its `Display` and `Debug` output. Those errors are returned to the
+/// orchestrator, which logs them, and to tools that hand them to the model.
+/// Every request in this file is sent through this method, as the Discord
+/// channel does with `without_url`; the test
+/// `every_bot_api_request_is_sent_without_its_url` rejects a direct `send` call.
+trait SendWithoutUrl {
+    fn send_without_url(
+        self,
+    ) -> impl std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send;
+}
+
+impl SendWithoutUrl for reqwest::RequestBuilder {
+    async fn send_without_url(self) -> reqwest::Result<reqwest::Response> {
+        reqwest::RequestBuilder::send(self)
+            .await
+            .map_err(reqwest::Error::without_url)
+    }
+}
+
+/// What replaces the bot token in text read from a Bot API response.
+const REDACTED_BOT_TOKEN: &str = "[REDACTED_BOT_TOKEN]";
+
+/// Reads a Bot API response body with the bot token removed.
+///
+/// A rejected request's body is logged and returned in errors, and tools hand
+/// those errors to the model. The Bot API itself does not repeat the request
+/// URL, but anything between this process and it can: a filtering proxy's
+/// block page, a reverse proxy in front of a self-hosted Bot API server, a
+/// captive portal. The URL they quote holds the token. Every body this file
+/// reads as text or JSON goes through these methods; the test
+/// `every_bot_api_response_body_is_read_without_the_token` rejects a direct
+/// `text` or `json` read. File contents read with `bytes` are left alone.
+trait BodyWithoutToken {
+    fn text_without_token(
+        self,
+        bot_token: &str,
+    ) -> impl std::future::Future<Output = reqwest::Result<String>> + Send;
+
+    fn json_without_token(
+        self,
+        bot_token: &str,
+    ) -> impl std::future::Future<Output = reqwest::Result<serde_json::Value>> + Send;
+}
+
+impl BodyWithoutToken for reqwest::Response {
+    async fn text_without_token(self, bot_token: &str) -> reqwest::Result<String> {
+        let text = reqwest::Response::text(self).await?;
+        Ok(redact_bot_token(text, bot_token))
+    }
+
+    async fn json_without_token(self, bot_token: &str) -> reqwest::Result<serde_json::Value> {
+        let mut value = reqwest::Response::json::<serde_json::Value>(self).await?;
+        redact_bot_token_in_json(&mut value, bot_token);
+        Ok(value)
+    }
+}
+
+/// Replace the bot token in `text`, as written and with its colon
+/// percent-encoded the way a quoted URL may carry it. Text without the token
+/// is returned as it was.
+fn redact_bot_token(text: String, bot_token: &str) -> String {
+    if bot_token.is_empty() {
+        return text;
+    }
+    let mut text = text;
+    if text.contains(bot_token) {
+        text = text.replace(bot_token, REDACTED_BOT_TOKEN);
+    }
+    if bot_token.contains(':') {
+        for colon in ["%3A", "%3a"] {
+            let encoded = bot_token.replace(':', colon);
+            if text.contains(&encoded) {
+                text = text.replace(&encoded, REDACTED_BOT_TOKEN);
+            }
+        }
+    }
+    text
+}
+
+/// Apply [`redact_bot_token`] to every string value in a parsed response.
+fn redact_bot_token_in_json(value: &mut serde_json::Value, bot_token: &str) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = redact_bot_token(std::mem::take(text), bot_token);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_bot_token_in_json(item, bot_token);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for (_, field) in fields.iter_mut() {
+                redact_bot_token_in_json(field, bot_token);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+/// Scrub Telegram credentials from a clear-path error before it reaches a log
+/// or a tool result. The shared leak detector redacts the `/bot<token>/` URL
+/// form; the literal token is also removed because a failed response body may
+/// echo it without the surrounding URL.
+fn scrub_clear_error(text: &str, bot_token: &str) -> String {
+    let scrubbed = zeroclaw_runtime::security::scrub(text);
+    if bot_token.is_empty() {
+        return scrubbed;
+    }
+    scrubbed.replace(bot_token, REDACTED_BOT_TOKEN)
+}
+
+/// Send the `setMessageReaction` clear that withdraws the bot's reaction.
+///
+/// Bounded by `timeout` because the caller awaits it while holding the
+/// conversation permit and `build_channel_proxy_client` sets no request timeout.
+/// Returns an error on a non-success response or when the bound elapses: an
+/// unconfirmed clear must not be reported as a withdrawn reaction.
+async fn clear_telegram_reaction(
+    client: &reqwest::Client,
+    url: &str,
+    bot_token: &str,
+    chat_id: &str,
+    message_id: i64,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let body = build_telegram_clear_reaction_request(chat_id, message_id);
+    let request = async {
+        // `api_url` embeds the bot token, and reqwest puts the URL in transport
+        // errors. Neither those errors nor a reflected error body may reach a
+        // log or a tool result unscrubbed: the token grants control of the bot.
+        let response = client
+            .post(url)
+            .json(&body)
+            .send_without_url()
+            .await
+            .map_err(|err| {
+                anyhow::Error::msg(format!(
+                    "Telegram setMessageReaction (clear) failed: {}",
+                    scrub_clear_error(&err.without_url().to_string(), bot_token)
+                ))
+            })?;
+        let status = response.status();
+        let body = response
+            .text_without_token(bot_token)
+            .await
+            .map_err(|err| {
+                anyhow::Error::msg(format!(
+                    "Telegram setMessageReaction (clear) response read failed: {}",
+                    scrub_clear_error(&err.without_url().to_string(), bot_token)
+                ))
+            })?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "Telegram setMessageReaction (clear) failed ({status}): {}",
+                scrub_clear_error(&body, bot_token)
+            );
+        }
+        let result: serde_json::Value = serde_json::from_str(&body).map_err(|err| {
+            anyhow::Error::msg(format!(
+                "Telegram setMessageReaction (clear) returned invalid JSON: {err}"
+            ))
+        })?;
+        if !result["ok"].as_bool().unwrap_or(false) {
+            anyhow::bail!(
+                "Telegram setMessageReaction (clear) rejected: {}",
+                scrub_clear_error(&body, bot_token)
+            );
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(timeout, request).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "Telegram setMessageReaction (clear) timed out after {timeout:?} \
+             (chat_id={chat_id}, message_id={message_id})"
+        ),
+    }
+}
+
+/// Shared state for one in-flight acknowledgement reaction.
+///
+/// `try_add_ack_reaction_nonblocking` fires the add request in a detached task;
+/// `remove_reaction` needs the clear to land *after* that request. A request
+/// already on the wire cannot be recalled by aborting the task, so ordering is
+/// kept by handing the clear to the ack task instead of racing it: the task
+/// sends the clear itself, right after the add response, once it observes
+/// `clear_requested`.
+#[derive(Default)]
+struct AckReactionState {
+    /// Set by `remove_reaction` when the reaction should be withdrawn. The ack
+    /// task checks it once its add request has settled.
+    clear_requested: AtomicBool,
+    /// Set by the ack task only once it has *confirmed* the clear, so
+    /// `remove_reaction` skips its own clear only when the withdraw actually
+    /// landed. A failed deferred clear leaves this false, and `remove_reaction`
+    /// retries it (and reports the failure) instead of claiming success.
+    cleared: AtomicBool,
+}
+
+/// In-flight acknowledgements keyed by `(chat_id, message_id)`: the shared
+/// state and the detached task that `remove_reaction` settles before clearing.
+type InFlightAckReactions =
+    Mutex<HashMap<(String, i64), (Arc<AckReactionState>, tokio::task::JoinHandle<()>)>>;
+
+/// The numeric message id inside a `telegram_{chat_id}_{message_id}` channel id.
+///
+/// Returns `None` for ids that are not in that shape, so a caller can skip the
+/// API call instead of reacting against a guessed message. The chat id may be
+/// negative, which is why the split is on the last `_`.
+fn parse_telegram_message_id(message_id: &str) -> Option<i64> {
+    message_id
+        .strip_prefix("telegram_")?
+        .rsplit_once('_')?
+        .1
+        .parse()
+        .ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -855,7 +2291,9 @@ fn strip_tool_call_tags(message: &str) -> String {
     crate::orchestrator::strip_tool_call_tags(message)
 }
 
-fn find_matching_close(s: &str) -> Option<usize> {
+/// Split `s`, the text after an opening `[`, at the `]` that closes it:
+/// `(marker, text after the ])`.
+fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
         match ch {
@@ -863,7 +2301,9 @@ fn find_matching_close(s: &str) -> Option<usize> {
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    // `i` is the offset of an ASCII `]` from `char_indices`.
+                    let (marker, at_close) = s.split_at_checked(i)?;
+                    return Some((marker, at_close.strip_prefix(']')?));
                 }
             }
             _ => {}
@@ -875,24 +2315,21 @@ fn find_matching_close(s: &str) -> Option<usize> {
 fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0;
+    let mut rest = message;
 
-    while cursor < message.len() {
-        let Some(open_rel) = message[cursor..].find('[') else {
-            cleaned.push_str(&message[cursor..]);
+    while !rest.is_empty() {
+        let Some((before, after_open)) = rest.split_once('[') else {
+            cleaned.push_str(rest);
             break;
         };
 
-        let open = cursor + open_rel;
-        cleaned.push_str(&message[cursor..open]);
+        cleaned.push_str(before);
 
-        let Some(close_rel) = find_matching_close(&message[open + 1..]) else {
-            cleaned.push_str(&message[open..]);
+        let Some((marker, after_close)) = split_at_matching_close(after_open) else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
             break;
         };
-
-        let close = open + 1 + close_rel;
-        let marker = &message[open + 1..close];
 
         let parsed = marker.split_once(':').and_then(|(kind, target)| {
             let kind = TelegramAttachmentKind::from_marker(kind)?;
@@ -909,10 +2346,12 @@ fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) 
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[open..=close]);
+            cleaned.push('[');
+            cleaned.push_str(marker);
+            cleaned.push(']');
         }
 
-        cursor = close + 1;
+        rest = after_close;
     }
 
     (cleaned.trim().to_string(), attachments)
@@ -931,8 +2370,16 @@ pub struct TelegramChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Resolves `channels.telegram.<alias>.trusted_groups` from canonical
+    /// state at message-time. The grant authorizes every member of the listed
+    /// group without bypassing the mention gate, deny entries, or approvals.
+    trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Resolves `channels.telegram.<alias>.trusted_dm_users` from canonical
+    /// state at message-time. The grant authorizes private-chat senders
+    /// without granting mention-gate bypass, deny overrides, or approvals.
+    trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     persist: Option<zeroclaw_runtime::LiveConfigAuthority>,
     pairing: Option<PairingGuard>,
     typing_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -942,6 +2389,8 @@ pub struct TelegramChannel {
     /// Per-draft MultiMessage streaming state keyed by `(recipient, draft_id)`.
     multi_message_drafts: Mutex<std::collections::HashMap<MultiDraftKey, MultiDraftState>>,
     mention_only: bool,
+    /// When true, final replies use Bot API `sendRichMessage`.
+    rich_messages: bool,
     /// When `false`, group-chat sessions are shared per chat/topic instead of
     /// per sender. See `with_per_user_session`.
     per_user_session: bool,
@@ -961,14 +2410,15 @@ pub struct TelegramChannel {
     /// Override for local Bot API servers or testing.
     api_base: String,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager:
+        Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     voice_transcriptions: Mutex<std::collections::HashMap<String, String>>,
     workspace_dir: Option<std::path::PathBuf>,
     ack_reactions: bool,
-    tts_manager: Option<Arc<super::tts::TtsManager>>,
+    tts_manager: Option<Arc<zeroclaw_providers::tts::TtsManager>>,
     voice_chats: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Resolves voice peers from canonical config at call-time.
-    /// See AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH" — no cache.
+    /// See AGENTS.md "Single Source Of Truth" — no cache.
     voice_peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     pending_voice:
         Arc<std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>>,
@@ -992,6 +2442,20 @@ pub struct TelegramChannel {
     /// [`VOICE_DROP_NOTICE_TIMEOUT`] in production; tests shrink it so a
     /// stalled-notice regression does not have to wait out the real ceiling.
     voice_drop_notice_timeout: Duration,
+    /// Bound on one `remove_reaction` clear. Always [`REACTION_CLEAR_TIMEOUT`]
+    /// in production; tests shrink it so a stalled-clear regression does not
+    /// have to wait out the real ceiling.
+    reaction_clear_timeout: Duration,
+    /// In-flight acknowledgement reactions keyed by `(chat_id, message_id)`.
+    ///
+    /// `try_add_ack_reaction_nonblocking` sends the real `setMessageReaction`
+    /// request in a detached task, so the orchestrator's `early_ack_task` -
+    /// which calls the no-op `add_reaction` - does not wait for it.
+    /// `remove_reaction` settles the entry for the message before clearing, so
+    /// the clear cannot overtake the ack and strand the emoji. When the ack
+    /// outlives the settle bound the task keeps the clear, ordered after the
+    /// add response - see [`AckReactionState`].
+    ack_reactions_in_flight: InFlightAckReactions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1830,7 +3294,49 @@ impl TelegramChannel {
         if let Some(user_id) = user_id.as_deref() {
             identities.push(user_id);
         }
-        self.is_any_user_allowed(identities)
+        let peers = self.normalized_peer_set();
+        if crate::allowlist::is_identity_denied_by(&peers, &identities, |entry, user| entry == user)
+        {
+            return false;
+        }
+        // A topic-scoped grant applies only when the callback's message carries
+        // the same `message_thread_id` and Telegram marks it as a topic
+        // message. A callback without either must not inherit the topic entry.
+        // Owner/chat/thread/message/alias checks live in
+        // `model_picker_state_matches_callback`.
+        let message = callback.get("message");
+        let chat_id = message
+            .and_then(|message| message.pointer("/chat/id"))
+            .and_then(serde_json::Value::as_i64);
+        let thread_id = message.and_then(Self::message_topic_thread_id);
+        if chat_id.is_some_and(|chat_id| self.is_topic_only_excluded(chat_id, thread_id)) {
+            return false;
+        }
+        if crate::allowlist::is_identity_allowed(
+            &peers,
+            &identities,
+            crate::allowlist::Match::Sensitive,
+        ) {
+            return true;
+        }
+        // The model picker is a non-approval callback, so it follows both
+        // grants. Scope still decides which one applies: a private-chat
+        // callback needs a trusted DM user, while a group callback needs a
+        // trusted group or topic entry.
+        let chat_type = message
+            .and_then(|message| message.pointer("/chat/type"))
+            .and_then(serde_json::Value::as_str);
+        match chat_type {
+            Some("private") => callback
+                .get("from")
+                .and_then(|from| from.get("id"))
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|user_id| self.is_trusted_dm_user_id(user_id)),
+            Some("group" | "supergroup") => {
+                chat_id.is_some_and(|chat_id| self.is_trusted_group_scope(chat_id, thread_id))
+            }
+            _ => false,
+        }
     }
 
     async fn prevalidate_model_picker_callback(&self, callback: &serde_json::Value) -> bool {
@@ -2133,13 +3639,13 @@ impl TelegramChannel {
             .http_client()
             .post(self.api_url("answerCallbackQuery"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await
         {
             Ok(response) => {
                 let status = response.status();
                 let envelope_ok = response
-                    .json::<serde_json::Value>()
+                    .json_without_token(&self.bot_token)
                     .await
                     .ok()
                     .as_ref()
@@ -2195,13 +3701,13 @@ impl TelegramChannel {
                 "message_id": message_id,
                 "reply_markup": { "inline_keyboard": [] },
             }))
-            .send()
+            .send_without_url()
             .await
         {
             Ok(response) => {
                 let status = response.status();
                 let envelope_ok = response
-                    .json::<serde_json::Value>()
+                    .json_without_token(&self.bot_token)
                     .await
                     .ok()
                     .as_ref()
@@ -2271,13 +3777,13 @@ impl TelegramChannel {
                 "text": text,
                 "reply_markup": reply_markup,
             }))
-            .send()
+            .send_without_url()
             .await
         {
             Ok(response) => {
                 let status = response.status();
                 let envelope_ok = response
-                    .json::<serde_json::Value>()
+                    .json_without_token(&self.bot_token)
                     .await
                     .ok()
                     .as_ref()
@@ -2558,6 +4064,10 @@ impl TelegramChannel {
             bot_token,
             alias,
             peer_resolver,
+            trusted_group_resolver: Arc::new(Vec::new)
+                as Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+            trusted_dm_user_resolver: Arc::new(Vec::new)
+                as Arc<dyn Fn() -> Vec<String> + Send + Sync>,
             persist: None,
             pairing,
             stream_mode: StreamMode::Off,
@@ -2566,6 +4076,7 @@ impl TelegramChannel {
             multi_message_drafts: Mutex::new(std::collections::HashMap::new()),
             typing_handle: Mutex::new(None),
             mention_only,
+            rich_messages: false,
             per_user_session: true,
             passive_group_context: false,
             bot_username: Mutex::new(None),
@@ -2589,6 +4100,8 @@ impl TelegramChannel {
             pending_model_pickers: tokio::sync::Mutex::new(HashMap::new()),
             approval_timeout_secs: 120,
             voice_drop_notice_timeout: VOICE_DROP_NOTICE_TIMEOUT,
+            reaction_clear_timeout: REACTION_CLEAR_TIMEOUT,
+            ack_reactions_in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2601,12 +4114,41 @@ impl TelegramChannel {
         self
     }
 
+    /// Shrink the `remove_reaction` clear bound so a stalled-clear test does
+    /// not wait out the production ceiling. Test-only: the ceiling protects
+    /// the turn, it is not operator-tunable.
+    #[cfg(test)]
+    fn with_reaction_clear_timeout(mut self, timeout: Duration) -> Self {
+        self.reaction_clear_timeout = timeout;
+        self
+    }
+
     /// Set the resolver used to resolve voice-chat peers live (no cached state).
     pub fn with_voice_peer_resolver(
         mut self,
         voice_peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Self {
         self.voice_peer_resolver = voice_peer_resolver;
+        self
+    }
+
+    /// Set the resolver used for `channels.telegram.<alias>.trusted_groups`.
+    /// Resolved live so the grant tracks the shared config without a restart.
+    pub fn with_trusted_group_resolver(
+        mut self,
+        trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.trusted_group_resolver = trusted_group_resolver;
+        self
+    }
+
+    /// Set the resolver used for `channels.telegram.<alias>.trusted_dm_users`.
+    /// Resolved live so the grant tracks the shared config without a restart.
+    pub fn with_trusted_dm_user_resolver(
+        mut self,
+        trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.trusted_dm_user_resolver = trusted_dm_user_resolver;
         self
     }
 
@@ -2634,6 +4176,36 @@ impl TelegramChannel {
     pub fn with_ack_reactions(mut self, enabled: bool) -> Self {
         self.ack_reactions = enabled;
         self
+    }
+
+    /// Send final replies with Bot API rich messages when `enabled`.
+    ///
+    /// Headings, lists, quotes, and tables then render natively. Some clients
+    /// still show those messages as unsupported, so callers leave this off
+    /// unless every client in use can render them.
+    ///
+    /// This value is only the fallback for a handle with no live-config
+    /// authority. A wired authority is read at send time.
+    pub fn with_rich_messages(mut self, enabled: bool) -> Self {
+        self.rich_messages = enabled;
+        self
+    }
+
+    /// Whether final replies use `sendRichMessage`.
+    ///
+    /// A long-lived channel reads `channels.telegram.<alias>.rich_messages`
+    /// from the live config. The constructor snapshot is used only when no
+    /// authority is wired, as with one-shot handles and tests.
+    fn rich_messages_enabled(&self) -> bool {
+        let Some(authority) = &self.persist else {
+            return self.rich_messages;
+        };
+        let config = authority.live_handle();
+        let cfg = config.read();
+        cfg.channels
+            .telegram
+            .get(&self.alias)
+            .is_some_and(|telegram| telegram.rich_messages)
     }
 
     /// Set by the orchestrator from `[channels.telegram.<alias>].per_user_session`.
@@ -2860,8 +4432,7 @@ impl TelegramChannel {
                 .map(str::to_string)
             else {
                 draft.sent_text = current;
-                draft.delivered_chunks = 0;
-                draft.delivered_prefix = String::new();
+                draft.clear_delivery_progress();
                 return Ok(());
             };
             let thread_id = draft.thread_id.clone().or(parsed_thread);
@@ -2877,27 +4448,40 @@ impl TelegramChannel {
             let mut drafts = self.multi_message_drafts.lock();
             if let Some(draft) = drafts.get_mut(&key) {
                 draft.sent_text = current;
-                draft.delivered_chunks = 0;
-                draft.delivered_prefix = String::new();
+                draft.clear_delivery_progress();
             }
             return Ok(());
         }
 
         self.pace_multi_message_send(last_sent_at).await;
 
-        let skip = {
+        // One format for this flush. Chunk indexes and the HTML fallback
+        // position both address that format's pieces. A partial delivery pins
+        // its format on the draft so a live reload cannot retarget them.
+        let saved_rich = {
+            let drafts = self.multi_message_drafts.lock();
+            drafts.get(&key).and_then(|d| d.delivery_rich)
+        };
+        let rich = saved_rich.unwrap_or_else(|| self.rich_messages_enabled());
+        let (skip, html_fallback_skip) = {
             let drafts = self.multi_message_drafts.lock();
             let d = drafts.get(&key);
             let delivered = d.map(|d| d.delivered_chunks).unwrap_or(0);
             let prefix = d.map(|d| d.delivered_prefix.clone()).unwrap_or_default();
-            let chunks = split_message_for_telegram(cleaned);
-            let ok = delivered > 0
-                && chunks.len() >= delivered
-                && chunks[..delivered].concat() == prefix;
-            if ok { delivered } else { 0 }
+            let html_skip = d.map(|d| d.html_fallback_skip).unwrap_or(0);
+            let html_chunk = d.map(|d| d.html_fallback_chunk.clone()).unwrap_or_default();
+            let chunks = delivery_chunks(cleaned, rich);
+            narration_resume_cursor(&chunks, rich, delivered, &prefix, html_skip, &html_chunk)
         };
         match self
-            .send_text_chunks(cleaned, &chat_id, thread_id.as_deref(), skip)
+            .send_text_chunks_resuming(
+                cleaned,
+                &chat_id,
+                thread_id.as_deref(),
+                skip,
+                html_fallback_skip,
+                rich,
+            )
             .await
         {
             Ok(_) => {
@@ -2905,26 +4489,25 @@ impl TelegramChannel {
                 if let Some(draft) = drafts.get_mut(&key) {
                     draft.sent_text = current;
                     draft.last_sent_at = Some(std::time::Instant::now());
-                    draft.delivered_chunks = 0;
-                    draft.delivered_prefix = String::new();
+                    draft.clear_delivery_progress();
                 }
             }
             Err(e) => {
                 {
                     let mut drafts = self.multi_message_drafts.lock();
                     if let Some(draft) = drafts.get_mut(&key) {
-                        let chunks = split_message_for_telegram(cleaned);
-                        draft.delivered_chunks = e.delivered;
-                        draft.delivered_prefix = chunks
-                            .iter()
-                            .take(e.delivered)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .concat();
-                        // A partial failure still physically sent `e.delivered`
-                        // chunks; record it so the next pace (finalize / approval
-                        // prompt) spaces off the real last send.
-                        if e.delivered > 0 {
+                        let chunks = delivery_chunks(cleaned, rich);
+                        draft.note_partial_delivery(
+                            &chunks,
+                            rich,
+                            e.delivered,
+                            e.html_fallback_skip,
+                        );
+                        // A partial failure still physically sent either a whole
+                        // chunk or an HTML fallback piece. Record it so the next
+                        // pace (finalize / approval prompt) spaces off the real
+                        // last send.
+                        if e.delivered > 0 || e.html_fallback_skip > 0 {
                             draft.last_sent_at = Some(std::time::Instant::now());
                         }
                     }
@@ -3003,6 +4586,9 @@ impl TelegramChannel {
                         unsent.to_string(),
                         draft.delivered_chunks,
                         draft.delivered_prefix.clone(),
+                        draft.html_fallback_skip,
+                        draft.html_fallback_chunk.clone(),
+                        draft.delivery_rich,
                     )
                 });
             (
@@ -3022,28 +4608,44 @@ impl TelegramChannel {
         // (in-order delivery preserved); a permanent failure drops the narration
         // with a WARN and still delivers the final answer below, rather than
         // re-inserting unreachable orphaned draft state.
-        if let Some((unsent, delivered_chunks, delivered_prefix)) = pending
+        if let Some((
+            unsent,
+            delivered_chunks,
+            delivered_prefix,
+            saved_html_skip,
+            saved_html_chunk,
+            saved_rich,
+        )) = pending
             && !voice_only
         {
             let cleaned = strip_tool_call_tags(unsent.trim());
             let cleaned = cleaned.trim();
             if !cleaned.is_empty() {
-                let chunks = split_message_for_telegram(cleaned);
-                // Absolute count of physical chunks Telegram already accepted;
-                // advanced across retries so an accepted chunk is never re-sent.
-                let mut skip = if delivered_chunks > 0
-                    && chunks.len() >= delivered_chunks
-                    && chunks[..delivered_chunks].concat() == delivered_prefix
-                {
-                    delivered_chunks
-                } else {
-                    0
-                };
                 let mut attempt = 0u32;
+                // Retries share the format that produced any saved progress so
+                // `skip` and the HTML fallback position keep addressing the
+                // same chunk list, even if live config flipped in between.
+                let rich = saved_rich.unwrap_or_else(|| self.rich_messages_enabled());
+                let chunks = delivery_chunks(cleaned, rich);
+                let (mut skip, mut html_skip) = narration_resume_cursor(
+                    &chunks,
+                    rich,
+                    delivered_chunks,
+                    &delivered_prefix,
+                    saved_html_skip,
+                    &saved_html_chunk,
+                );
                 loop {
                     self.pace_multi_message_send(last_sent_at).await;
                     match self
-                        .send_text_chunks(cleaned, &chat_id, thread_id.as_deref(), skip)
+                        .send_text_chunks_resuming(
+                            cleaned,
+                            &chat_id,
+                            thread_id.as_deref(),
+                            skip,
+                            html_skip,
+                            rich,
+                        )
                         .await
                     {
                         Ok(_) => {
@@ -3051,11 +4653,47 @@ impl TelegramChannel {
                             break;
                         }
                         Err(e) => {
-                            // Resume past chunks this attempt physically delivered
-                            // so a retry never duplicates them.
-                            if e.delivered > skip {
+                            // Resume past chunks and HTML fallback pieces this
+                            // attempt physically delivered so a retry never
+                            // duplicates them.
+                            let progressed = e.delivered > skip
+                                || (e.delivered == skip && e.html_fallback_skip > html_skip);
+                            if progressed {
                                 skip = e.delivered;
+                                html_skip = e.html_fallback_skip;
                                 last_sent_at = Some(std::time::Instant::now());
+                            }
+                            // Telegram is flood-limiting this chat: neither
+                            // another narration attempt nor the final-answer
+                            // send below may go out inside `retry_after`. The
+                            // accepted narration chunks stay posted (never
+                            // resent); the final answer was not delivered, so
+                            // report it as undelivered and not to be resent.
+                            if e.rate_limited {
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Fail
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                    .with_attrs(
+                                        ::serde_json::json!({
+                                            "error": format!("{}", e.source),
+                                            "chunks_delivered": skip,
+                                            "html_fallback_skip": html_skip,
+                                        })
+                                    ),
+                                    "Telegram flood limit during multi-message pending narration; not sending more narration or the final answer"
+                                );
+                                return Err(zeroclaw_api::channel::FinalizeUndelivered {
+                                    reason: format!(
+                                        "flood-limited while delivering pending narration \
+                                         ({skip} chunk(s) accepted, {html_skip} html fallback piece(s)): {:#}",
+                                        e.source
+                                    ),
+                                }
+                                .into());
                             }
                             attempt += 1;
                             if attempt >= MULTI_MESSAGE_FINALIZE_RETRIES {
@@ -3070,6 +4708,7 @@ impl TelegramChannel {
                                         ::serde_json::json!({
                                             "error": format!("{}", e.source),
                                             "chunks_delivered": skip,
+                                            "html_fallback_skip": html_skip,
                                         })
                                     ),
                                     "Telegram multi-message pending narration undeliverable after retries; dropping it and delivering the final answer"
@@ -3137,7 +4776,7 @@ impl TelegramChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -3147,7 +4786,7 @@ impl TelegramChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -3159,7 +4798,7 @@ impl TelegramChannel {
     pub fn with_tts(mut self, config: &zeroclaw_config::schema::Config) -> Self {
         if config.tts.enabled {
             let owner = config.agent_for_channel(&format!("telegram.{}", self.alias));
-            match super::tts::TtsManager::from_config_for_agent(config, owner) {
+            match zeroclaw_providers::tts::TtsManager::from_config_for_agent(config, owner) {
                 Ok(m) => self.tts_manager = Some(Arc::new(m)),
                 Err(e) => ::zeroclaw_log::record!(
                     WARN,
@@ -3529,24 +5168,70 @@ impl TelegramChannel {
     fn try_add_ack_reaction_nonblocking(&self, chat_id: String, message_id: i64) {
         let client = self.http_client();
         let url = self.api_url("setMessageReaction");
+        let bot_token = self.bot_token.clone();
         let emoji = random_telegram_ack_reaction().to_string();
         let body = build_telegram_ack_reaction_request(&chat_id, message_id, &emoji);
+        let clear_timeout = self.reaction_clear_timeout;
+        let key = (chat_id.clone(), message_id);
+        let state = Arc::new(AckReactionState::default());
+        let task_state = Arc::clone(&state);
 
-        zeroclaw_spawn::spawn!(async move {
-            let response = match client.post(&url).json(&body).send().await {
-                Ok(resp) => resp,
+        let handle = zeroclaw_spawn::spawn!(async move {
+            match client.post(&url).json(&body).send_without_url().await {
+                Ok(response) => {
+                    if !response.status().is_success() {
+                        let status = response.status();
+                        let err_body = response
+                            .text_without_token(&bot_token)
+                            .await
+                            .unwrap_or_default();
+                        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"chat_id": chat_id, "message_id": message_id, "status": status.to_string(), "err_body": err_body})), "add ACK reaction failed for chat_id=, message_id=: status=, body=");
+                    }
+                }
                 Err(err) => {
                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"chat_id": chat_id, "message_id": message_id, "err": err.to_string()})), "failed to add ACK reaction to chat_id=, message_id=");
-                    return;
                 }
-            };
+            }
 
-            if !response.status().is_success() {
-                let status = response.status();
-                let err_body = response.text().await.unwrap_or_default();
-                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"chat_id": chat_id, "message_id": message_id, "status": status.to_string(), "err_body": err_body})), "add ACK reaction failed for chat_id=, message_id=: status=, body=");
+            // The add request has settled - success, error response, or
+            // transport failure. Only now is it safe to withdraw: the clear runs
+            // after the add response, so it cannot be overtaken by an add that
+            // is still on the wire. `remove_reaction` sets `clear_requested`
+            // when it cannot wait the add out, and returns without clearing;
+            // the clear it requested is run here instead.
+            if task_state.clear_requested.load(Ordering::Acquire) {
+                match clear_telegram_reaction(
+                    &client,
+                    &url,
+                    &bot_token,
+                    &chat_id,
+                    message_id,
+                    clear_timeout,
+                )
+                .await
+                {
+                    Ok(()) => task_state.cleared.store(true, Ordering::Release),
+                    Err(err) => {
+                        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"chat_id": chat_id, "message_id": message_id, "err": err.to_string()})), "deferred ACK reaction clear failed for chat_id=, message_id=");
+                    }
+                }
             }
         });
+        self.track_ack_reaction(key, state, handle);
+    }
+
+    /// Remember a freshly spawned acknowledgement so `remove_reaction` can
+    /// settle it before clearing. Finished entries are dropped here, so the map
+    /// stays bounded by the acknowledgements still in flight.
+    fn track_ack_reaction(
+        &self,
+        key: (String, i64),
+        state: Arc<AckReactionState>,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        let mut inflight = self.ack_reactions_in_flight.lock();
+        inflight.retain(|_, (_, task)| !task.is_finished());
+        inflight.insert(key, (state, handle));
     }
 
     fn http_client(&self) -> reqwest::Client {
@@ -3598,7 +5283,11 @@ impl TelegramChannel {
         )
     }
 
-    async fn persist_allowed_identity(&self, identity: &str) -> anyhow::Result<()> {
+    async fn persist_allowed_identity(
+        &self,
+        identity: &str,
+        identities: &[String],
+    ) -> anyhow::Result<()> {
         let Some(authority) = &self.persist else {
             ::zeroclaw_log::record!(
                 WARN,
@@ -3618,12 +5307,36 @@ impl TelegramChannel {
         // `peer_groups` map key. Selecting by key wrote the grant into whatever
         // group happened to be named `telegram_<alias>`, even one whose
         // `channel` points at a different instance, and reported success.
-        crate::identity_persist::persist_external_peer(
+        crate::identity_persist::persist_external_peer_checked(
             Some(authority),
             "telegram",
             &self.alias,
             &normalized,
             |entry, user| Self::normalize_identity(entry) == user,
+            None,
+            |config| {
+                anyhow::ensure!(
+                    !crate::allowlist::grants_anyone(
+                        &config.channel_external_peers("telegram", &self.alias)
+                    ),
+                    "Telegram startup pairing is no longer available"
+                );
+                let normalized: Vec<String> = identities
+                    .iter()
+                    .map(|id| Self::normalize_identity(id))
+                    .collect();
+                let borrowed: Vec<&str> = normalized.iter().map(String::as_str).collect();
+                if let Some(conflict) = crate::identity_persist::external_peer_deny_conflict(
+                    config,
+                    "telegram",
+                    &self.alias,
+                    &borrowed,
+                    |entry, user| Self::normalize_identity(entry) == user,
+                ) {
+                    anyhow::bail!(conflict);
+                }
+                Ok(())
+            },
         )
         .await
     }
@@ -3645,6 +5358,20 @@ impl TelegramChannel {
             .is_some()
     }
 
+    /// Whether first-user pairing is still the live authorization path: a
+    /// one-time code is outstanding and no effective grant authorizes a peer.
+    ///
+    /// Resolved on every call, never from the guard's mere existence. The
+    /// guard outlives the code it issued — `try_pair` clears the code, not
+    /// the guard — and peers can start resolving at any time, so a channel
+    /// that began empty is not still pairing once either happens. The
+    /// unauthorized notice, the `/bind` hint, and the `/bind` redemption
+    /// branch all read this one predicate, so what the channel says about
+    /// the authorization path and what it accepts cannot disagree.
+    fn startup_pairing_available(&self) -> bool {
+        self.pairing_code_active() && !self.has_authorized_peer()
+    }
+
     /// Whether any peer group has authorized someone on this channel.
     ///
     /// Effective grants only. The resolved list also carries the denies for
@@ -3664,6 +5391,58 @@ impl TelegramChannel {
             format!("zeroclaw channel bind-telegram {identity}")
         } else {
             format!("zeroclaw channel bind-telegram {identity} --alias {alias}")
+        }
+    }
+
+    /// `channels.telegram.<alias>.unauthorized_message` for this alias, read
+    /// from the shared config handle at send time rather than copied into
+    /// this struct, so nothing here can go stale against that handle.
+    ///
+    /// Read the same published config that the channel's persistence authority
+    /// updates. Changes published through that authority reach the next notice;
+    /// edits made only to disk still need a daemon reload or process restart.
+    /// Return `None` when persistence is unwired or this alias has no override.
+    fn configured_unauthorized_message(&self) -> Option<String> {
+        self.persist
+            .as_ref()?
+            .live_handle()
+            .read()
+            .channels
+            .telegram
+            .get(&self.alias)?
+            .unauthorized_message
+            .clone()
+    }
+
+    /// Compose the notice an unauthorized sender receives.
+    ///
+    /// A blank `custom` falls back to the built-in copy, which has two
+    /// forms. While startup pairing is still available the deployment is
+    /// being onboarded by whoever holds the terminal, so the bind command is
+    /// the actionable next step. Once the code is redeemed or peers resolve,
+    /// authorization comes from configuration — possibly written by a
+    /// control plane the sender and the operator never touch by hand — and a
+    /// terminal command is noise; naming the identity to authorize is what
+    /// the operator needs. `startup_pairing_available` is the caller's live
+    /// reading of [`Self::startup_pairing_available`].
+    fn unauthorized_notice(
+        custom: Option<&str>,
+        startup_pairing_available: bool,
+        bind_command: &str,
+        identity: &str,
+    ) -> String {
+        match custom.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) => text
+                .replace("{bind_command}", bind_command)
+                .replace("{identity}", identity),
+            None if startup_pairing_available => i18n::get_required_cli_string_with_args(
+                "channel-telegram-unauthorized-bind",
+                &[("bindCommand", bind_command)],
+            ),
+            None => i18n::get_required_cli_string_with_args(
+                "channel-telegram-unauthorized-allowlist",
+                &[("identity", identity)],
+            ),
         }
     }
 
@@ -3792,7 +5571,13 @@ impl TelegramChannel {
         let url = self.api_url("setMyCommands");
         let body = serde_json::json!({ "commands": commands });
 
-        match self.http_client().post(&url).json(&body).send().await {
+        match self
+            .http_client()
+            .post(&url)
+            .json(&body)
+            .send_without_url()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -3805,7 +5590,10 @@ impl TelegramChannel {
             }
             Ok(resp) => {
                 let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
+                let text = resp
+                    .text_without_token(&self.bot_token)
+                    .await
+                    .unwrap_or_default();
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -3997,7 +5785,7 @@ impl TelegramChannel {
         chat_id: &str,
         thread_id: Option<&str>,
         text: &str,
-        tts_manager: &crate::tts::TtsManager,
+        tts_manager: &zeroclaw_providers::tts::TtsManager,
     ) -> anyhow::Result<()> {
         let audio_bytes = tts_manager.synthesize_opus(text).await?;
         let audio_len = audio_bytes.len();
@@ -4034,10 +5822,10 @@ impl TelegramChannel {
             form = form.text("message_thread_id", tid.to_string());
         }
 
-        let resp = client.post(&url).multipart(form).send().await?;
+        let resp = client.post(&url).multipart(form).send_without_url().await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text_without_token(bot_token).await.unwrap_or_default();
             anyhow::bail!("{method} failed: status={status}, body={body}");
         }
 
@@ -4050,7 +5838,10 @@ impl TelegramChannel {
         Ok(())
     }
 
-    async fn classify_edit_message_response(resp: reqwest::Response) -> EditMessageResult {
+    async fn classify_edit_message_response(
+        resp: reqwest::Response,
+        bot_token: &str,
+    ) -> EditMessageResult {
         let status = resp.status();
         if status.is_success() {
             // the Bot API envelope is the outcome: only an explicit boolean
@@ -4080,7 +5871,7 @@ impl TelegramChannel {
             }
         }
 
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text_without_token(bot_token).await.unwrap_or_default();
         if body.contains("message is not modified") {
             return EditMessageResult::NotModified;
         }
@@ -4127,13 +5918,17 @@ impl TelegramChannel {
     }
 
     async fn fetch_bot_username(&self) -> anyhow::Result<String> {
-        let resp = self.http_client().get(self.api_url("getMe")).send().await?;
+        let resp = self
+            .http_client()
+            .get(self.api_url("getMe"))
+            .send_without_url()
+            .await?;
 
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch bot info: {}", resp.status());
         }
 
-        let data: serde_json::Value = resp.json().await?;
+        let data: serde_json::Value = resp.json_without_token(&self.bot_token).await?;
         let result = data
             .get("result")
             .context("missing result in getMe response")?;
@@ -4205,8 +6000,13 @@ impl TelegramChannel {
                 continue;
             }
 
+            // `at_idx` comes from `char_indices` and `@` is one byte, so both
+            // `at_idx` and `username_start` are char boundaries.
             if at_idx > 0 {
-                let prev = text[..at_idx].chars().next_back().unwrap_or(' ');
+                let prev = text
+                    .get(..at_idx)
+                    .and_then(|before| before.chars().next_back())
+                    .unwrap_or(' ');
                 if Self::is_telegram_username_char(prev) {
                     continue;
                 }
@@ -4215,7 +6015,11 @@ impl TelegramChannel {
             let username_start = at_idx + 1;
             let mut username_end = username_start;
 
-            for (rel_idx, candidate_ch) in text[username_start..].char_indices() {
+            for (rel_idx, candidate_ch) in text
+                .get(username_start..)
+                .unwrap_or_default()
+                .char_indices()
+            {
                 if Self::is_telegram_username_char(candidate_ch) {
                     username_end = username_start + rel_idx + candidate_ch.len_utf8();
                 } else {
@@ -4227,7 +6031,7 @@ impl TelegramChannel {
                 continue;
             }
 
-            let mention_username = &text[username_start..username_end];
+            let mention_username = text.get(username_start..username_end).unwrap_or_default();
             if mention_username.eq_ignore_ascii_case(bot_username) {
                 spans.push((at_idx, username_end));
             }
@@ -4300,6 +6104,14 @@ impl TelegramChannel {
         self.is_any_user_allowed([username])
     }
 
+    fn normalized_peer_set(&self) -> Vec<String> {
+        (self.peer_resolver)()
+            .into_iter()
+            .map(|p| Self::normalize_identity(&p))
+            .filter(|p| !p.is_empty())
+            .collect()
+    }
+
     /// A Telegram sender is known by both a username and a numeric ID, so they
     /// are evaluated together against one snapshot of the peer list. Asking per
     /// identifier lets a deny on one be defeated by a wildcard reached through
@@ -4313,16 +6125,167 @@ impl TelegramChannel {
             .map(Self::normalize_identity)
             .collect();
         let identities: Vec<&str> = owned.iter().map(String::as_str).collect();
-        let peers: Vec<String> = (self.peer_resolver)()
-            .into_iter()
-            .map(|p| Self::normalize_identity(&p))
-            .filter(|p| !p.is_empty())
-            .collect();
+        let peers = self.normalized_peer_set();
         crate::allowlist::is_identity_allowed(
             &peers,
             &identities,
             crate::allowlist::Match::Sensitive,
         )
+    }
+
+    fn is_trusted_group_scope(&self, chat_id: i64, thread_id: Option<i64>) -> bool {
+        (self.trusted_group_resolver)()
+            .iter()
+            .filter_map(|entry| TrustedGroupScope::parse(entry))
+            .any(|scope| scope.matches(chat_id, thread_id))
+    }
+
+    fn is_trusted_dm_user_id(&self, user_id: i64) -> bool {
+        // Direct messages come from positive user IDs. A group chat ID or the
+        // group wildcard must not admit a private-chat sender here.
+        if user_id <= 0 {
+            return false;
+        }
+        (self.trusted_dm_user_resolver)().iter().any(|entry| {
+            let entry = entry.trim();
+            entry == "*"
+                || entry
+                    .parse::<i64>()
+                    .is_ok_and(|trusted_id| trusted_id == user_id)
+        })
+    }
+
+    /// Whether `chat_id` is in topic-only mode and `thread_id` is outside its
+    /// allowed topics.
+    ///
+    /// A whole-group entry keeps the group in whole-group mode even when topic
+    /// entries are also present. Without one, topic entries are the complete
+    /// topic allowlist for that group: every other topic and the general chat
+    /// are ignored silently, including messages from peer-authorized senders.
+    fn is_topic_only_excluded(&self, chat_id: i64, thread_id: Option<i64>) -> bool {
+        let mut has_topic_scope = false;
+        for entry in (self.trusted_group_resolver)() {
+            let Some(scope) = TrustedGroupScope::parse(&entry) else {
+                continue;
+            };
+            match scope {
+                // The wildcard trusts every group as a whole, so it never puts
+                // a group into topic-only mode.
+                TrustedGroupScope::Wildcard => return false,
+                TrustedGroupScope::Group {
+                    chat_id: scoped_chat,
+                } if scoped_chat == chat_id => return false,
+                TrustedGroupScope::Topic {
+                    chat_id: scoped_chat,
+                    thread_id: scoped_thread,
+                } if scoped_chat == chat_id => {
+                    has_topic_scope = true;
+                    if thread_id == Some(scoped_thread) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        has_topic_scope
+    }
+
+    fn is_message_topic_only_excluded(&self, message: &serde_json::Value) -> bool {
+        if !Self::is_group_message(message) {
+            return false;
+        }
+        let Some(chat_id) = message
+            .get("chat")
+            .and_then(|chat| chat.get("id"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return false;
+        };
+        self.is_topic_only_excluded(chat_id, Self::message_topic_thread_id(message))
+    }
+
+    /// Whether `message` originates from a group, supergroup, or forum topic
+    /// listed in `channels.telegram.<alias>.trusted_groups`.
+    fn is_trusted_group_message(&self, message: &serde_json::Value) -> bool {
+        if !Self::is_group_message(message) {
+            return false;
+        }
+        let Some(chat_id) = message
+            .get("chat")
+            .and_then(|chat| chat.get("id"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return false;
+        };
+        self.is_trusted_group_scope(chat_id, Self::message_topic_thread_id(message))
+    }
+
+    /// Whether `message` is a private chat from a user listed in
+    /// `channels.telegram.<alias>.trusted_dm_users`.
+    fn is_trusted_dm_message(&self, message: &serde_json::Value) -> bool {
+        if message
+            .get("chat")
+            .and_then(|chat| chat.get("type"))
+            .and_then(serde_json::Value::as_str)
+            != Some("private")
+        {
+            return false;
+        }
+        let Some(user_id) = message
+            .get("from")
+            .and_then(|from| from.get("id"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return false;
+        };
+        self.is_trusted_dm_user_id(user_id)
+    }
+
+    /// Inbound admission for the message parsers: the sender allowlist admits
+    /// the identity set, or the message comes from a configured trusted group
+    /// (groups only) or trusted DM user (private chats only).
+    ///
+    /// `ignore` deny entries are evaluated first and win over both grants.
+    /// Topic-only groups then reject every message outside their listed topics,
+    /// including messages from peer-authorized senders. The approval path
+    /// deliberately keeps using [`Self::is_any_user_allowed`], so a trusted
+    /// sender can talk to the agent without gaining approval authority.
+    fn is_inbound_sender_authorized(&self, message: &serde_json::Value) -> bool {
+        let owned: Vec<String> = Self::authorization_identities(message)
+            .iter()
+            .map(|identity| Self::normalize_identity(identity))
+            .filter(|identity| !identity.is_empty())
+            .collect();
+        let identities: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let peers = self.normalized_peer_set();
+        if crate::allowlist::is_identity_denied_by(&peers, &identities, |entry, user| entry == user)
+        {
+            return false;
+        }
+        if self.is_message_topic_only_excluded(message) {
+            return false;
+        }
+        if crate::allowlist::is_identity_allowed(
+            &peers,
+            &identities,
+            crate::allowlist::Match::Sensitive,
+        ) {
+            return true;
+        }
+        if identities.is_empty()
+            || !(self.is_trusted_group_message(message) || self.is_trusted_dm_message(message))
+        {
+            return false;
+        }
+        // `/bind` must reach the pairing path, not the agent. The listener
+        // only calls `handle_unauthorized_message` after every parser declines
+        // the update, so admitting the bind text here would turn the one-time
+        // code into ordinary model input.
+        let rich_or_text = incoming_message_text(message);
+        let bind_text = rich_or_text
+            .as_deref()
+            .or_else(|| message.get("caption").and_then(serde_json::Value::as_str));
+        bind_text.is_none_or(|text| Self::extract_bind_code(text).is_none())
     }
 
     fn approval_callback_context(callback: &serde_json::Value) -> (Vec<String>, Option<String>) {
@@ -4380,6 +6343,7 @@ impl TelegramChannel {
             .get("text")
             .and_then(serde_json::Value::as_str)
             .is_some()
+            || incoming_message_text(message).is_some()
         {
             return true;
         }
@@ -4437,15 +6401,22 @@ impl TelegramChannel {
             return;
         }
 
+        // Topic-only groups ignore everything outside their listed topics.
+        // That includes the unauthorized notice: answering in the general chat
+        // (or any other topic) would violate the same scope the grant defines.
+        if self.is_message_topic_only_excluded(message) {
+            return;
+        }
+
         // Media updates carry no top-level `text`, only an optional
         // `caption`; fall back to it so a captioned `/bind <code>` still
         // reaches the pairing flow below. Captionless media yields "",
         // which simply finds no bind code and falls through to the
         // unauthorized-approval notice — the same outcome unauthorized
         // text senders already get.
-        let text = message
-            .get("text")
-            .and_then(serde_json::Value::as_str)
+        let rich_or_text = incoming_message_text(message);
+        let text = rich_or_text
+            .as_deref()
             .or_else(|| message.get("caption").and_then(serde_json::Value::as_str))
             .unwrap_or("");
 
@@ -4485,8 +6456,31 @@ impl TelegramChannel {
             return;
         }
 
-        if let Some(code) = Self::extract_bind_code(text) {
-            if let Some(pairing) = self.pairing.as_ref() {
+        let bind_code = Self::extract_bind_code(text);
+
+        // A trusted sender is already admitted for this chat. Do not send the
+        // unauthorized notice for ordinary traffic; keep the `/bind <code>`
+        // path available so pairing is unchanged.
+        if (self.is_trusted_group_message(message) || self.is_trusted_dm_message(message))
+            && bind_code.is_none()
+        {
+            return;
+        }
+
+        if let Some(code) = bind_code {
+            // Redemption reads the same live predicate the notice and the
+            // `/bind` hint read. The guard's existence is not proof that
+            // startup pairing is still the authorization path: `try_pair`
+            // clears the code and leaves the guard, and a peer set can fill
+            // in while the channel runs. Without this the channel would tell
+            // a sender that pairing is inactive and still accept the
+            // outstanding code from them, writing the peer group that
+            // configuration — possibly a control plane — already owns.
+            if let Some(pairing) = self
+                .pairing
+                .as_ref()
+                .filter(|_| self.startup_pairing_available())
+            {
                 let bind_identity = normalized_sender_id.clone().or_else(|| {
                     if normalized_username.is_empty() || normalized_username == "unknown" {
                         None
@@ -4524,7 +6518,9 @@ impl TelegramChannel {
                 match pairing.reserve_pair(code, &chat_id).await {
                     Ok(Some(reservation)) => {
                         if let Some(identity) = bind_identity {
-                            match Box::pin(self.persist_allowed_identity(&identity)).await {
+                            match Box::pin(self.persist_allowed_identity(&identity, &identities))
+                                .await
+                            {
                                 Ok(()) => {
                                     // Durable write landed, so the pairing may
                                     // now consume the code and mint the token.
@@ -4647,27 +6643,47 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         // and the bot would keep demanding approval.
         let bind_command = Self::suggested_bind_command(&self.alias, &suggested_identity);
 
-        let _ = self
-            .send(&SendMessage::new(
-                format!(
-                    "🔐 This bot requires operator approval.\n\nCopy this command to the operator terminal:\n`{bind_command}`\n\nAfter the operator runs it, send your message again."
-                ),
-                &chat_id,
-            ))
-            .await;
+        // One resolution of the pairing predicate for both messages below:
+        // the notice and the `/bind` hint must describe the same
+        // authorization path, and re-resolving would let peers appear
+        // between the two sends.
+        let startup_pairing_available = self.startup_pairing_available();
+
+        let notice = Self::unauthorized_notice(
+            self.configured_unauthorized_message().as_deref(),
+            startup_pairing_available,
+            &bind_command,
+            &suggested_identity,
+        );
+
+        let _ = self.send_unauthorized_notice(&notice, &chat_id).await;
 
         // Only offer the `/bind <code>` path while the channel is genuinely
         // unpaired. Once peers exist (resolved live), the one-time code is
         // moot and the hint just confuses an operator who already authorized
         // someone — the "already assigned but still asks" complaint.
-        if self.pairing_code_active() && !self.has_authorized_peer() {
+        if startup_pairing_available {
             let _ = self
-                .send(&SendMessage::new(
+                .send_unauthorized_notice(
                     "ℹ️ If the operator provides a one-time pairing code, you can also run `/bind <code>`.",
                     &chat_id,
-                ))
+                )
                 .await;
         }
+    }
+
+    /// Deliver the unauthorized notice, or its `/bind` hint, as text only.
+    ///
+    /// The notice is catalogue or operator copy, not agent output, so it
+    /// skips the voice routing and attachment interpretation in `send`: a
+    /// configured support URL ending in `.pdf`, a literal attachment marker,
+    /// or a voice-peer chat still receives the notice as `sendMessage` text.
+    /// Formatting and chunking stay those of every other text reply.
+    async fn send_unauthorized_notice(&self, notice: &str, chat_id: &str) -> anyhow::Result<()> {
+        self.send_text_chunks(notice, chat_id, None, 0)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.source)
     }
 
     /// Get the file path for a Telegram file ID via the Bot API.
@@ -4682,7 +6698,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .get(&url)
             .query(&[("file_id", file_id)])
-            .send()
+            .send_without_url()
             .await
         {
             Ok(r) => r,
@@ -4695,7 +6711,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         };
 
         let status = resp.status();
-        let body: Option<serde_json::Value> = resp.json().await.ok();
+        let body: Option<serde_json::Value> = resp.json_without_token(&self.bot_token).await.ok();
 
         // The happy path: a usable file_path regardless of envelope noise.
         if let Some(path) = body
@@ -4716,7 +6732,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let resp = self
             .http_client()
             .get(&url)
-            .send()
+            .send_without_url()
             .await
             .context("Failed to download Telegram file")?;
 
@@ -4791,8 +6807,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
     fn allowed_attachment_sender(&self, message: &serde_json::Value) -> Option<String> {
         let (_, _, sender_identity) = Self::extract_sender_info(message);
-        let identities = Self::authorization_identities(message);
-        self.is_any_user_allowed(identities.iter().map(String::as_str))
+        self.is_inbound_sender_authorized(message)
             .then_some(sender_identity)
     }
 
@@ -5269,9 +7284,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         // check stays ahead of every download.
         let (_, sender_id, sender_identity) = Self::extract_sender_info(message);
 
-        let identities = Self::authorization_identities(message);
-
-        if !self.is_any_user_allowed(identities.iter().map(String::as_str)) {
+        if !self.is_inbound_sender_authorized(message) {
             return UpdateDisposition::SkipPermanent;
         }
 
@@ -5605,8 +7618,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             })
             .unwrap_or("unknown");
 
-        let reply_text = if let Some(text) = reply.get("text").and_then(serde_json::Value::as_str) {
-            text.to_string()
+        let reply_text = if let Some(text) = incoming_message_text(reply) {
+            text
         } else if reply.get("voice").is_some() || reply.get("audio").is_some() {
             let reply_mid = reply.get("message_id").and_then(serde_json::Value::as_i64);
             let chat_id = message
@@ -5644,13 +7657,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         Some(format!("> @{reply_sender}:\n{quoted_lines}"))
     }
 
-    /// Forum-topic thread id for history keying and reply routing, if this
-    /// message belongs to a genuine forum topic. Telegram also sets
-    /// `message_thread_id` for ordinary reply-threads in supergroups, which are
-    /// NOT topic boundaries and must continue the main chat's conversation
-    /// history — so gate on `is_topic_message` and treat a non-topic thread as
-    /// the main chat (no `thread_ts`, no `:tid` on `reply_target`).
-    fn topic_thread_id(message: &serde_json::Value) -> Option<String> {
+    /// Forum-topic thread id, if this message belongs to a genuine forum
+    /// topic. Telegram also sets `message_thread_id` for ordinary reply-threads
+    /// in supergroups, which are NOT topic boundaries and must continue the main
+    /// chat's conversation history — so gate on `is_topic_message`.
+    fn message_topic_thread_id(message: &serde_json::Value) -> Option<i64> {
         if message
             .get("is_topic_message")
             .and_then(serde_json::Value::as_bool)
@@ -5661,19 +7672,24 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         message
             .get("message_thread_id")
             .and_then(serde_json::Value::as_i64)
-            .map(|id| id.to_string())
+    }
+
+    /// Forum-topic thread id for history keying and reply routing. A non-topic
+    /// thread resolves to the main chat (no `thread_ts`, no `:tid` on
+    /// `reply_target`).
+    fn topic_thread_id(message: &serde_json::Value) -> Option<String> {
+        Self::message_topic_thread_id(message).map(|id| id.to_string())
     }
 
     fn parse_update_message(&self, update: &serde_json::Value) -> Option<ChannelMessage> {
         let message = update.get("message")?;
 
-        let text = message.get("text").and_then(serde_json::Value::as_str)?;
+        let text_owned = incoming_message_text(message)?;
+        let text = text_owned.as_str();
 
         let (_, sender_id, sender_identity) = Self::extract_sender_info(message);
 
-        let identities = Self::authorization_identities(message);
-
-        if !self.is_any_user_allowed(identities.iter().map(String::as_str)) {
+        if !self.is_inbound_sender_authorized(message) {
             return None;
         }
 
@@ -5787,15 +7803,24 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// Telegram HTML supports: <b>, <i>, <u>, <s>, <code>, <pre>, <a href="...">
     /// This mirrors OpenClaw's markdownToTelegramHtml approach.
     fn markdown_to_telegram_html(text: &str) -> String {
+        let text = wrap_markdown_tables(text, 0);
         let lines: Vec<&str> = text.split('\n').collect();
         let mut result_lines: Vec<String> = Vec::new();
+        let mut in_fence = false;
 
         for line in &lines {
             let trimmed_line = line.trim_start();
             if trimmed_line.starts_with("```") {
                 // Preserve fence lines so the second-pass block parser can consume them
                 // without interference from inline backtick handling.
+                in_fence = !in_fence;
                 result_lines.push(trimmed_line.to_string());
+                continue;
+            }
+            if in_fence {
+                // Telegram rejects inline HTML nested inside `<pre><code>`, so a
+                // fenced table must be escaped rather than formatted.
+                result_lines.push(Self::escape_html(line));
                 continue;
             }
 
@@ -5815,82 +7840,85 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             let mut i = 0;
             let bytes = line.as_bytes();
             let len = bytes.len();
+            // `i` only steps by whole chars or past ASCII markers, so it is
+            // always a char boundary of `line`.
             while i < len {
                 // Bold: **text** or __text__
                 if i + 1 < len
                     && bytes[i] == b'*'
                     && bytes[i + 1] == b'*'
-                    && let Some(end) = line[i + 2..].find("**")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("**"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<b>{inner}</b>");
-                    i += 4 + end;
                     continue;
                 }
                 if i + 1 < len
                     && bytes[i] == b'_'
                     && bytes[i + 1] == b'_'
-                    && let Some(end) = line[i + 2..].find("__")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("__"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<b>{inner}</b>");
-                    i += 4 + end;
                     continue;
                 }
                 // Italic: *text* or _text_ (single)
                 if bytes[i] == b'*'
                     && (i == 0 || bytes[i - 1] != b'*')
-                    && let Some(end) = line[i + 1..].find('*')
-                    && end > 0
+                    && let Some((inner, _)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once('*'))
+                    && !inner.is_empty()
                 {
-                    let inner = Self::escape_html(&line[i + 1..i + 1 + end]);
+                    i += 2 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<i>{inner}</i>");
-                    i += 2 + end;
                     continue;
                 }
                 // Inline code: `code`
                 if bytes[i] == b'`'
                     && (i == 0 || bytes[i - 1] != b'`')
-                    && let Some(end) = line[i + 1..].find('`')
+                    && let Some((inner, _)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once('`'))
                 {
-                    let inner = Self::escape_html(&line[i + 1..i + 1 + end]);
+                    i += 2 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<code>{inner}</code>");
-                    i += 2 + end;
                     continue;
                 }
                 // Markdown link: [text](url)
                 if bytes[i] == b'['
-                    && let Some(bracket_end) = line[i + 1..].find(']')
+                    && let Some((text_part, after_bracket)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once(']'))
+                    && let Some((url, _)) = after_bracket
+                        .strip_prefix('(')
+                        .and_then(|rest| rest.split_once(')'))
+                    && (url.starts_with("http://") || url.starts_with("https://"))
                 {
-                    let text_part = &line[i + 1..i + 1 + bracket_end];
-                    let after_bracket = i + 1 + bracket_end + 1; // position after ']'
-                    if after_bracket < len
-                        && bytes[after_bracket] == b'('
-                        && let Some(paren_end) = line[after_bracket + 1..].find(')')
-                    {
-                        let url = &line[after_bracket + 1..after_bracket + 1 + paren_end];
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            let text_html = Self::escape_html(text_part);
-                            let url_html = Self::escape_html(url);
-                            let _ = write!(line_out, "<a href=\"{url_html}\">{text_html}</a>");
-                            i = after_bracket + 1 + paren_end + 1;
-                            continue;
-                        }
-                    }
+                    let text_html = Self::escape_html(text_part);
+                    let url_html = Self::escape_html(url);
+                    let _ = write!(line_out, "<a href=\"{url_html}\">{text_html}</a>");
+                    // `[` text `](` url `)`
+                    i += 1 + text_part.len() + 2 + url.len() + 1;
+                    continue;
                 }
                 // Strikethrough: ~~text~~
                 if i + 1 < len
                     && bytes[i] == b'~'
                     && bytes[i + 1] == b'~'
-                    && let Some(end) = line[i + 2..].find("~~")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("~~"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<s>{inner}</s>");
-                    i += 4 + end;
                     continue;
                 }
                 // Default: escape HTML entities
-                let Some(ch) = line[i..].chars().next() else {
+                let Some(ch) = char_at(line, i) else {
                     break;
                 };
                 match ch {
@@ -5960,14 +7988,37 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         thread_id: Option<&str>,
         skip_chunks: usize,
     ) -> Result<usize, SendChunksError> {
-        let chunks = split_message_for_telegram(message);
+        self.send_text_chunks_resuming(
+            message,
+            chat_id,
+            thread_id,
+            skip_chunks,
+            0,
+            self.rich_messages_enabled(),
+        )
+        .await
+    }
+
+    async fn send_html_text_chunks(
+        &self,
+        message: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        skip_chunks: usize,
+    ) -> Result<usize, SendChunksError> {
+        let chunks = split_message_for_telegram_keeping_tables(message);
 
         for (index, chunk) in chunks.iter().enumerate() {
             if index < skip_chunks {
                 continue;
             }
 
-            let text = format_telegram_text_chunk(chunk, index, chunks.len());
+            let marked = format_telegram_text_chunk(chunk, index, chunks.len());
+            let text = if marked.chars().count() <= TELEGRAM_MAX_MESSAGE_LENGTH {
+                marked
+            } else {
+                chunk.to_string()
+            };
 
             let mut markdown_body = serde_json::json!({
                 "chat_id": chat_id,
@@ -5980,26 +8031,28 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 markdown_body["message_thread_id"] = serde_json::Value::String(tid.to_string());
             }
 
-            let markdown_resp = self
-                .http_client()
-                .post(self.api_url("sendMessage"))
-                .json(&markdown_body)
-                .send()
+            let (markdown_status, markdown_err) = match self
+                .send_message_honoring_rate_limit(&markdown_body)
                 .await
-                .map_err(|e| SendChunksError {
-                    delivered: index,
-                    source: e.into(),
-                })?;
-
-            if markdown_resp.status().is_success() {
-                if index < chunks.len() - 1 {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                .map_err(|e| SendChunksError::at(index, false, e.into()))?
+            {
+                SendMessageAttempt::Sent => {
+                    if index < chunks.len() - 1 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    continue;
                 }
-                continue;
-            }
-
-            let markdown_status = markdown_resp.status();
-            let markdown_err = markdown_resp.text().await.unwrap_or_default();
+                SendMessageAttempt::RateLimited { status, body } => {
+                    return Err(SendChunksError::at(
+                        index,
+                        true,
+                        anyhow::Error::msg(format!(
+                            "Telegram sendMessage rate limited ({status}): {body}"
+                        )),
+                    ));
+                }
+                SendMessageAttempt::Failed { status, body } => (status, body),
+            };
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -6017,26 +8070,36 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             if let Some(tid) = thread_id {
                 plain_body["message_thread_id"] = serde_json::Value::String(tid.to_string());
             }
-            let plain_resp = self
-                .http_client()
-                .post(self.api_url("sendMessage"))
-                .json(&plain_body)
-                .send()
+            match self
+                .send_message_honoring_rate_limit(&plain_body)
                 .await
-                .map_err(|e| SendChunksError {
-                    delivered: index,
-                    source: e.into(),
-                })?;
-
-            if !plain_resp.status().is_success() {
-                let plain_status = plain_resp.status();
-                let plain_err = plain_resp.text().await.unwrap_or_default();
-                return Err(SendChunksError {
-                    delivered: index,
-                    source: anyhow::Error::msg(format!(
-                        "Telegram sendMessage failed (markdown {markdown_status}: {markdown_err}; plain {plain_status}: {plain_err})"
-                    )),
-                });
+                .map_err(|e| SendChunksError::at(index, false, e.into()))?
+            {
+                SendMessageAttempt::Sent => {}
+                SendMessageAttempt::RateLimited {
+                    status: plain_status,
+                    body: plain_err,
+                } => {
+                    return Err(SendChunksError::at(
+                        index,
+                        true,
+                        anyhow::Error::msg(format!(
+                            "Telegram sendMessage rate limited (markdown {markdown_status}: {markdown_err}; plain {plain_status}: {plain_err})"
+                        )),
+                    ));
+                }
+                SendMessageAttempt::Failed {
+                    status: plain_status,
+                    body: plain_err,
+                } => {
+                    return Err(SendChunksError::at(
+                        index,
+                        false,
+                        anyhow::Error::msg(format!(
+                            "Telegram sendMessage failed (markdown {markdown_status}: {markdown_err}; plain {plain_status}: {plain_err})"
+                        )),
+                    ));
+                }
             }
 
             if index < chunks.len() - 1 {
@@ -6045,6 +8108,191 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         Ok(chunks.len())
+    }
+
+    /// Continue a send in the format chosen when it started.
+    ///
+    /// `skip_chunks` and `html_fallback_skip` index that format's pieces.
+    /// A retry must pass the same `rich` value. Choosing again from live
+    /// config would apply those indexes to a different chunk list, skipping
+    /// the rest of the answer or repeating a prefix.
+    async fn send_text_chunks_resuming(
+        &self,
+        message: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        skip_chunks: usize,
+        html_fallback_skip: usize,
+        rich: bool,
+    ) -> Result<usize, SendChunksError> {
+        if rich {
+            return self
+                .send_rich_text_chunks(message, chat_id, thread_id, skip_chunks, html_fallback_skip)
+                .await;
+        }
+        self.send_html_text_chunks(message, chat_id, thread_id, skip_chunks)
+            .await
+    }
+
+    async fn send_rich_text_chunks(
+        &self,
+        message: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        skip_chunks: usize,
+        html_fallback_skip: usize,
+    ) -> Result<usize, SendChunksError> {
+        let chunks = delivery_chunks(message, true);
+        for (index, chunk) in chunks.iter().enumerate() {
+            if index < skip_chunks {
+                continue;
+            }
+            let marked = format_telegram_text_chunk(chunk, index, chunks.len());
+            let text = if marked.chars().count() <= TELEGRAM_RICH_MAX_MESSAGE_LENGTH {
+                marked
+            } else {
+                chunk.to_string()
+            };
+            let resume_html = index == skip_chunks && html_fallback_skip > 0;
+            if !resume_html {
+                match self
+                    .send_rich_message_honoring_rate_limit(chat_id, thread_id, &text)
+                    .await
+                    .map_err(|error| SendChunksError::at(index, false, error.into()))?
+                {
+                    SendMessageAttempt::Sent => {
+                        if index + 1 < chunks.len() {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        continue;
+                    }
+                    SendMessageAttempt::RateLimited { status, body } => {
+                        return Err(SendChunksError::at(
+                            index,
+                            true,
+                            anyhow::Error::msg(format!(
+                                "Telegram sendRichMessage rate limited ({status}): {body}"
+                            )),
+                        ));
+                    }
+                    SendMessageAttempt::Failed { status, .. } => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"status": status.to_string()})),
+                            "Telegram sendRichMessage failed; falling back to HTML"
+                        );
+                    }
+                }
+            }
+            if let Err(error) = self
+                .send_html_text_chunks(
+                    &text,
+                    chat_id,
+                    thread_id,
+                    if resume_html { html_fallback_skip } else { 0 },
+                )
+                .await
+            {
+                return Err(SendChunksError {
+                    delivered: index,
+                    html_fallback_skip: error.delivered,
+                    rate_limited: error.rate_limited,
+                    source: error.source,
+                });
+            }
+            if index + 1 < chunks.len() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        Ok(chunks.len())
+    }
+
+    async fn send_rich_message_honoring_rate_limit(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        markdown: &str,
+    ) -> Result<SendMessageAttempt, reqwest::Error> {
+        let mut body = serde_json::json!({
+            "chat_id": chat_id,
+            "rich_message": { "markdown": markdown },
+        });
+        if let Some(tid) = thread_id {
+            body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+        }
+        self.post_bot_method_honoring_rate_limit("sendRichMessage", &body)
+            .await
+    }
+
+    /// Posts one `sendMessage` request. On HTTP 429 it waits the server's
+    /// `retry_after` (up to [`TELEGRAM_MAX_INLINE_RETRY_AFTER`]) and resends the
+    /// same body, at most [`TELEGRAM_RATE_LIMIT_RETRIES`] times, so a flood
+    /// limit is never answered with immediate extra requests.
+    async fn send_message_honoring_rate_limit(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<SendMessageAttempt, reqwest::Error> {
+        self.post_bot_method_honoring_rate_limit("sendMessage", body)
+            .await
+    }
+
+    async fn post_bot_method_honoring_rate_limit(
+        &self,
+        method: &str,
+        body: &serde_json::Value,
+    ) -> Result<SendMessageAttempt, reqwest::Error> {
+        let mut retries = 0;
+        loop {
+            let resp = self
+                .http_client()
+                .post(self.api_url(method))
+                .json(body)
+                .send_without_url()
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(SendMessageAttempt::Sent);
+            }
+            let text = resp
+                .text_without_token(&self.bot_token)
+                .await
+                .unwrap_or_default();
+            let Some(wait) = telegram_retry_after(status, &text) else {
+                return Ok(SendMessageAttempt::Failed { status, body: text });
+            };
+            if retries >= TELEGRAM_RATE_LIMIT_RETRIES || wait > TELEGRAM_MAX_INLINE_RETRY_AFTER {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "method": method,
+                            "retry_after_secs": wait.as_secs(),
+                            "retries": retries,
+                        })),
+                    "Telegram sendMessage rate limited; not retrying inside the penalty window"
+                );
+                return Ok(SendMessageAttempt::RateLimited { status, body: text });
+            }
+            retries += 1;
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "method": method,
+                        "retry_after_secs": wait.as_secs(),
+                        "attempt": retries,
+                    })),
+                "Telegram sendMessage rate limited; waiting retry_after before resending"
+            );
+            tokio::time::sleep(wait).await;
+        }
     }
 
     /// Finalize-time chunked send that never duplicates an accepted prefix.
@@ -6059,29 +8307,75 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// Telegram already delivered. A failure before any chunk is accepted
     /// (`delivered == 0`) is returned as the plain source error: nothing is on
     /// the wire, so a full-message fallback is safe.
+    ///
+    /// A flood-limit failure is different: Telegram has asked for no requests
+    /// until `retry_after` has passed, so neither the resume nor the
+    /// orchestrator's full-message fallback may send. It is reported as
+    /// [`FinalizePartialDelivery`] when some chunks were accepted, and as
+    /// [`FinalizeUndelivered`] when none were, so the orchestrator neither
+    /// resends nor counts the reply as delivered.
     async fn finalize_send_chunks(
         &self,
         text: &str,
         chat_id: &str,
         thread_id: Option<&str>,
     ) -> anyhow::Result<()> {
-        match self.send_text_chunks(text, chat_id, thread_id, 0).await {
+        // Chunk indexes belong to the format chosen for this send. Keep that
+        // choice through the resume so a live reload cannot retarget them.
+        let rich = self.rich_messages_enabled();
+        match self
+            .send_text_chunks_resuming(text, chat_id, thread_id, 0, 0, rich)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(SendChunksError {
                 delivered: 0,
+                html_fallback_skip: 0,
+                rate_limited: true,
                 source,
+            }) => Err(zeroclaw_api::channel::FinalizeUndelivered {
+                reason: format!("{source:#}"),
+            }
+            .into()),
+            Err(SendChunksError {
+                delivered,
+                html_fallback_skip,
+                rate_limited: true,
+                ..
+            }) => Err(zeroclaw_api::channel::FinalizePartialDelivery {
+                delivered: delivered.max(html_fallback_skip),
+            }
+            .into()),
+            Err(SendChunksError {
+                delivered: 0,
+                html_fallback_skip: 0,
+                source,
+                ..
             }) => Err(source),
-            Err(SendChunksError { delivered, .. }) => {
+            Err(SendChunksError {
+                delivered,
+                html_fallback_skip,
+                ..
+            }) => {
                 // Some chunks are already posted. Resume from the first unsent
                 // chunk rather than restarting, then report the accepted prefix
-                // if it still cannot finish.
+                // if it still cannot finish. A rich chunk that already fell
+                // back to HTML resumes inside that fallback. `rich` stays the
+                // value from the start of this send.
                 match self
-                    .send_text_chunks(text, chat_id, thread_id, delivered)
+                    .send_text_chunks_resuming(
+                        text,
+                        chat_id,
+                        thread_id,
+                        delivered,
+                        html_fallback_skip,
+                        rich,
+                    )
                     .await
                 {
                     Ok(_) => Ok(()),
                     Err(e) => Err(zeroclaw_api::channel::FinalizePartialDelivery {
-                        delivered: e.delivered.max(delivered),
+                        delivered: e.delivered.max(delivered).max(e.html_fallback_skip),
                     }
                     .into()),
                 }
@@ -6115,11 +8409,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url(method))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("{method} by URL failed: {err}");
         }
 
@@ -6194,35 +8488,109 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             return Ok(());
         }
 
-        // Remap Docker container workspace path (/workspace/...) to the host
-        // workspace directory so files written by the containerised runtime
-        // can be found and sent by the host-side Telegram sender.
-        let remapped;
-        let target = if let Some(rel) = target.strip_prefix("/workspace/") {
-            if let Some(ws) = &self.workspace_dir {
-                remapped = ws.join(rel);
-                remapped.to_str().unwrap_or(target)
-            } else {
-                target
-            }
-        } else {
-            target
-        };
-
-        let path = Path::new(target);
-        if !path.exists() {
-            anyhow::bail!("Telegram attachment path not found: {target}");
-        }
+        const TELEGRAM_MAX_LOCAL_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+        let ws = self.workspace_dir.clone();
+        let target_owned = target.to_string();
+        let opened = tokio::task::spawn_blocking(move || {
+            crate::util::read_workspace_attachment_limited(
+                ws.as_deref(),
+                &target_owned,
+                TELEGRAM_MAX_LOCAL_UPLOAD_BYTES,
+            )
+        })
+        .await
+        .map_err(|e| anyhow::Error::msg(format!("attachment read task failed: {e}")))??;
 
         match attachment.kind {
-            TelegramAttachmentKind::Image => self.send_photo(chat_id, thread_id, path, None).await,
-            TelegramAttachmentKind::Document => {
-                self.send_document(chat_id, thread_id, path, None).await
+            TelegramAttachmentKind::Image => {
+                self.send_photo_bytes(chat_id, thread_id, opened.bytes, &opened.file_name, None)
+                    .await
             }
-            TelegramAttachmentKind::Video => self.send_video(chat_id, thread_id, path, None).await,
-            TelegramAttachmentKind::Audio => self.send_audio(chat_id, thread_id, path, None).await,
-            TelegramAttachmentKind::Voice => self.send_voice(chat_id, thread_id, path, None).await,
+            TelegramAttachmentKind::Document => {
+                self.send_document_bytes(chat_id, thread_id, opened.bytes, &opened.file_name, None)
+                    .await
+            }
+            TelegramAttachmentKind::Video => {
+                self.send_media_bytes(
+                    chat_id,
+                    thread_id,
+                    opened.bytes,
+                    &opened.file_name,
+                    "video",
+                    "sendVideo",
+                    None,
+                )
+                .await
+            }
+            TelegramAttachmentKind::Audio => {
+                self.send_media_bytes(
+                    chat_id,
+                    thread_id,
+                    opened.bytes,
+                    &opened.file_name,
+                    "audio",
+                    "sendAudio",
+                    None,
+                )
+                .await
+            }
+            TelegramAttachmentKind::Voice => {
+                self.send_media_bytes(
+                    chat_id,
+                    thread_id,
+                    opened.bytes,
+                    &opened.file_name,
+                    "voice",
+                    "sendVoice",
+                    None,
+                )
+                .await
+            }
         }
+    }
+
+    async fn send_media_bytes(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        file_bytes: Vec<u8>,
+        file_name: &str,
+        part_name: &'static str,
+        api_method: &'static str,
+        caption: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let part = Part::bytes(file_bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part(part_name, part);
+
+        if let Some(tid) = thread_id {
+            form = form.text("message_thread_id", tid.to_string());
+        }
+        if let Some(cap) = caption {
+            form = form.text("caption", cap.to_string());
+        }
+
+        let resp = self
+            .http_client()
+            .post(self.api_url(api_method))
+            .multipart(form)
+            .send_without_url()
+            .await?;
+
+        if !resp.status().is_success() {
+            let err = resp.text_without_token(&self.bot_token).await?;
+            anyhow::bail!("Telegram {api_method} failed: {err}");
+        }
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({"chat_id": chat_id, "file_name": file_name, "part": part_name})
+            ),
+            "media sent to"
+        );
+        Ok(())
     }
 
     /// Send a document/file to a Telegram chat
@@ -6257,11 +8625,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendDocument"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendDocument failed: {err}");
         }
 
@@ -6301,11 +8669,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendDocument"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendDocument failed: {err}");
         }
 
@@ -6350,11 +8718,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendPhoto"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendPhoto failed: {err}");
         }
 
@@ -6394,11 +8762,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendPhoto"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendPhoto failed: {err}");
         }
 
@@ -6443,11 +8811,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendVideo"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendVideo failed: {err}");
         }
 
@@ -6492,11 +8860,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendAudio"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendAudio failed: {err}");
         }
 
@@ -6541,11 +8909,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendVoice"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendVoice failed: {err}");
         }
 
@@ -6583,11 +8951,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendDocument"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendDocument by URL failed: {err}");
         }
 
@@ -6625,11 +8993,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendPhoto"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendPhoto by URL failed: {err}");
         }
 
@@ -6791,7 +9159,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("answerCallbackQuery"))
             .json(&answer_body)
-            .send()
+            .send_without_url()
             .await
         {
             ::zeroclaw_log::record!(
@@ -6834,12 +9202,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .http_client()
                     .post(self.api_url("editMessageText"))
                     .json(&edit_body)
-                    .send()
+                    .send_without_url()
                     .await
                 {
                     Ok(resp) => {
                         if let EditMessageResult::Failed(status) =
-                            Self::classify_edit_message_response(resp).await
+                            Self::classify_edit_message_response(resp, &self.bot_token).await
                         {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -7029,7 +9397,7 @@ impl TelegramChannel {
                 .http_client()
                 .post(self.api_url("sendChatAction"))
                 .json(&typing_body)
-                .send()
+                .send_without_url()
                 .await;
         }
 
@@ -7433,7 +9801,7 @@ impl Channel for TelegramChannel {
             .http_client()
             .post(self.api_url("sendMessage"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
         if !response.status().is_success() {
             anyhow::bail!(
@@ -7441,7 +9809,7 @@ impl Channel for TelegramChannel {
                 response.status()
             );
         }
-        let response_body: serde_json::Value = response.json().await?;
+        let response_body: serde_json::Value = response.json_without_token(&self.bot_token).await?;
         if !Self::telegram_api_envelope_ok(&response_body) {
             anyhow::bail!("Telegram sendMessage (model picker) returned a non-ok envelope");
         }
@@ -7542,15 +9910,18 @@ impl Channel for TelegramChannel {
                     .http_client()
                     .post(self.api_url("sendMessage"))
                     .json(&body)
-                    .send()
+                    .send_without_url()
                     .await?;
 
                 if !resp.status().is_success() {
-                    let err = resp.text().await.unwrap_or_default();
+                    let err = resp
+                        .text_without_token(&self.bot_token)
+                        .await
+                        .unwrap_or_default();
                     anyhow::bail!("Telegram sendMessage (draft) failed: {err}");
                 }
 
-                let resp_json: serde_json::Value = resp.json().await?;
+                let resp_json: serde_json::Value = resp.json_without_token(&self.bot_token).await?;
                 let message_id = resp_json
                     .get("result")
                     .and_then(|r| r.get("message_id"))
@@ -7608,7 +9979,8 @@ impl Channel for TelegramChannel {
                         }
                         end = next;
                     }
-                    &text[..end]
+                    // `end` is just past a whole char from `char_indices`.
+                    text.get(..end).unwrap_or_default()
                 } else {
                     text
                 };
@@ -7639,7 +10011,7 @@ impl Channel for TelegramChannel {
                     .http_client()
                     .post(self.api_url("editMessageText"))
                     .json(&body)
-                    .send()
+                    .send_without_url()
                     .await?;
 
                 if resp.status().is_success() {
@@ -7648,8 +10020,18 @@ impl Channel for TelegramChannel {
                         .insert(chat_id.clone(), std::time::Instant::now());
                 } else {
                     let status = resp.status();
-                    let err = resp.text().await.unwrap_or_default();
-                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"error": format!("{}", err), "status": status.to_string()})), "editMessageText failed");
+                    let err = resp
+                        .text_without_token(&self.bot_token)
+                        .await
+                        .unwrap_or_default();
+                    ::zeroclaw_log::record!(
+                        DEBUG,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(
+                                ::serde_json::json!({"error": err, "status": status.to_string()})
+                            ),
+                        "editMessageText failed"
+                    );
                 }
 
                 Ok(())
@@ -7779,7 +10161,7 @@ impl Channel for TelegramChannel {
                         "chat_id": chat_id,
                         "message_id": id,
                     }))
-                    .send()
+                    .send_without_url()
                     .await;
             }
             return Ok(());
@@ -7817,7 +10199,7 @@ impl Channel for TelegramChannel {
                         "chat_id": chat_id,
                         "message_id": id,
                     }))
-                    .send()
+                    .send_without_url()
                     .await;
             }
 
@@ -7836,6 +10218,43 @@ impl Channel for TelegramChannel {
             return Ok(());
         }
 
+        if self.rich_messages_enabled()
+            && let Some(id) = msg_id
+        {
+            let prepared = prepare_rich_markdown(text);
+            if prepared.chars().count() <= TELEGRAM_RICH_MAX_MESSAGE_LENGTH {
+                let body = serde_json::json!({
+                    "chat_id": chat_id,
+                    "message_id": id,
+                    "rich_message": { "markdown": prepared },
+                });
+                if let Ok(resp) = self
+                    .http_client()
+                    .post(self.api_url("editMessageText"))
+                    .json(&body)
+                    .send_without_url()
+                    .await
+                {
+                    match Self::classify_edit_message_response(resp, &self.bot_token).await {
+                        EditMessageResult::Success | EditMessageResult::NotModified => {
+                            return Ok(());
+                        }
+                        EditMessageResult::Failed(status) => {
+                            ::zeroclaw_log::record!(
+                                DEBUG,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_attrs(::serde_json::json!({"status": status.to_string()})),
+                                "Telegram finalize_draft rich edit failed; falling back to HTML"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         // If text exceeds limit, delete draft and send as chunked messages
         if text.len() > TELEGRAM_MAX_MESSAGE_LENGTH {
             if let Some(id) = msg_id {
@@ -7846,7 +10265,7 @@ impl Channel for TelegramChannel {
                         "chat_id": chat_id,
                         "message_id": id,
                     }))
-                    .send()
+                    .send_without_url()
                     .await;
             }
 
@@ -7874,10 +10293,10 @@ impl Channel for TelegramChannel {
             .http_client()
             .post(self.api_url("editMessageText"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
-        match Self::classify_edit_message_response(resp).await {
+        match Self::classify_edit_message_response(resp, &self.bot_token).await {
             EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
             EditMessageResult::Failed(status) => {
                 ::zeroclaw_log::record!(
@@ -7900,10 +10319,10 @@ impl Channel for TelegramChannel {
             .http_client()
             .post(self.api_url("editMessageText"))
             .json(&plain_body)
-            .send()
+            .send_without_url()
             .await?;
 
-        match Self::classify_edit_message_response(resp).await {
+        match Self::classify_edit_message_response(resp, &self.bot_token).await {
             EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
             EditMessageResult::Failed(status) => {
                 ::zeroclaw_log::record!(
@@ -7923,7 +10342,7 @@ impl Channel for TelegramChannel {
                 "chat_id": chat_id,
                 "message_id": id,
             }))
-            .send()
+            .send_without_url()
             .await;
 
         match delete_resp {
@@ -7987,12 +10406,15 @@ impl Channel for TelegramChannel {
                 "chat_id": chat_id,
                 "message_id": message_id,
             }))
-            .send()
+            .send_without_url()
             .await?;
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = response
+                .text_without_token(&self.bot_token)
+                .await
+                .unwrap_or_default();
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -8096,7 +10518,13 @@ impl Channel for TelegramChannel {
                 "timeout": 0,
                 "allowed_updates": ["message", "callback_query"]
             });
-            match self.http_client().post(&url).json(&probe).send().await {
+            match self
+                .http_client()
+                .post(&url)
+                .json(&probe)
+                .send_without_url()
+                .await
+            {
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -8111,7 +10539,7 @@ impl Channel for TelegramChannel {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
                 Ok(resp) => {
-                    match resp.json::<serde_json::Value>().await {
+                    match resp.json_without_token(&self.bot_token).await {
                         Err(e) => {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -8225,7 +10653,13 @@ impl Channel for TelegramChannel {
                 "allowed_updates": ["message", "callback_query"]
             });
 
-            let resp = match self.http_client().post(&url).json(&body).send().await {
+            let resp = match self
+                .http_client()
+                .post(&url)
+                .json(&body)
+                .send_without_url()
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -8243,7 +10677,7 @@ impl Channel for TelegramChannel {
                 }
             };
 
-            let data: serde_json::Value = match resp.json().await {
+            let data: serde_json::Value = match resp.json_without_token(&self.bot_token).await {
                 Ok(d) => d,
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -8355,7 +10789,9 @@ Ensure only one `zeroclaw` process is using this bot token."
 
         match tokio::time::timeout(
             timeout_duration,
-            self.http_client().get(self.api_url("getMe")).send(),
+            self.http_client()
+                .get(self.api_url("getMe"))
+                .send_without_url(),
         )
         .await
         {
@@ -8393,7 +10829,7 @@ Ensure only one `zeroclaw` process is using this bot token."
                     "chat_id": &chat_id,
                     "action": "typing"
                 });
-                let _ = client.post(&url).json(&body).send().await;
+                let _ = client.post(&url).json(&body).send_without_url().await;
                 // Telegram typing indicator expires after 5s; refresh at 4s
                 tokio::time::sleep(Duration::from_secs(4)).await;
             }
@@ -8411,6 +10847,78 @@ Ensure only one `zeroclaw` process is using this bot token."
             handle.abort();
         }
         Ok(())
+    }
+
+    /// Withdraw the bot's acknowledgement reaction once the reply is done.
+    ///
+    /// Telegram gives a bot a single reaction slot per message, so the clear is
+    /// an empty reaction list and `_emoji` is ignored: the slot holds whichever
+    /// `TELEGRAM_ACK_REACTIONS` entry the ack path picked. A message id that is
+    /// not in the `telegram_{chat_id}_{message_id}` form is a no-op.
+    ///
+    /// The real acknowledgement is sent by `try_add_ack_reaction_nonblocking`
+    /// in a detached task, so this settles that task before clearing: otherwise
+    /// the ack can land after the clear and restore the reaction with nothing
+    /// left to remove it. The settle wait is bounded by `REACTION_CLEAR_TIMEOUT`
+    /// because the orchestrator awaits this while holding the conversation
+    /// permit. A request already on the wire cannot be recalled, so an ack that
+    /// outlives the bound keeps the clear: the ack task runs it after the add
+    /// response, and this returns an error because the withdraw is not yet
+    /// confirmed.
+    async fn remove_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        _emoji: &str,
+    ) -> anyhow::Result<()> {
+        let Some(numeric_message_id) = parse_telegram_message_id(message_id) else {
+            return Ok(());
+        };
+        let (chat_id, _) = Self::parse_reply_target(channel_id);
+
+        // Settle the in-flight ack first. Aborting the task would not un-send a
+        // request already on the wire, so on timeout the clear is handed to the
+        // task instead of racing it here.
+        let inflight = self
+            .ack_reactions_in_flight
+            .lock()
+            .remove(&(chat_id.clone(), numeric_message_id));
+        if let Some((state, mut handle)) = inflight {
+            state.clear_requested.store(true, Ordering::Release);
+            if tokio::time::timeout(self.reaction_clear_timeout, &mut handle)
+                .await
+                .is_err()
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "chat_id": chat_id,
+                            "message_id": numeric_message_id,
+                        })),
+                    "Telegram acknowledgement still in flight; the clear is deferred to it"
+                );
+                anyhow::bail!(
+                    "Telegram acknowledgement for chat_id={chat_id} message_id={numeric_message_id} \
+                     is still in flight; the clear is deferred to that task"
+                );
+            }
+            // The ack settled and may already have confirmed the clear it was
+            // asked for; only clear here if it did not.
+            if state.cleared.load(Ordering::Acquire) {
+                return Ok(());
+            }
+        }
+
+        clear_telegram_reaction(
+            &self.http_client(),
+            &self.api_url("setMessageReaction"),
+            &self.bot_token,
+            &chat_id,
+            numeric_message_id,
+            self.reaction_clear_timeout,
+        )
+        .await
     }
 
     /// Delegates to [`Self::request_approval_attributed`] and drops the
@@ -8513,12 +11021,37 @@ impl TelegramChannel {
              {tap_instruction}",
         );
 
+        // Single source of truth: this list drives both the rendered buttons
+        // and the offered_actions recorded on the pending entry, so the
+        // resolver can never accept an action the card did not present.
+        let approval_choices = [
+            (
+                ChannelApprovalResponse::Approve,
+                format!("✅ {btn_approve}"),
+                "approve",
+            ),
+            (
+                ChannelApprovalResponse::Deny,
+                format!("❌ {btn_deny}"),
+                "deny",
+            ),
+            (
+                ChannelApprovalResponse::AlwaysApprove,
+                format!("✅✅ {btn_always}"),
+                "always",
+            ),
+        ];
+        let keyboard: Vec<serde_json::Value> = approval_choices
+            .iter()
+            .map(|(_, label, action)| {
+                serde_json::json!({
+                    "text": label,
+                    "callback_data": format!("approval:{approval_id}:{action}"),
+                })
+            })
+            .collect();
         let reply_markup = serde_json::json!({
-            "inline_keyboard": [[
-                { "text": format!("✅ {btn_approve}"),  "callback_data": format!("approval:{}:approve", approval_id) },
-                { "text": format!("❌ {btn_deny}"),     "callback_data": format!("approval:{}:deny", approval_id) },
-                { "text": format!("✅✅ {btn_always}"), "callback_data": format!("approval:{}:always", approval_id) },
-            ]]
+            "inline_keyboard": [keyboard],
         });
 
         let mut body = serde_json::json!({
@@ -8540,6 +11073,12 @@ impl TelegramChannel {
                 sender: tx,
                 destination: chat_id.to_string(),
                 tool_name: request.tool_name.clone(),
+                offered_actions: Some(
+                    approval_choices
+                        .iter()
+                        .map(|(action, _, _)| action.clone())
+                        .collect(),
+                ),
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -8552,14 +11091,17 @@ impl TelegramChannel {
                 .http_client()
                 .post(self.api_url("sendMessage"))
                 .json(&body)
-                .send()
+                .send_without_url()
                 .await;
 
             match resp {
                 Ok(r) if r.status().is_success() => Ok(()),
                 Ok(r) => {
                     let status = r.status();
-                    let err = r.text().await.unwrap_or_default();
+                    let err = r
+                        .text_without_token(&self.bot_token)
+                        .await
+                        .unwrap_or_default();
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -8593,14 +11135,17 @@ impl TelegramChannel {
                         .http_client()
                         .post(self.api_url("sendMessage"))
                         .json(&plain_body)
-                        .send()
+                        .send_without_url()
                         .await;
 
                     match plain_resp {
                         Ok(r) if r.status().is_success() => Ok(()),
                         Ok(r) => {
                             let status = r.status();
-                            let err = r.text().await.unwrap_or_default();
+                            let err = r
+                                .text_without_token(&self.bot_token)
+                                .await
+                                .unwrap_or_default();
                             anyhow::bail!(
                                 "Telegram sendMessage (approval) failed ({status}): {err}"
                             );
@@ -8694,6 +11239,18 @@ mod tests {
     use zeroclaw_config::schema::{Config, TelegramConfig};
     use zeroclaw_runtime::LiveConfigAuthority;
 
+    const TELEGRAM_MOCK_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    async fn await_telegram_mock<T>(
+        deadline: Instant,
+        operation: &str,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        tokio::time::timeout_at(deadline.into(), future)
+            .await
+            .unwrap_or_else(|_| panic!("Telegram mock test timed out during {operation}"))
+    }
+
     fn telegram_alias_config(alias: &str, multi_message_delay_ms: u64) -> LiveConfigAuthority {
         let mut config = Config::default();
         config.channels.telegram.insert(
@@ -8716,6 +11273,80 @@ mod tests {
         )
         .with_persistence_authority(telegram_alias_config(alias, multi_message_delay_ms))
         .with_streaming(StreamMode::MultiMessage, 750)
+    }
+
+    fn telegram_channel_with_trusted_groups(
+        mention_only: bool,
+        groups: Vec<String>,
+    ) -> TelegramChannel {
+        telegram_channel_with_trusted_grants(mention_only, groups, Vec::new())
+    }
+
+    fn telegram_channel_with_trusted_grants(
+        mention_only: bool,
+        groups: Vec<String>,
+        dm_users: Vec<String>,
+    ) -> TelegramChannel {
+        TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(Vec::new),
+            mention_only,
+        )
+        .with_trusted_group_resolver(Arc::new(move || groups.clone()))
+        .with_trusted_dm_user_resolver(Arc::new(move || dm_users.clone()))
+    }
+
+    fn telegram_private_message(text: &str, user_id: i64, username: &str) -> serde_json::Value {
+        serde_json::json!({
+            "update_id": 100,
+            "message": {
+                "message_id": 100,
+                "text": text,
+                "from": { "id": user_id, "username": username },
+                "chat": { "id": user_id, "type": "private" }
+            }
+        })
+    }
+
+    fn telegram_group_message(
+        text: &str,
+        chat_id: i64,
+        user_id: i64,
+        username: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "update_id": 101,
+            "message": {
+                "message_id": 101,
+                "text": text,
+                "from": { "id": user_id, "username": username },
+                "chat": { "id": chat_id, "type": "supergroup" }
+            }
+        })
+    }
+
+    fn telegram_group_text_update(
+        chat_id: i64,
+        thread_id: Option<i64>,
+        is_topic: bool,
+        sender: &str,
+        sender_id: i64,
+        text: &str,
+    ) -> serde_json::Value {
+        let mut message = serde_json::json!({
+            "message_id": 1000,
+            "text": text,
+            "from": { "id": sender_id, "username": sender },
+            "chat": { "id": chat_id, "type": "supergroup" }
+        });
+        if let Some(thread_id) = thread_id {
+            message["message_thread_id"] = serde_json::json!(thread_id);
+        }
+        if is_topic {
+            message["is_topic_message"] = serde_json::json!(true);
+        }
+        serde_json::json!({ "update_id": 1, "message": message })
     }
 
     #[test]
@@ -8741,6 +11372,71 @@ mod tests {
             .multi_message_delay_ms = 0;
         config.publish_for_test(updated);
         assert_eq!(ch.multi_message_delay_ms(), 0);
+    }
+
+    #[test]
+    fn trusted_topic_resolves_live_from_canonical_config() {
+        let alias = "telegram_test_alias";
+        let authority = telegram_alias_config(alias, 0);
+        let mut config = authority.snapshot_config();
+        config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias")
+            .trusted_groups = vec!["-100200300".into()];
+        authority.publish_for_test(config);
+
+        let live = authority.live_handle();
+        let resolver_alias = alias.to_string();
+        let ch = TelegramChannel::new("fake-token".into(), alias, Arc::new(Vec::new), false)
+            .with_trusted_group_resolver(Arc::new(move || {
+                live.read()
+                    .channels
+                    .telegram
+                    .get(&resolver_alias)
+                    .map(|tg| tg.trusted_groups.clone())
+                    .unwrap_or_default()
+            }));
+
+        let message = |thread_id: Option<i64>, is_topic: bool| {
+            let mut message = serde_json::json!({
+                "message_id": 94,
+                "text": "hello",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            });
+            if let Some(thread_id) = thread_id {
+                message["message_thread_id"] = serde_json::json!(thread_id);
+            }
+            if is_topic {
+                message["is_topic_message"] = serde_json::json!(true);
+            }
+            serde_json::json!({ "message": message })
+        };
+
+        assert!(
+            ch.parse_update_message(&message(Some(42), true)).is_some(),
+            "a whole-group entry must admit a topic"
+        );
+
+        let mut config = authority.snapshot_config();
+        config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias")
+            .trusted_groups = vec!["-100200300:42".into()];
+        authority.publish_for_test(config);
+
+        assert!(
+            ch.parse_update_message(&message(Some(42), true)).is_some(),
+            "the running channel must resolve the updated topic entry from live config"
+        );
+        assert!(
+            ch.parse_update_message(&message(Some(43), true)).is_none(),
+            "the updated topic entry must not admit another topic"
+        );
     }
 
     impl TelegramChannel {
@@ -8798,7 +11494,7 @@ mod tests {
         .with_persistence_authority(authority.clone());
 
         channel
-            .persist_allowed_identity("someone")
+            .persist_allowed_identity("someone", &["someone".into()])
             .await
             .expect_err("save failure must reject paired identity");
 
@@ -9297,6 +11993,861 @@ mod tests {
         assert_eq!(body["message_id"], 42);
         assert_eq!(body["reaction"][0]["type"], "emoji");
         assert_eq!(body["reaction"][0]["emoji"], "⚡️");
+    }
+
+    #[test]
+    fn telegram_clear_reaction_request_shape() {
+        let body = build_telegram_clear_reaction_request("-100200300", 42);
+        assert_eq!(body["chat_id"], "-100200300");
+        assert_eq!(body["message_id"], 42);
+        assert_eq!(body["reaction"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn parse_telegram_message_id_reads_the_numeric_suffix() {
+        assert_eq!(
+            parse_telegram_message_id("telegram_-100200300_42"),
+            Some(42)
+        );
+        assert_eq!(parse_telegram_message_id("telegram_1234_7"), Some(7));
+    }
+
+    #[test]
+    fn parse_telegram_message_id_rejects_unrecognised_ids() {
+        assert_eq!(parse_telegram_message_id("telegram_1234"), None);
+        assert_eq!(parse_telegram_message_id("slack_1234_42"), None);
+        assert_eq!(parse_telegram_message_id("telegram_1234_abc"), None);
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_skips_unparseable_message_id() {
+        // No fixture HTTP client is installed, so any network call would fail
+        // the test rather than pass silently.
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "default",
+            Arc::new(Vec::<String>::new),
+            false,
+        );
+        channel
+            .remove_reaction("-100200300", "not-a-telegram-id", "\u{1F440}")
+            .await
+            .expect("an unparseable message id is a no-op");
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_settles_the_inflight_ack_before_clearing() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        // Only the clear reaches the server; the ack is the gated task below.
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMessageReaction$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": true
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+
+        // Stand in for the detached ack request: a task we hold open so the
+        // clear has something in flight to settle.
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let ack = zeroclaw_spawn::spawn!(async move {
+            let _ = release_rx.await;
+        });
+        channel.ack_reactions_in_flight.lock().insert(
+            ("-100200300".to_string(), 42),
+            (Arc::new(AckReactionState::default()), ack),
+        );
+
+        let clear = channel.remove_reaction("-100200300", "telegram_-100200300_42", "\u{1F440}");
+        // The clear must not be sent while the ack is still in flight; release
+        // the ack and the clear then proceeds.
+        let probe = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let sent = mock_server.received_requests().await.unwrap().len();
+            let _ = release_tx.send(());
+            sent
+        };
+        let (result, sent_while_ack_pending) = tokio::join!(clear, probe);
+        result.expect("the clear succeeds once the ack settles");
+        assert_eq!(
+            sent_while_ack_pending, 0,
+            "remove_reaction must not clear before the in-flight ack settles"
+        );
+        assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_bounds_a_stalled_clear() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        // Accepts the connection but never answers, so only the timeout can
+        // release the turn.
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMessageReaction$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(120))
+                    .set_body_json(serde_json::json!({"ok": true, "result": true})),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_reaction_clear_timeout(std::time::Duration::from_millis(100))
+        .with_mock_api_base(mock_server.uri());
+
+        let started = std::time::Instant::now();
+        let result = channel
+            .remove_reaction("-100200300", "telegram_-100200300_42", "\u{1F440}")
+            .await;
+        // A clear that never lands is not a removed reaction: the tool must not
+        // be told the withdraw succeeded. The turn is still released by the
+        // bound, so the orchestrator's best-effort cleanup is unaffected.
+        assert!(
+            result.is_err(),
+            "a stalled clear must surface as an error, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the clear must be bounded, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_defers_the_clear_after_an_inflight_ack() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        // Every setMessageReaction is held open long enough that the ack add
+        // outlives the settle bound; a clear must therefore never be sent from
+        // remove_reaction itself, only from the ack task once the add settles.
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMessageReaction$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(1000))
+                    .set_body_json(serde_json::json!({"ok": true, "result": true})),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_reaction_clear_timeout(std::time::Duration::from_millis(50))
+        .with_mock_api_base(mock_server.uri());
+
+        // The real ack path fires the add request in a detached task.
+        channel.try_add_ack_reaction_nonblocking("-100200300".to_string(), 42);
+
+        // The ack outlives the settle bound, so the clear cannot be confirmed:
+        // remove_reaction reports that and hands the clear to the ack task
+        // instead of racing an add that is still on the wire.
+        let result = channel
+            .remove_reaction("-100200300", "telegram_-100200300_42", "\u{1F440}")
+            .await;
+        assert!(
+            result.is_err(),
+            "an ack that outlives the settle bound is not a confirmed clear"
+        );
+
+        // While the add is still in flight, only the add may have reached the
+        // server; a clear sent here would be the exact overtake the fix forbids.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let pending = mock_server.received_requests().await.unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "the clear must not overtake the in-flight ack: {pending:?}"
+        );
+
+        // Once the add settles the ack task runs the deferred clear, after it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while mock_server.received_requests().await.unwrap().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deferred clear never landed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let sent = mock_server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 2);
+        let add: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        let clear: serde_json::Value = serde_json::from_slice(&sent[1].body).unwrap();
+        assert!(
+            add["reaction"]
+                .as_array()
+                .is_some_and(|reaction| !reaction.is_empty()),
+            "the first request must be the ack add, got {add}"
+        );
+        assert_eq!(
+            clear["reaction"],
+            serde_json::json!([]),
+            "the second request must be the clear, got {clear}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_reports_a_failed_deferred_clear() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        // The clear (an empty reaction list) is answered with an error, so the
+        // withdraw never lands. The add is answered late, so it is still in
+        // flight when remove_reaction runs and the clear is handed to the ack
+        // task rather than sent by remove_reaction itself.
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMessageReaction$"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+                let is_clear = body
+                    .get("reaction")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|reaction| reaction.is_empty());
+                if is_clear {
+                    ResponseTemplate::new(500).set_body_string("boom")
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_delay(std::time::Duration::from_millis(200))
+                        .set_body_json(serde_json::json!({"ok": true, "result": true}))
+                }
+            })
+            .mount(&mock_server)
+            .await;
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_reaction_clear_timeout(std::time::Duration::from_secs(2))
+        .with_mock_api_base(mock_server.uri());
+
+        channel.try_add_ack_reaction_nonblocking("-100200300".to_string(), 42);
+
+        // The add settles inside the settle bound, so the ack task runs the
+        // deferred clear - and that clear fails. remove_reaction must report the
+        // failure instead of returning the ack task's swallowed error as
+        // success: the reaction tool would otherwise say "Reaction removed" for
+        // a withdraw that never reached Telegram.
+        let result = channel
+            .remove_reaction("-100200300", "telegram_-100200300_42", "\u{1F440}")
+            .await;
+        assert!(
+            result.is_err(),
+            "a deferred clear that never landed must not be reported as removed, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_scrubs_bot_token_from_a_transport_error() {
+        const TOKEN: &str = "123456:TEST-TOKEN";
+
+        // Bind and immediately drop a listener to reserve a port nothing is
+        // listening on, so the request fails before any response is read.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let channel = TelegramChannel::new(
+            TOKEN.into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_reaction_clear_timeout(std::time::Duration::from_secs(2))
+        .with_mock_api_base(api_base);
+
+        let err = channel
+            .remove_reaction("-100200300", "telegram_-100200300_42", "\u{1F440}")
+            .await
+            .expect_err("a connection failure must surface")
+            .to_string();
+        assert!(!err.contains(TOKEN), "error leaked the bot token: {err}");
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_scrubs_bot_token_reflected_in_an_error_body() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const TOKEN: &str = "123456:TEST-TOKEN";
+        let mock_server = MockServer::start().await;
+        // A proxy or gateway can reflect the request URL - and with it the bot
+        // token - in its error body. Echo the bare token as well, which the
+        // URL-shaped leak pattern alone would not catch.
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMessageReaction$"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(format!(
+                "upstream failed for https://api.telegram.org/bot{TOKEN}/setMessageReaction (token {TOKEN})"
+            )))
+            .mount(&mock_server)
+            .await;
+
+        let channel = TelegramChannel::new(
+            TOKEN.into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+
+        let err = channel
+            .remove_reaction("-100200300", "telegram_-100200300_42", "\u{1F440}")
+            .await
+            .expect_err("an error response must surface")
+            .to_string();
+        assert!(!err.contains(TOKEN), "error leaked the bot token: {err}");
+        assert!(
+            err.contains("[REDACTED_BOT_TOKEN]"),
+            "expected the redaction marker: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_rejects_telegram_api_error_in_successful_http_response() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMessageReaction$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "Bad Request: reaction can't be removed"
+            })))
+            .mount(&mock_server)
+            .await;
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+
+        let err = channel
+            .remove_reaction("-100200300", "telegram_-100200300_42", "\u{1F440}")
+            .await
+            .expect_err("Telegram rejecting the clear must not report success")
+            .to_string();
+        assert!(err.contains("reaction can't be removed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn remove_reaction_accepts_telegram_ok_response() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMessageReaction$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": true
+            })))
+            .mount(&mock_server)
+            .await;
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+
+        channel
+            .remove_reaction("-100200300", "telegram_-100200300_42", "\u{1F440}")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_helper_error_is_scrubbed_for_the_deferred_log() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const TOKEN: &str = "123456:TEST-TOKEN";
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMessageReaction$"))
+            .respond_with(
+                ResponseTemplate::new(500).set_body_string(format!("reflected token {TOKEN}")),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let url = format!("{}/bot{TOKEN}/setMessageReaction", mock_server.uri());
+        // This is the exact error the deferred ack task formats into its log
+        // record, so a scrubbed helper keeps the log clean too.
+        let err = clear_telegram_reaction(
+            &client,
+            &url,
+            TOKEN,
+            "-100200300",
+            42,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .expect_err("an error response must surface")
+        .to_string();
+        assert!(!err.contains(TOKEN), "error leaked the bot token: {err}");
+    }
+
+    const UNREACHABLE_API_TEST_TOKEN: &str = "424242:UNREACHABLE-API-TEST-TOKEN";
+
+    /// A loopback server that closes every connection as soon as it is made,
+    /// so each request to it fails at the transport level. It keeps its port
+    /// for the whole test, where a listener that is bound and then dropped can
+    /// lose the port to another test's server before the request is made, and
+    /// it fails the same way on every platform, where a refused connection
+    /// does not.
+    async fn connection_closing_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        addr
+    }
+
+    /// A channel whose Bot API base closes every connection, so every request
+    /// fails at the transport level: the same error class as a DNS failure,
+    /// refused connection or timeout against api.telegram.org.
+    async fn unreachable_bot_api_channel() -> TelegramChannel {
+        let addr = connection_closing_server().await;
+        TelegramChannel::new(
+            UNREACHABLE_API_TEST_TOKEN.into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(format!("http://{addr}"))
+    }
+
+    /// Record `site` in `leaks` when its transport error shows the bot token
+    /// in `{}`, `{:#}` (the full source chain) or `{:?}`.
+    fn record_token_leak<T: std::fmt::Debug, E: std::fmt::Display + std::fmt::Debug>(
+        leaks: &mut Vec<String>,
+        site: &str,
+        result: Result<T, E>,
+    ) {
+        let err = match result {
+            Ok(value) => {
+                panic!("{site}: the API server closes every connection, got Ok({value:?})")
+            }
+            Err(err) => err,
+        };
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("error sending request"),
+            "{site}: expected a transport error, got {chain}"
+        );
+        for rendered in [format!("{err}"), chain, format!("{err:?}")] {
+            if rendered.contains(UNREACHABLE_API_TEST_TOKEN) {
+                leaks.push(format!("{site}: {rendered}"));
+                return;
+            }
+        }
+    }
+
+    /// The Bot API URL carries the bot token, and a reqwest transport error
+    /// repeats the URL. The orchestrator logs these errors and `send_via`
+    /// returns them to the model, so none may carry the token. One site per
+    /// way this file turns a transport error into the error it returns.
+    #[tokio::test]
+    async fn bot_api_transport_errors_do_not_carry_the_bot_token() {
+        let ch = unreachable_bot_api_channel().await;
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+        let mut leaks = Vec::new();
+
+        // `reqwest::Error` returned by the rate-limit helper, wrapped by the
+        // chunked sender.
+        record_token_leak(
+            &mut leaks,
+            "Channel::send (sendMessage)",
+            ch.send(&SendMessage::new("hello", "123")).await,
+        );
+        // `?` straight into `anyhow`: GET, JSON POST, multipart upload, and a
+        // trait method.
+        record_token_leak(&mut leaks, "getMe", ch.fetch_bot_username().await);
+        record_token_leak(
+            &mut leaks,
+            "sendDocument by URL",
+            ch.send_document_by_url("123", None, "https://example.com/a.pdf", None)
+                .await,
+        );
+        record_token_leak(
+            &mut leaks,
+            "sendDocument upload",
+            ch.send_document_bytes("123", None, b"bytes".to_vec(), "a.txt", None)
+                .await,
+        );
+        record_token_leak(
+            &mut leaks,
+            "Channel::cancel_draft (deleteMessage)",
+            ch.cancel_draft("123", "42").await,
+        );
+        // `.context(..)?` on the `/file/bot<TOKEN>/..` download URL.
+        record_token_leak(
+            &mut leaks,
+            "file download",
+            ch.download_file("documents/file_1.pdf").await,
+        );
+        // Formatted into a `FileLookupError` message.
+        record_token_leak(&mut leaks, "getFile", ch.get_file_path("file-id").await);
+        // `Err(e.into())` from the approval prompt.
+        record_token_leak(
+            &mut leaks,
+            "Channel::request_approval (sendMessage)",
+            ch.request_approval("123", &request).await,
+        );
+
+        assert!(
+            leaks.is_empty(),
+            "transport errors carry the bot token:\n{}",
+            leaks.join("\n")
+        );
+    }
+
+    /// The acknowledgement reaction runs in a detached task that only logs its
+    /// failure; that log record must not carry the bot token either.
+    #[tokio::test]
+    async fn ack_reaction_transport_failure_log_does_not_carry_the_bot_token() {
+        const CHAT_ID: &str = "-100424242";
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let channel = unreachable_bot_api_channel().await;
+        let _writer_guard = zeroclaw_log::__private_test_try_writer_lock_until(deadline)
+            .expect("ACK reaction log writer lock acquisition timed out");
+        let _hook_guard = zeroclaw_log::__private_test_try_hook_lock_until(deadline)
+            .expect("ACK reaction log hook lock acquisition timed out");
+        let _hook_cleanup = BroadcastHookGuard;
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        channel.try_add_ack_reaction_nonblocking(CHAT_ID.to_string(), 42);
+        let (_, handle) = channel
+            .ack_reactions_in_flight
+            .lock()
+            .remove(&(CHAT_ID.to_string(), 42))
+            .expect("the ACK reaction task is tracked");
+        await_telegram_mock(deadline, "ACK reaction task", handle)
+            .await
+            .expect("the ACK reaction task completes");
+
+        let events: Vec<serde_json::Value> = (0..rx.len())
+            .map(|_| rx.try_recv().expect("read queued ACK reaction diagnostic"))
+            .filter(|event| {
+                event["message"] == "failed to add ACK reaction to chat_id=, message_id="
+                    && event["attributes"]["chat_id"] == CHAT_ID
+            })
+            .collect();
+        assert!(
+            !events.is_empty(),
+            "expected the ACK reaction transport failure to be logged"
+        );
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(
+            !serialized.contains(UNREACHABLE_API_TEST_TOKEN),
+            "ACK reaction failure log carries the bot token: {serialized}"
+        );
+    }
+
+    /// Every request this file makes has the bot token in its URL, so each one
+    /// must go through `send_without_url`. A bare `.send()` in production code
+    /// would put the token back into transport errors, logs and tool results.
+    #[test]
+    fn every_bot_api_request_is_sent_without_its_url() {
+        const SRC: &str = include_str!("telegram.rs");
+        // Production code ends at the first top-level `#[cfg(test)]`, the same
+        // boundary `scripts/ci/rust_quality_gate.sh` uses.
+        let boundary = SRC
+            .find("\n#[cfg(test)]")
+            .expect("top-level #[cfg(test)] boundary not found");
+        // Whitespace is dropped so a call split across lines is still seen.
+        let production: String = SRC[..boundary]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(
+            production.matches(".send()").count(),
+            0,
+            "bare `.send()` in telegram.rs: use `.send_without_url()` so a transport error \
+             cannot carry the bot token"
+        );
+        assert!(
+            production.matches(".send_without_url()").count() >= 40,
+            "expected to find the Bot API request sites; the scan is likely broken"
+        );
+    }
+
+    /// A rejected response's body is logged and returned in errors, and whatever
+    /// answered may have quoted the request URL in it. Every body this file reads
+    /// as text or JSON must go through `BodyWithoutToken`.
+    #[test]
+    fn every_bot_api_response_body_is_read_without_the_token() {
+        const SRC: &str = include_str!("telegram.rs");
+        let boundary = SRC
+            .find("\n#[cfg(test)]")
+            .expect("top-level #[cfg(test)] boundary not found");
+        let production: String = SRC[..boundary]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        // The two readers call reqwest's methods by path, so a dotted call here
+        // is a body read that skips them.
+        for direct in [".text()", ".json()", ".json::<"] {
+            assert_eq!(
+                production.matches(direct).count(),
+                0,
+                "direct `{direct}` body read in telegram.rs: use `text_without_token` or \
+                 `json_without_token` so a quoted request URL cannot carry the bot token"
+            );
+        }
+        assert!(
+            production.matches("_without_token(").count() >= 25,
+            "expected to find the Bot API body reads; the scan is likely broken"
+        );
+    }
+
+    #[test]
+    fn redact_bot_token_removes_plain_and_percent_encoded_forms() {
+        const TOKEN: &str = "123456:TEST-TOKEN";
+        let quoted = format!(
+            "blocked https://api.telegram.org/bot{TOKEN}/sendMessage, \
+             /bot123456%3ATEST-TOKEN/getMe and /bot123456%3aTEST-TOKEN/getMe"
+        );
+        let redacted = redact_bot_token(quoted, TOKEN);
+        assert!(!redacted.contains("TEST-TOKEN"), "{redacted}");
+        assert_eq!(
+            redacted.matches(REDACTED_BOT_TOKEN).count(),
+            3,
+            "{redacted}"
+        );
+
+        // Text without the token, and an empty token, change nothing.
+        let untouched = "Bad Request: message is not modified (bot 123456)";
+        assert_eq!(redact_bot_token(untouched.to_string(), TOKEN), untouched);
+        assert_eq!(redact_bot_token("abc".to_string(), ""), "abc");
+    }
+
+    #[test]
+    fn redact_bot_token_in_json_reaches_nested_strings_and_keeps_other_values() {
+        const TOKEN: &str = "123456:TEST-TOKEN";
+        let mut value = serde_json::json!({
+            "ok": false,
+            "error_code": 429,
+            "description": format!("no route for /bot{TOKEN}/sendMessage"),
+            "parameters": {"retry_after": 61, "trace": [TOKEN, 7, null, {"url": format!("x/{TOKEN}")}]}
+        });
+        redact_bot_token_in_json(&mut value, TOKEN);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "no route for /bot[REDACTED_BOT_TOKEN]/sendMessage",
+                "parameters": {
+                    "retry_after": 61,
+                    "trace": ["[REDACTED_BOT_TOKEN]", 7, null, {"url": "x/[REDACTED_BOT_TOKEN]"}]
+                }
+            })
+        );
+    }
+
+    const QUOTED_URL_TEST_TOKEN: &str = "424242:QUOTED-URL-TEST-TOKEN";
+
+    /// A Bot API stand-in that refuses every request the way a filtering proxy
+    /// or a reverse proxy does: with a body that quotes the URL it was asked
+    /// for, as plain text or inside a Bot API error envelope.
+    async fn url_quoting_bot_api(status: u16, envelope: bool) -> wiremock::MockServer {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                let quoted = format!("the request to {} was refused", request.url);
+                assert!(
+                    quoted.contains(QUOTED_URL_TEST_TOKEN),
+                    "the stand-in must quote the token: {quoted}"
+                );
+                if envelope {
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": quoted,
+                    }))
+                } else {
+                    ResponseTemplate::new(status).set_body_string(quoted)
+                }
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Record `site` in `leaks` when its result shows the bot token in `{}`,
+    /// `{:#}` or `{:?}`. A site that reports the refusal only in the log
+    /// returns `Ok`; the log is checked separately.
+    fn record_token_in_result<T: std::fmt::Debug, E: std::fmt::Display + std::fmt::Debug>(
+        leaks: &mut Vec<String>,
+        site: &str,
+        result: Result<T, E>,
+    ) {
+        let rendered = match &result {
+            Ok(value) => vec![format!("{value:?}")],
+            Err(err) => vec![format!("{err}"), format!("{err:#}"), format!("{err:?}")],
+        };
+        if let Some(leak) = rendered
+            .iter()
+            .find(|text| text.contains(QUOTED_URL_TEST_TOKEN))
+        {
+            leaks.push(format!("{site}: {leak}"));
+        }
+    }
+
+    /// The Bot API does not repeat the request URL in its errors, but a proxy
+    /// between this process and it can, and the URL holds the bot token. The
+    /// body of a refused request is returned in errors and written to the log,
+    /// so neither may carry the token, whichever shape the body has.
+    #[tokio::test]
+    async fn refused_bot_api_responses_do_not_carry_the_bot_token() {
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let _writer_guard = zeroclaw_log::__private_test_try_writer_lock_until(deadline)
+            .expect("log writer lock acquisition timed out");
+        let _hook_guard = zeroclaw_log::__private_test_try_hook_lock_until(deadline)
+            .expect("log hook lock acquisition timed out");
+        let _hook_cleanup = BroadcastHookGuard;
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+        let mut leaks = Vec::new();
+        let mut redacted_results = 0usize;
+
+        for (status, envelope) in [(403u16, false), (400u16, true)] {
+            let server = url_quoting_bot_api(status, envelope).await;
+            let ch = TelegramChannel::new(
+                QUOTED_URL_TEST_TOKEN.into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_mock_api_base(server.uri());
+            let shape = if envelope { "envelope" } else { "text" };
+
+            let sent = ch.send(&SendMessage::new("hello", "123")).await;
+            if let Err(err) = &sent {
+                redacted_results += usize::from(format!("{err:#}").contains(REDACTED_BOT_TOKEN));
+            }
+            record_token_in_result(&mut leaks, &format!("{shape}: Channel::send"), sent);
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: getMe"),
+                ch.fetch_bot_username().await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: sendDocument by URL"),
+                ch.send_document_by_url("123", None, "https://example.com/a.pdf", None)
+                    .await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: sendDocument upload"),
+                ch.send_document_bytes("123", None, b"bytes".to_vec(), "a.txt", None)
+                    .await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: Channel::cancel_draft"),
+                ch.cancel_draft("123", "42").await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: file download"),
+                ch.download_file("documents/file_1.pdf").await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: getFile"),
+                ch.get_file_path("file-id").await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: Channel::request_approval"),
+                ch.request_approval("123", &request).await,
+            );
+            // Reports its refusal only in the log.
+            ch.register_bot_commands().await;
+        }
+
+        assert!(
+            leaks.is_empty(),
+            "refused responses carry the bot token:\n{}",
+            leaks.join("\n")
+        );
+        assert!(
+            redacted_results >= 2,
+            "expected Channel::send to return the refused body with the token replaced, \
+             for both body shapes"
+        );
+
+        let events: Vec<serde_json::Value> =
+            (0..rx.len()).filter_map(|_| rx.try_recv().ok()).collect();
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(
+            serialized.contains(REDACTED_BOT_TOKEN),
+            "expected a logged refusal with the token replaced; the log capture saw none"
+        );
+        assert!(
+            !serialized.contains(QUOTED_URL_TEST_TOKEN),
+            "a log record carries the bot token: {serialized}"
+        );
     }
 
     #[test]
@@ -10336,6 +13887,914 @@ mod tests {
             total - 1,
             "chunk 0 must not be re-sent on resume"
         );
+    }
+
+    /// A rejected `sendRichMessage` can fan out into several HTML messages.
+    /// If only some of those arrive, the resume must continue the HTML
+    /// fallback instead of skipping the rest of that rich chunk.
+    #[tokio::test]
+    async fn rich_html_fallback_resume_sends_remaining_html_chunks() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let message = "y".repeat(5_000);
+        let html_chunks = split_message_for_telegram(&message);
+        assert!(html_chunks.len() >= 2);
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "rich unsupported"
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 1 }
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "send failed"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let channel = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_rich_messages(true)
+        .with_api_base(mock_server.uri());
+        let err = channel
+            .send_text_chunks(&message, "100", None, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.delivered, 0, "the rich chunk itself is not finished");
+        assert_eq!(
+            err.html_fallback_skip, 1,
+            "the first HTML piece was accepted"
+        );
+
+        let resume_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 2 }
+            })))
+            .mount(&resume_server)
+            .await;
+        let channel = channel.with_api_base(resume_server.uri());
+        channel
+            .send_text_chunks_resuming(
+                &message,
+                "100",
+                None,
+                err.delivered,
+                err.html_fallback_skip,
+                true,
+            )
+            .await
+            .unwrap();
+        let resume_paths: Vec<String> = resume_server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|request| request.url.path().to_string())
+            .collect();
+        assert!(
+            resume_paths
+                .iter()
+                .all(|path| path.ends_with("/sendMessage")),
+            "resume must not retry sendRichMessage: {resume_paths:?}"
+        );
+        assert_eq!(resume_paths.len(), html_chunks.len() - 1);
+    }
+
+    fn rich_html_narration() -> String {
+        format!("HEADTOKEN{}TAILTOKEN", "a".repeat(5_000))
+    }
+
+    fn rich_multi_message_channel(alias: &str) -> TelegramChannel {
+        let mut config = config_with_rich_messages(alias, true);
+        let telegram = config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias");
+        telegram.multi_message_delay_ms = 0;
+        telegram.bot_token = "fake-token".into();
+        TelegramChannel::new(
+            "fake-token".into(),
+            alias,
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_persistence_authority(LiveConfigAuthority::new(config))
+        .with_streaming(StreamMode::MultiMessage, 750)
+    }
+
+    fn seed_narration_draft(channel: &TelegramChannel, recipient: &str, narration: &str) -> String {
+        let draft_id = TelegramChannel::new_multi_message_draft_id();
+        let mut state = MultiDraftState::new(None);
+        state.latest_visible = narration.to_string();
+        channel.multi_message_drafts.lock().insert(
+            TelegramChannel::multi_draft_key(recipient, &draft_id),
+            state,
+        );
+        draft_id
+    }
+
+    struct CountingSend {
+        calls: std::sync::atomic::AtomicUsize,
+        fail_from: usize,
+        fail_until: usize,
+    }
+
+    impl wiremock::Respond for CountingSend {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let seen = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let failing = seen >= self.fail_from && seen < self.fail_until;
+            let status = if failing { 500 } else { 200 };
+            wiremock::ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                "ok": !failing,
+                "description": if failing { "send failed" } else { "ok" },
+                "result": { "message_id": 1 }
+            }))
+        }
+    }
+
+    /// A rejected rich narration accepts its first HTML piece and then fails.
+    /// The finalize retry must continue that HTML fallback instead of sending
+    /// the accepted prefix again.
+    #[tokio::test]
+    async fn finalize_multi_message_keeps_html_fallback_position_across_retries() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let alias = "telegram_test_alias";
+        let narration = rich_html_narration();
+        let html_chunks = split_message_for_telegram(&narration);
+        assert!(
+            html_chunks.len() >= 2,
+            "the narration must fan out into HTML"
+        );
+        assert!(html_chunks[0].contains("HEADTOKEN"));
+        assert!(!html_chunks[0].contains("TAILTOKEN"));
+        assert_eq!(delivery_chunks(&narration, true).len(), 1);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "rich unsupported"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(CountingSend {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_from: 1,
+                fail_until: 3,
+            })
+            .mount(&server)
+            .await;
+
+        let channel = rich_multi_message_channel(alias).with_api_base(server.uri());
+        let recipient = "123";
+        let draft_id = seed_narration_draft(&channel, recipient, &narration);
+        channel
+            .finalize_multi_message_draft(recipient, &draft_id, "Final answer", true)
+            .await
+            .expect("retries finish the narration then send the final answer");
+
+        let bodies: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.url.path().ends_with("/sendMessage"))
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("HEADTOKEN"))
+                .count(),
+            1,
+            "the accepted HTML prefix must be sent once: {bodies:?}"
+        );
+        assert!(
+            bodies.iter().any(|body| body.contains("TAILTOKEN")),
+            "the remaining HTML piece must still be sent: {bodies:?}"
+        );
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("Final answer"))
+                .count(),
+            1,
+            "the final answer must follow the narration once"
+        );
+    }
+
+    /// `flush_unsent` saves the HTML fallback position. The next flush resumes
+    /// there instead of repeating the piece Telegram already accepted.
+    #[tokio::test]
+    async fn flush_unsent_resumes_rich_html_fallback_without_repeating_prefix() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let alias = "telegram_test_alias";
+        let narration = rich_html_narration();
+        assert!(split_message_for_telegram(&narration).len() >= 2);
+        assert_eq!(delivery_chunks(&narration, true).len(), 1);
+
+        let fail_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "rich unsupported"
+            })))
+            .mount(&fail_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 1 }
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&fail_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "send failed"
+            })))
+            .mount(&fail_server)
+            .await;
+
+        let channel = rich_multi_message_channel(alias).with_api_base(fail_server.uri());
+        let recipient = "123";
+        let draft_id = seed_narration_draft(&channel, recipient, &narration);
+        channel
+            .flush_unsent(recipient, &draft_id)
+            .await
+            .expect("a partial flush is retained on the draft");
+        {
+            let drafts = channel.multi_message_drafts.lock();
+            let state = drafts
+                .get(&TelegramChannel::multi_draft_key(recipient, &draft_id))
+                .expect("draft survives a partial flush");
+            assert_eq!(state.delivered_chunks, 0);
+            assert_eq!(state.html_fallback_skip, 1);
+            assert!(state.html_fallback_chunk.contains("HEADTOKEN"));
+            assert_eq!(state.delivery_rich, Some(true));
+            assert_eq!(state.sent_text, "");
+        }
+
+        let resume_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 2 }
+            })))
+            .mount(&resume_server)
+            .await;
+        let channel = channel.with_api_base(resume_server.uri());
+        channel
+            .flush_unsent(recipient, &draft_id)
+            .await
+            .expect("the next flush finishes the fallback");
+        let requests = resume_server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path().ends_with("/sendMessage")),
+            "resume must stay on the HTML fallback"
+        );
+        let bodies: Vec<String> = requests
+            .into_iter()
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("HEADTOKEN"))
+                .count(),
+            0,
+            "the accepted HTML prefix must not be sent again: {bodies:?}"
+        );
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("TAILTOKEN"))
+                .count(),
+            1,
+            "the unsent HTML piece must be sent once: {bodies:?}"
+        );
+    }
+
+    async fn assert_non_rich_table_resume(finalize: bool) {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Repeated headers make the physical table sends outnumber plain chunks.
+        // Fail only after accepting more pieces than the old progress list held.
+        let mut narration = format!("| {} | Detail |\n| --- | --- |\n", "H".repeat(3_000));
+        for row in 0..12 {
+            narration.push_str(&format!("| ROW{row:03} | {} |\n", "v".repeat(480)));
+        }
+        let narration = narration.trim().to_string();
+        let chunks = split_message_for_telegram_keeping_tables(&narration);
+        let accepted = split_message_for_telegram(&narration).len() + 1;
+        assert!(
+            chunks.len() > accepted,
+            "fixture must retain an unsent table piece"
+        );
+
+        let fail_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(CountingSend {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_from: accepted,
+                fail_until: usize::MAX,
+            })
+            .mount(&fail_server)
+            .await;
+        let channel = multi_message_test_channel("telegram_test_alias", 0)
+            .with_mock_api_base(fail_server.uri());
+        assert!(
+            !channel.rich_messages_enabled(),
+            "default delivery remains HTML"
+        );
+        let recipient = "123:7";
+        let draft_id = seed_narration_draft(&channel, recipient, &narration);
+        channel.flush_unsent(recipient, &draft_id).await.unwrap();
+        {
+            let drafts = channel.multi_message_drafts.lock();
+            let draft = drafts
+                .get(&TelegramChannel::multi_draft_key(recipient, &draft_id))
+                .expect("partial flush retains the draft");
+            assert_eq!(draft.delivered_chunks, accepted);
+            assert_eq!(draft.delivery_rich, Some(false));
+            assert!(draft.sent_text.is_empty());
+        }
+        let failed_requests = fail_server.received_requests().await.unwrap();
+        assert_eq!(
+            failed_requests.len(),
+            accepted + 2,
+            "HTML and plain retries fail"
+        );
+
+        let resume_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 2 }
+            })))
+            .mount(&resume_server)
+            .await;
+        let channel = channel.with_mock_api_base(resume_server.uri());
+        let final_answer = "Final answer after table narration.";
+        if finalize {
+            channel
+                .finalize_multi_message_draft(recipient, &draft_id, final_answer, true)
+                .await
+                .unwrap();
+            assert!(channel.multi_message_drafts.lock().is_empty());
+        } else {
+            channel.flush_unsent(recipient, &draft_id).await.unwrap();
+            let drafts = channel.multi_message_drafts.lock();
+            let draft = drafts
+                .get(&TelegramChannel::multi_draft_key(recipient, &draft_id))
+                .expect("successful flush retains the draft");
+            assert_eq!(draft.sent_text, narration);
+            assert_eq!(draft.delivered_chunks, 0);
+            assert_eq!(draft.delivery_rich, None);
+        }
+        let resumed_requests = resume_server.received_requests().await.unwrap();
+        let successful_requests = failed_requests
+            .iter()
+            .take(accepted)
+            .chain(resumed_requests.iter());
+        let mut successful_texts = Vec::new();
+        for request in successful_requests {
+            assert!(request.url.path().ends_with("/sendMessage"));
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["chat_id"], "123");
+            assert_eq!(body["message_thread_id"], "7");
+            assert_eq!(body["parse_mode"], "HTML");
+            successful_texts.push(body["text"].as_str().unwrap().to_string());
+        }
+        for row in 0..12 {
+            assert_eq!(
+                successful_texts
+                    .iter()
+                    .filter(|text| text.contains(&format!("ROW{row:03}")))
+                    .count(),
+                1,
+                "each table row must be accepted once across the failed flush and resume"
+            );
+        }
+        let mut expected: Vec<String> = (0..chunks.len())
+            .map(|index| {
+                TelegramChannel::markdown_to_telegram_html(
+                    &telegram_chunk_payload(&chunks, index, false).unwrap(),
+                )
+            })
+            .collect();
+        if finalize {
+            expected.push(final_answer.to_string());
+        }
+        assert_eq!(
+            successful_texts, expected,
+            "resume preserves order and the final answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_unsent_resumes_non_rich_table_without_repeating_accepted_prefix() {
+        assert_non_rich_table_resume(false).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_multi_message_resumes_non_rich_table_without_repeating_accepted_prefix() {
+        assert_non_rich_table_resume(true).await;
+    }
+
+    fn rich_multi_message_channel_with_authority(
+        alias: &str,
+    ) -> (TelegramChannel, LiveConfigAuthority) {
+        let mut config = config_with_rich_messages(alias, true);
+        let telegram = config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias");
+        telegram.multi_message_delay_ms = 0;
+        telegram.bot_token = "fake-token".into();
+        let authority = LiveConfigAuthority::new(config);
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            alias,
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_persistence_authority(authority.clone())
+        .with_streaming(StreamMode::MultiMessage, 750);
+        (channel, authority)
+    }
+
+    fn publish_rich_messages(authority: &LiveConfigAuthority, alias: &str, rich: bool) {
+        let mut config = authority.snapshot_config();
+        config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias")
+            .rich_messages = rich;
+        authority.publish_for_test(config);
+    }
+
+    /// After a rich narration accepts its first HTML fallback piece, flipping
+    /// `rich_messages` off must not restart that fallback from chunk zero.
+    #[tokio::test]
+    async fn flush_unsent_keeps_rich_fallback_when_rich_messages_turns_off() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let alias = "telegram_test_alias";
+        let narration = rich_html_narration();
+        assert!(split_message_for_telegram(&narration).len() >= 2);
+        assert_eq!(delivery_chunks(&narration, true).len(), 1);
+
+        let fail_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "rich unsupported"
+            })))
+            .mount(&fail_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 1 }
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&fail_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "send failed"
+            })))
+            .mount(&fail_server)
+            .await;
+
+        let (channel, authority) = rich_multi_message_channel_with_authority(alias);
+        let channel = channel.with_api_base(fail_server.uri());
+        let recipient = "123";
+        let draft_id = seed_narration_draft(&channel, recipient, &narration);
+        channel
+            .flush_unsent(recipient, &draft_id)
+            .await
+            .expect("a partial flush is retained on the draft");
+        {
+            let drafts = channel.multi_message_drafts.lock();
+            let state = drafts
+                .get(&TelegramChannel::multi_draft_key(recipient, &draft_id))
+                .expect("draft survives a partial flush");
+            assert_eq!(state.delivery_rich, Some(true));
+            assert_eq!(state.html_fallback_skip, 1);
+        }
+
+        publish_rich_messages(&authority, alias, false);
+        assert!(!channel.rich_messages_enabled());
+
+        let resume_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 2 }
+            })))
+            .mount(&resume_server)
+            .await;
+        let channel = channel.with_api_base(resume_server.uri());
+        channel
+            .flush_unsent(recipient, &draft_id)
+            .await
+            .expect("the next flush finishes the pinned rich fallback");
+        let requests = resume_server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path().ends_with("/sendMessage")),
+            "resume must stay on the HTML fallback started under rich mode"
+        );
+        let bodies: Vec<String> = requests
+            .into_iter()
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("HEADTOKEN"))
+                .count(),
+            0,
+            "the accepted HTML prefix must not be sent again after the setting flips: {bodies:?}"
+        );
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("TAILTOKEN"))
+                .count(),
+            1,
+            "the unsent HTML piece must be sent once: {bodies:?}"
+        );
+    }
+
+    /// Same cross-flush case through finalize: the accepted HTML prefix must
+    /// stay unreposted after live `rich_messages` turns off.
+    #[tokio::test]
+    async fn finalize_multi_message_keeps_rich_fallback_when_rich_messages_turns_off() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let alias = "telegram_test_alias";
+        let narration = rich_html_narration();
+        assert!(split_message_for_telegram(&narration).len() >= 2);
+        assert_eq!(delivery_chunks(&narration, true).len(), 1);
+
+        let fail_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "rich unsupported"
+            })))
+            .mount(&fail_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 1 }
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&fail_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "send failed"
+            })))
+            .mount(&fail_server)
+            .await;
+
+        let (channel, authority) = rich_multi_message_channel_with_authority(alias);
+        let channel = channel.with_api_base(fail_server.uri());
+        let recipient = "123";
+        let draft_id = seed_narration_draft(&channel, recipient, &narration);
+        channel
+            .flush_unsent(recipient, &draft_id)
+            .await
+            .expect("a partial flush is retained on the draft");
+
+        publish_rich_messages(&authority, alias, false);
+        assert!(!channel.rich_messages_enabled());
+
+        let resume_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 2 }
+            })))
+            .mount(&resume_server)
+            .await;
+        let channel = channel.with_api_base(resume_server.uri());
+        channel
+            .finalize_multi_message_draft(recipient, &draft_id, "Final answer", true)
+            .await
+            .expect("finalize resumes the pinned rich fallback then sends the final answer");
+
+        let bodies: Vec<String> = resume_server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.url.path().ends_with("/sendMessage"))
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("HEADTOKEN"))
+                .count(),
+            0,
+            "the accepted HTML prefix must not be sent again after the setting flips: {bodies:?}"
+        );
+        assert!(
+            bodies.iter().any(|body| body.contains("TAILTOKEN")),
+            "the remaining HTML piece must still be sent: {bodies:?}"
+        );
+        assert_eq!(
+            bodies
+                .iter()
+                .filter(|body| body.contains("Final answer"))
+                .count(),
+            1,
+            "the final answer must follow the narration once"
+        );
+    }
+
+    fn config_with_rich_messages(alias: &str, rich: bool) -> Config {
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            alias.to_string(),
+            TelegramConfig {
+                rich_messages: rich,
+                ..TelegramConfig::default()
+            },
+        );
+        config
+    }
+
+    /// Serves `succeed_before_fail` successes, then `fail_count` failures, then
+    /// successes. On call `flip_at` it publishes `rich_after` into the live config.
+    struct ScriptedSend {
+        calls: std::sync::atomic::AtomicUsize,
+        flip_at: usize,
+        rich_after: bool,
+        authority: LiveConfigAuthority,
+        alias: &'static str,
+        succeed_before_fail: usize,
+        fail_count: usize,
+    }
+
+    impl wiremock::Respond for ScriptedSend {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let seen = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if seen == self.flip_at {
+                let mut config = self.authority.snapshot_config();
+                config
+                    .channels
+                    .telegram
+                    .get_mut(self.alias)
+                    .expect("telegram alias")
+                    .rich_messages = self.rich_after;
+                self.authority.publish_for_test(config);
+            }
+            let failing = seen >= self.succeed_before_fail
+                && seen < self.succeed_before_fail + self.fail_count;
+            let status = if failing { 500 } else { 200 };
+            wiremock::ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                "ok": !failing,
+                "description": if failing { "send failed" } else { "ok" },
+                "result": { "message_id": 1 }
+            }))
+        }
+    }
+
+    struct FlipRichOnRichSend {
+        authority: LiveConfigAuthority,
+        alias: &'static str,
+        rich: bool,
+    }
+
+    impl wiremock::Respond for FlipRichOnRichSend {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let mut config = self.authority.snapshot_config();
+            config
+                .channels
+                .telegram
+                .get_mut(self.alias)
+                .expect("telegram alias")
+                .rich_messages = self.rich;
+            self.authority.publish_for_test(config);
+            wiremock::ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "rich unsupported"
+            }))
+        }
+    }
+
+    fn two_format_message() -> String {
+        format!("HEADTOKEN{}TAILTOKEN", "a".repeat(5_000))
+    }
+
+    fn send_message_bodies_containing(requests: &[wiremock::Request], needle: &str) -> usize {
+        requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/sendMessage"))
+            .filter(|request| String::from_utf8_lossy(&request.body).contains(needle))
+            .count()
+    }
+
+    /// HTML chunks were already partly delivered. Turning rich messages on before
+    /// the resume must not skip the remaining HTML text just because it fits in
+    /// one rich chunk.
+    #[tokio::test]
+    async fn finalize_send_keeps_html_chunks_when_rich_messages_turns_on() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let alias = "telegram_test_alias";
+        let message = two_format_message();
+        let html_chunks = split_message_for_telegram(&message);
+        assert_eq!(
+            html_chunks.len(),
+            2,
+            "the fixture must be exactly two html chunks"
+        );
+        assert!(html_chunks[0].contains("HEADTOKEN"));
+        assert!(!html_chunks[0].contains("TAILTOKEN"));
+        assert!(html_chunks.last().unwrap().contains("TAILTOKEN"));
+        let prepared = prepare_rich_markdown(&message);
+        let rich_chunks = split_message_protecting(
+            &prepared,
+            TELEGRAM_RICH_MAX_MESSAGE_LENGTH
+                .saturating_sub(telegram_chunk_marker_len(true, true))
+                .max(1),
+            &protected_markdown_ranges(&prepared),
+        );
+        assert_eq!(
+            rich_chunks.len(),
+            1,
+            "the whole answer must fit in one rich chunk so skipping it would drop the tail"
+        );
+
+        let authority = LiveConfigAuthority::new(config_with_rich_messages(alias, false));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ScriptedSend {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                flip_at: 1,
+                rich_after: true,
+                authority: authority.clone(),
+                alias,
+                succeed_before_fail: 1,
+                fail_count: 2,
+            })
+            .mount(&server)
+            .await;
+
+        let channel =
+            TelegramChannel::new("token".into(), alias, Arc::new(|| vec!["*".into()]), false)
+                .with_rich_messages(true)
+                .with_persistence_authority(authority)
+                .with_api_base(server.uri());
+
+        channel
+            .finalize_send_chunks(&message, "100", None)
+            .await
+            .expect("resume must finish the html chunks already started");
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path().ends_with("/sendMessage")),
+            "a send that started as html must not switch to sendRichMessage"
+        );
+        assert_eq!(send_message_bodies_containing(&requests, "HEADTOKEN"), 1);
+        // The unfinished chunk is posted three times: HTML failure, plain
+        // failure, then the successful resume. Skipping it would leave two.
+        assert_eq!(send_message_bodies_containing(&requests, "TAILTOKEN"), 3);
+    }
+
+    /// A rich chunk already fell back to HTML and delivered its first piece.
+    /// Turning rich messages off before the resume must not restart that HTML
+    /// fallback from the beginning.
+    #[tokio::test]
+    async fn finalize_send_keeps_rich_fallback_when_rich_messages_turns_off() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let alias = "telegram_test_alias";
+        let message = two_format_message();
+        let authority = LiveConfigAuthority::new(config_with_rich_messages(alias, true));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(FlipRichOnRichSend {
+                authority: authority.clone(),
+                alias,
+                rich: false,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ScriptedSend {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                flip_at: usize::MAX,
+                rich_after: false,
+                authority: authority.clone(),
+                alias,
+                succeed_before_fail: 1,
+                fail_count: 2,
+            })
+            .mount(&server)
+            .await;
+
+        let channel =
+            TelegramChannel::new("token".into(), alias, Arc::new(|| vec!["*".into()]), false)
+                .with_rich_messages(false)
+                .with_persistence_authority(authority)
+                .with_api_base(server.uri());
+
+        channel
+            .finalize_send_chunks(&message, "100", None)
+            .await
+            .expect("resume must finish the html fallback already started");
+
+        let requests = server.received_requests().await.unwrap();
+        let rich_posts = requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/sendRichMessage"))
+            .count();
+        assert_eq!(rich_posts, 1, "the rejected rich send is not retried");
+        assert_eq!(
+            send_message_bodies_containing(&requests, "HEADTOKEN"),
+            1,
+            "the html piece already delivered must not be sent again"
+        );
+        // Same unfinished chunk: HTML failure, plain failure, then resume.
+        assert_eq!(send_message_bodies_containing(&requests, "TAILTOKEN"), 3);
     }
 
     /// Regression: when finalization chunks a long final answer and a later
@@ -12355,6 +16814,479 @@ mod tests {
     }
 
     #[test]
+    fn telegram_markdown_to_html_wraps_table_in_pre() {
+        let rendered =
+            TelegramChannel::markdown_to_telegram_html("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+        assert!(rendered.contains("<pre><code>"));
+        assert!(rendered.contains("| A | B |"));
+        assert!(rendered.contains("| 1 | 2 |"));
+        assert!(!rendered.contains("<table"));
+    }
+
+    #[test]
+    fn telegram_markdown_to_html_escapes_formatted_table_cells() {
+        let rendered = TelegramChannel::markdown_to_telegram_html(
+            "| **A** | `x` |\n| --- | --- |\n| [n](https://example.com) | 1 |\n",
+        );
+        assert!(rendered.contains("<pre><code>"));
+        assert!(rendered.contains("**A**"));
+        assert!(rendered.contains("`x`"));
+        assert!(rendered.contains("[n](https://example.com)"));
+        assert!(!rendered.contains("<b>"));
+        assert!(!rendered.contains("<code>x</code>"));
+        assert!(!rendered.contains("<a "));
+    }
+
+    #[test]
+    fn split_rich_plain_reopens_code_fence_within_limit() {
+        let mut body = String::from("```\n");
+        body.push_str(&"code line\n".repeat(400));
+        body.push_str("```\nAfter the block.\n");
+        let chunks = split_plain_keeping_fences(&body, 2_000);
+        assert!(chunks.len() > 1, "the fenced block must cross the limit");
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= 2_000,
+                "chunk length {}",
+                chunk.chars().count()
+            );
+        }
+        assert!(
+            chunks.iter().skip(1).any(|chunk| chunk.starts_with("```")),
+            "a continued code block must reopen its fence: {chunks:?}"
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk.contains("After the block."))
+        );
+    }
+
+    fn rich_text_budget() -> usize {
+        TELEGRAM_RICH_MAX_MESSAGE_LENGTH
+            .saturating_sub(telegram_chunk_marker_len(true, true))
+            .max(1)
+    }
+
+    fn assert_balanced_fenced_chunks(chunks: &[String], budget: usize) {
+        assert!(chunks.len() > 1, "the fenced table must cross the limit");
+        for chunk in chunks {
+            assert!(
+                chunk.chars().count() <= budget,
+                "chunk length {} exceeds {budget}",
+                chunk.chars().count()
+            );
+            assert!(
+                !code_block_state_after(chunk, false),
+                "a chunk must close every fence it opens: {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_long_fenced_table_reopens_fence_within_rich_limit() {
+        let budget = rich_text_budget();
+        let mut table = String::from("```\n| A | B |\n| --- | --- |\n");
+        let mut index = 0usize;
+        while table.chars().count() <= budget {
+            table.push_str(&format!("| row{index} | value{index} |\n"));
+            index += 1;
+        }
+        table.push_str("```\nAfter the table.\n");
+        let ranges = protected_markdown_ranges(&table);
+        assert!(
+            !ranges.is_empty(),
+            "an existing fenced table must stay protected"
+        );
+        let chunks = split_message_protecting(&table, budget, &ranges);
+        assert_balanced_fenced_chunks(&chunks, budget);
+        assert!(
+            chunks.iter().skip(1).any(|chunk| chunk.starts_with("```")),
+            "a continued fenced table must reopen its fence"
+        );
+        let after = chunks
+            .iter()
+            .find(|chunk| chunk.contains("After the table."))
+            .expect("prose after the table");
+        let at = after.find("After the table.").expect("prose offset");
+        assert!(
+            !code_block_state_after(&after[..at], false),
+            "prose after the closing fence must stay outside the code block: {after}"
+        );
+        assert!(chunks.iter().any(|chunk| chunk.contains("| row0 |")));
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk.contains(&format!("| row{} |", index - 1)))
+        );
+    }
+
+    #[test]
+    fn split_message_protecting_skips_a_range_off_a_char_boundary() {
+        // Byte 1 is inside `日`. Such a range is skipped like the other
+        // malformed ranges the splitter already ignores, and the text is
+        // split as plain text.
+        let message = "日本語 text";
+        let inside_first_char = 1..4;
+        let chunks =
+            split_message_protecting(message, 100, std::slice::from_ref(&inside_first_char));
+        assert_eq!(chunks, vec![message.to_string()]);
+    }
+
+    #[test]
+    fn split_wide_table_keeps_fence_across_rich_chunks() {
+        let budget = rich_text_budget();
+        let header = (0..21)
+            .map(|column| format!("c{column}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let separator = (0..21).map(|_| "---").collect::<Vec<_>>().join(" | ");
+        let mut body = format!("| {header} |\n| {separator} |\n");
+        let mut index = 0usize;
+        while body.chars().count() <= budget {
+            let row = (0..21)
+                .map(|column| format!("r{index}c{column}"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            body.push_str(&format!("| {row} |\n"));
+            index += 1;
+        }
+        let message = format!("Before.\n\n{body}\nAfter the table.\n");
+        let prepared = prepare_rich_markdown(&message);
+        assert!(
+            prepared.contains("```\n"),
+            "a table wider than 20 columns must be fenced"
+        );
+        let chunks =
+            split_message_protecting(&prepared, budget, &protected_markdown_ranges(&prepared));
+        assert_balanced_fenced_chunks(&chunks, budget);
+        assert!(
+            chunks.iter().skip(1).any(|chunk| chunk.starts_with("```")),
+            "a continued wide table must reopen its fence"
+        );
+        let after = chunks
+            .iter()
+            .find(|chunk| chunk.contains("After the table."))
+            .expect("prose after the table");
+        let at = after.find("After the table.").expect("prose offset");
+        assert!(
+            !code_block_state_after(&after[..at], false),
+            "prose after a wide table must stay outside the code block: {after}"
+        );
+        assert!(chunks.iter().any(|chunk| chunk.contains("r0c0")));
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk.contains(&format!("r{}c0", index - 1)))
+        );
+    }
+
+    #[test]
+    fn rich_messages_enabled_reads_live_config_not_the_snapshot() {
+        let mut enabled = Config::default();
+        let telegram = zeroclaw_config::schema::TelegramConfig {
+            rich_messages: true,
+            ..Default::default()
+        };
+        enabled
+            .channels
+            .telegram
+            .insert("home".to_string(), telegram);
+        let from_live = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_rich_messages(false)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(enabled));
+        assert!(from_live.rich_messages_enabled());
+
+        let mut disabled = Config::default();
+        disabled.channels.telegram.insert(
+            "home".to_string(),
+            zeroclaw_config::schema::TelegramConfig::default(),
+        );
+        let from_live_off = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_rich_messages(true)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(disabled));
+        assert!(!from_live_off.rich_messages_enabled());
+
+        let snapshot = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_rich_messages(true);
+        assert!(snapshot.rich_messages_enabled());
+    }
+
+    #[test]
+    fn prepare_rich_markdown_keeps_currency_and_rewrites_images() {
+        let prepared = prepare_rich_markdown(
+            "Cost is $400 and $x^2$.\n\n![shot](https://example.com/a.png)\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+        );
+        assert!(prepared.contains("$400"));
+        assert!(prepared.contains("x^2"));
+        assert!(!prepared.contains("$x^2$"));
+        assert!(prepared.contains("[shot](https://example.com/a.png)"));
+        assert!(!prepared.contains("![shot]"));
+        assert!(prepared.contains("| A | B |"));
+        assert!(!prepared.contains("```\n| A | B |"));
+    }
+
+    #[test]
+    fn prepare_rich_markdown_leaves_math_and_images_inside_code() {
+        let prepared =
+            prepare_rich_markdown("```\n$x^2$\n![a](https://example.com/a.png)\n```\n`$y$`");
+        assert!(prepared.contains("$x^2$"));
+        assert!(prepared.contains("![a](https://example.com/a.png)"));
+        assert!(prepared.contains("`$y$`"));
+    }
+
+    #[test]
+    fn prepare_rich_markdown_fences_tables_wider_than_20_columns() {
+        let header = (0..21)
+            .map(|index| format!("c{index}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let separator = (0..21).map(|_| "---").collect::<Vec<_>>().join(" | ");
+        let row = (0..21)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let prepared =
+            prepare_rich_markdown(&format!("| {header} |\n| {separator} |\n| {row} |\n"));
+        assert!(prepared.starts_with("```\n"));
+        assert!(prepared.contains("| c0 |"));
+        assert!(prepared.trim_end().ends_with("```"));
+    }
+
+    #[test]
+    fn split_keeps_markdown_table_intact() {
+        let mut message = "a".repeat(4080);
+        message.push_str("\n| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+        let chunks = split_message_for_telegram_keeping_tables(&message);
+        assert!(
+            chunks.len() >= 2,
+            "table must stay in its own chunk once the prefix fills the limit"
+        );
+        let table = chunks
+            .iter()
+            .find(|chunk| chunk.contains("| --- |"))
+            .expect("table chunk");
+        assert!(table.contains("| A | B |"));
+        assert!(table.contains("| 1 | 2 |"));
+        assert!(!table.contains(&"a".repeat(100)));
+    }
+
+    #[test]
+    fn split_long_table_repeats_header_within_telegram_limit() {
+        let mut message = String::from("| Name | Value |\n| --- | --- |\n");
+        for index in 0..400 {
+            message.push_str(&format!("| row{index} | value{index} |\n"));
+        }
+        assert!(message.chars().count() > TELEGRAM_MAX_MESSAGE_LENGTH);
+        let chunks = split_message_for_telegram_keeping_tables(&message);
+        let budget = TELEGRAM_MAX_MESSAGE_LENGTH
+            .saturating_sub(telegram_chunk_marker_len(true, true))
+            .max(1);
+        assert!(chunks.len() > 1, "a table past the limit must continue");
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= budget,
+                "chunk length {} exceeds {budget}",
+                chunk.chars().count()
+            );
+            assert!(chunk.contains("| Name | Value |"));
+            assert!(chunk.contains("| --- | --- |"));
+        }
+        let joined = chunks.join("");
+        for index in 0..400 {
+            assert!(joined.contains(&format!("row{index}")));
+        }
+    }
+
+    #[test]
+    fn split_huge_table_row_stays_within_telegram_limit() {
+        let cell = "x".repeat(5_000);
+        let message = format!("| A | B |\n| --- | --- |\n| 1 | {cell} |\n| 2 | ok |\n");
+        let chunks = split_message_for_telegram_keeping_tables(&message);
+        let budget = TELEGRAM_MAX_MESSAGE_LENGTH
+            .saturating_sub(telegram_chunk_marker_len(true, true))
+            .max(1);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= budget);
+        }
+        let joined = chunks.join("");
+        assert!(joined.contains(&"x".repeat(100)));
+        assert!(joined.contains("| 2 | ok |"));
+    }
+
+    #[test]
+    fn prepare_rich_markdown_keeps_dollars_inside_double_backticks() {
+        let prepared = prepare_rich_markdown("Run ``echo \"$HOME$\"`` then $x^2$.");
+        assert!(prepared.contains("$HOME$"));
+        assert!(prepared.contains("echo \"$HOME$\""));
+        assert!(prepared.contains("x^2"));
+        assert!(!prepared.contains("$x^2$"));
+    }
+
+    #[test]
+    fn prepare_rich_markdown_keeps_parentheses_in_image_urls() {
+        let prepared = prepare_rich_markdown(
+            "See ![](https://example.com/a_(b).png) and ![plot](https://example.com/a_(b).png).",
+        );
+        assert_eq!(
+            prepared,
+            "See https://example.com/a_(b).png and [plot](https://example.com/a_(b).png)."
+        );
+    }
+
+    #[test]
+    fn prepare_rich_markdown_keeps_escaped_dollars_in_math() {
+        let prepared = prepare_rich_markdown("See $a\\$b$ and $$c\\$d$$. `$a\\$b$`");
+        assert_eq!(prepared, "See a\\$b and c\\$d. `$a\\$b$`");
+    }
+
+    #[test]
+    fn project_rich_message_reads_heading_list_and_table() {
+        let rich = serde_json::json!({
+            "blocks": [
+                { "type": "heading", "size": 2, "text": "Status" },
+                {
+                    "type": "list",
+                    "items": [
+                        {
+                            "label": "-",
+                            "has_checkbox": true,
+                            "is_checked": false,
+                            "blocks": [{ "type": "paragraph", "text": "open" }]
+                        }
+                    ]
+                },
+                {
+                    "type": "table",
+                    "cells": [
+                        [{ "text": "A" }, { "text": "B" }],
+                        [{ "text": "1" }, { "text": "2" }]
+                    ]
+                }
+            ]
+        });
+        let projected = project_rich_message(&rich).unwrap();
+        assert!(projected.contains("## Status"));
+        assert!(projected.contains("- [ ] open"));
+        assert!(projected.contains("| A | B |"));
+        assert!(projected.contains("| 1 | 2 |"));
+    }
+
+    #[test]
+    fn parse_update_message_projects_rich_message_without_text() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        );
+        let update = serde_json::json!({
+            "update_id": 9,
+            "message": {
+                "message_id": 4,
+                "from": { "id": 7, "username": "alice" },
+                "chat": { "id": 42 },
+                "rich_message": {
+                    "blocks": [
+                        { "type": "paragraph", "text": "hello from rich" }
+                    ]
+                }
+            }
+        });
+        let msg = ch
+            .parse_update_message(&update)
+            .expect("rich-only message should parse");
+        assert_eq!(msg.content, "hello from rich");
+        assert_eq!(msg.sender, "alice");
+    }
+
+    #[test]
+    fn project_rich_message_keeps_inline_markdown_for_models() {
+        let rich = serde_json::json!({
+            "blocks": [
+                {
+                    "type": "paragraph",
+                    "text": [
+                        "all ",
+                        { "type": "bold", "text": "green" },
+                        " ",
+                        { "type": "code", "text": "ok" }
+                    ]
+                },
+                {
+                    "type": "mathematical_expression",
+                    "expression": "E = mc^2"
+                },
+                {
+                    "type": "photo",
+                    "caption": { "text": "chart", "credit": "ops" }
+                }
+            ]
+        });
+        let projected = project_rich_message(&rich).unwrap();
+        assert!(projected.contains("all **green** `ok`"));
+        assert!(projected.contains("E = mc^2"));
+        assert!(projected.contains("chart ops"));
+    }
+
+    #[test]
+    fn parse_update_message_reads_reply_to_rich_message() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        );
+        let update = serde_json::json!({
+            "update_id": 10,
+            "message": {
+                "message_id": 5,
+                "from": { "id": 7, "username": "alice" },
+                "chat": { "id": 42 },
+                "text": "what about this",
+                "reply_to_message": {
+                    "message_id": 4,
+                    "from": { "username": "zeroclaw" },
+                    "rich_message": {
+                        "blocks": [
+                            { "type": "heading", "size": 2, "text": "Status" },
+                            {
+                                "type": "paragraph",
+                                "text": [
+                                    { "type": "bold", "text": "green" }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let msg = ch
+            .parse_update_message(&update)
+            .expect("reply to a rich message should parse");
+        assert!(msg.content.contains("> @zeroclaw:"));
+        assert!(msg.content.contains("> ## Status"));
+        assert!(msg.content.contains("> **green**"));
+        assert!(msg.content.contains("what about this"));
+    }
+
+    #[test]
     fn telegram_user_allowed_wildcard() {
         let mention_only = false;
         let ch = TelegramChannel::new(
@@ -13401,6 +18333,7 @@ mod tests {
             "message": {
                 "message_id": message,
                 "message_thread_id": thread,
+                "is_topic_message": true,
                 "chat": { "id": chat_id }
             },
             "data": TelegramChannel::model_picker_callback_data(token).unwrap(),
@@ -13712,19 +18645,24 @@ mod tests {
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/answerCallbackQuery$"))
-            .respond_with(ResponseTemplate::new(503))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/editMessageReplyMarkup$"))
-            .respond_with(ResponseTemplate::new(502))
-            .expect(1)
-            .mount(&server)
-            .await;
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let server = await_telegram_mock(deadline, "model picker mock setup", async {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/answerCallbackQuery$"))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/editMessageReplyMarkup$"))
+                .respond_with(ResponseTemplate::new(502))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        })
+        .await;
         let channel = TelegramChannel::new(
             "123456:ABC-secret-token".into(),
             "main",
@@ -13732,53 +18670,59 @@ mod tests {
             false,
         )
         .with_mock_api_base(server.uri());
-        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
-        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        let _writer_guard = zeroclaw_log::__private_test_try_writer_lock_until(deadline)
+            .expect("Telegram mock test timed out during model picker log writer lock acquisition");
+        let _hook_guard = zeroclaw_log::__private_test_try_hook_lock_until(deadline)
+            .expect("Telegram mock test timed out during model picker log hook lock acquisition");
         let _hook_cleanup = BroadcastHookGuard;
         zeroclaw_log::try_install_capture_subscriber();
         let mut rx = zeroclaw_log::subscribe_or_install();
-        while rx.try_recv().is_ok() {}
 
-        channel
-            .answer_model_picker_callback("callback-secret-id", "queued".into())
-            .await;
-        channel.disable_model_picker_keyboard_at(-10042, 77).await;
+        await_telegram_mock(
+            deadline,
+            "answerCallbackQuery",
+            channel.answer_model_picker_callback("callback-secret-id", "queued".into()),
+        )
+        .await;
+        await_telegram_mock(
+            deadline,
+            "editMessageReplyMarkup",
+            channel.disable_model_picker_keyboard_at(-10042, 77),
+        )
+        .await;
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut failure_events = Vec::new();
-        while failure_events.len() < 2 && Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(remaining.min(Duration::from_millis(50)), rx.recv()).await {
-                Ok(Ok(event)) => {
-                    let is_picker_failure = event
-                        .get("message")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|message| {
-                            matches!(
-                                message,
-                                "Telegram model picker callback acknowledgement failed"
-                                    | "Telegram model picker keyboard cleanup failed"
-                            )
-                        });
-                    if is_picker_failure {
-                        failure_events.push(event);
-                    }
-                }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {}
-            }
+        let expected = [
+            ("Telegram model picker callback acknowledgement failed", 503),
+            ("Telegram model picker keyboard cleanup failed", 502),
+        ];
+        // The subscriber publishes these events before the HTTP helpers return.
+        // Read the queued events without waiting for concurrent tests to stop logging.
+        let failure_events: Vec<_> = (0..rx.len())
+            .map(|_| rx.try_recv().expect("read queued model picker diagnostic"))
+            .filter(|event| {
+                expected
+                    .iter()
+                    .any(|(message, _)| event["message"] == *message)
+            })
+            .collect();
+        for (message, status) in expected {
+            assert!(
+                failure_events.iter().any(|event| {
+                    event["message"] == message && event["attributes"]["status"] == status
+                }),
+                "expected model picker diagnostic '{message}' with HTTP {status}"
+            );
         }
         let serialized = serde_json::to_string(&failure_events).unwrap();
-        assert!(serialized.contains("Telegram model picker callback acknowledgement failed"));
-        assert!(serialized.contains("Telegram model picker keyboard cleanup failed"));
-        assert!(serialized.contains("503"));
-        assert!(serialized.contains("502"));
         assert!(!serialized.contains("callback-secret-id"));
         assert!(!serialized.contains("123456:ABC-secret-token"));
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_full_control_queue_does_not_consume_selection_token() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -14114,7 +19058,10 @@ mod tests {
     /// the one-shot selection token must survive and the callback answers
     /// with the "unavailable" string instead of confirming the switch.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_closed_control_queue_does_not_consume_selection_token() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -14193,7 +19140,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_selection_queues_existing_model_command_and_consumes_keyboard() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -14308,7 +19258,10 @@ mod tests {
     /// be restored, and the callback must answer `unavailable` — never
     /// `queued` for a selection that was silently discarded.
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_post_enqueue_shutdown_restores_picker_and_reports_unavailable() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -14415,7 +19368,10 @@ mod tests {
     /// the late dispatch observes `take_revoked` and leaves it inert
     /// instead of applying the route change after the UI reported failure.
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_ack_timeout_revokes_selection_and_restores_picker() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -14522,7 +19478,10 @@ mod tests {
     /// registration as `AlreadyApplied`, and the closed queue downgrades
     /// the answer to `unavailable` with the picker cohort restored.
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_teardown_clears_inflight_ack_and_reports_unavailable() {
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -14618,6 +19577,7 @@ mod tests {
             mention_only,
         );
         assert!(ch.pairing_code_active());
+        assert!(ch.startup_pairing_available());
     }
 
     #[test]
@@ -14630,6 +19590,7 @@ mod tests {
             mention_only,
         );
         assert!(!ch.pairing_code_active());
+        assert!(!ch.startup_pairing_available());
     }
 
     #[test]
@@ -14646,6 +19607,7 @@ mod tests {
         );
         assert!(ch.pairing_code_active());
         assert!(!ch.has_authorized_peer());
+        assert!(ch.startup_pairing_available());
     }
 
     #[test]
@@ -14668,6 +19630,7 @@ mod tests {
                 "the bind code must still be issued"
             );
             assert!(!ch.has_authorized_peer());
+            assert!(ch.startup_pairing_available());
             assert!(!ch.is_any_user_allowed(["alice", "123456789"]));
         }
     }
@@ -14710,7 +19673,7 @@ mod tests {
             .with_persistence_authority(config.clone());
 
         let err = ch
-            .persist_allowed_identity("123456789")
+            .persist_allowed_identity("123456789", &["123456789".into()])
             .await
             .expect_err("an ignored identity must not be persisted as a grant");
         let message = err.to_string();
@@ -14791,9 +19754,16 @@ mod tests {
         let bind = |ignored: bool| {
             let uri = mock_server.uri();
             async move {
-                let ch = TelegramChannel::new("t".into(), "default", Arc::new(Vec::new), false)
-                    .with_persistence_authority(config_with(ignored))
-                    .with_api_base(uri);
+                let config = config_with(ignored);
+                let live = config.live_handle();
+                let ch = TelegramChannel::new(
+                    "t".into(),
+                    "default",
+                    Arc::new(move || live.read().channel_external_peers("telegram", "default")),
+                    false,
+                )
+                .with_persistence_authority(config)
+                .with_api_base(uri);
                 let code = ch
                     .pairing
                     .as_ref()
@@ -14871,9 +19841,15 @@ mod tests {
         );
         let config = LiveConfigAuthority::new(config);
 
-        let ch = TelegramChannel::new("t".into(), "default", Arc::new(Vec::new), false)
-            .with_persistence_authority(config.clone())
-            .with_api_base(mock_server.uri());
+        let live = config.live_handle();
+        let ch = TelegramChannel::new(
+            "t".into(),
+            "default",
+            Arc::new(move || live.read().channel_external_peers("telegram", "default")),
+            false,
+        )
+        .with_persistence_authority(config.clone())
+        .with_api_base(mock_server.uri());
 
         let code = ch
             .pairing
@@ -14910,6 +19886,177 @@ mod tests {
                 .is_empty(),
             "nothing was persisted for a denied account"
         );
+    }
+
+    #[tokio::test]
+    async fn telegram_bind_rechecks_policy_after_waiting_for_config_writer() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::multi_agent::{PeerGroupConfig, PeerUsername};
+        use zeroclaw_config::providers::ChannelRef;
+
+        for (grant_channel, publish_to_live, peers, denies, expect_bound) in [
+            ("telegram", true, &["999999999"][..], &[][..], false),
+            ("telegram.default", true, &["999999999"][..], &[][..], false),
+            (
+                "telegram.default",
+                false,
+                &["999999999"][..],
+                &[][..],
+                false,
+            ),
+            ("telegram.default", true, &[][..], &["alice"][..], false),
+            (
+                "telegram.default",
+                true,
+                &["999999999"][..],
+                &["999999999"][..],
+                true,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})),
+                )
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut config = Config {
+                config_path: dir.path().join("config.toml"),
+                data_dir: dir.path().join("data"),
+                ..Default::default()
+            };
+            config
+                .channels
+                .telegram
+                .insert("default".into(), TelegramConfig::default());
+            config.save().await.expect("save isolated config");
+            let authority = LiveConfigAuthority::new(config);
+            let live = authority.live_handle();
+            let channel = TelegramChannel::new(
+                "fake-token".into(),
+                "default",
+                Arc::new(move || live.read().channel_external_peers("telegram", "default")),
+                false,
+            )
+            .with_persistence_authority(authority.clone())
+            .with_mock_api_base(server.uri());
+            let pairing = channel.pairing.as_ref().expect("startup pairing");
+            let code = pairing.pairing_code().expect("fresh code");
+            let update = serde_json::json!({
+                "message": {
+                    "text": format!("/bind {code}"),
+                    "from": {"id": 123_456_789, "username": "alice"},
+                    "chat": {"id": 42},
+                }
+            });
+
+            // Hold serialization while the real handler passes its precheck
+            // and reserves the code, then save the competing policy.
+            let commit = authority.begin_config_commit().await.expect("hold writer");
+            let mut bind = Box::pin(channel.handle_unauthorized_message(&update));
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    assert!(bind.as_mut().poll(cx).is_pending(), "bind must wait");
+                    if pairing.pairing_code().is_none() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("handler reserves code before writer is released");
+            let mut snapshot = commit.current_config();
+            snapshot.peer_groups.insert(
+                "operator_grant".into(),
+                PeerGroupConfig {
+                    channel: ChannelRef::new(grant_channel),
+                    external_peers: peers.iter().map(|peer| PeerUsername::new(*peer)).collect(),
+                    ignore: denies.iter().map(|peer| PeerUsername::new(*peer)).collect(),
+                    ..Default::default()
+                },
+            );
+            snapshot.mark_dirty("peer_groups");
+            let mut revision = authority.published_revision();
+            snapshot.save_dirty().await.expect("save competing policy");
+            let saved = std::fs::read(dir.path().join("config.toml")).expect("saved config");
+            let mut expected_live = if publish_to_live {
+                snapshot.channel_external_peers("telegram", "default")
+            } else {
+                Vec::new()
+            };
+            if publish_to_live {
+                revision = commit.next_revision().expect("revision");
+                commit.publish(revision, snapshot).expect("publish policy");
+            }
+            drop(commit);
+            tokio::time::timeout(Duration::from_secs(5), bind)
+                .await
+                .expect("bind settles after writer release");
+
+            if expect_bound {
+                expected_live.push("123456789".into());
+                assert!(
+                    authority
+                        .published_revision()
+                        .succeeds_within_epoch(&revision)
+                );
+                assert!(
+                    pairing.pairing_code().is_none(),
+                    "successful bind consumes code"
+                );
+                assert!(pairing.is_paired(), "successful bind commits the token");
+            } else {
+                assert_eq!(authority.published_revision(), revision);
+                assert_eq!(
+                    std::fs::read(dir.path().join("config.toml")).unwrap(),
+                    saved
+                );
+                assert_eq!(pairing.pairing_code().as_deref(), Some(code.as_str()));
+                assert!(!pairing.is_paired(), "rejected bind must not mint a token");
+            }
+            let mut actual_live = authority
+                .snapshot_config()
+                .channel_external_peers("telegram", "default");
+            expected_live.sort();
+            actual_live.sort();
+            assert_eq!(
+                actual_live, expected_live,
+                "only an admissible bind may add a peer"
+            );
+            if expect_bound {
+                let disk: Config = toml::from_str(
+                    &std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+                )
+                .expect("saved config");
+                let mut actual_disk = disk.channel_external_peers("telegram", "default");
+                actual_disk.sort();
+                assert_eq!(actual_disk, expected_live);
+            }
+            if publish_to_live && !peers.is_empty() && denies.is_empty() {
+                assert!(!channel.startup_pairing_available());
+            }
+            let requests = server.received_requests().await.expect("Bot API requests");
+            assert!(
+                !requests.is_empty(),
+                "handler must reply to the rejected bind"
+            );
+            assert_eq!(
+                requests.iter().any(|request| {
+                    serde_json::from_slice::<serde_json::Value>(&request.body)
+                        .expect("request JSON")["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("bound successfully")
+                }),
+                expect_bound
+            );
+        }
     }
 
     #[tokio::test]
@@ -15034,6 +20181,521 @@ mod tests {
         assert_eq!(
             TelegramChannel::suggested_bind_command("alerts", "123456789"),
             "zeroclaw channel bind-telegram 123456789 --alias alerts"
+        );
+    }
+
+    #[test]
+    fn unauthorized_notice_expands_placeholders_in_configured_message() {
+        // The operator's copy replaces the built-in text wholesale. Both
+        // placeholders stay available so a deployment can keep the bind
+        // command, name the identity to authorize, or carry neither.
+        assert_eq!(
+            TelegramChannel::unauthorized_notice(
+                Some("Ask support to authorize {identity}. Operator: {bind_command}"),
+                true,
+                "zeroclaw channel bind-telegram 42",
+                "42",
+            ),
+            "Ask support to authorize 42. Operator: zeroclaw channel bind-telegram 42"
+        );
+    }
+
+    #[test]
+    fn unauthorized_notice_ignores_blank_configured_message() {
+        // A blank value is an unfinished config, not a request for silence:
+        // the sender still gets the built-in notice instead of whitespace.
+        let notice = TelegramChannel::unauthorized_notice(
+            Some("   \n  "),
+            true,
+            "zeroclaw channel bind-telegram 42",
+            "42",
+        );
+        assert!(
+            notice.contains("zeroclaw channel bind-telegram 42"),
+            "expected the built-in bind notice, got: {notice}"
+        );
+    }
+
+    #[test]
+    fn unauthorized_notice_carries_bind_command_while_startup_pairing_is_available() {
+        // Startup pairing means nobody is authorized yet and whoever set the
+        // bot up holds the terminal, so the bind command is the actionable
+        // next step — the copy existing deployments already see.
+        let notice = TelegramChannel::unauthorized_notice(
+            None,
+            true,
+            "zeroclaw channel bind-telegram 42",
+            "42",
+        );
+        assert!(
+            notice.contains("zeroclaw channel bind-telegram 42"),
+            "expected the bind command in the built-in notice, got: {notice}"
+        );
+    }
+
+    #[test]
+    fn unauthorized_notice_names_identity_once_peers_resolve() {
+        // Peers resolving means authorization already comes from
+        // configuration, possibly written by a control plane no one edits by
+        // hand. A terminal command the sender cannot run is noise; the
+        // identity the operator has to authorize is the useful part.
+        let notice = TelegramChannel::unauthorized_notice(
+            None,
+            false,
+            "zeroclaw channel bind-telegram 42",
+            "42",
+        );
+        assert!(
+            !notice.contains("bind-telegram"),
+            "config-managed authorization must not instruct a terminal bind, got: {notice}"
+        );
+        assert!(
+            notice.contains("42"),
+            "expected the sender identity in the notice, got: {notice}"
+        );
+    }
+
+    #[test]
+    fn configured_unauthorized_message_reads_the_shared_config_handle() {
+        // Read through the shared handle on every call, not copied into the
+        // channel at construction: a write on that handle, which is what the
+        // runtime's own `/bind` persist path performs, is visible to the next
+        // notice. An edit made outside the handle still needs the usual
+        // reload; this pins the no-stale-copy property, not a live reload.
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.telegram.insert(
+            "telegram_test_alias".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                unauthorized_message: Some("Ask support for access.".to_string()),
+                ..Default::default()
+            },
+        );
+        let config = LiveConfigAuthority::new(config);
+
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(Vec::new),
+            false,
+        )
+        .with_persistence_authority(config.clone());
+        assert_eq!(
+            ch.configured_unauthorized_message().as_deref(),
+            Some("Ask support for access.")
+        );
+
+        let mut updated = config.snapshot_config();
+        updated
+            .channels
+            .telegram
+            .get_mut("telegram_test_alias")
+            .expect("alias configured above")
+            .unauthorized_message = Some("Now say this instead.".to_string());
+        config.publish_for_test(updated);
+        assert_eq!(
+            ch.configured_unauthorized_message().as_deref(),
+            Some("Now say this instead.")
+        );
+    }
+
+    /// The configured notice must reach the sender through the real
+    /// unauthorized path, not just the composer: config resolution,
+    /// placeholder expansion, and delivery in one pass.
+    #[tokio::test]
+    async fn handle_unauthorized_message_sends_configured_notice() {
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        mount_telegram_send_message_ok(
+            &mock_server,
+            1,
+            &[r#""chat_id":"3030""#, "Ask support to authorize 100050"],
+        )
+        .await;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.telegram.insert(
+            "telegram_test_alias".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                unauthorized_message: Some("Ask support to authorize {identity}.".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["zeroclaw_user".to_string()]),
+            false,
+        )
+        .with_api_base(mock_server.uri())
+        .with_persistence_authority(LiveConfigAuthority::new(config));
+
+        let update = telegram_text_update(7_000, 50, 3_030, "zeroclaw_unauthorized", "hello");
+        ch.handle_unauthorized_message(&update).await;
+
+        let sent: Vec<serde_json::Value> = mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with("/sendMessage"))
+            .filter_map(|r| serde_json::from_slice(&r.body).ok())
+            .collect();
+        assert_eq!(
+            sent.len(),
+            1,
+            "expected exactly one sendMessage request, got: {sent:?}"
+        );
+        let sent_text = sent[0]
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert_eq!(sent_text, "Ask support to authorize 100050.");
+    }
+
+    /// Every `sendMessage` body the mock server received, in order, reduced
+    /// to its `text` field.
+    async fn telegram_sent_message_texts(mock_server: &wiremock::MockServer) -> Vec<String> {
+        mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|request| request.url.path().ends_with("/sendMessage"))
+            .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+            .map(|body| {
+                body.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Run one unauthorized text update through a peer-resolving channel
+    /// configured with `unauthorized_message`, and return the path of every
+    /// Bot API request it emitted alongside the `sendMessage` texts.
+    async fn unauthorized_notice_requests(
+        configured_message: &str,
+        voice_peers: Vec<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {}})),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.telegram.insert(
+            "telegram_test_alias".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                unauthorized_message: Some(configured_message.to_string()),
+                ..Default::default()
+            },
+        );
+
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["zeroclaw_user".to_string()]),
+            false,
+        )
+        .with_api_base(mock_server.uri())
+        .with_persistence_authority(LiveConfigAuthority::new(config))
+        .with_voice_peer_resolver(Arc::new(move || voice_peers.clone()));
+
+        ch.handle_unauthorized_message(&telegram_text_update(
+            7_000,
+            50,
+            3_030,
+            "zeroclaw_unauthorized",
+            "hello",
+        ))
+        .await;
+
+        let paths = mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|request| request.url.path().to_string())
+            .collect();
+        (paths, telegram_sent_message_texts(&mock_server).await)
+    }
+
+    fn assert_notice_sent_as_text_only(paths: &[String], texts: &[String], expected: &str) {
+        assert!(
+            paths.iter().all(|path| path.ends_with("/sendMessage")),
+            "the notice must not reach a media or voice method, got: {paths:?}"
+        );
+        assert_eq!(texts.len(), 1, "expected one notice, got: {texts:?}");
+        assert!(
+            texts[0].contains(expected),
+            "the notice must carry the configured text, got: {texts:?}"
+        );
+    }
+
+    /// A standalone document URL is support copy here, not a `sendDocument`
+    /// instruction.
+    #[tokio::test]
+    async fn unauthorized_notice_keeps_standalone_pdf_url_as_text() {
+        let (paths, texts) =
+            unauthorized_notice_requests("https://support.example/access.pdf", Vec::new()).await;
+        assert_notice_sent_as_text_only(&paths, &texts, "https://support.example/access.pdf");
+    }
+
+    /// A literal attachment marker is delivered verbatim, not parsed into
+    /// an upload.
+    #[tokio::test]
+    async fn unauthorized_notice_keeps_attachment_marker_as_text() {
+        let (paths, texts) = unauthorized_notice_requests(
+            "Access guide: [DOCUMENT:https://support.example/access.pdf]",
+            Vec::new(),
+        )
+        .await;
+        assert_notice_sent_as_text_only(
+            &paths,
+            &texts,
+            "[DOCUMENT:https://support.example/access.pdf]",
+        );
+    }
+
+    /// A chat in a voice-output peer group still receives the notice as
+    /// text: voice routing is for agent replies, and would otherwise
+    /// suppress the text entirely.
+    #[tokio::test]
+    async fn unauthorized_notice_ignores_voice_peer_routing() {
+        let (paths, texts) = unauthorized_notice_requests(
+            "Ask support to authorize {identity}.",
+            vec!["3030".to_string()],
+        )
+        .await;
+        assert_notice_sent_as_text_only(&paths, &texts, "Ask support to authorize 100050.");
+    }
+
+    /// Pairing state is a live reading, not the guard's lifetime. `try_pair`
+    /// clears the code, never the guard, so a channel that keeps its guard
+    /// after the first user redeemed the code must stop advertising the
+    /// operator bind command to the next unauthorized sender.
+    #[tokio::test]
+    async fn unauthorized_notice_drops_bind_form_once_the_code_is_redeemed() {
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        mount_telegram_send_message_ok(&mock_server, 3, &[]).await;
+
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(Vec::new),
+            false,
+        )
+        .with_api_base(mock_server.uri());
+
+        let code = ch
+            .pairing
+            .as_ref()
+            .expect("an empty peer set provisions a pairing guard")
+            .pairing_code()
+            .expect("a fresh guard issues a one-time code");
+
+        ch.handle_unauthorized_message(&telegram_text_update(
+            7_100,
+            51,
+            3_031,
+            "zeroclaw_unauthorized",
+            "hello",
+        ))
+        .await;
+
+        // Redeem it the way `/bind` does, minus the persistence path this
+        // test deliberately leaves out: the peer resolver stays empty, so
+        // only the consumed code can flip the notice.
+        let paired = ch
+            .pairing
+            .as_ref()
+            .expect("guard asserted above")
+            .try_pair(&code, "3031")
+            .await
+            .expect("a valid code is not rate limited");
+        assert!(paired.is_some(), "the generated code must redeem");
+
+        ch.handle_unauthorized_message(&telegram_text_update(
+            7_101,
+            52,
+            3_031,
+            "zeroclaw_unauthorized",
+            "hello again",
+        ))
+        .await;
+
+        let texts = telegram_sent_message_texts(&mock_server).await;
+        assert_eq!(
+            texts.len(),
+            3,
+            "expected notice plus hint, then a single notice, got: {texts:?}"
+        );
+        assert!(
+            texts[0].contains("zeroclaw channel bind-telegram"),
+            "an outstanding code must still carry the bind command, got: {}",
+            texts[0]
+        );
+        assert!(
+            !texts[2].contains("bind-telegram"),
+            "a redeemed code must not keep advertising the operator bind, got: {}",
+            texts[2]
+        );
+        assert!(
+            texts[2].contains("100052"),
+            "the allowlist form must name the sender identity, got: {}",
+            texts[2]
+        );
+    }
+
+    /// The notice follows the live peer set, not the set the channel was
+    /// built with. A control plane that adds the first peer to a channel
+    /// which started empty must stop the terminal instruction, and the
+    /// `/bind` hint must disappear with it.
+    #[tokio::test]
+    async fn unauthorized_notice_follows_live_peer_resolution() {
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        mount_telegram_send_message_ok(&mock_server, 3, &[]).await;
+
+        let peers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let peers = peers.clone();
+            Arc::new(move || peers.lock().clone())
+        };
+
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            peer_resolver,
+            false,
+        )
+        .with_api_base(mock_server.uri());
+
+        ch.handle_unauthorized_message(&telegram_text_update(
+            7_200,
+            61,
+            3_032,
+            "zeroclaw_unauthorized",
+            "hello",
+        ))
+        .await;
+
+        peers.lock().push("zeroclaw_operator".to_string());
+
+        ch.handle_unauthorized_message(&telegram_text_update(
+            7_201,
+            62,
+            3_032,
+            "zeroclaw_unauthorized",
+            "hello again",
+        ))
+        .await;
+
+        let texts = telegram_sent_message_texts(&mock_server).await;
+        assert_eq!(
+            texts.len(),
+            3,
+            "expected notice plus hint, then a single notice, got: {texts:?}"
+        );
+        assert!(
+            texts[0].contains("zeroclaw channel bind-telegram"),
+            "an unpaired channel must still carry the bind command, got: {}",
+            texts[0]
+        );
+        assert!(
+            !texts[2].contains("bind-telegram"),
+            "a resolved peer set must not instruct a terminal bind, got: {}",
+            texts[2]
+        );
+    }
+
+    /// What the channel says and what it accepts must agree. A channel that
+    /// starts empty issues a one-time code, then gains a configured peer
+    /// while it runs; from that point the notice says pairing is inactive,
+    /// so the outstanding code must stop being redeemable too. Otherwise a
+    /// sender holding the code writes themselves into the peer group that
+    /// configuration — possibly a control plane — already owns.
+    #[tokio::test]
+    async fn bind_code_stops_redeeming_once_peers_resolve() {
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        mount_telegram_send_message_ok(&mock_server, 1, &[]).await;
+
+        let peers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let peers = peers.clone();
+            Arc::new(move || peers.lock().clone())
+        };
+
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            peer_resolver,
+            false,
+        )
+        .with_api_base(mock_server.uri());
+
+        let code = ch
+            .pairing
+            .as_ref()
+            .expect("an empty peer set provisions a pairing guard")
+            .pairing_code()
+            .expect("a fresh guard issues a one-time code");
+
+        // The peer arrives from configuration, not from a redemption: the
+        // code stays outstanding and the guard stays in place.
+        peers.lock().push("zeroclaw_operator".to_string());
+
+        ch.handle_unauthorized_message(&telegram_text_update(
+            7_300,
+            71,
+            3_033,
+            "zeroclaw_unauthorized",
+            &format!("/bind {code}"),
+        ))
+        .await;
+
+        let texts = telegram_sent_message_texts(&mock_server).await;
+        assert_eq!(
+            texts.len(),
+            1,
+            "expected a single reply to the rejected bind, got: {texts:?}"
+        );
+        assert!(
+            texts[0].contains("pairing is not active"),
+            "a resolved peer set must route the code to the inactive-pairing reply, got: {}",
+            texts[0]
+        );
+        assert!(
+            !texts[0].contains("bound successfully"),
+            "a valid code must not bind once peers resolve, got: {}",
+            texts[0]
+        );
+        assert_eq!(
+            ch.pairing
+                .as_ref()
+                .expect("guard asserted above")
+                .pairing_code()
+                .as_deref(),
+            Some(code.as_str()),
+            "the rejected attempt must not consume the outstanding code"
         );
     }
 
@@ -15251,6 +20913,1112 @@ mod tests {
 
         assert_eq!(msg.sender, "555");
         assert_eq!(msg.reply_target, "12345");
+    }
+
+    #[test]
+    fn trusted_group_admits_unlisted_sender_for_group_text() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
+        let update = serde_json::json!({
+            "update_id": 20,
+            "message": {
+                "message_id": 70,
+                "text": "hello from the trusted group",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+
+        let msg = ch
+            .parse_update_message(&update)
+            .expect("an exact trusted-group match must admit an unlisted sender");
+
+        assert_eq!(msg.sender, "stranger");
+        assert_eq!(msg.platform_sender_id.as_deref(), Some("777"));
+        assert_eq!(msg.reply_target, "-100200300");
+    }
+
+    #[test]
+    fn trusted_topic_admits_unlisted_sender_only_for_that_topic() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+
+        let topic = serde_json::json!({
+            "update_id": 30,
+            "message": {
+                "message_id": 80,
+                "text": "hello from the trusted topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+        let msg = ch
+            .parse_update_message(&topic)
+            .expect("an exact trusted-topic match must admit an unlisted sender");
+        assert_eq!(msg.reply_target, "-100200300:42");
+        assert_eq!(msg.thread_ts.as_deref(), Some("42"));
+
+        let other_topic = serde_json::json!({
+            "update_id": 31,
+            "message": {
+                "message_id": 81,
+                "text": "hello from another topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 43,
+                "is_topic_message": true
+            }
+        });
+        assert!(
+            ch.parse_update_message(&other_topic).is_none(),
+            "a topic entry must not admit another topic in the same group"
+        );
+
+        let general_chat = serde_json::json!({
+            "update_id": 32,
+            "message": {
+                "message_id": 82,
+                "text": "hello from the general chat",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+        assert!(
+            ch.parse_update_message(&general_chat).is_none(),
+            "a topic entry must not admit the group's general chat"
+        );
+
+        let ordinary_reply_thread = serde_json::json!({
+            "update_id": 33,
+            "message": {
+                "message_id": 83,
+                "text": "hello from a reply thread",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42
+            }
+        });
+        assert!(
+            ch.parse_update_message(&ordinary_reply_thread).is_none(),
+            "a non-topic reply thread must not inherit a topic grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_mode_excludes_peer_authorized_sender_and_suppresses_notice() {
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]))
+        .with_api_base(mock_server.uri());
+
+        let allowed = telegram_group_text_update(
+            -100_200_300,
+            Some(42),
+            true,
+            "stranger",
+            777,
+            "allowed topic",
+        );
+        assert!(ch.parse_update_message(&allowed).is_some());
+
+        let excluded = telegram_group_text_update(
+            -100_200_300,
+            Some(43),
+            true,
+            "stranger",
+            777,
+            "other topic",
+        );
+        assert!(
+            ch.parse_update_message(&excluded).is_none(),
+            "topic-only mode must exclude a peer-authorized sender in another topic"
+        );
+
+        let general =
+            telegram_group_text_update(-100_200_300, None, false, "stranger", 777, "general chat");
+        assert!(
+            ch.parse_update_message(&general).is_none(),
+            "topic-only mode must exclude the general chat for peer-authorized senders"
+        );
+
+        ch.handle_unauthorized_message(&general).await;
+        ch.handle_unauthorized_message(&excluded).await;
+        assert!(
+            mock_server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "an excluded topic must not receive an unauthorized notice"
+        );
+    }
+
+    #[test]
+    fn whole_group_entry_overrides_topic_only_mode() {
+        let ch = telegram_channel_with_trusted_groups(
+            false,
+            vec!["-100200300".into(), "-100200300:42".into()],
+        );
+        let other_topic =
+            telegram_group_text_update(-100_200_300, Some(43), true, "stranger", 777, "hello");
+
+        assert!(
+            ch.parse_update_message(&other_topic).is_some(),
+            "a whole-group entry must disable topic-only mode for the same chat"
+        );
+    }
+
+    #[test]
+    fn multiple_topic_entries_are_the_complete_allowlist() {
+        let ch = telegram_channel_with_trusted_groups(
+            false,
+            vec!["-100200300:42".into(), "-100200300:43".into()],
+        );
+
+        for thread_id in [42, 43] {
+            let update = telegram_group_text_update(
+                -100_200_300,
+                Some(thread_id),
+                true,
+                "stranger",
+                777,
+                "allowed",
+            );
+            assert!(ch.parse_update_message(&update).is_some());
+        }
+
+        let excluded =
+            telegram_group_text_update(-100_200_300, Some(44), true, "stranger", 777, "excluded");
+        assert!(ch.parse_update_message(&excluded).is_none());
+    }
+
+    #[test]
+    fn trusted_topic_mode_excludes_peer_authorized_attachment() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
+
+        let allowed = serde_json::json!({
+            "message_id": 1001,
+            "chat": { "id": -100_200_300, "type": "supergroup" },
+            "from": { "id": 777, "username": "stranger" },
+            "message_thread_id": 42,
+            "is_topic_message": true,
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+        assert_eq!(
+            ch.allowed_attachment_sender(&allowed).as_deref(),
+            Some("stranger")
+        );
+
+        let excluded = serde_json::json!({
+            "message_id": 1002,
+            "chat": { "id": -100_200_300, "type": "supergroup" },
+            "from": { "id": 777, "username": "stranger" },
+            "message_thread_id": 43,
+            "is_topic_message": true,
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+        assert!(
+            ch.allowed_attachment_sender(&excluded).is_none(),
+            "topic-only mode must also exclude attachment updates"
+        );
+    }
+
+    #[test]
+    fn trusted_topic_mode_applies_to_model_picker_for_peer_senders() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
+        let callback = |thread_id: Option<i64>, is_topic: bool| {
+            let mut message = serde_json::json!({
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            });
+            if let Some(thread_id) = thread_id {
+                message["message_thread_id"] = serde_json::json!(thread_id);
+            }
+            if is_topic {
+                message["is_topic_message"] = serde_json::json!(true);
+            }
+            serde_json::json!({
+                "from": { "id": 777, "username": "stranger" },
+                "message": message
+            })
+        };
+
+        assert!(ch.model_picker_callback_user_is_allowed(&callback(Some(42), true)));
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(43), true)),
+            "topic-only mode must reject a peer-authorized picker callback in another topic"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(42), false)),
+            "a callback thread without is_topic_message must not inherit the topic grant"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(None, false)),
+            "topic-only mode must reject a picker callback without a thread"
+        );
+    }
+
+    #[test]
+    fn trusted_whole_group_entry_admits_every_topic() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
+        let topic = serde_json::json!({
+            "update_id": 34,
+            "message": {
+                "message_id": 84,
+                "text": "hello from a topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+
+        let msg = ch
+            .parse_update_message(&topic)
+            .expect("a whole-group entry must admit every topic");
+        assert_eq!(msg.reply_target, "-100200300:42");
+    }
+
+    #[test]
+    fn trusted_topic_still_requires_mention_when_mention_only() {
+        let ch = telegram_channel_with_trusted_groups(true, vec!["-100200300:42".into()]);
+        *ch.bot_username.lock() = Some("testbot".to_string());
+
+        let unaddressed = serde_json::json!({
+            "update_id": 35,
+            "message": {
+                "message_id": 85,
+                "text": "just talking in the topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+        assert!(ch.parse_update_message(&unaddressed).is_none());
+
+        let addressed = serde_json::json!({
+            "update_id": 36,
+            "message": {
+                "message_id": 86,
+                "text": "@testbot hello",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+        assert!(ch.parse_update_message(&addressed).is_some());
+    }
+
+    #[test]
+    fn trusted_topic_respects_ignore_deny_entries() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
+        let update = serde_json::json!({
+            "update_id": 37,
+            "message": {
+                "message_id": 87,
+                "text": "denied sender in a trusted topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "an ignore entry must win over the trusted-topic grant"
+        );
+    }
+
+    #[test]
+    fn trusted_topic_bind_command_does_not_reach_the_agent() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let update = serde_json::json!({
+            "update_id": 38,
+            "message": {
+                "message_id": 88,
+                "text": "/bind 123456",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "a trusted-topic bind command must fall through to the pairing handler"
+        );
+    }
+
+    #[test]
+    fn trusted_topic_authorizes_attachment_sender() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let message = serde_json::json!({
+            "message_id": 89,
+            "chat": { "id": -100_200_300, "type": "supergroup" },
+            "from": { "id": 777, "username": "stranger" },
+            "message_thread_id": 42,
+            "is_topic_message": true,
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+
+        assert_eq!(
+            ch.allowed_attachment_sender(&message).as_deref(),
+            Some("stranger"),
+            "the attachment gate must use the trusted-topic grant"
+        );
+    }
+
+    #[test]
+    fn trusted_topic_model_picker_callback_is_allowed_only_in_that_topic() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let callback = |thread_id: Option<i64>, is_topic: bool| {
+            let mut message = serde_json::json!({
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            });
+            if let Some(thread_id) = thread_id {
+                message["message_thread_id"] = serde_json::json!(thread_id);
+            }
+            if is_topic {
+                message["is_topic_message"] = serde_json::json!(true);
+            }
+            serde_json::json!({
+                "from": { "id": 777, "username": "stranger" },
+                "message": message
+            })
+        };
+
+        assert!(
+            ch.model_picker_callback_user_is_allowed(&callback(Some(42), true)),
+            "the model picker must follow the trusted-topic grant"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(43), true)),
+            "the model picker must not follow another topic"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(42), false)),
+            "a callback thread without is_topic_message must not inherit the topic grant"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(None, false)),
+            "a callback without a thread must not inherit the topic grant"
+        );
+
+        let denied = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
+        assert!(
+            !denied.model_picker_callback_user_is_allowed(&callback(Some(42), true)),
+            "an ignore entry must win over the trusted-topic picker fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_media_group_rejects_mixed_topics() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let updates = [
+            serde_json::json!({
+                "message": {
+                    "message_id": 90,
+                    "media_group_id": "mixed-topic-album",
+                    "chat": { "id": -100_200_300, "type": "supergroup" },
+                    "from": { "id": 777, "username": "stranger" },
+                    "message_thread_id": 42,
+                    "is_topic_message": true,
+                    "photo": [ { "file_id": "first", "file_size": 20 } ]
+                }
+            }),
+            serde_json::json!({
+                "message": {
+                    "message_id": 91,
+                    "media_group_id": "mixed-topic-album",
+                    "chat": { "id": -100_200_300, "type": "supergroup" },
+                    "from": { "id": 777, "username": "stranger" },
+                    "message_thread_id": 43,
+                    "is_topic_message": true,
+                    "photo": [ { "file_id": "second", "file_size": 20 } ]
+                }
+            }),
+        ];
+
+        assert!(
+            matches!(
+                ch.try_parse_media_group_with_unsupported(&updates, &[])
+                    .await,
+                UpdateDisposition::SkipPermanent
+            ),
+            "a media group that mixes topics must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_authorizes_media_group_anchor_sender() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mock_server = MockServer::start().await;
+        let photo_bytes = tiny_jpeg();
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "file_path": "photos/file_1.jpg" }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/file/bot[^/]+/photos/file_1\.jpg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(photo_bytes))
+            .mount(&mock_server)
+            .await;
+
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()])
+            .with_mock_api_base(mock_server.uri())
+            .with_workspace_dir(workspace.path().to_path_buf());
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 92,
+                "media_group_id": "trusted-topic-album",
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "from": { "id": 777, "username": "stranger" },
+                "message_thread_id": 42,
+                "is_topic_message": true,
+                "photo": [ { "file_id": "best", "file_size": 20 } ],
+                "caption": "album from the trusted topic"
+            }
+        });
+
+        let msg = ch
+            .try_parse_media_group_with_unsupported(&[update], &[])
+            .await
+            .expect_parsed("a trusted-topic album must pass the anchor-sender gate");
+        assert_eq!(msg.reply_target, "-100200300:42");
+    }
+
+    #[test]
+    fn trusted_group_does_not_admit_other_groups_or_dms() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
+
+        let other_group = serde_json::json!({
+            "update_id": 21,
+            "message": {
+                "message_id": 71,
+                "text": "hello from another group",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_999_999, "type": "supergroup" }
+            }
+        });
+        assert!(ch.parse_update_message(&other_group).is_none());
+
+        let dm = serde_json::json!({
+            "update_id": 22,
+            "message": {
+                "message_id": 72,
+                "text": "hello in a DM",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": 777, "type": "private" }
+            }
+        });
+        assert!(ch.parse_update_message(&dm).is_none());
+    }
+
+    #[test]
+    fn trusted_group_still_requires_mention_when_mention_only() {
+        let ch = telegram_channel_with_trusted_groups(true, vec!["-100200300".into()]);
+        *ch.bot_username.lock() = Some("testbot".to_string());
+
+        let unaddressed = serde_json::json!({
+            "update_id": 23,
+            "message": {
+                "message_id": 73,
+                "text": "just talking to the group",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+        assert!(ch.parse_update_message(&unaddressed).is_none());
+
+        let addressed = serde_json::json!({
+            "update_id": 24,
+            "message": {
+                "message_id": 74,
+                "text": "@testbot hello",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+        assert!(ch.parse_update_message(&addressed).is_some());
+    }
+
+    #[test]
+    fn trusted_group_respects_ignore_deny_entries() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300".into()]));
+        let update = serde_json::json!({
+            "update_id": 25,
+            "message": {
+                "message_id": 75,
+                "text": "denied sender in a trusted group",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "an ignore entry must win over the trusted-group grant"
+        );
+    }
+
+    #[test]
+    fn trusted_group_bind_command_does_not_reach_the_agent() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
+        let update = serde_json::json!({
+            "update_id": 26,
+            "message": {
+                "message_id": 78,
+                "text": "/bind 123456",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "a trusted-group bind command must fall through to the pairing handler"
+        );
+    }
+
+    #[test]
+    fn trusted_group_model_picker_callback_is_allowed() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": -100_200_300, "type": "supergroup" } }
+        });
+
+        assert!(
+            ch.model_picker_callback_user_is_allowed(&callback),
+            "the non-approval model picker must follow the trusted-group grant"
+        );
+    }
+
+    #[test]
+    fn trusted_group_model_picker_callback_rejects_ignored_sender() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300".into()]));
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": -100_200_300, "type": "supergroup" } }
+        });
+
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback),
+            "an explicit ignore must win over the trusted-group picker fallback"
+        );
+    }
+
+    #[test]
+    fn trusted_group_authorizes_attachment_sender() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
+        let message = serde_json::json!({
+            "message_id": 76,
+            "chat": { "id": -100_200_300, "type": "supergroup" },
+            "from": { "id": 777, "username": "stranger" },
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+
+        assert_eq!(
+            ch.allowed_attachment_sender(&message).as_deref(),
+            Some("stranger"),
+            "the attachment gate must use the same trusted-group grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_group_authorizes_media_group_anchor_sender() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mock_server = MockServer::start().await;
+        let photo_bytes = tiny_jpeg();
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "file_path": "photos/file_1.jpg" }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/file/bot[^/]+/photos/file_1\.jpg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(photo_bytes))
+            .mount(&mock_server)
+            .await;
+
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()])
+            .with_mock_api_base(mock_server.uri())
+            .with_workspace_dir(workspace.path().to_path_buf());
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 77,
+                "media_group_id": "trusted-album",
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "from": { "id": 777, "username": "stranger" },
+                "photo": [ { "file_id": "best", "file_size": 20 } ],
+                "caption": "album from the trusted group"
+            }
+        });
+
+        let msg = ch
+            .try_parse_media_group_with_unsupported(&[update], &[])
+            .await
+            .expect_parsed("a trusted-group album must pass the anchor-sender gate");
+        assert_eq!(msg.reply_target, "-100200300");
+    }
+
+    #[tokio::test]
+    async fn trusted_group_member_cannot_resolve_approval() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "trusted-approval".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "-100200300".to_string(),
+                tool_name: "shell".to_string(),
+                offered_actions: None,
+            },
+        );
+
+        let resolution = crate::util::resolve_pending_approval(
+            &ch.pending_approvals,
+            "trusted-approval",
+            ChannelApprovalResponse::Approve,
+            ch.is_any_user_allowed(["stranger", "777"]),
+            "-100200300",
+        )
+        .await;
+
+        assert_eq!(
+            resolution,
+            crate::util::PendingApprovalResolution::Rejected,
+            "trusted-group admission must not grant approval authority"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_member_cannot_resolve_approval() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "trusted-topic-approval".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "-100200300:42".to_string(),
+                tool_name: "shell".to_string(),
+                offered_actions: None,
+            },
+        );
+
+        let resolution = crate::util::resolve_pending_approval(
+            &ch.pending_approvals,
+            "trusted-topic-approval",
+            ChannelApprovalResponse::Approve,
+            ch.is_any_user_allowed(["stranger", "777"]),
+            "-100200300:42",
+        )
+        .await;
+
+        assert_eq!(
+            resolution,
+            crate::util::PendingApprovalResolution::Rejected,
+            "trusted-topic admission must not grant approval authority"
+        );
+    }
+
+    #[test]
+    fn trusted_group_wildcard_admits_any_group_and_topic() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["*".into()]);
+
+        for chat_id in [-100_200_300, -100_999_999] {
+            let update = telegram_group_message("hello from any group", chat_id, 777, "stranger");
+            assert!(
+                ch.parse_update_message(&update).is_some(),
+                "the group wildcard must admit every group"
+            );
+        }
+
+        let topic = serde_json::json!({
+            "update_id": 102,
+            "message": {
+                "message_id": 102,
+                "text": "hello from a forum topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "is_topic_message": true,
+                "message_thread_id": 42
+            }
+        });
+        let msg = ch
+            .parse_update_message(&topic)
+            .expect("the group wildcard must cover every forum topic");
+        assert_eq!(msg.thread_ts.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn trusted_group_wildcard_does_not_admit_direct_messages() {
+        let ch = telegram_channel_with_trusted_grants(false, vec!["*".into()], Vec::new());
+        let update = telegram_private_message("hello in a DM", 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "trusted_groups is a group-only grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_wildcard_admits_any_private_sender() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+
+        for user_id in [111, 222] {
+            let update = telegram_private_message("hello in a DM", user_id, "stranger");
+            let msg = ch
+                .parse_update_message(&update)
+                .expect("the DM wildcard must admit any private sender");
+            assert_eq!(msg.reply_target, user_id.to_string());
+        }
+    }
+
+    #[test]
+    fn trusted_dm_users_admit_only_listed_private_senders() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["111".into()]);
+
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 111, "listed"))
+                .is_some(),
+            "a listed user ID must be admitted"
+        );
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 222, "unlisted"))
+                .is_none(),
+            "an unlisted user ID must not be admitted by the grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_users_do_not_admit_groups() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["777".into()]);
+        let update = telegram_group_message("hello from a group", -100_200_300, 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "trusted_dm_users is a private-chat-only grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_wildcard_respects_ignore_deny_entries() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["*".into()]));
+        let update = telegram_private_message("hello", 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "an ignore entry must win over the trusted-DM grant"
+        );
+    }
+
+    #[test]
+    fn trusted_group_wildcard_still_requires_mention_when_mention_only() {
+        let ch = telegram_channel_with_trusted_groups(true, vec!["*".into()]);
+        *ch.bot_username.lock() = Some("testbot".to_string());
+
+        assert!(
+            ch.parse_update_message(&telegram_group_message(
+                "just talking to the group",
+                -100_200_300,
+                777,
+                "stranger"
+            ))
+            .is_none(),
+            "the wildcard must not bypass the group mention gate"
+        );
+        assert!(
+            ch.parse_update_message(&telegram_group_message(
+                "@testbot hello",
+                -100_200_300,
+                777,
+                "stranger"
+            ))
+            .is_some(),
+            "an addressed message must still pass the group mention gate"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_bind_command_does_not_reach_the_agent() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+        let mut update = telegram_private_message("/bind 123456", 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "a trusted-DM bind command must fall through to the pairing handler"
+        );
+
+        let message = update["message"].as_object_mut().unwrap();
+        message.remove("text");
+        message.insert(
+            "rich_message".into(),
+            serde_json::json!({"blocks": [{"type": "paragraph", "text": "/bind 123456"}]}),
+        );
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "a rich-only trusted-DM bind command must fall through to the pairing handler"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_model_picker_callback_is_allowed() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["777".into()]);
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": 777, "type": "private" } }
+        });
+
+        assert!(
+            ch.model_picker_callback_user_is_allowed(&callback),
+            "the non-approval model picker must follow the trusted-DM grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_model_picker_callback_rejects_ignored_sender() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["*".into()]));
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": 777, "type": "private" } }
+        });
+
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback),
+            "an explicit ignore must win over the trusted-DM picker fallback"
+        );
+    }
+
+    #[test]
+    fn trusted_group_wildcard_does_not_authorize_private_model_picker_callback() {
+        let ch = telegram_channel_with_trusted_grants(false, vec!["*".into()], Vec::new());
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": 777, "type": "private" } }
+        });
+
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback),
+            "the group wildcard must not leak into a private-chat callback"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_resolver_tracks_live_config_without_rebuilding_the_channel() {
+        let alias = "telegram_test_alias";
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            alias.to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                trusted_dm_users: vec!["111".into()],
+                ..Default::default()
+            },
+        );
+        let authority = LiveConfigAuthority::new(config);
+        let cfg_arc = authority.live_handle();
+        let resolver_alias = alias.to_string();
+        let trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = cfg_arc.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .telegram
+                    .get(&resolver_alias)
+                    .map(|tg| tg.trusted_dm_users.clone())
+                    .unwrap_or_default()
+            })
+        };
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            alias.to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_trusted_dm_user_resolver(trusted_dm_user_resolver);
+
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 222, "stranger"))
+                .is_none()
+        );
+
+        let mut updated = authority.snapshot_config();
+        updated
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("alias configured above")
+            .trusted_dm_users = vec!["222".into()];
+        authority.publish_for_test(updated);
+
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 222, "stranger"))
+                .is_some(),
+            "the live config change must apply to the next message"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_user_authorizes_attachment_sender() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+        let message = serde_json::json!({
+            "message_id": 102,
+            "chat": { "id": 777, "type": "private" },
+            "from": { "id": 777, "username": "stranger" },
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+
+        assert_eq!(
+            ch.allowed_attachment_sender(&message).as_deref(),
+            Some("stranger"),
+            "the attachment gate must use the trusted-DM grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_dm_user_cannot_resolve_approval() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "trusted-dm-approval".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "777".to_string(),
+                tool_name: "shell".to_string(),
+                offered_actions: None,
+            },
+        );
+
+        let resolution = crate::util::resolve_pending_approval(
+            &ch.pending_approvals,
+            "trusted-dm-approval",
+            ChannelApprovalResponse::Approve,
+            ch.is_any_user_allowed(["stranger", "777"]),
+            "777",
+        )
+        .await;
+
+        assert_eq!(
+            resolution,
+            crate::util::PendingApprovalResolution::Rejected,
+            "trusted-DM admission must not grant approval authority"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_user_can_still_resolve_approval_next_to_trusted_dm_grant() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["operator".into()]),
+            false,
+        )
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["*".into()]));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "peer-approval".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "777".to_string(),
+                tool_name: "shell".to_string(),
+                offered_actions: None,
+            },
+        );
+
+        let resolution = crate::util::resolve_pending_approval(
+            &ch.pending_approvals,
+            "peer-approval",
+            ChannelApprovalResponse::Approve,
+            ch.is_any_user_allowed(["operator", "999"]),
+            "777",
+        )
+        .await;
+
+        assert_eq!(
+            resolution,
+            crate::util::PendingApprovalResolution::Resolved,
+            "peer authorization must keep approval authority when grants are present"
+        );
     }
 
     #[test]
@@ -16018,32 +22786,66 @@ mod tests {
 
     #[tokio::test]
     async fn telegram_send_photo_bytes_with_caption() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let server = await_telegram_mock(deadline, "sendPhoto mock setup", async {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(path("/botfake-token/sendPhoto"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(
+                    serde_json::json!({"ok": false, "description": "synthetic photo rejection"}),
+                ))
+                .expect(2)
+                .mount(&server)
+                .await;
+            server
+        })
+        .await;
         let mention_only = false;
         let ch = TelegramChannel::new(
             "fake-token".into(),
             "telegram_test_alias",
             Arc::new(|| vec!["*".into()]),
             mention_only,
-        );
-        let file_bytes = vec![0x89, 0x50, 0x4E, 0x47];
+        )
+        .with_mock_api_base(server.uri());
 
-        // With caption
-        let result = ch
-            .send_photo_bytes(
-                "123456",
-                None,
-                file_bytes.clone(),
-                "test.png",
-                Some("Photo caption"),
+        for (caption, operation) in [
+            (Some("Photo caption"), "sendPhoto with caption"),
+            (None, "sendPhoto without caption"),
+        ] {
+            let error = await_telegram_mock(
+                deadline,
+                operation,
+                ch.send_photo_bytes(
+                    "123456",
+                    None,
+                    vec![0x89, 0x50, 0x4E, 0x47],
+                    "test.png",
+                    caption,
+                ),
             )
-            .await;
-        assert!(result.is_err());
-
-        // Without caption
-        let result = ch
-            .send_photo_bytes("123456", None, file_bytes, "test.png", None)
-            .await;
-        assert!(result.is_err());
+            .await
+            .expect_err("controlled rejection");
+            assert!(
+                error.to_string().contains("synthetic photo rejection"),
+                "expected synthetic rejection during {operation}"
+            );
+        }
+        let requests = await_telegram_mock(
+            deadline,
+            "sendPhoto request capture",
+            server.received_requests(),
+        )
+        .await
+        .expect("captured multipart requests");
+        let [with_caption, without_caption] = requests.as_slice() else {
+            panic!("expected two multipart requests, got {}", requests.len());
+        };
+        assert!(String::from_utf8_lossy(&with_caption.body).contains("Photo caption"));
+        assert!(!String::from_utf8_lossy(&without_caption.body).contains("name=\"caption\""));
     }
 
     // ── Empty/edge case tests ───────────────────────────────────────
@@ -16410,6 +23212,10 @@ mod tests {
     fn telegram_contains_bot_mention_finds_mention() {
         assert!(TelegramChannel::contains_bot_mention(
             "Hello @mybot",
+            "@mybot"
+        ));
+        assert!(TelegramChannel::contains_bot_mention(
+            "Hello @mybot",
             "mybot"
         ));
         assert!(TelegramChannel::contains_bot_mention(
@@ -16422,6 +23228,10 @@ mod tests {
         ));
         assert!(TelegramChannel::contains_bot_mention(
             "Hello @MyBot, can you help?",
+            "mybot"
+        ));
+        assert!(TelegramChannel::contains_bot_mention(
+            "你好 @mybot，请处理",
             "mybot"
         ));
     }
@@ -17474,7 +24284,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
         assert_eq!(body["chat_id"], "456");
         let text = body["text"].as_str().unwrap();
-        assert!(text.contains("5s limit"), "notice names the limit: {text}");
+        assert_eq!(text, VoiceDropReason::TooLong { limit_secs: 5 }.notice());
     }
 
     #[tokio::test]
@@ -17585,31 +24395,129 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_drop_notices_name_the_reason_without_internals() {
-        let too_long = VoiceDropReason::TooLong { limit_secs: 900 }.notice();
-        assert!(too_long.contains("900s limit"));
+    async fn trusted_group_authorizes_voice_sender() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        // The parser accepts audio uploads as well as voice notes, and a
-        // permanent retrieval failure includes files that are too big — the
-        // advice must fit both, not steer a music-file sender to a microphone
-        // or tell them to resend a file Telegram just refused.
-        let unavailable = VoiceDropReason::FileUnavailable.notice();
-        assert!(
-            unavailable.contains("smaller or shorter"),
-            "retrieval-failure advice must cover the too-big case: {unavailable}"
-        );
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {"file_path": "voice/file.ogg"}
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/file/bot[^/]+/voice/file\.ogg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 100]))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/transcribe$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text": "hello from the trusted group"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let tc = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            api_url: format!("{}/transcribe", mock_server.uri()),
+            max_duration_secs: 120,
+            ..Default::default()
+        };
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()])
+            .with_mock_api_base(mock_server.uri())
+            .with_transcription(tc);
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 5,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+
+        let msg = ch
+            .try_parse_voice_message(&update)
+            .await
+            .expect_parsed("a trusted-group voice note must be transcribed");
+        assert!(msg.content.contains("hello from the trusted group"));
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_authorizes_voice_sender() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {"file_path": "voice/file.ogg"}
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/file/bot[^/]+/voice/file\.ogg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 100]))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/transcribe$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text": "hello from the trusted topic"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let tc = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            api_url: format!("{}/transcribe", mock_server.uri()),
+            max_duration_secs: 120,
+            ..Default::default()
+        };
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()])
+            .with_mock_api_base(mock_server.uri())
+            .with_transcription(tc);
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 93,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+
+        let msg = ch
+            .try_parse_voice_message(&update)
+            .await
+            .expect_parsed("a trusted-topic voice note must be transcribed");
+        assert!(msg.content.contains("hello from the trusted topic"));
+        assert_eq!(msg.reply_target, "-100200300:42");
+    }
+
+    #[tokio::test]
+    async fn voice_drop_notices_name_the_reason_without_internals() {
+        // Notices follow the process locale, so only check what every
+        // translation shares; the English wording is pinned in
+        // `zeroclaw-runtime`'s `telegram_voice_drop_en_wording_fits_audio_uploads`.
+        let too_long = VoiceDropReason::TooLong { limit_secs: 900 }.notice();
+        assert!(too_long.contains("900"), "{too_long}");
 
         for notice in [
             too_long,
-            unavailable,
+            VoiceDropReason::FileUnavailable.notice(),
             VoiceDropReason::EmptyTranscript.notice(),
         ] {
             assert!(
-                !notice.contains("microphone") && !notice.contains("voice"),
-                "wording must fit audio uploads, not just voice notes: {notice}"
-            );
-            assert!(
-                notice.starts_with("⚠️ Audio message skipped:"),
+                notice.starts_with("⚠️ "),
                 "every notice says what happened up front: {notice}"
             );
             assert!(
@@ -18583,6 +25491,7 @@ mod tests {
                     sender,
                     destination: "-2001".to_string(),
                     tool_name: format!("tool-{i}"),
+                    offered_actions: None,
                 },
             );
             approval_receivers.push((i, receiver));
@@ -19519,6 +26428,92 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn handle_unauthorized_message_reads_rich_only_bind_and_text() {
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        mount_telegram_send_message_ok(&mock_server, 1, &[r#""chat_id":"3030""#]).await;
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(Vec::new),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+        let bind_update = serde_json::json!({
+            "update_id": 9_100,
+            "message": {
+                "message_id": 70,
+                "chat": {"id": 3030, "type": "private"},
+                "from": {"id": 170_000, "username": "zeroclaw_unauthorized"},
+                "rich_message": {
+                    "blocks": [{
+                        "type": "paragraph",
+                        "text": "/bind not-a-real-code"
+                    }]
+                }
+            }
+        });
+        ch.handle_unauthorized_message(&bind_update).await;
+        let sent_text = mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|request| request.url.path().ends_with("/sendMessage"))
+            .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+            .find_map(|body| {
+                body.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        assert!(
+            sent_text.contains("Invalid binding code"),
+            "rich-only /bind should reach pairing, got: {sent_text}"
+        );
+
+        let notice_server = MockServer::start().await;
+        mount_telegram_send_message_ok(&notice_server, 2, &[r#""chat_id":"3031""#]).await;
+        let notice_channel = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(Vec::new),
+            false,
+        )
+        .with_mock_api_base(notice_server.uri());
+        let hello = serde_json::json!({
+            "update_id": 9_101,
+            "message": {
+                "message_id": 71,
+                "chat": {"id": 3031, "type": "private"},
+                "from": {"id": 170_001, "username": "zeroclaw_unauthorized"},
+                "rich_message": {
+                    "blocks": [{ "type": "paragraph", "text": "hello from rich" }]
+                }
+            }
+        });
+        notice_channel.handle_unauthorized_message(&hello).await;
+        let notice = notice_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|request| request.url.path().ends_with("/sendMessage"))
+            .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+            .find_map(|body| {
+                body.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        assert!(
+            notice.contains("requires operator approval"),
+            "rich-only text should get the approval notice, got: {notice}"
+        );
+    }
+
     /// Pin the real poll/parser/authorization path for captioned pairing.
     /// Even though this document exceeds the normal attachment-size limit,
     /// `/bind` is handled before media eligibility: the listener must send
@@ -19626,7 +26621,7 @@ mod tests {
             api_key: Some(api_key),
             ..Default::default()
         };
-        let manager = crate::transcription::TranscriptionManager::new(&config)
+        let manager = zeroclaw_providers::transcription::TranscriptionManager::new(&config)
             .expect("TranscriptionManager::new should succeed with valid GROQ_API_KEY");
         let transcript: String = manager
             .transcribe(&audio_data, "hello.mp3")
@@ -22968,6 +29963,7 @@ mod tests {
                 sender: tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -23023,6 +30019,7 @@ mod tests {
                 sender: approve_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         assert_eq!(
@@ -23136,6 +30133,7 @@ mod tests {
                 sender: approval_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         let (message_tx, mut message_rx) = tokio::sync::mpsc::channel(1);
@@ -23249,6 +30247,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -23318,7 +30317,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
@@ -23357,7 +30357,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(classified, EditMessageResult::NotModified);
     }
 
@@ -23392,7 +30393,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(classified, EditMessageResult::Success);
     }
 
@@ -23426,7 +30428,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
@@ -23463,7 +30466,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
@@ -23513,6 +30517,7 @@ mod tests {
                 sender: resp_tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -23739,7 +30744,7 @@ mod tests {
             Arc::new(|| vec!["*".into()]),
             false,
         )
-        .with_api_base(mock_server.uri())
+        .with_mock_api_base(mock_server.uri())
         .with_approval_timeout_secs(120);
 
         let request = zeroclaw_api::channel::ChannelApprovalRequest {
@@ -23867,6 +30872,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         // the callback claims the entry first and its response is already in
@@ -23898,6 +30904,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -24046,6 +31053,72 @@ mod tests {
         }
         assert_eq!(ids.len(), 1, "all three buttons share one approval id");
         assert_eq!(actions, vec!["approve", "deny", "always"]);
+    }
+
+    #[tokio::test]
+    async fn approval_card_records_the_offered_actions_for_the_pending_entry() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 1 }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "fake-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_mock_api_base(mock_server.uri())
+            .with_approval_timeout_secs(1),
+        );
+
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+
+        let requester = Arc::clone(&ch);
+        let request_task = zeroclaw_spawn::spawn!(async move {
+            let _ = requester.request_approval("12345", &request).await;
+        });
+
+        // Inspect the pending entry while the short approval timeout is still
+        // ticking: the prod Telegram path must record Some(offered) so the
+        // resolver rejects actions the card never presented.
+        let mut offered = None;
+        for _ in 0..100 {
+            let guard = ch.pending_approvals.lock().await;
+            if let Some(pending) = guard.values().next() {
+                offered = Some(pending.offered_actions.clone());
+                break;
+            }
+            drop(guard);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let offered = offered.expect("approval entry was registered");
+        assert_eq!(
+            offered,
+            Some(vec![
+                zeroclaw_api::channel::ChannelApprovalResponse::Approve,
+                zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove,
+            ]),
+            "prod Telegram card must record exactly the actions its buttons offer"
+        );
+
+        request_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -24246,5 +31319,327 @@ mod tests {
     fn non_approval_callback_data_is_ignored() {
         let cb_data = "some_other_action:data";
         assert!(cb_data.strip_prefix("approval:").is_none());
+    }
+    fn rate_limit_test_channel(api_base: String) -> TelegramChannel {
+        TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(api_base)
+    }
+
+    fn flood_limit_response(retry_after: u64) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(429).set_body_json(serde_json::json!({
+            "ok": false,
+            "error_code": 429,
+            "description": format!("Too Many Requests: retry after {retry_after}"),
+            "parameters": { "retry_after": retry_after }
+        }))
+    }
+
+    #[test]
+    fn telegram_retry_after_reads_only_flood_limit_responses() {
+        let body = r#"{"ok":false,"error_code":429,"parameters":{"retry_after":536}}"#;
+        assert_eq!(
+            telegram_retry_after(reqwest::StatusCode::TOO_MANY_REQUESTS, body),
+            Some(Duration::from_secs(536))
+        );
+        assert_eq!(
+            telegram_retry_after(reqwest::StatusCode::TOO_MANY_REQUESTS, "not json"),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            telegram_retry_after(reqwest::StatusCode::BAD_REQUEST, body),
+            None
+        );
+    }
+
+    /// A 429 must wait out `retry_after` and resend the same
+    /// HTML request, not fire an immediate plain-text retry into the limit.
+    #[tokio::test]
+    async fn send_text_chunks_waits_retry_after_then_resends_same_format() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(flood_limit_response(1))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 7 }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let ch = rate_limit_test_channel(mock_server.uri());
+        let started = Instant::now();
+        let sent = ch.send_text_chunks("hello", "123", None, 0).await.unwrap();
+        assert_eq!(sent, 1);
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "the resend must wait for retry_after"
+        );
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["parse_mode"], "HTML", "no plain-text retry on 429");
+        }
+    }
+
+    /// A penalty too long to wait inline fails the chunk without
+    /// sending any more requests inside the penalty window.
+    #[tokio::test]
+    async fn send_text_chunks_does_not_retry_inside_long_flood_penalty() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(flood_limit_response(536))
+            .mount(&mock_server)
+            .await;
+
+        let ch = rate_limit_test_channel(mock_server.uri());
+        let err = ch
+            .send_text_chunks("hello", "123", None, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.delivered, 0);
+        assert!(err.to_string().contains("rate limited"), "{err}");
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "no markdown or plain retry into the limit"
+        );
+    }
+
+    /// Repeated short 429s stop after the retry cap: the original request plus
+    /// `TELEGRAM_RATE_LIMIT_RETRIES` resends, all with the same body.
+    #[tokio::test]
+    async fn send_text_chunks_stops_after_rate_limit_retry_cap() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(flood_limit_response(1))
+            .mount(&mock_server)
+            .await;
+
+        let ch = rate_limit_test_channel(mock_server.uri());
+        let err = ch
+            .send_text_chunks("hello", "123", None, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.delivered, 0);
+        assert!(err.rate_limited);
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1 + TELEGRAM_RATE_LIMIT_RETRIES as usize,
+            "one request plus the capped resends"
+        );
+        for request in &requests {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["parse_mode"], "HTML", "no plain-text retry on 429");
+        }
+    }
+
+    /// A 429 on the plain-text fallback also waits `retry_after` and resends
+    /// the same plain-text body.
+    #[tokio::test]
+    async fn plain_text_fallback_waits_retry_after_and_keeps_body() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: can't parse entities"
+            })))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(flood_limit_response(1))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 7 }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let ch = rate_limit_test_channel(mock_server.uri());
+        let started = Instant::now();
+        let sent = ch.send_text_chunks("hello", "123", None, 0).await.unwrap();
+        assert_eq!(sent, 1);
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "the plain-text resend must wait for retry_after"
+        );
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let bodies: Vec<serde_json::Value> = requests
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(bodies[0]["parse_mode"], "HTML");
+        assert!(bodies[1].get("parse_mode").is_none());
+        assert_eq!(bodies[1], bodies[2], "the plain-text resend keeps its body");
+    }
+
+    /// A flood-limited finalize must not resume or let the orchestrator fall
+    /// back to a full resend. With no chunk accepted it reports
+    /// `FinalizeUndelivered`, not `FinalizePartialDelivery`, so the reply is not
+    /// counted as sent.
+    #[tokio::test]
+    async fn finalize_send_chunks_does_not_resend_inside_flood_penalty() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(flood_limit_response(536))
+            .mount(&mock_server)
+            .await;
+
+        let ch = rate_limit_test_channel(mock_server.uri());
+        let err = ch
+            .finalize_send_chunks("hello", "123", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<zeroclaw_api::channel::FinalizeUndelivered>()
+                .is_some(),
+            "rate-limited finalize with nothing accepted must report FinalizeUndelivered, got: {err:#}"
+        );
+        assert!(
+            err.downcast_ref::<zeroclaw_api::channel::FinalizePartialDelivery>()
+                .is_none(),
+            "nothing was accepted, so this must not look like partial delivery"
+        );
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "no resume inside the penalty window");
+    }
+
+    /// Regression: a long flood limit hit while `finalize_draft` (multi-message
+    /// mode) delivers pending narration must stop the whole finalization: no
+    /// further narration attempt and no final-answer send inside `retry_after`,
+    /// reported as `FinalizeUndelivered` so the orchestrator does not resend.
+    /// `accepted_narration_chunks` covers both the zero-prefix case and a
+    /// partially accepted narration prefix, which must be posted exactly once.
+    async fn assert_finalize_stops_on_narration_flood_limit(accepted_narration_chunks: usize) {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mut narration = "N".repeat(3000);
+        narration.push_str(&"M".repeat(6000));
+        let chunks = split_message_for_telegram(narration.trim());
+        assert!(chunks.len() >= 2, "narration fixture must span two chunks");
+
+        let mock_server = MockServer::start().await;
+        if accepted_narration_chunks > 0 {
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/sendMessage$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
+                ))
+                .up_to_n_times(accepted_narration_chunks as u64)
+                .mount(&mock_server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(flood_limit_response(536))
+            .mount(&mock_server)
+            .await;
+
+        let ch =
+            multi_message_test_channel("telegram_test_alias", 0).with_api_base(mock_server.uri());
+        let recipient = "100:7";
+        let draft_id = TelegramChannel::new_multi_message_draft_id();
+        {
+            let mut drafts = ch.multi_message_drafts.lock();
+            let mut state = MultiDraftState::new(Some("7".into()));
+            state.latest_visible = narration.clone();
+            drafts.insert(
+                TelegramChannel::multi_draft_key(recipient, &draft_id),
+                state,
+            );
+        }
+
+        let final_answer = "Distinct final answer text, unrelated to the narration.";
+        let err = ch
+            .finalize_draft(recipient, &draft_id, final_answer, true)
+            .await
+            .expect_err("a flood-limited finalize must not report success");
+        assert!(
+            err.downcast_ref::<zeroclaw_api::channel::FinalizeUndelivered>()
+                .is_some(),
+            "must report a no-resend undelivered finalization, got: {err:#}"
+        );
+
+        let bodies: Vec<String> = mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/sendMessage"))
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            accepted_narration_chunks + 1,
+            "no request after the flood-limited one; final answer sent: {}",
+            bodies.iter().any(|b| b.contains(final_answer))
+        );
+        assert!(
+            !bodies.iter().any(|b| b.contains(final_answer)),
+            "the final answer must not be sent inside the flood penalty"
+        );
+        for chunk in &chunks[..accepted_narration_chunks] {
+            let posts = bodies.iter().filter(|b| b.contains(chunk.as_str())).count();
+            assert_eq!(
+                posts, 1,
+                "an accepted narration chunk is posted exactly once"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_draft_multi_message_stops_on_narration_flood_limit() {
+        assert_finalize_stops_on_narration_flood_limit(0).await;
+    }
+
+    #[tokio::test]
+    async fn finalize_draft_multi_message_stops_on_narration_flood_limit_after_accepted_prefix() {
+        assert_finalize_stops_on_narration_flood_limit(1).await;
     }
 }
