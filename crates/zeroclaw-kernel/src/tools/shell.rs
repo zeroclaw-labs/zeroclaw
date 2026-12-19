@@ -2850,7 +2850,9 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     struct BrokerIsolationSandbox;
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl Sandbox for BrokerIsolationSandbox {
         fn wrap_command(&self, _: &mut std::process::Command) -> std::io::Result<()> {
