@@ -2087,7 +2087,6 @@ impl WhatsAppWebChannel {
         );
 
         // Estimate duration from file size: Opus at ~32 kbps → bytes / 4000 ≈ seconds
-        #[allow(clippy::cast_possible_truncation)]
         let estimated_seconds = std::cmp::max(1, (upload.file_length / 4000) as u32);
 
         // UploadResponse cryptographic fields are `[u8; 32]`, and the
@@ -2220,7 +2219,6 @@ impl WhatsAppWebChannel {
                 ..Default::default()
             },
             WhatsAppMediaKind::Audio | WhatsAppMediaKind::Voice => {
-                #[allow(clippy::cast_possible_truncation)]
                 let estimated_seconds = std::cmp::max(1, (upload.file_length / 4000) as u32);
                 waproto::whatsapp::Message {
                     audio_message: waproto::whatsapp::message::AudioMessage {
@@ -2367,25 +2365,20 @@ impl WhatsAppWebChannel {
             }
 
             let pattern = format!("@{digits}");
-            let mut search_from = 0;
-            while let Some(rel_pos) = text[search_from..].find(&pattern) {
-                let pos = search_from + rel_pos;
-                let after_idx = pos + pattern.len();
-                let leading_ok = pos == 0
-                    || text[..pos]
+            // Match offsets are char boundaries, so `get` cannot miss; a miss
+            // would not count as a mention.
+            text.match_indices(pattern.as_str()).any(|(pos, matched)| {
+                let leading_ok = text.get(..pos).is_some_and(|before| {
+                    before
                         .chars()
                         .next_back()
-                        .is_none_or(|ch| !ch.is_ascii_alphanumeric());
-                let trailing_ok = text[after_idx..]
-                    .chars()
-                    .next()
-                    .is_none_or(|ch| !ch.is_ascii_digit());
-                if leading_ok && trailing_ok {
-                    return true;
-                }
-                search_from = after_idx;
-            }
-            false
+                        .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+                });
+                let trailing_ok = text.get(pos + matched.len()..).is_some_and(|after| {
+                    after.chars().next().is_none_or(|ch| !ch.is_ascii_digit())
+                });
+                leading_ok && trailing_ok
+            })
         }
 
         has_text_mention(text, bot_phone) || bot_lid.is_some_and(|lid| has_text_mention(text, lid))
@@ -3392,7 +3385,7 @@ fn markdown_to_whatsapp(text: &str) -> String {
             // Only a run at least as long as the opener with nothing but
             // whitespace after it closes the block (CommonMark fenced code
             // blocks); a shorter run or one carrying an info string is content.
-            if run >= fence && trimmed[run..].trim().is_empty() {
+            if run >= fence && trimmed.trim_start_matches('`').trim().is_empty() {
                 open_fence = None;
             }
             result_lines.push(line.to_string());
@@ -3447,11 +3440,11 @@ fn markdown_to_whatsapp(text: &str) -> String {
 
         // An opening fence is three or more backticks whose info string holds
         // no backtick — ```mono``` on one line is a WhatsApp monospace span.
-        if run >= 3 && !trimmed[run..].contains('`') {
+        if run >= 3 && !trimmed.trim_start_matches('`').contains('`') {
             // WhatsApp shares the backtick fence but has no notion of an info
             // string, so it would render `rust` as the first code line.
-            let indent = &line[..line.len() - trimmed.len()];
-            result_lines.push(format!("{indent}{}", &trimmed[..run]));
+            let indent = line.strip_suffix(trimmed).unwrap_or_default();
+            result_lines.push(format!("{indent}{}", "`".repeat(run)));
             open_fence = Some(run);
             paragraph.clear();
             in_block = true;
@@ -3562,6 +3555,9 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let len = bytes.len();
+    // `i` stays on a char boundary: it only moves past ASCII markers, to an
+    // end the helpers return next to one, or by a whole character. So no
+    // `get` below misses; a miss falls through to the next rule.
     let mut i = 0;
 
     while i < len {
@@ -3574,15 +3570,19 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
                 Some(close) => close + run,
                 None => i + run,
             };
-            out.push_str(&line[i..end]);
-            i = end;
-            continue;
+            if let Some(code) = line.get(i..end) {
+                out.push_str(code);
+                i = end;
+                continue;
+            }
         }
 
         // A bare URL is copied through whole so the `_`, `*` and `~` in its
         // path stay literal; WhatsApp auto-links it as written.
-        if let Some(end) = bare_url_end(line, i) {
-            out.push_str(&line[i..end]);
+        if let Some(end) = bare_url_end(line, i)
+            && let Some(url) = line.get(i..end)
+        {
+            out.push_str(url);
             i = end;
             continue;
         }
@@ -3590,12 +3590,14 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
         // `**bold**` → `*bold*`, `__x__` → `_x_`, `~~strike~~` → `~strike~`.
         // A single marker is already WhatsApp syntax, so a leading `* ` list
         // bullet and a lone `*bold*` both fall through untouched.
-        if let Some(&(marker, replacement)) = WHATSAPP_INLINE_SPANS
-            .iter()
-            .find(|(marker, _)| line[i..].starts_with(marker))
-            && let Some(end) = line[i + 2..].find(marker)
+        if let Some(rest) = line.get(i..)
+            && let Some(&(marker, replacement)) = WHATSAPP_INLINE_SPANS
+                .iter()
+                .find(|(marker, _)| rest.starts_with(marker))
+            && let Some((inner, _)) = rest
+                .strip_prefix(marker)
+                .and_then(|after| after.split_once(marker))
         {
-            let inner = &line[i + 2..i + 2 + end];
             if inside_bold && replacement == '*' {
                 out.push_str(inner);
             } else {
@@ -3603,7 +3605,7 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
                 out.push_str(inner);
                 out.push(replacement);
             }
-            i += 4 + end;
+            i += 2 * marker.len() + inner.len();
             continue;
         }
 
@@ -3612,14 +3614,13 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
         // form, balanced or escaped parentheses, optional title), so its
         // bytes reach the recipient unchanged; anything else stays literal.
         if bytes[i] == b'['
-            && let Some(bracket_end) = line[i + 1..].find(']')
+            && let Some((text, _)) = line.get(i + 1..).and_then(|rest| rest.split_once(']'))
         {
-            let after_bracket = i + 1 + bracket_end + 1;
+            let after_bracket = i + 1 + text.len() + 1;
             if after_bracket < len
                 && bytes[after_bracket] == b'('
                 && let Some((url, end)) = parse_link_destination(line, after_bracket)
             {
-                let text = &line[i + 1..i + 1 + bracket_end];
                 out.push_str(text);
                 out.push_str(": ");
                 out.push_str(&url);
@@ -3628,7 +3629,10 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
             }
         }
 
-        let ch = line[i..].chars().next().unwrap_or_default();
+        let ch = line
+            .get(i..)
+            .and_then(|rest| rest.chars().next())
+            .unwrap_or_default();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -3669,23 +3673,25 @@ fn find_backtick_run(text: &str, from: usize, len: usize) -> Option<usize> {
 /// (GFM autolink extension), so `(see https://x/y).` links `https://x/y`.
 #[cfg(feature = "whatsapp-web")]
 fn bare_url_end(text: &str, at: usize) -> Option<usize> {
-    let rest = &text[at..];
+    let rest = text.get(at..)?;
     if !(rest.starts_with("http://") || rest.starts_with("https://")) {
         return None;
     }
-    let mut end = at
-        + rest
-            .find(|c: char| c.is_whitespace() || c == '<')
-            .unwrap_or(rest.len());
-    while let Some(last) = text[at..end].chars().next_back() {
-        let url = &text[at..end];
+    let mut url = rest
+        .split_once(|c: char| c.is_whitespace() || c == '<')
+        .map_or(rest, |(url, _)| url);
+    loop {
+        let mut chars = url.chars();
+        let Some(last) = chars.next_back() else {
+            break;
+        };
         let unbalanced_paren = last == ')' && url.matches(')').count() > url.matches('(').count();
         if !unbalanced_paren && !"?!.,:*_~'\"".contains(last) {
             break;
         }
-        end -= last.len_utf8();
+        url = chars.as_str();
     }
-    Some(end)
+    Some(at + url.len())
 }
 
 /// Reads the `(destination "title")` tail of an inline link whose `(` sits at
@@ -3725,7 +3731,7 @@ fn parse_link_destination(text: &str, open: usize) -> Option<(String, usize)> {
                     i += 2;
                 }
                 _ => {
-                    let ch = text[i..].chars().next()?;
+                    let ch = text.get(i..)?.chars().next()?;
                     url.push(ch);
                     i += ch.len_utf8();
                 }
@@ -3753,7 +3759,7 @@ fn parse_link_destination(text: &str, open: usize) -> Option<(String, usize)> {
                 }
                 b if b.is_ascii_control() => return None,
                 _ => {
-                    let ch = text[i..].chars().next()?;
+                    let ch = text.get(i..)?.chars().next()?;
                     url.push(ch);
                     i += ch.len_utf8();
                 }
@@ -4944,6 +4950,25 @@ fn render_image_preview(
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("could not read image: {e}"))?;
+    // `WebPDecoder` neither enforces `Limits::max_alloc` nor reports its working
+    // planes through `total_bytes`, so the checks below cannot see what a WebP
+    // really asks for. Apply the header gate the inbound path uses: it projects
+    // the decode peak, scratch included, and refuses before anything is decoded.
+    // The gate compares against the providers crate's fixed per-image cap, not
+    // against `max_alloc`. Today that cap is below `IMAGE_PREVIEW_MAX_ALLOC`, so
+    // it is the binding limit for WebP; if the preview budget is ever set below
+    // it, compare the projection with `max_alloc` here as well.
+    // Other formats keep `Limits` and the `total_bytes` check below, which
+    // `max_alloc` still bounds: the same fixed cap would drop previews they
+    // keep today.
+    if reader.format() == Some(image::ImageFormat::WebP) {
+        zeroclaw_providers::multimodal::ensure_decode_within_per_image_cap(
+            "outgoing image preview",
+            "image/webp",
+            bytes,
+        )
+        .map_err(|e| format!("WebP refused before decoding: {e:#}"))?;
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(max_source_side);
     limits.max_image_height = Some(max_source_side);
@@ -5293,6 +5318,147 @@ mod tests {
             render_image_preview(&png, IMAGE_PREVIEW_MAX_SOURCE_SIDE, needed).is_ok(),
             "the same image renders when the budget covers it"
         );
+    }
+
+    /// `image-webp` sizes its working planes from the header, and neither
+    /// `Limits` nor the `total_bytes` check sees them: a 3000x3000 lossless WebP
+    /// is a few KB on disk and its output buffer fits this function's own
+    /// budget, but the gate also charges the decoder's working planes, which
+    /// puts the projected peak over the per-image cap.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_refuses_a_webp_whose_decode_peak_is_over_the_per_image_cap() {
+        let webp = encoded_image(3000, 3000, image::ImageFormat::WebP);
+        assert!(
+            webp.len() < 1024 * 1024,
+            "fixture must stay small so the declared canvas is what is refused"
+        );
+
+        let error = render_image_preview(
+            &webp,
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect_err("a WebP over the per-image cap gets no preview");
+        assert!(
+            error.contains("refused before decoding") && error.contains("per-image limit"),
+            "refusal must come from the per-image cap, before decoding: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_still_renders_a_webp_inside_the_per_image_cap() {
+        let webp = encoded_image(200, 200, image::ImageFormat::WebP);
+        let preview = render_image_preview(
+            &webp,
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect("an in-cap WebP renders");
+        assert_eq!((preview.width, preview.height), (200, 200));
+        assert!(preview.jpeg.is_some(), "an inline preview is produced");
+    }
+
+    /// The gate is for WebP only. A 4096x4096 RGBA PNG decodes to exactly the
+    /// per-image cap, which the gate would refuse, but it is bounded by the
+    /// `total_bytes` check against this function's own budget and keeps its
+    /// preview. (A still PNG is charged its `total_bytes` and
+    /// no scratch, so a PNG the gate refuses decodes to at least the cap and
+    /// this fixture cannot be smaller.)
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_does_not_apply_the_webp_gate_to_other_formats() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4096, 4096, image::Rgba([200, 40, 60, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode test image");
+
+        let preview = render_image_preview(
+            &png.into_inner(),
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect("a PNG outside the WebP gate keeps its preview");
+        assert_eq!((preview.width, preview.height), (4096, 4096));
+    }
+
+    /// A WebP chunk with the frame header the decoder reads before it sizes
+    /// its planes: 3-byte tag, start code `9d 01 2a`, 14-bit width and height.
+    #[cfg(feature = "whatsapp-web")]
+    fn vp8_header_chunk(width: u16, height: u16) -> Vec<u8> {
+        let mut chunk = vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a];
+        chunk.extend_from_slice(&width.to_le_bytes());
+        chunk.extend_from_slice(&height.to_le_bytes());
+        chunk
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+
+    /// A `VP8X` canvas of `side` x `side` around a 16x16 frame, as a few dozen
+    /// bytes on disk: animated (one `ANMF` frame) or a still with an `ALPH`.
+    #[cfg(feature = "whatsapp-web")]
+    fn large_canvas_tiny_frame_webp(side: u32, animated: bool) -> Vec<u8> {
+        let mut vp8x = vec![if animated { 0x02 } else { 0x10 }, 0, 0, 0];
+        vp8x.extend_from_slice(&(side - 1).to_le_bytes()[..3]);
+        vp8x.extend_from_slice(&(side - 1).to_le_bytes()[..3]);
+        let mut body = Vec::new();
+        riff_chunk(&mut body, b"VP8X", &vp8x);
+        if animated {
+            riff_chunk(&mut body, b"ANIM", &[0; 6]);
+            let mut frame = vec![0u8; 16];
+            frame[6..9].copy_from_slice(&15u32.to_le_bytes()[..3]);
+            frame[9..12].copy_from_slice(&15u32.to_le_bytes()[..3]);
+            riff_chunk(&mut frame, b"VP8 ", &vp8_header_chunk(16, 16));
+            riff_chunk(&mut body, b"ANMF", &frame);
+        } else {
+            riff_chunk(&mut body, b"ALPH", &[0u8; 1 + 16 * 16]);
+            riff_chunk(&mut body, b"VP8 ", &vp8_header_chunk(16, 16));
+        }
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(&body);
+        webp
+    }
+
+    /// The decoder sizes its planes from the canvas, not from the frame, so a
+    /// file that is a few dozen bytes on disk can still declare a large decode.
+    /// Both shapes are refused before the decoder runs.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_refuses_a_large_canvas_around_a_tiny_frame() {
+        for (name, animated) in [("animated", true), ("still with ALPH", false)] {
+            let webp = large_canvas_tiny_frame_webp(2000, animated);
+            assert!(webp.len() < 1024, "{name}: the file itself is tiny");
+
+            let error = render_image_preview(
+                &webp,
+                IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+                IMAGE_PREVIEW_MAX_ALLOC,
+            )
+            .expect_err(name);
+            assert!(
+                error.contains("refused before decoding"),
+                "{name}: the gate, not the decoder, must refuse it: {error}"
+            );
+        }
+    }
+
+    /// The send path treats `None` as "send the image without a preview".
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn image_preview_is_none_for_an_over_cap_webp() {
+        let webp = encoded_image(3000, 3000, image::ImageFormat::WebP);
+        assert!(image_preview(webp).await.is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use super::error::PluginError;
 
 /// Signature mode controls how unsigned/unverified plugins are handled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Default)]
 pub enum SignatureMode {
     /// Reject plugins that are unsigned or fail verification.
     Strict,
@@ -63,7 +63,11 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, PluginError> {
     (0..s.len())
         .step_by(2)
         .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16)
+            // `get` is `None` when the pair splits a multi-byte character.
+            let pair = s.get(i..i + 2).ok_or_else(|| {
+                PluginError::SignatureInvalid("hex decode: non-ASCII character".into())
+            })?;
+            u8::from_str_radix(pair, 16)
                 .map_err(|e| PluginError::SignatureInvalid(format!("hex decode: {e}")))
         })
         .collect()

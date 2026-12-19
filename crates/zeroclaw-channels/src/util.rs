@@ -108,13 +108,11 @@ pub(crate) fn localized_lifecycle_progress(event: ProgressEvent) -> String {
 
 /// Truncate a string to `max_chars` Unicode characters, appending "..." if truncated.
 pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => {
-            let truncated = &s[..idx];
-            format!("{}...", truncated.trim_end())
-        }
-        None => s.to_string(),
+    if s.chars().nth(max_chars).is_none() {
+        return s.to_string();
     }
+    let truncated: String = s.chars().take(max_chars).collect();
+    format!("{}...", truncated.trim_end())
 }
 
 /// Returns the largest UTF-8 character boundary at or before `max_bytes`.
@@ -293,9 +291,43 @@ pub(crate) fn read_workspace_attachment_limited(
     Ok(OpenedWorkspaceAttachment { file_name, bytes })
 }
 
+/// Pull at most `max_bytes` of the response body, returning what was read and
+/// whether the body continued past the limit.
+///
+/// The limit is applied while reading, so a server that keeps streaming cannot
+/// grow the buffer past `max_bytes`; callers that want the rest of the body
+/// rejected must use [`read_response_body_limited`].
+pub(crate) async fn read_response_body_capped(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes.saturating_sub(u64::try_from(body.len()).unwrap_or(u64::MAX));
+        let room = usize::try_from(remaining).unwrap_or(usize::MAX);
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok((body, false))
+}
+
+/// Read at most `max_bytes` of the response body, dropping anything past the limit.
+pub(crate) async fn read_response_body_truncated(
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let (body, _truncated) = read_response_body_capped(response, max_bytes).await?;
+    Ok(body)
+}
+
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
 pub(crate) async fn read_response_body_limited(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: u64,
 ) -> anyhow::Result<Vec<u8>> {
     if let Some(content_length) = response.content_length()
@@ -306,23 +338,15 @@ pub(crate) async fn read_response_body_limited(
         );
     }
 
-    let mut body = Vec::new();
-
-    while let Some(chunk) = response.chunk().await? {
-        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_len = u64::try_from(body.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(chunk_len);
-        if next_len > max_bytes {
-            anyhow::bail!("response body exceeds {max_bytes}-byte limit");
-        }
-        body.extend_from_slice(&chunk);
+    let (body, truncated) = read_response_body_capped(response, max_bytes).await?;
+    if truncated {
+        anyhow::bail!("response body exceeds {max_bytes}-byte limit");
     }
 
     Ok(body)
 }
 
-#[cfg(all(test, any(feature = "channel-mattermost", feature = "channel-qq")))]
+#[cfg(test)]
 pub(crate) async fn spawn_raw_http_response(
     raw_response: Vec<u8>,
     hold_open: bool,
@@ -347,178 +371,10 @@ pub(crate) async fn spawn_raw_http_response(
 
 pub const BLOCK_KIT_PREFIX: &str = "__ZEROCLAW_BLOCK_KIT__";
 
+/// Strip tool-call envelopes (`<tool_call>`, `<function_calls>` and the other
+/// dialects the orchestrator recognises) from text before a channel delivers it.
 pub fn strip_tool_call_tags(message: &str) -> String {
-    const TOOL_CALL_OPEN_TAGS: [&str; 7] = [
-        "<function_calls>",
-        "<function_call>",
-        "<tool_call>",
-        "<toolcall>",
-        "<tool-call>",
-        "<tool>",
-        "<invoke>",
-    ];
-
-    fn find_first_tag<'a>(haystack: &str, tags: &'a [&'a str]) -> Option<(usize, &'a str)> {
-        tags.iter()
-            .filter_map(|tag| haystack.find(tag).map(|idx| (idx, *tag)))
-            .min_by_key(|(idx, _)| *idx)
-    }
-
-    fn matching_close_tag(open_tag: &str) -> Option<&'static str> {
-        match open_tag {
-            "<function_calls>" => Some("</function_calls>"),
-            "<function_call>" => Some("</function_call>"),
-            "<tool_call>" => Some("</tool_call>"),
-            "<toolcall>" => Some("</toolcall>"),
-            "<tool-call>" => Some("</tool-call>"),
-            "<tool>" => Some("</tool>"),
-            "<invoke>" => Some("</invoke>"),
-            _ => None,
-        }
-    }
-
-    fn extract_first_json_end(input: &str) -> Option<usize> {
-        let trimmed = input.trim_start();
-        let trim_offset = input.len().saturating_sub(trimmed.len());
-
-        for (byte_idx, ch) in trimmed.char_indices() {
-            if ch != '{' && ch != '[' {
-                continue;
-            }
-
-            let slice = &trimmed[byte_idx..];
-            let mut stream =
-                serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
-            if let Some(Ok(_value)) = stream.next() {
-                let consumed = stream.byte_offset();
-                if consumed > 0 {
-                    return Some(trim_offset + byte_idx + consumed);
-                }
-            }
-        }
-
-        None
-    }
-
-    fn strip_leading_close_tags(mut input: &str) -> &str {
-        loop {
-            let trimmed = input.trim_start();
-            if !trimmed.starts_with("</") {
-                return trimmed;
-            }
-
-            let Some(close_end) = trimmed.find('>') else {
-                return "";
-            };
-            input = &trimmed[close_end + 1..];
-        }
-    }
-
-    fn tool_structure_runs_to_end(inner: &str) -> bool {
-        let mut rest = inner.trim_start();
-        // Consume a run of `<...>` tags (and whitespace between them).
-        while rest.starts_with('<') {
-            match rest.find('>') {
-                Some(gt) => rest = rest[gt + 1..].trim_start(),
-                // Cut off mid-tag (no closing '>') — a classic truncation.
-                None => return true,
-            }
-        }
-        let tail = rest.trim();
-        if tail.is_empty() {
-            // Tags ran cleanly to the end → truncation.
-            return true;
-        }
-        // Non-empty tail: prose ⇒ inline example (keep); otherwise it's a
-        // truncated tag/param value (drop).
-        !looks_like_prose(tail)
-    }
-
-    // Heuristic: does `text` read like resumed natural-language prose (as opposed
-    // to a cut-off parameter value)? True on an internal sentence boundary
-    // (". " / "! " / "? " + a letter) or a multi-word string that ends like a
-    // sentence. Deliberately lenient so ambiguous tails are kept, not dropped.
-    fn looks_like_prose(text: &str) -> bool {
-        let bytes = text.as_bytes();
-        for i in 0..bytes.len().saturating_sub(1) {
-            if matches!(bytes[i], b'.' | b'!' | b'?')
-                && matches!(bytes[i + 1], b' ' | b'\n' | b'\t')
-                && text[i + 1..]
-                    .trim_start()
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphabetic())
-            {
-                return true;
-            }
-        }
-        let trimmed = text.trim_end();
-        let ends_like_sentence = trimmed
-            .chars()
-            .last()
-            .is_some_and(|c| matches!(c, '.' | '!' | '?'))
-            && trimmed
-                .chars()
-                .rev()
-                .nth(1)
-                .is_some_and(|c| c.is_alphabetic());
-        ends_like_sentence && text.trim().contains(' ')
-    }
-
-    let mut kept_segments = Vec::new();
-    let mut remaining = message;
-
-    while let Some((start, open_tag)) = find_first_tag(remaining, &TOOL_CALL_OPEN_TAGS) {
-        let before = &remaining[..start];
-        if !before.is_empty() {
-            kept_segments.push(before.to_string());
-        }
-
-        let Some(close_tag) = matching_close_tag(open_tag) else {
-            break;
-        };
-        let after_open = &remaining[start + open_tag.len()..];
-
-        if let Some(close_idx) = after_open.find(close_tag) {
-            remaining = &after_open[close_idx + close_tag.len()..];
-            continue;
-        }
-
-        if let Some(consumed_end) = extract_first_json_end(after_open) {
-            remaining = strip_leading_close_tags(&after_open[consumed_end..]);
-            continue;
-        }
-
-        let inner = after_open.trim_start();
-        let inner_lower = inner.to_ascii_lowercase();
-        let looks_like_tool_structure = inner_lower.starts_with("<invoke")
-            || inner_lower.starts_with("<parameter")
-            || inner_lower.starts_with("<tool")
-            || inner_lower.starts_with("<function")
-            || inner.starts_with('{')
-            || inner.starts_with('[');
-        if looks_like_tool_structure && tool_structure_runs_to_end(inner) {
-            remaining = "";
-            break;
-        }
-
-        kept_segments.push(remaining[start..].to_string());
-        remaining = "";
-        break;
-    }
-
-    if !remaining.is_empty() {
-        kept_segments.push(remaining.to_string());
-    }
-
-    let mut result = kept_segments.concat();
-
-    // Clean up any resulting blank lines (but preserve paragraphs)
-    while result.contains("\n\n\n") {
-        result = result.replace("\n\n\n", "\n\n");
-    }
-
-    result.trim().to_string()
+    crate::orchestrator::strip_tool_call_tags(message)
 }
 
 /// Recognized attachment marker kinds (e.g. `[IMAGE:/path]`, `[DOCUMENT:url]`).
@@ -538,19 +394,17 @@ pub(crate) fn parse_attachment_markers_of_kinds(
 ) -> (String, Vec<(String, String)>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_start) = message[cursor..].find('[') {
-        let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
 
-        let Some(rel_end) = message[start..].find(']') else {
-            cleaned.push_str(&message[start..]);
-            cursor = message.len();
+        let Some((marker_text, after_close)) = after_open.split_once(']') else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = start + rel_end;
-        let marker_text = &message[start + 1..end];
 
         let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
             let kind_upper = kind.trim().to_ascii_uppercase();
@@ -564,15 +418,15 @@ pub(crate) fn parse_attachment_markers_of_kinds(
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[start..=end]);
+            cleaned.push('[');
+            cleaned.push_str(marker_text);
+            cleaned.push(']');
         }
 
-        cursor = end + 1;
+        rest = after_close;
     }
 
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -604,11 +458,9 @@ fn leading_bracket_skip_reason(content: &str) -> Option<&'static str> {
     }
 
     // No closing bracket at all, so nothing identifies this as a tag.
-    let Some(close) = after_open.find(']') else {
+    let Some((inner, tail)) = after_open.split_once(']') else {
         return Some("unclosed_bracket");
     };
-    let inner = &after_open[..close];
-    let tail = &after_open[close + 1..];
 
     // Attachment markers always carry `:` (`[IMAGE:/path]`), because both
     // parsers key on `split_once(':')`. Audio tags never do, so the colon is
@@ -682,10 +534,9 @@ impl WhatsAppLocation {
         fn next_field(s: &str) -> (&str, &str) {
             let s = s.trim();
             if let Some(inner) = s.strip_prefix('"') {
-                if let Some(end) = inner.find('"') {
+                if let Some((field, after_quote)) = inner.split_once('"') {
                     // Quoted field: grab everything up to the closing quote.
-                    let field = &inner[..end];
-                    let rest = inner[end + 1..].trim();
+                    let rest = after_quote.trim();
                     let rest = match rest.strip_prefix(',') {
                         Some(s) => s.trim(),
                         None => "",
@@ -696,8 +547,8 @@ impl WhatsAppLocation {
                 return (inner, "");
             }
             // Plain field: split on the first comma.
-            match s.find(',') {
-                Some(pos) => (s[..pos].trim(), s[pos + 1..].trim()),
+            match s.split_once(',') {
+                Some((field, rest)) => (field.trim(), rest.trim()),
                 None => (s, ""),
             }
         }
@@ -923,6 +774,10 @@ pub(crate) struct PendingApproval {
     pub(crate) sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
     pub(crate) destination: String,
     pub(crate) tool_name: String,
+    /// Actions this card actually presented; `None` means the channel does not
+    /// enforce the offered-set check yet. When `Some`, a callback whose action
+    /// is absent from the list is rejected as though it was never offered.
+    pub(crate) offered_actions: Option<Vec<zeroclaw_api::channel::ChannelApprovalResponse>>,
 }
 
 #[cfg(any(
@@ -999,6 +854,12 @@ pub(crate) async fn resolve_pending_approval_with_tool(
         return (PendingApprovalResolution::NotFound, None);
     };
     if !responder_allowed || destination.is_empty() || pending.destination != destination {
+        return (PendingApprovalResolution::Rejected, None);
+    }
+
+    if let Some(offered) = &pending.offered_actions
+        && !offered.contains(&response)
+    {
         return (PendingApprovalResolution::Rejected, None);
     }
 
@@ -1088,7 +949,10 @@ mod tests {
     }
 
     /// Verifies the exported compatibility wrapper retains the legacy UTF-8 boundary contract.
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "tests the deprecated floor_char_boundary wrapper the crate still exports"
+    )]
     #[test]
     fn floor_char_boundary_compatibility_wrapper_delegates_to_std() {
         let text = "abc😀def";
@@ -1097,7 +961,6 @@ mod tests {
         assert_eq!(floor_char_boundary(text, usize::MAX), text.len());
     }
 
-    #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
     async fn response_from_raw_http(
         raw_response: Vec<u8>,
         hold_open: bool,
@@ -1145,6 +1008,47 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn truncated_response_body_stops_at_the_limit_of_an_unterminated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_truncated(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn capped_response_body_reports_a_truncated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let (body, truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_capped(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+        assert!(truncated);
     }
 
     #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
@@ -1238,6 +1142,24 @@ mod tests {
         // Cut off mid-tag (no closing '>') is also a truncation.
         let mid_tag = "Working on it <function_calls><invoke name=\"sh";
         assert_eq!(strip_tool_call_tags(mid_tag), "Working on it");
+    }
+
+    #[test]
+    fn strip_removes_every_tool_call_dialect() {
+        for name in [
+            "function_calls",
+            "function_call",
+            "tool_call",
+            "tool-call",
+            "toolcall",
+            "invoke",
+            "tool",
+        ] {
+            let closed = format!("A <{name}>{{\"name\":\"shell\"}}</{name}> B");
+            assert_eq!(strip_tool_call_tags(&closed), "A  B", "{name}");
+            let unclosed = format!("A <{name}>{{\"name\":\"shell\"}}");
+            assert_eq!(strip_tool_call_tags(&unclosed), "A", "{name}");
+        }
     }
 
     #[test]
@@ -1555,6 +1477,90 @@ mod tests {
         );
     }
 
+    // Multi-byte text around every split point of the helpers below, pinned
+    // against the byte-indexed implementations they replaced.
+
+    #[test]
+    fn truncate_with_ellipsis_counts_characters_in_multibyte_text() {
+        assert_eq!(truncate_with_ellipsis("日本語テキスト", 3), "日本語...");
+        assert_eq!(truncate_with_ellipsis("日本語", 3), "日本語");
+        assert_eq!(truncate_with_ellipsis("ab 日本", 3), "ab...");
+        assert_eq!(truncate_with_ellipsis("🌍🌍🌍", 2), "🌍🌍...");
+        assert_eq!(truncate_with_ellipsis("日", 0), "...");
+        assert_eq!(truncate_with_ellipsis("", 0), "");
+    }
+
+    #[test]
+    fn parse_attachment_markers_handles_multibyte_text_around_markers() {
+        assert_eq!(
+            parse_attachment_markers("前[IMAGE:/tmp/写真.png]後[注意]終"),
+            (
+                "前後[注意]終".to_string(),
+                vec![("IMAGE".to_string(), "/tmp/写真.png".to_string())]
+            )
+        );
+        assert_eq!(
+            parse_attachment_markers("前[IMAGE:写真"),
+            ("前[IMAGE:写真".to_string(), Vec::new())
+        );
+        assert_eq!(
+            parse_attachment_markers("[[IMAGE:写]真]"),
+            ("[[IMAGE:写]真]".to_string(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn leading_bracket_classifier_handles_multibyte_tags() {
+        assert_eq!(leading_bracket_skip_reason("[ささやき]こんにちは"), None);
+        assert_eq!(
+            leading_bracket_skip_reason("[長い長い長い長い長い長]本文"),
+            Some("bracketed_prefix")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[画像:/tmp/写真]"),
+            Some("attachment_marker")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[リンク](https://example.com)"),
+            Some("markdown_link")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[未完"),
+            Some("unclosed_bracket")
+        );
+    }
+
+    #[test]
+    fn location_marker_parses_multibyte_name_and_address() {
+        assert_eq!(
+            WhatsAppLocation::parse("35.6, 139.7, \"東京, タワー\", 住所 日本"),
+            Some(WhatsAppLocation {
+                lat: 35.6,
+                lng: 139.7,
+                name: Some("東京, タワー".to_string()),
+                address: Some("住所 日本".to_string()),
+            })
+        );
+        assert_eq!(
+            WhatsAppLocation::parse("1,2,名前,住所, 二"),
+            Some(WhatsAppLocation {
+                lat: 1.0,
+                lng: 2.0,
+                name: Some("名前".to_string()),
+                address: Some("住所, 二".to_string()),
+            })
+        );
+        assert_eq!(
+            WhatsAppLocation::parse("1,2,\"未完の名前"),
+            Some(WhatsAppLocation {
+                lat: 1.0,
+                lng: 2.0,
+                name: Some("未完の名前".to_string()),
+                address: None,
+            })
+        );
+    }
+
     #[test]
     fn new_approval_token_is_6_char_alphanumeric() {
         let token = super::new_approval_token();
@@ -1862,6 +1868,7 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -1936,6 +1943,7 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -1952,6 +1960,52 @@ mod tests {
             resolution.suppresses_message(),
             "a consumed approval must not fall through after its receiver closes"
         );
+        assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_resolution_rejects_unoffered_action() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending.lock().await.insert(
+            "approval-id".to_string(),
+            PendingApproval {
+                sender: tx,
+                destination: "room-a".to_string(),
+                tool_name: "tool".to_string(),
+                offered_actions: Some(vec![
+                    ChannelApprovalResponse::Approve,
+                    ChannelApprovalResponse::Deny,
+                ]),
+            },
+        );
+
+        // A callback action that the card never offered must not consume the
+        // pending approval or reach the receiver.
+        let forged = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::AlwaysApprove,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(forged, PendingApprovalResolution::Rejected);
+        assert!(pending.lock().await.contains_key("approval-id"));
+
+        // An action the card did offer still resolves normally.
+        let offered = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::Approve,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(offered, PendingApprovalResolution::Resolved);
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
         assert!(pending.lock().await.is_empty());
     }
 
