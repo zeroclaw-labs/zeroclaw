@@ -184,20 +184,7 @@ impl Tool for CronAddTool {
     }
 
     fn description(&self) -> &str {
-        "Create a scheduled cron job (shell or agent) with cron/at/after/every schedules. \
-         Use job_type='agent' with a prompt to run the AI agent on schedule. \
-         For relative one-shot reminders such as 'in 10 minutes' or 'after 2 hours', \
-         use schedule={\"kind\":\"after\",\"after_seconds\":...}; the runtime resolves it \
-         with the live clock when the tool executes. \
-         To deliver output to a configured channel, set \
-         delivery={\"mode\":\"announce\",\"channel\":\"discord\",\"to\":\"<channel_id_or_chat_id>\"}. \
-         For webhook deliveries that must thread through the originating conversation, also set \
-         delivery.thread_id=\"<reply_target>\". \
-         Omitted delivery defaults to the current conversation only in supported channel turns \
-         with a reply target; otherwise it keeps mode 'none'. When delivery.mode is 'none', output is \
-         recorded in run history and no channel delivery is attempted. Do not say a reminder \
-         has a delivery destination unless the created job output has delivery_configured=true. \
-         This is the preferred tool for sending scheduled/delayed messages to users via channels."
+        crate::i18n::get_tool_description("cron_add").unwrap_or_default()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -283,7 +270,7 @@ impl Tool for CronAddTool {
                 },
                 "delivery": {
                     "type": "object",
-                    "description": "Optional delivery config to send job output to a channel after each run. When created from a supported channel turn with a reply target, omitted fields default to announcing back to that conversation. Otherwise omitted delivery keeps mode 'none': output is recorded in run history but no channel delivery is attempted.",
+                    "description": crate::i18n::get_required_tool_string("tool-cron-add-param-delivery"),
                     "properties": {
                         "mode": {
                             "type": "string",
@@ -676,6 +663,11 @@ mod tests {
             tool.description().contains("delivery_configured=true"),
             "cron_add description must name the created-job evidence required before delivery claims"
         );
+        assert_eq!(
+            tool.description(),
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
+            "native cron_add specs must use the localized tool catalog"
+        );
         let schema = tool.parameters_schema();
         let delivery_description = schema["properties"]["delivery"]["description"]
             .as_str()
@@ -683,6 +675,11 @@ mod tests {
         assert!(
             delivery_description.contains("no channel delivery is attempted"),
             "delivery schema must explain the no-destination fallback: {delivery_description}"
+        );
+        assert_eq!(
+            delivery_description,
+            crate::i18n::get_required_tool_string("tool-cron-add-param-delivery"),
+            "delivery schema text must come from the localized tool catalog"
         );
     }
 

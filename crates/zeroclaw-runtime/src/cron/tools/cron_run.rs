@@ -131,10 +131,7 @@ impl Tool for CronRunTool {
     }
 
     fn description(&self) -> &str {
-        "Force-run a cron job immediately and record run history. The output field is execution output, \
-         not proof of delivery; do not treat reminder text there as evidence that the user received \
-         or will receive a message. Use delivery, output_delivered, and delivery_configured to \
-         describe delivery accurately."
+        crate::i18n::get_tool_description("cron_run").unwrap_or_default()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

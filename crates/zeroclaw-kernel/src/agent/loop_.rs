@@ -2133,15 +2133,11 @@ pub async fn run_with_capability_source(
         }
         tool_descs.push((
             "cron_add",
-            crate::i18n::get_tool_description("cron_add").unwrap_or(
-                "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent. Omitted delivery defaults back to the conversation only for supported channel turns with a reply target; delivery mode 'none' records output without channel delivery. Check delivery_configured before saying a job has a delivery destination.",
-            ),
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
         ));
         tool_descs.push((
             "cron_list",
-            crate::i18n::get_tool_description("cron_list").unwrap_or(
-                "List all cron jobs with schedule, status, metadata, and whether delivery is configured.",
-            ),
+            crate::i18n::get_tool_description("cron_list").unwrap_or_default(),
         ));
         tool_descs.push(("cron_remove", "Remove a cron job by job_id."));
         tool_descs.push((
@@ -2150,9 +2146,7 @@ pub async fn run_with_capability_source(
     ));
         tool_descs.push((
             "cron_run",
-            crate::i18n::get_tool_description("cron_run").unwrap_or(
-                "Force-run a cron job immediately and record a run history entry. Execution output is not proof of delivery; check the delivery fields before describing delivery.",
-            ),
+            crate::i18n::get_tool_description("cron_run").unwrap_or_default(),
         ));
         tool_descs.push(("cron_runs", "Show recent run history for a cron job."));
         tool_descs.push((

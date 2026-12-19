@@ -61,11 +61,23 @@ pub fn init(locale: &str) {
     CLI_FTL_SOURCES.get_or_init(|| load_cli_ftl_sources(locale));
 }
 
+/// Get a tool catalog string by key (e.g. "tool-cron-add-param-delivery").
+pub fn get_tool_string(key: &str) -> Option<&'static str> {
+    let map = DESCRIPTIONS.get_or_init(|| load_descriptions(active_locale()));
+    map.get(key).map(String::as_str)
+}
+
+/// Get a required tool catalog string by key, reporting missing Fluent strings centrally.
+pub fn get_required_tool_string(key: &str) -> String {
+    get_tool_string(key)
+        .map(str::to_string)
+        .unwrap_or_else(|| missing_tool_string(key))
+}
+
 /// Get a tool description by tool name (e.g. "shell", "file_read").
 pub fn get_tool_description(tool_name: &str) -> Option<&'static str> {
-    let map = DESCRIPTIONS.get_or_init(|| load_descriptions(active_locale()));
     let key = format!("tool-{}", tool_name.replace('_', "-"));
-    map.get(&key).map(String::as_str)
+    get_tool_string(&key)
 }
 
 /// Get a CLI string by key (e.g. "cli-config-about").
@@ -131,6 +143,17 @@ fn missing_cli_string(key: &str) -> String {
             .with_outcome(zeroclaw_log::EventOutcome::Unknown)
             .with_attrs(serde_json::json!({"error_key": "i18n.missing_cli_string", "key": key})),
         "missing CLI Fluent string"
+    );
+    format!("{{{key}}}")
+}
+
+fn missing_tool_string(key: &str) -> String {
+    zeroclaw_log::record!(
+        WARN,
+        zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(serde_json::json!({"error_key": "i18n.missing_tool_string", "key": key})),
+        "missing tool Fluent string"
     );
     format!("{{{key}}}")
 }
@@ -425,6 +448,7 @@ mod tests {
             let map = format_ftl_messages(source, locale);
             for (key, machine_field) in [
                 ("tool-cron-add", "delivery_configured=true"),
+                ("tool-cron-add-param-delivery", "'none'"),
                 ("tool-cron-list", "delivery_configured=false"),
                 ("tool-cron-run", "output_delivered"),
             ] {
@@ -449,6 +473,16 @@ mod tests {
         assert!(
             english["tool-cron-run"].contains("not proof of delivery"),
             "cron_run must separate execution output from delivery"
+        );
+        assert!(
+            english["tool-cron-add"].contains("after_seconds")
+                && english["tool-cron-add"].contains("delivery.thread_id"),
+            "cron_add catalog text must preserve the native scheduling and threading guidance"
+        );
+        assert!(
+            english["tool-cron-add"].contains("schedule={\"kind\":\"after\"")
+                && english["tool-cron-add"].contains("delivery={\"mode\":\"announce\""),
+            "cron_add catalog examples must render literal JSON braces"
         );
     }
 

@@ -33,9 +33,7 @@ impl Tool for CronListTool {
     }
 
     fn description(&self) -> &str {
-        "List the scheduled cron jobs owned by this agent, including delivery configuration. \
-         delivery_configured=false means job output is recorded but no delivery channel \
-         destination is configured."
+        crate::i18n::get_tool_description("cron_list").unwrap_or_default()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
