@@ -1807,8 +1807,8 @@ impl SessionBackend for SqliteSessionBackend {
         transaction
             .execute(
                 "UPDATE session_metadata SET message_count = 0, last_activity = ?1,
-             trim_breadcrumb = NULL, title = NULL, prompt_incarnation = lower(hex(randomblob(16)))
-             WHERE session_key = ?2",
+             trim_breadcrumb = NULL, title = NULL, prompt_incarnation = lower(hex(randomblob(16))),
+             transcript_generation = transcript_generation + 1 WHERE session_key = ?2",
                 params![Utc::now().to_rfc3339(), session_key],
             )
             .map_err(std::io::Error::other)?;
@@ -3802,18 +3802,16 @@ mod tests {
         backend
             .set_session_prompt("reset", "task", "current task")
             .unwrap();
+        let transcript = backend.transcript_token("reset").unwrap();
         assert!(
             backend
-                .set_generated_session_title(
-                    "reset",
-                    "Old topic",
-                    backend.transcript_token("reset")
-                )
+                .set_generated_session_title("reset", "Old topic", Some(transcript))
                 .unwrap()
         );
         backend.set_session_name("reset", "Kept").unwrap();
 
         assert_eq!(backend.reset_session("reset").unwrap(), 1);
+        assert_eq!(backend.transcript_token("reset"), Some(transcript + 1));
         assert!(backend.list_session_prompts("reset").unwrap().is_empty());
         let meta = backend.get_session_metadata("reset").unwrap();
         assert_eq!(meta.title, None);
@@ -3866,13 +3864,10 @@ mod tests {
         backend
             .set_session_trim_breadcrumb("session", true)
             .unwrap();
+        let transcript = backend.transcript_token("session").unwrap();
         assert!(
             backend
-                .set_generated_session_title(
-                    "session",
-                    "Original topic",
-                    backend.transcript_token("session")
-                )
+                .set_generated_session_title("session", "Original topic", Some(transcript))
                 .unwrap()
         );
         {
@@ -3885,6 +3880,7 @@ mod tests {
         }
 
         assert!(backend.reset_session("session").is_err());
+        assert_eq!(backend.transcript_token("session"), Some(transcript));
         assert_eq!(backend.load("session").len(), 1);
         assert_eq!(backend.list_session_prompts("session").unwrap().len(), 1);
         assert_eq!(
