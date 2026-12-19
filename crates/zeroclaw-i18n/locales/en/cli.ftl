@@ -669,6 +669,8 @@ cli-sop-location = {"  "}Location:       {$value}
 cli-sop-triggers = {"  "}Triggers:
 cli-sop-steps = {"  "}Steps:
 cli-sop-step-tools = Tools: {$tools}
+cli-sop-workshop-description = Description for a generated SOP. Required only when manifest_toml is missing or blank.
+cli-sop-workshop-manifest = Complete SOP.toml content for propose. Leave this blank or omit it to generate a manual trigger from sop_name and description.
 
 # ── memory (zeroclaw memory) ──
 cli-memory-reindex-about = Rebuild memory indexes and fill missing embeddings
