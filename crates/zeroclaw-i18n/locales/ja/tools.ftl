@@ -28,10 +28,10 @@ tool-cloud-ops = クラウド変換アドバイザリーツール。IaCプラン
 tool-cloud-patterns = クラウドパターンライブラリ。ワークロード説明を指定すると、適用可能なクラウドネイティブアーキテクチャパターン（コンテナ化、サーバーレス、データベース現代化など）を提案します。
 tool-composio = Composio経由で1000以上のアプリ（Gmail、Notion、GitHub、Slack等）でアクションを実行します。action='list'で利用可能なアクション（パラメータ名を含む）を確認します。action='execute'でaction_name/tool_slugとparamsを指定して実行します。正確なparamsが不確実な場合は、'text'に自然言語の説明を記述してください（Composioが正しいパラメータをNLPで解決します）。action='list_accounts'またはaction='connected_accounts'でOAuth接続アカウントを一覧表示します。action='connect'でapp/auth_config_idを指定するとOAuth URLが取得できます。connected_account_idは省略すると自動解決されます。
 tool-content-search = ワークスペース内のregexパターンでファイルコンテンツを検索します。ripgrep（rg）をサポートし、grepまたは内部検索をフォールバックとして使用。出力モード：'content'（マッチ行とコンテキスト）、'files_with_matches'（ファイルパスのみ）、'count'（ファイルごとのマッチ数）。例：pattern='fn main'、include='*.rs'、output_mode='content'。
-tool-cron-add = cron/at/everyスケジュール付きのスケジュール済みcronジョブ（シェルまたはエージェント）を作成します。job_type='agent'でPromptを使用してAIエージェントをスケジュール実行します。出力をチャネル（Discord、Telegram、Slack、Mattermost、Matrix）に配信するには、delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}を設定します。これは、チャネル経由でユーザーにスケジュール/遅延メッセージを送信するための推奨ツールです。
-tool-cron-list = すべてのスケジュール済みcronジョブを一覧表示
+tool-cron-add = cron/at/everyスケジュール付きのスケジュール済みcronジョブ（シェルまたはエージェント）を作成します。job_type='agent'でPromptを使用してAIエージェントをスケジュール実行します。出力をチャネル（Discord、Telegram、Slack、Mattermost、Matrix）に配信するには、delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}を設定します。deliveryを省略した場合やdelivery.modeが'none'の場合、ジョブは実行されますが、出力は実行履歴に記録されるだけで、チャネル配信は試行されません。作成されたジョブ出力にdelivery_configured=trueがある場合を除き、リマインダーに配信先があると言ってはいけません。これは、チャネル経由でユーザーにスケジュール/遅延メッセージを送信するための推奨ツールです。
+tool-cron-list = すべてのスケジュール済みcronジョブを配信設定とともに一覧表示します。delivery_configured=falseは、ジョブ出力が記録されるものの、配信チャネルの宛先が設定されていないことを意味します。
 tool-cron-remove = IDでcronジョブを削除
-tool-cron-run = cronジョブを即座に強制実行し、実行履歴を記録
+tool-cron-run = cronジョブを即座に強制実行し、実行履歴を記録します。outputフィールドは実行出力であり、配信の証拠ではありません。そこにあるリマインダー本文を、ユーザーがメッセージを受け取った、または今後受け取る証拠として扱わないでください。delivery、output_delivered、delivery_configuredを使って配信を正確に説明してください。
 tool-cron-runs = cronジョブの最近の実行履歴を一覧表示
 tool-cron-update = 既存のcronジョブにパッチを適用（スケジュール、コマンド、プロンプト、有効、配信、モデル等）
 tool-data-management = 共有データディレクトリの保持プレビューとストレージ統計

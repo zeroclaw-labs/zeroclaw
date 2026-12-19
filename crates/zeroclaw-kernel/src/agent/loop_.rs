@@ -2133,11 +2133,11 @@ pub async fn run_with_capability_source(
         }
         tool_descs.push((
         "cron_add",
-        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent.",
+        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent. Jobs with delivery mode 'none' record output but do not send it to a delivery channel; check delivery_configured before saying a job has a delivery destination.",
     ));
         tool_descs.push((
             "cron_list",
-            "List all cron jobs with schedule, status, and metadata.",
+            "List all cron jobs with schedule, status, metadata, and whether delivery is configured.",
         ));
         tool_descs.push(("cron_remove", "Remove a cron job by job_id."));
         tool_descs.push((
@@ -2146,7 +2146,7 @@ pub async fn run_with_capability_source(
     ));
         tool_descs.push((
             "cron_run",
-            "Force-run a cron job immediately and record a run history entry.",
+            "Force-run a cron job immediately and record a run history entry. Execution output is not proof of delivery; check the delivery fields before describing delivery.",
         ));
         tool_descs.push(("cron_runs", "Show recent run history for a cron job."));
         tool_descs.push((

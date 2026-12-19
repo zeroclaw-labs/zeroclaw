@@ -51,13 +51,13 @@ tool-composio = Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHu
 
 tool-content-search = Search file contents by regex pattern within the workspace. Supports ripgrep (rg) with grep or internal fallback. Output modes: 'content' (matching lines with context), 'files_with_matches' (file paths only), 'count' (match counts per file). Example: pattern='fn main', include='*.rs', output_mode='content'.
 
-tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. To deliver output to a channel (Discord, Telegram, Slack, Mattermost, Matrix), set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. This is the preferred tool for sending scheduled/delayed messages to users via channels.
+tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. To deliver output to a channel (Discord, Telegram, Slack, Mattermost, Matrix), set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. If delivery is omitted or delivery.mode is 'none', the job still runs but output is only recorded in run history and no channel delivery is attempted. Do not say a reminder has a delivery destination unless the created job output has delivery_configured=true. This is the preferred tool for sending scheduled/delayed messages to users via channels.
 
-tool-cron-list = List all scheduled cron jobs
+tool-cron-list = List all scheduled cron jobs, including delivery configuration. delivery_configured=false means job output is recorded but no delivery channel destination is configured.
 
 tool-cron-remove = Remove a cron job by id
 
-tool-cron-run = Force-run a cron job immediately and record run history
+tool-cron-run = Force-run a cron job immediately and record run history. The output field is execution output, not proof of delivery; do not treat reminder text there as evidence that the user received or will receive a message. Use delivery, output_delivered, and delivery_configured to describe delivery accurately.
 
 tool-cron-runs = List recent run history for a cron job
 
