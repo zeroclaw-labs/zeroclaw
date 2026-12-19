@@ -325,3 +325,7 @@ wiremock = "0.6"
 # waits without the suite sleeping for it. Dev-only, and the same feature
 # zeroclaw-providers already carries for the same reason.
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
