@@ -47,6 +47,7 @@ use zeroclaw_api::jsonrpc::{
 };
 use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall, ToolResultMessage};
 use zeroclaw_api::runtime_status::{RuntimeConfigKind, RuntimeShellProfile};
+use zeroclaw_api::session_keys::sanitize_session_key;
 use zeroclaw_commands::{CommandSurface, commands_for_surface};
 
 // The method table, wire types, notification names and protocol version are
@@ -114,8 +115,8 @@ pub trait MethodAuthzExt {
     /// variant without classifying it is a COMPILE ERROR — a new method
     /// cannot be dispatched unclassified. The explicit
     /// [`MethodAuthz::Handshake`] sentinel (rather than an `Option`) keeps
-    /// every ungated method greppable and deliberate; initialize and mTLS
-    /// certificate renewal are the only transport-authenticated ones.
+    /// every ungated method greppable and deliberate; initialize and the mTLS
+    /// device methods are the only transport-authenticated ones.
     fn authz(self) -> MethodAuthz;
 }
 
@@ -132,6 +133,11 @@ impl MethodAuthzExt for Method {
             // certificate being renewed is still active. Transport-authenticated
             // like initialize.
             M::CertRenew => return MethodAuthz::Handshake,
+            // Device refresh and sign-out are authenticated by the presenting
+            // mTLS certificate, like certificate renewal. The handlers refuse
+            // every non-WSS transport and every certificate the ledger does
+            // not currently accept. They do not bind a principal.
+            M::OidcRefresh | M::OidcSignOut => return MethodAuthz::Handshake,
 
             M::Status | M::Health => (Resource::System, Verb::Read),
             M::DoctorRun => (Resource::System, Verb::Execute),
@@ -272,6 +278,72 @@ struct TurnCompleteExtras {
     usage: Option<crate::rpc::types::TurnUsageTotals>,
 }
 type BoxRpcFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = RpcResult> + Send + 'a>>;
+
+const DEVICE_AUTH_REQUIRED: &str = "device authentication required";
+const DEVICE_REFRESH_RETRY: &str = "device refresh is temporarily unavailable; retry";
+const DEVICE_REFRESH_REFUSED: &str = "device refresh was refused";
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn send_device_auth_frame(
+    permit: tokio::sync::mpsc::OwnedPermit<String>,
+    id: &Value,
+    body: Result<Value, JsonRpcError>,
+) -> bool {
+    let response = match body {
+        Ok(result) => JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION,
+            result: Some(result),
+            error: None,
+            id: id.clone(),
+        },
+        Err(error) => JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION,
+            result: None,
+            error: Some(error),
+            id: id.clone(),
+        },
+    };
+    let Ok(frame) = serde_json::to_string(&response) else {
+        return false;
+    };
+    permit.send(frame);
+    true
+}
+
+struct DeviceRefreshCheck {
+    auth: Arc<crate::rpc::auth::RpcInboundAuth>,
+    provider: String,
+}
+
+#[async_trait::async_trait]
+impl crate::security::auth_provider::RefreshedAccessCheck for DeviceRefreshCheck {
+    async fn accept_refreshed_access(
+        &self,
+        binding: &crate::security::auth_provider::GrantBinding,
+        access_token: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .verify_refreshed_access(binding, access_token)
+            .await?
+            .is_some())
+    }
+
+    async fn verify_refreshed_access(
+        &self,
+        binding: &crate::security::auth_provider::GrantBinding,
+        access_token: &str,
+    ) -> anyhow::Result<Option<crate::security::auth_provider::RefreshVerification>> {
+        self.auth
+            .verify_refreshed_device_access(&self.provider, access_token, binding)
+            .await
+    }
+}
 
 fn rpc_err(code: i32, msg: impl Into<String>) -> JsonRpcError {
     JsonRpcError {
@@ -740,19 +812,64 @@ pub(crate) struct RpcConfigCommitEffects {
 /// pre-commit save failure leaves the published pair untouched.
 async fn save_and_publish_config_detached(
     commit: &crate::live_config_authority::ConfigCommit,
+    auth: &crate::rpc::auth::RpcInboundAuth,
     revision: zeroclaw_config::live::ConfigRevision,
     mut snapshot: zeroclaw_config::schema::Config,
-) -> Result<(), JsonRpcError> {
-    Box::pin(snapshot.save_dirty())
-        .await
-        .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config save failed: {e}")))?;
+) -> Result<Option<crate::rpc::auth::DeviceRefreshFence>, JsonRpcError> {
+    let fence = auth.prepare_device_refresh_fence(&snapshot).map_err(|error| {
+        rpc_err(
+            INVALID_PARAMS,
+            format!(
+                "provider binding change refused; device refresh grants could not be fenced: {error:#}"
+            ),
+        )
+    })?;
+    if let Err(error) = Box::pin(snapshot.save_dirty()).await {
+        if let Some(fence) = fence
+            && let Err(abort_error) = auth.abort_device_refresh_fence(fence)
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({ "error": format!("{abort_error:#}") })),
+                "device refresh fence could not be cleared after a failed config save; affected refresh stays unavailable"
+            );
+        }
+        return Err(rpc_err(
+            INTERNAL_ERROR,
+            format!("Config save failed: {error}"),
+        ));
+    }
     commit
         .publish(revision, snapshot)
         .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config publication failed: {e}")))?;
-    Ok(())
+    Ok(fence)
 }
 
-fn publish_accepted_config_policy(auth: &crate::rpc::auth::RpcInboundAuth, accepted: &Config) {
+fn finalize_device_refresh_fence(
+    auth: &crate::rpc::auth::RpcInboundAuth,
+    fence: Option<crate::rpc::auth::DeviceRefreshFence>,
+    accepted: &Config,
+) {
+    let Some(fence) = fence else {
+        return;
+    };
+    if let Err(error) = auth.finalize_device_refresh_fence(fence, accepted) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+            "device refresh fence could not be finalized; affected refresh stays unavailable"
+        );
+    }
+}
+
+fn publish_accepted_config_policy(
+    auth: &crate::rpc::auth::RpcInboundAuth,
+    accepted: &Config,
+) -> bool {
     let accepted_revision = auth.accepted_revision().saturating_add(1);
     if let Err(error) = auth.publish_accepted(accepted, accepted_revision) {
         ::zeroclaw_log::record!(
@@ -762,7 +879,9 @@ fn publish_accepted_config_policy(auth: &crate::rpc::auth::RpcInboundAuth, accep
                 .with_attrs(::serde_json::json!({ "error": format!("{error}") })),
             "config saved but the authorization policy was rejected; the previous policy remains in effect"
         );
+        return false;
     }
+    true
 }
 
 /// Map a refused config-commit admission to its RPC error. A refused
@@ -1089,6 +1208,7 @@ impl RpcDispatcher {
         access_policy: RpcAccessPolicy,
         local_session_channel_factory: Option<LocalRpcSessionChannelFactory>,
     ) -> Self {
+        crate::install_default_ports();
         Self {
             ctx,
             rpc: Arc::new(RpcOutbound::new(writer_tx)),
@@ -2054,6 +2174,64 @@ impl RpcDispatcher {
             "forwarded client environment is not retained for this connection"
         );
         std::collections::HashMap::new()
+    }
+
+    /// Connection origin and live read authority own this private UI capability.
+    /// An unbound direct adapter cannot inherit local native RPC permission.
+    fn local_file_diffs_allowed(&self, agent_alias: &str) -> bool {
+        let lease = self.ctx.auth.hold_authority();
+        self.local_file_diffs_allowed_under(&lease, agent_alias)
+    }
+
+    fn local_file_diffs_allowed_under(
+        &self,
+        lease: &crate::rpc::auth::AuthorityLease<'_>,
+        agent_alias: &str,
+    ) -> bool {
+        use zeroclaw_api::grants::{Resource, Verb};
+        if self.transport_kind != crate::rpc::transport::TransportKind::Local
+            || self.access_policy != RpcAccessPolicy::TrustedLocal
+            || self.connection_cancel.is_cancelled()
+        {
+            return false;
+        }
+        let Some(auth) = self.auth.as_ref() else {
+            return false;
+        };
+        current_authority_under(lease, auth, Method::SessionPrompt).is_ok_and(|grants| {
+            grants.admin
+                || (grants.permits(Resource::Files, Verb::Read)
+                    && grants.permits(Resource::Sessions, Verb::Read)
+                    && grants.may_use_agent(agent_alias))
+        })
+    }
+
+    async fn forward_local_file_diff(
+        &self,
+        session_id: &str,
+        agent_alias: &str,
+        event: &TurnEvent,
+    ) {
+        let TurnEvent::LocalFileDiff { id, diff } = event else {
+            return;
+        };
+        let params = serde_json::json!({
+            "type": "local_file_diff",
+            "session_id": session_id,
+            "tool_call_id": id,
+            "previous": diff.previous(),
+            "written": diff.written(),
+        });
+        let notification = JsonRpcNotification::new(notification::SESSION_UPDATE, params);
+        if let Ok(serialized) = serde_json::to_string(&notification) {
+            // Order the final authority check and enqueue before any policy
+            // revocation. A full queue drops this private payload immediately;
+            // waiting for space could send it after its grants are revoked.
+            let lease = self.ctx.auth.hold_authority();
+            if self.local_file_diffs_allowed_under(&lease, agent_alias) {
+                let _ = self.rpc.try_send_raw(serialized);
+            }
+        }
     }
 
     /// A caller that is not this host's local IPC: the WSS listener, or the
@@ -3140,61 +3318,74 @@ impl RpcDispatcher {
             // accounting live until the effects below finish.
             let _config_reservations = effects.config_reservations;
             let result =
-                save_and_publish_config_detached(&commit, revision, snapshot.clone()).await;
-            if result.is_ok() {
-                let accepted = Arc::new(commit.current_config());
-                publish_accepted_config_policy(&ctx.auth, &accepted);
-                // The daemon's cost tracker keeps its own copy of `[cost]`,
-                // taken when the daemon started. Hand it the accepted
-                // section so a raised or lowered limit binds the next budget
-                // check (including the next provider call of a turn already
-                // running) without a restart.
-                if let Some(tracker) = ctx.cost_tracker.as_ref() {
-                    tracker.update_config(accepted.cost.clone());
-                }
-                Self::apply_prepared_live_sessions_refresh(
-                    Arc::clone(&ctx),
-                    effects.prepared_sessions,
-                    Arc::clone(&accepted),
-                    Some(revision),
-                )
-                .await;
-                drain_channel_generation_without_dispatcher(
-                    Arc::clone(&sessions),
-                    effects.channel_generation,
-                    reload_tx,
-                    gateway_shutdown_tx,
-                )
-                .await;
-                if let Some((config_path, annotations)) = effects.comments
-                    && let Err(error) =
-                        zeroclaw_config::comment_writer::apply_comments(&config_path, &annotations)
-                            .await
-                {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                save_and_publish_config_detached(&commit, &ctx.auth, revision, snapshot.clone())
+                    .await;
+            match result {
+                Ok(fence) => {
+                    let accepted = Arc::new(commit.current_config());
+                    if publish_accepted_config_policy(&ctx.auth, &accepted) {
+                        finalize_device_refresh_fence(&ctx.auth, fence, &accepted);
+                    }
+                    // The daemon's cost tracker keeps its own copy of `[cost]`,
+                    // taken when the daemon started. Hand it the accepted
+                    // section so a raised or lowered limit binds the next budget
+                    // check (including the next provider call of a turn already
+                    // running) without a restart.
+                    if let Some(tracker) = ctx.cost_tracker.as_ref() {
+                        tracker.update_config(accepted.cost.clone());
+                    }
+                    Self::apply_prepared_live_sessions_refresh(
+                        Arc::clone(&ctx),
+                        effects.prepared_sessions,
+                        Arc::clone(&accepted),
+                        Some(revision),
+                    )
+                    .await;
+                    drain_channel_generation_without_dispatcher(
+                        Arc::clone(&sessions),
+                        effects.channel_generation,
+                        reload_tx,
+                        gateway_shutdown_tx,
+                    )
+                    .await;
+                    if let Some((config_path, annotations)) = effects.comments
+                        && let Err(error) = zeroclaw_config::comment_writer::apply_comments(
+                            &config_path,
+                            &annotations,
+                        )
+                        .await
+                    {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                             .with_attrs(::serde_json::json!({"error": error.to_string()})),
-                        "failed to apply config/set comment to config.toml"
-                    );
-                }
-                if let Some((old_config, agent_aliases)) = effects.channel_handle_refresh {
-                    for agent_alias in agent_aliases {
-                        refresh_live_channel_handles_between_configs_detached(
-                            &sessions,
-                            &old_config,
-                            &snapshot,
-                            &agent_alias,
-                        )
-                        .await;
+                            "failed to apply config/set comment to config.toml"
+                        );
                     }
+                    if let Some((old_config, agent_aliases)) = effects.channel_handle_refresh {
+                        for agent_alias in agent_aliases {
+                            refresh_live_channel_handles_between_configs_detached(
+                                &sessions,
+                                &old_config,
+                                &snapshot,
+                                &agent_alias,
+                            )
+                            .await;
+                        }
+                    }
+                    for provider in effects.memory_provider_refs {
+                        Self::refresh_memory_embedder_for_model_provider(
+                            &ctx, &accepted, &provider,
+                        );
+                    }
+                    Ok(revision)
                 }
-                for provider in effects.memory_provider_refs {
-                    Self::refresh_memory_embedder_for_model_provider(&ctx, &accepted, &provider);
-                }
+                Err(error) => Err(error),
             }
-            result.map(|()| revision)
         }));
         task.await
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config commit task failed: {e}")))?
@@ -3437,6 +3628,18 @@ impl RpcDispatcher {
             self.commit_session_messages(req_id, params).await;
             return;
         }
+        // A notification must not redeem or delete a grant. Refresh also
+        // sends through a reserved frame so the access token is not buffered
+        // across an unguarded write.
+        if matches!(method, Method::OidcRefresh | Method::OidcSignOut) {
+            if is_notification {
+                return;
+            }
+            if method == Method::OidcRefresh {
+                self.commit_oidc_refresh(req_id, params).await;
+                return;
+            }
+        }
         let result = match method {
             // Core
             Method::Initialize => self.handle_initialize(params).await,
@@ -3627,6 +3830,10 @@ impl RpcDispatcher {
             Method::QuickstartApply => Box::pin(self.handle_quickstart_apply(params)).await,
             Method::QuickstartDismiss => self.handle_quickstart_dismiss(params),
             Method::CertRenew => self.handle_renew_cert(params).await,
+            Method::OidcRefresh => {
+                Err(rpc_err(INTERNAL_ERROR, "device refresh was not dispatched"))
+            }
+            Method::OidcSignOut => self.handle_oidc_sign_out(params).await,
 
             Method::SopsList => self.handle_sops_list(),
             Method::SopsGet => self.handle_sops_get(params),
@@ -4025,6 +4232,364 @@ impl RpcDispatcher {
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("ledger delivery record: {e}")))?;
 
         Ok(response)
+    }
+
+    fn admit_device_oidc(&self, params: &Value) -> Result<(String, String), JsonRpcError> {
+        if self.transport_kind != crate::rpc::transport::TransportKind::Wss
+            || self.peer_cert_fingerprint.is_none()
+        {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
+        }
+        let fingerprint = self
+            .peer_cert_fingerprint
+            .clone()
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED))?;
+        let parsed: OidcDeviceAuthParams = serde_json::from_value(params.clone())
+            .map_err(|_| rpc_err(INVALID_PARAMS, "invalid device authentication parameters"))?;
+        let Some(alias) = parsed
+            .auth_provider
+            .strip_prefix("oidc.")
+            .filter(|alias| !alias.is_empty())
+        else {
+            return Err(rpc_err(
+                INVALID_PARAMS,
+                "invalid device authentication parameters",
+            ));
+        };
+        if self
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.identity.method != zeroclaw_api::principal::AuthMethod::Oidc)
+        {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
+        }
+        Ok((fingerprint, alias.to_owned()))
+    }
+
+    async fn commit_oidc_refresh(&self, id: Value, params: &Value) {
+        let admitted = match self.admit_device_oidc(params) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                self.send_error(id, error.code, &error.message).await;
+                return;
+            }
+        };
+        match self.refresh_admitted_device(id.clone(), admitted).await {
+            Ok(()) => {}
+            Err(error) => self.send_error(id, error.code, &error.message).await,
+        }
+    }
+
+    async fn refresh_admitted_device(
+        &self,
+        id: Value,
+        admitted: (String, String),
+    ) -> Result<(), JsonRpcError> {
+        let (fingerprint, alias) = admitted;
+        let provider = format!("oidc.{alias}");
+        let (refresher, binding, device_id) = self
+            .load_device_refresh_target(&fingerprint, &alias, &provider)
+            .await?;
+        let started = unix_now();
+        let exchange = self.device_refresh_exchange(&alias, &provider, &binding)?;
+        let check = DeviceRefreshCheck {
+            auth: Arc::clone(&self.ctx.auth),
+            provider: provider.clone(),
+        };
+        let attempt = refresher
+            .refresh_bound(&exchange, &check, &binding, &device_id)
+            .await
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?;
+        let access = match attempt {
+            crate::security::auth_provider::RefreshAttempt::Released(access) => access,
+            crate::security::auth_provider::RefreshAttempt::Interrupted
+            | crate::security::auth_provider::RefreshAttempt::NotSent
+            | crate::security::auth_provider::RefreshAttempt::Unknown { exhausted: false }
+            | crate::security::auth_provider::RefreshAttempt::Unverified => {
+                return Err(rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY));
+            }
+            crate::security::auth_provider::RefreshAttempt::Gone
+            | crate::security::auth_provider::RefreshAttempt::Refused { .. }
+            | crate::security::auth_provider::RefreshAttempt::Unknown { exhausted: true } => {
+                return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+            }
+        };
+        let Some(permit) = self.rpc.reserve_frame().await else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        self.ctx.auth.wait_refresh_release_pause().await;
+        let elapsed = unix_now().saturating_sub(started);
+        let auth = Arc::clone(&self.ctx.auth);
+        let config = self.ctx.config.clone();
+        let fingerprint = fingerprint.clone();
+        let alias = alias.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut permit = Some(permit);
+            let send_error_frame = |permit: &mut Option<tokio::sync::mpsc::OwnedPermit<String>>,
+                                    code: i32,
+                                    message: &str| {
+                if let Some(permit) = permit.take() {
+                    let _ = send_device_auth_frame(permit, &id, Err(rpc_err(code, message)));
+                }
+            };
+            let live_refresh_enabled = {
+                let live = config.read();
+                live.secrets.encrypt
+                    && live
+                        .oidc
+                        .get(&alias)
+                        .is_some_and(|entry| entry.device_refresh)
+            };
+            if !live_refresh_enabled {
+                send_error_frame(&mut permit, AUTH_REQUIRED, DEVICE_REFRESH_REFUSED);
+                return;
+            }
+            auth.with_accepted_generation(|generation| {
+                let verification = access.verification();
+                let now = unix_now();
+                let generation_ok = verification.authority_generation == Some(generation);
+                let expiry_ok = verification
+                    .expires_at
+                    .is_none_or(|expires_at| expires_at > now)
+                    && verification
+                        .revalidate_by
+                        .is_none_or(|revalidate_by| revalidate_by > now);
+                let mut expires_in = access
+                    .expires_in()
+                    .map(|lifetime| lifetime.saturating_sub(elapsed));
+                if let Some(expires_at) = verification.expires_at {
+                    let remaining = expires_at.saturating_sub(now);
+                    expires_in = Some(
+                        expires_in
+                            .map(|lifetime| lifetime.min(remaining))
+                            .unwrap_or(remaining),
+                    );
+                }
+                if let Some(revalidate_by) = verification.revalidate_by {
+                    let remaining = revalidate_by.saturating_sub(now);
+                    expires_in = Some(
+                        expires_in
+                            .map(|lifetime| lifetime.min(remaining))
+                            .unwrap_or(remaining),
+                    );
+                }
+                if !generation_ok || !expiry_ok || expires_in == Some(0) {
+                    send_error_frame(&mut permit, AUTH_REQUIRED, DEVICE_REFRESH_REFUSED);
+                    return;
+                }
+                let released = refresher.release_to_device(&access, &fingerprint, || {
+                    if let Some(permit) = permit.take() {
+                        let payload = OidcRefreshResult {
+                            access_token: access.access_token().to_owned(),
+                            expires_in,
+                        };
+                        let body = serde_json::to_value(payload)
+                            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY));
+                        let _ = send_device_auth_frame(permit, &id, body);
+                    }
+                });
+                match released {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        send_error_frame(&mut permit, AUTH_REQUIRED, DEVICE_REFRESH_REFUSED);
+                    }
+                    Err(_) => {
+                        send_error_frame(&mut permit, INTERNAL_ERROR, DEVICE_REFRESH_RETRY);
+                    }
+                }
+            });
+        })
+        .await
+        .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?;
+        Ok(())
+    }
+
+    async fn handle_oidc_sign_out(&self, params: &Value) -> RpcResult {
+        let (fingerprint, alias) = self.admit_device_oidc(params)?;
+        let provider = format!("oidc.{alias}");
+        let principal = self.auth.as_ref().map(|auth| auth.principal.id.clone());
+        let (ledger, secrets) = self
+            .ctx
+            .auth
+            .device_refresh_ledger()
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED))?;
+        let taken = tokio::task::spawn_blocking(move || {
+            ledger.take_device_refresh_grant(&fingerprint, &alias, principal.as_ref())
+        })
+        .await
+        .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+        .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?;
+        let taken = match taken {
+            crate::security::cert_ledger::DeviceSignOut::Denied => {
+                return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
+            }
+            crate::security::cert_ledger::DeviceSignOut::Absent => {
+                return to_result(OidcSignOutResult {});
+            }
+            crate::security::cert_ledger::DeviceSignOut::Taken(grant) => grant,
+        };
+        self.revoke_taken_device_grant(&provider, &taken, &secrets)
+            .await;
+        to_result(OidcSignOutResult {})
+    }
+
+    async fn load_device_refresh_target(
+        &self,
+        fingerprint: &str,
+        alias: &str,
+        provider: &str,
+    ) -> Result<
+        (
+            Arc<crate::security::auth_provider::GrantRefresher>,
+            crate::security::auth_provider::GrantBinding,
+            String,
+        ),
+        JsonRpcError,
+    > {
+        if !self.ctx.config.read().secrets.encrypt {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+        }
+        let accepted = self
+            .ctx
+            .auth
+            .accepted_oidc_binding(provider)
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED))?;
+        let (ledger, _secrets) = self
+            .ctx
+            .auth
+            .device_refresh_ledger()
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED))?;
+        let refresher = self
+            .ctx
+            .auth
+            .device_refresher()
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED))?;
+        let fingerprint = fingerprint.to_owned();
+        let alias_for_load = alias.to_owned();
+        let connection_principal = self.auth.as_ref().map(|auth| auth.principal.id.clone());
+        let ledger_for_load = Arc::clone(&ledger);
+        let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+            let entry = ledger_for_load
+                .lookup_by_fingerprint(&fingerprint)?
+                .filter(|entry| {
+                    entry.status == crate::security::cert_ledger::CertStatus::Active
+                        && entry.not_before <= now
+                        && now < entry.not_after
+                })
+                .ok_or_else(|| anyhow::Error::msg("presenting certificate is not active"))?;
+            let grant = ledger_for_load
+                .refresh_grant(&alias_for_load, &entry.device_id)?
+                .ok_or_else(|| anyhow::Error::msg("device refresh grant is absent"))?;
+            Ok((entry.device_id, grant.binding().clone()))
+        })
+        .await
+        .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))?
+        .map_err(|_| rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED))?;
+        let (device_id, binding) = loaded;
+        if binding.alias != alias
+            || binding.issuer != accepted.issuer
+            || binding.client_id != accepted.client_id
+            || provider != format!("oidc.{alias}")
+        {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+        }
+        if connection_principal
+            .as_ref()
+            .is_some_and(|principal| principal != &binding.principal)
+        {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
+        }
+        let configured_matches = self.ctx.config.read().oidc.get(alias).is_some_and(|entry| {
+            entry.device_refresh
+                && entry.issuer == binding.issuer
+                && entry.effective_client_id() == binding.client_id
+        });
+        if !configured_matches {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+        }
+        Ok((refresher, binding, device_id))
+    }
+
+    fn device_refresh_exchange(
+        &self,
+        alias: &str,
+        provider: &str,
+        binding: &crate::security::auth_provider::GrantBinding,
+    ) -> Result<crate::security::auth_provider::Enrollment, JsonRpcError> {
+        let accepted = self
+            .ctx
+            .auth
+            .accepted_oidc_binding(provider)
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED))?;
+        if accepted.issuer != binding.issuer || accepted.client_id != binding.client_id {
+            return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
+        }
+        let config = self.ctx.config.read();
+        let entry = config
+            .oidc
+            .get(alias)
+            .filter(|entry| {
+                entry.device_refresh
+                    && entry.issuer == accepted.issuer
+                    && entry.effective_client_id() == accepted.client_id
+            })
+            .cloned()
+            .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED))?;
+        drop(config);
+        crate::security::auth_provider::Enrollment::new(alias, entry)
+            .map_err(|_| rpc_err(INTERNAL_ERROR, DEVICE_REFRESH_RETRY))
+    }
+
+    async fn revoke_taken_device_grant(
+        &self,
+        provider: &str,
+        taken: &crate::security::auth_provider::SealedRefreshGrant,
+        secrets: &zeroclaw_config::secrets::SecretStore,
+    ) {
+        let Some(alias) = provider.strip_prefix("oidc.") else {
+            return;
+        };
+        let binding = taken.binding();
+        if binding.alias != alias {
+            return;
+        }
+        let Some(accepted) = self.ctx.auth.accepted_oidc_binding(provider) else {
+            return;
+        };
+        if accepted.issuer != binding.issuer || accepted.client_id != binding.client_id {
+            return;
+        }
+        let config = {
+            let config = self.ctx.config.read();
+            if !config.secrets.encrypt {
+                return;
+            }
+            config
+                .oidc
+                .get(alias)
+                .filter(|entry| {
+                    entry.issuer == accepted.issuer
+                        && entry.effective_client_id() == accepted.client_id
+                })
+                .cloned()
+        };
+        let Some(entry) = config else {
+            return;
+        };
+        let Ok(token) = taken.unseal(secrets) else {
+            return;
+        };
+        let Ok(enrollment) = crate::security::auth_provider::Enrollment::new(alias, entry) else {
+            return;
+        };
+        let _ = enrollment
+            .revoke_refresh_token(token.as_str(), taken.client_auth())
+            .await;
     }
 
     async fn handle_status(&self) -> RpcResult {
@@ -5105,8 +5670,8 @@ impl RpcDispatcher {
                 initialize_mcp,
                 exclude_memory,
                 tui_env,
-                self.ctx.sop_engine.clone(),
-                self.ctx.sop_audit.clone(),
+                self.ctx.sop_engine.clone().map(Into::into),
+                self.ctx.sop_audit.clone().map(Into::into),
                 self.principal_tool_narrowing(),
                 Some(execution_capability),
                 acp_session_store,
@@ -6275,8 +6840,8 @@ impl RpcDispatcher {
                 false,
                 exclude_memory,
                 tui_env,
-                self.ctx.sop_engine.clone(),
-                self.ctx.sop_audit.clone(),
+                self.ctx.sop_engine.clone().map(Into::into),
+                self.ctx.sop_audit.clone().map(Into::into),
                 self.principal_tool_narrowing(),
                 Some(execution_capability),
                 Some(Arc::clone(&store)),
@@ -7162,6 +7727,9 @@ impl RpcDispatcher {
             )
             .with_agent_alias(&attribution_agent_alias)
         });
+        let local_file_diffs = self.local_file_diffs_allowed(&agent_alias);
+        let local_diff_agent_alias = agent_alias.clone();
+        let local_diff_delivery = Arc::new(self.spawn_handle());
         let usage_fold = Arc::new(parking_lot::Mutex::new(
             super::turn::TurnUsageFold::default(),
         ));
@@ -7244,6 +7812,7 @@ impl RpcDispatcher {
                 model_provider,
                 model,
                 channel: "rpc",
+                local_file_diffs,
             },
             cost_context,
             self.connection_activity.clone(),
@@ -7257,8 +7826,16 @@ impl RpcDispatcher {
                 let checkpoint_turn_id = checkpoint_turn_id_for_events.clone();
                 let checkpoint_error = Arc::clone(&checkpoint_error_for_events);
                 let checkpoint_cancel = checkpoint_cancel.clone();
+                let local_diff_delivery = Arc::clone(&local_diff_delivery);
+                let local_diff_agent_alias = local_diff_agent_alias.clone();
                 usage_fold_for_events.lock().apply(&event);
                 async move {
+                    if matches!(&event, TurnEvent::LocalFileDiff { .. }) {
+                        local_diff_delivery
+                            .forward_local_file_diff(&sid, &local_diff_agent_alias, &event)
+                            .await;
+                        return;
+                    }
                     if let (
                         Some(store),
                         TurnEvent::Usage {
@@ -7564,7 +8141,7 @@ impl RpcDispatcher {
                 ..
             }) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 let usage = usage_fold.lock().totals(final_context_limits);
                 let safeguard_wire = safeguard_fallback
@@ -7597,7 +8174,7 @@ impl RpcDispatcher {
             }
             Ok(TurnOutcome::Cancelled { partial_text, .. }) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 let cancel_message = match cancel_cause {
                     Some(cause) => {
@@ -7657,7 +8234,7 @@ impl RpcDispatcher {
                 // before the turn started: nothing ran, so the session is idle
                 // again and the caller receives the refusal, with no totals.
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 Err(self
                     .refuse_admitted_prompt(
@@ -7669,7 +8246,7 @@ impl RpcDispatcher {
             }
             Err(e) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "error", Some(&turn_id));
+                    let _ = backend.record_session_state(&session_key, "error", Some(&turn_id));
                 }
                 let user_message = e.user_message().map(str::to_owned);
                 ::zeroclaw_log::record!(
@@ -9245,7 +9822,10 @@ impl RpcDispatcher {
                                 ));
                             }
                             cursor_result = Some((page.next_cursor, page.has_older));
-                            conversation_message_entries(&page.messages)
+                            conversation_message_entries_with_times(
+                                &page.messages,
+                                &page.message_created_at,
+                            )
                         }
                         Err(error) => {
                             let message = error.to_string();
@@ -9282,7 +9862,10 @@ impl RpcDispatcher {
                                 "Session not found or not owned by this principal",
                             ));
                         }
-                        conversation_message_entries(&data.messages)
+                        conversation_message_entries_with_times(
+                            &data.messages,
+                            &data.message_created_at,
+                        )
                     } else {
                         Vec::new()
                     }
@@ -9299,6 +9882,8 @@ impl RpcDispatcher {
                     self.ctx.session_backend.as_ref().ok_or_else(|| {
                         rpc_err(INTERNAL_ERROR, "Session persistence is disabled")
                     })?;
+                // Chat rewrites currently replace every row's timestamp.
+                // Omit those times until the backend preserves message times.
                 backend
                     .load(&key)
                     .into_iter()
@@ -9310,6 +9895,7 @@ impl RpcDispatcher {
                         tool_name: None,
                         tool_input: None,
                         tool_output: None,
+                        created_at: None,
                     })
                     .collect()
             }
@@ -9734,6 +10320,10 @@ impl RpcDispatcher {
 
     async fn handle_memory_list(&self, params: &Value) -> RpcResult {
         let req: MemoryListParams = parse_params(params)?;
+        // Fold a client-supplied session id into the sanitized form the
+        // memory backends store (and rewrite to on open); otherwise a
+        // dotted id stops matching after the SQLite store reopens.
+        let session_id = req.session_id.as_deref().map(sanitize_session_key);
         let category = req.category.as_deref().map(Self::parse_memory_category);
         // The plane follows the caller's identity (private for every
         // authenticated principal, shared for the operator), composed with
@@ -9747,12 +10337,12 @@ impl RpcDispatcher {
                 .list_for_principal(
                     &scope.with_agent(agent),
                     category.as_ref(),
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                 )
                 .await
                 .map_err(|e| Self::map_private_memory_err(&e))?,
             None => mem
-                .list(category.as_ref(), req.session_id.as_deref())
+                .list(category.as_ref(), session_id.as_deref())
                 .await
                 .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory list failed: {e}")))?,
         };
@@ -9763,6 +10353,9 @@ impl RpcDispatcher {
 
     async fn handle_memory_search(&self, params: &Value) -> RpcResult {
         let req: MemorySearchParams = parse_params(params)?;
+        // Same sanitization as `memory/list` so the session filter agrees
+        // with what the backend stores.
+        let session_id = req.session_id.as_deref().map(sanitize_session_key);
         let plane = self.memory_plane(req.plane.as_deref(), Method::MemorySearch)?;
         let (mem, agent) = self
             .memory_for_request(Method::MemorySearch, req.agent.as_deref(), plane.is_some())
@@ -9773,7 +10366,7 @@ impl RpcDispatcher {
                     &scope.with_agent(agent),
                     &req.query,
                     req.limit,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                     req.since.as_deref(),
                     req.until.as_deref(),
                 )
@@ -9783,7 +10376,7 @@ impl RpcDispatcher {
                 .recall(
                     &req.query,
                     req.limit,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                     req.since.as_deref(),
                     req.until.as_deref(),
                 )
@@ -9826,6 +10419,9 @@ impl RpcDispatcher {
 
     async fn handle_memory_store(&self, params: &Value) -> RpcResult {
         let req: MemoryStoreParams = parse_params(params)?;
+        // Store under the sanitized form so the id still matches after
+        // the SQLite store reopens (see `session_keys`).
+        let session_id = req.session_id.as_deref().map(sanitize_session_key);
         let category = req
             .category
             .as_deref()
@@ -9842,14 +10438,21 @@ impl RpcDispatcher {
                     &req.key,
                     &req.content,
                     category,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                 )
                 .await
                 .map_err(|e| Self::map_private_memory_err(&e))?,
-            None => mem
-                .store(&req.key, &req.content, category, req.session_id.as_deref())
-                .await
-                .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory store failed: {e}")))?,
+            None => {
+                use zeroclaw_api::attribution::{MemoryKind, Role};
+
+                // Let the audit wrapper record the attempt even on the no-op backend.
+                mem.store(&req.key, &req.content, category, session_id.as_deref())
+                    .await
+                    .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory store failed: {e}")))?;
+                if mem.role() == Role::Memory(MemoryKind::None) {
+                    return Err(rpc_err(INTERNAL_ERROR, "Memory persistence is disabled"));
+                }
+            }
         }
         to_result(MemoryStoreResult {
             key: req.key,
@@ -10464,14 +11067,10 @@ impl RpcDispatcher {
             .is_some_and(|i| i.is_secret || i.derived_from_secret)
             || Config::prop_is_secret(prop);
         if is_secret_prop
-            && (value_str == zeroclaw_config::traits::MASKED_SECRET
-                || value_str == "****"
-                || value_str.is_empty())
+            && let Some(refusal) =
+                zeroclaw_config::helpers::secret_api_write_refusal(prop, &value_str)
         {
-            return Err(rpc_err(
-                INVALID_PARAMS,
-                format!("Refusing to overwrite secret `{prop}` with a masked or empty value"),
-            ));
+            return Err(rpc_err(INVALID_PARAMS, refusal));
         }
         config
             .set_prop_persistent(prop, &value_str)
@@ -11483,16 +12082,21 @@ impl RpcDispatcher {
                             let revision = config_commit.next_revision().map_err(|e| {
                                 rpc_err(INTERNAL_ERROR, format!("Config revision unavailable: {e}"))
                             })?;
-                            save_and_publish_config_detached(
+                            let refresh_fence = save_and_publish_config_detached(
                                 &config_commit,
+                                &cleanup_auth,
                                 revision,
                                 working.clone(),
                             )
                             .await?;
-                            publish_accepted_config_policy(
-                                &cleanup_auth,
-                                &config_commit.current_config(),
-                            );
+                            let accepted = config_commit.current_config();
+                            if publish_accepted_config_policy(&cleanup_auth, &accepted) {
+                                finalize_device_refresh_fence(
+                                    &cleanup_auth,
+                                    refresh_fence,
+                                    &accepted,
+                                );
+                            }
                         }
                         // Committed: advance both alias generations exactly
                         // once — synchronous, no await since the publication.
@@ -11754,6 +12358,7 @@ impl RpcDispatcher {
         let session_backend = self.ctx.session_backend.clone();
         let cleanup_alias = alias.clone();
         let cleanup_sessions = Arc::clone(&self.ctx.sessions);
+        let cleanup_auth = Arc::clone(&self.ctx.auth);
         let cleanup_reload_tx = self.ctx.reload_tx.clone();
         let cleanup_gateway_shutdown_tx = self.ctx.gateway_shutdown_tx.clone();
         // Spawn the retained transaction BEFORE the first persistence await.
@@ -11781,7 +12386,17 @@ impl RpcDispatcher {
                 let revision = config_commit.next_revision().map_err(|e| {
                     rpc_err(INTERNAL_ERROR, format!("Config revision unavailable: {e}"))
                 })?;
-                save_and_publish_config_detached(&config_commit, revision, working.clone()).await?;
+                let refresh_fence = save_and_publish_config_detached(
+                    &config_commit,
+                    &cleanup_auth,
+                    revision,
+                    working.clone(),
+                )
+                .await?;
+                let accepted = config_commit.current_config();
+                if publish_accepted_config_policy(&cleanup_auth, &accepted) {
+                    finalize_device_refresh_fence(&cleanup_auth, refresh_fence, &accepted);
+                }
                 // Committed: advance the alias generation exactly once.
                 // Synchronous — no await between the publication and this
                 // commit.
@@ -13839,6 +14454,17 @@ impl RpcDispatcher {
         // config while the truthful errors reach the caller below.
         let auth = Arc::clone(&self.ctx.auth);
         let task = crate::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
+            let refresh_fence = auth
+                .prepare_device_refresh_fence(&working)
+                .map_err(|error| {
+                    vec![crate::quickstart::QuickstartError {
+                        step: crate::quickstart::QuickstartStep::Agent,
+                        field: String::new(),
+                        message: format!(
+                            "provider binding change refused; device refresh grants could not be fenced: {error:#}"
+                        ),
+                    }]
+                })?;
             let result = crate::quickstart::complete_staged_apply_as_commit(
                 staged,
                 &config_commit,
@@ -13846,7 +14472,10 @@ impl RpcDispatcher {
             )
             .await;
             if result.is_ok() {
-                publish_accepted_config_policy(&auth, &config_commit.current_config());
+                let accepted = config_commit.current_config();
+                if publish_accepted_config_policy(&auth, &accepted) {
+                    finalize_device_refresh_fence(&auth, refresh_fence, &accepted);
+                }
             }
             result
         }));
@@ -13917,11 +14546,23 @@ impl RpcDispatcher {
 }
 
 fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<MessageEntry> {
+    conversation_message_entries_with_times(messages, &[])
+}
+
+/// Project `messages` into wire entries. `times` is index-aligned with
+/// `messages` (missing tail entries mean "no time"); each entry takes the
+/// time of the message it came from, and a result folded into its call keeps
+/// the call's time.
+fn conversation_message_entries_with_times(
+    messages: &[ConversationMessage],
+    times: &[Option<String>],
+) -> Vec<MessageEntry> {
     let mut entries = Vec::new();
     let mut tool_entries_by_id =
         std::collections::HashMap::<String, std::collections::VecDeque<usize>>::new();
 
-    for message in messages {
+    for (message_index, message) in messages.iter().enumerate() {
+        let created_at = times.get(message_index).cloned().flatten();
         match message {
             ConversationMessage::Chat(chat) => entries.push(MessageEntry {
                 role: chat.role.clone(),
@@ -13931,6 +14572,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                 tool_name: None,
                 tool_input: None,
                 tool_output: None,
+                created_at: created_at.clone(),
             }),
             ConversationMessage::AssistantToolCalls {
                 text, tool_calls, ..
@@ -13944,6 +14586,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                         tool_name: None,
                         tool_input: None,
                         tool_output: None,
+                        created_at: created_at.clone(),
                     });
                 }
 
@@ -13964,6 +14607,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                                 .unwrap_or_else(|_| Value::String(call.arguments.clone())),
                         ),
                         tool_output: None,
+                        created_at: created_at.clone(),
                     });
                 }
             }
@@ -14001,6 +14645,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                                 .then(|| result.tool_name.clone()),
                             tool_input: None,
                             tool_output: Some(output),
+                            created_at: created_at.clone(),
                         });
                     }
                 }
@@ -14709,6 +15354,7 @@ pub(crate) fn notification_for_turn_event_for_test(
 
 fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<String> {
     let update = match event {
+        TurnEvent::LocalFileDiff { .. } => return None,
         TurnEvent::Chunk { delta } => SessionUpdateEvent::AgentMessageChunk {
             session_id: session_id.to_string(),
             text: delta.clone(),
@@ -14813,6 +15459,10 @@ fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<St
         TurnEvent::Plan { entries } => SessionUpdateEvent::Plan {
             session_id: session_id.to_string(),
             entries: entries.clone(),
+        },
+        TurnEvent::DelegateActivity(activity) => SessionUpdateEvent::DelegateActivity {
+            session_id: session_id.to_string(),
+            activity: activity.clone(),
         },
         TurnEvent::BudgetWarning {
             current_usd,
@@ -16503,16 +17153,15 @@ mod tests {
             .filter(|(m, _)| m.authz() == MethodAuthz::Handshake)
             .map(|(_, wire)| *wire)
             .collect();
-        // Every ungated method is a deliberate, reviewed exemption, and there
-        // are exactly two: `initialize` opens the principal handshake, and
-        // `cert/renew` is authenticated by the presenting mTLS client
-        // certificate at the transport/device layer (handle_renew_cert fails
-        // closed without a peer_cert_fingerprint and the ledger renewal
-        // precondition gates promotion), so a principal grant cannot gate it.
+        // Every ungated method is a deliberate, reviewed exemption:
+        // `initialize` opens the principal handshake, and `cert/renew`,
+        // `auth/refresh`, and `auth/sign_out` are authenticated by the
+        // presenting mTLS client certificate. The device methods fail closed
+        // without a WSS fingerprint and a currently valid ledger certificate.
         // Any new entry here must be a reviewed transport-authenticated method.
         assert_eq!(
             handshake,
-            vec!["initialize", "cert/renew"],
+            vec!["initialize", "cert/renew", "auth/refresh", "auth/sign_out",],
             "every ungated method must be a deliberate, reviewed exemption"
         );
     }
@@ -16525,7 +17174,10 @@ mod tests {
         for (method, wire) in Method::ALL {
             match method.authz() {
                 MethodAuthz::Handshake => assert!(
-                    matches!(*wire, "initialize" | "cert/renew"),
+                    matches!(
+                        *wire,
+                        "initialize" | "cert/renew" | "auth/refresh" | "auth/sign_out"
+                    ),
                     "unexpected ungated handshake method: {wire}"
                 ),
                 MethodAuthz::Requires(_, _) => {}
@@ -16562,6 +17214,158 @@ mod tests {
             },
         );
         config
+    }
+
+    fn private_file_diff_event() -> TurnEvent {
+        TurnEvent::LocalFileDiff {
+            id: "write-1".into(),
+            diff: zeroclaw_api::local_file_diff::LocalFileDiff::new(
+                "private-old-sentinel".into(),
+                "replacement".into(),
+            )
+            .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_delivery_requires_current_local_connection_authority() {
+        let ctx = enforcement_ctx(zeroclaw_config::schema::Config::default());
+        let (mut dispatcher, mut rx) = local_operator(&ctx).await;
+        let event = private_file_diff_event();
+        assert!(dispatcher.local_file_diffs_allowed("test-agent"));
+        dispatcher
+            .forward_local_file_diff("local-chat-or-code", "test-agent", &event)
+            .await;
+        let notification: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(notification["method"], "session/update");
+        assert_eq!(notification["params"]["type"], "local_file_diff");
+        assert_eq!(notification["params"]["session_id"], "local-chat-or-code");
+        assert_eq!(notification["params"]["tool_call_id"], "write-1");
+        assert_eq!(notification["params"]["previous"], "private-old-sentinel");
+        assert_eq!(notification["params"]["written"], "replacement");
+
+        dispatcher.transport_kind = crate::rpc::transport::TransportKind::Wss;
+        assert!(!dispatcher.local_file_diffs_allowed("test-agent"));
+        dispatcher
+            .forward_local_file_diff("s1", "test-agent", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
+        dispatcher.transport_kind = crate::rpc::transport::TransportKind::Local;
+        dispatcher.access_policy = RpcAccessPolicy::RemoteSessionOwner;
+        assert!(!dispatcher.local_file_diffs_allowed("test-agent"));
+        dispatcher
+            .forward_local_file_diff("s1", "test-agent", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
+        dispatcher.access_policy = RpcAccessPolicy::TrustedLocal;
+        dispatcher.auth = None;
+        assert!(!dispatcher.local_file_diffs_allowed("test-agent"));
+        dispatcher
+            .forward_local_file_diff("s1", "test-agent", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_delivery_rechecks_scoped_read_grants() {
+        use zeroclaw_api::grants::{Resource, Verb};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = roster_config_in(&tmp, 4242);
+        configure_agent_alpha(&mut config);
+        let profile = config.permission_profiles.get_mut("reader").unwrap();
+        profile
+            .grants
+            .insert(Resource::Sessions, vec![Verb::Execute, Verb::Read]);
+        profile.grants.insert(Resource::Files, vec![Verb::Read]);
+        profile.allowed_agents = vec!["alpha".into()];
+        let ctx = enforcement_ctx(config.clone());
+        let (dispatcher, mut rx) = roster_peer(&ctx, 4242).await;
+        assert!(dispatcher.local_file_diffs_allowed("alpha"));
+        let event = private_file_diff_event();
+        dispatcher
+            .forward_local_file_diff("s1", "alpha", &event)
+            .await;
+        assert!(rx.try_recv().is_ok());
+        // Retain prompt authority while independently removing each read grant.
+        // The connection's original grants still contain both permissions.
+        for resource in [Resource::Files, Resource::Sessions] {
+            let mut narrowed = config.clone();
+            let verbs = narrowed
+                .permission_profiles
+                .get_mut("reader")
+                .unwrap()
+                .grants
+                .get_mut(&resource)
+                .unwrap();
+            verbs.retain(|verb| *verb != Verb::Read);
+            ctx.auth.refresh_from_config(&narrowed).unwrap();
+            assert!(!dispatcher.local_file_diffs_allowed("alpha"));
+            dispatcher
+                .forward_local_file_diff("s1", "alpha", &event)
+                .await;
+            assert!(rx.try_recv().is_err());
+        }
+        let profile = config.permission_profiles.get_mut("reader").unwrap();
+        profile.allowed_agents.clear();
+        ctx.auth.refresh_from_config(&config).unwrap();
+        assert!(!dispatcher.local_file_diffs_allowed("alpha"));
+        dispatcher
+            .forward_local_file_diff("s1", "alpha", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_file_diff_has_no_checkpoint_or_generic_notification_projection() {
+        let event = private_file_diff_event();
+        assert!(checkpoint_fragment_for_event(&event).is_none());
+        assert!(notification_for_turn_event("s1", &event).is_none());
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_full_writer_queue_drops_payload_without_delayed_delivery() {
+        use futures_util::FutureExt;
+        use zeroclaw_api::grants::{Resource, Verb};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = roster_config_in(&tmp, 4242);
+        configure_agent_alpha(&mut config);
+        let profile = config.permission_profiles.get_mut("reader").unwrap();
+        profile
+            .grants
+            .insert(Resource::Sessions, vec![Verb::Execute, Verb::Read]);
+        profile.grants.insert(Resource::Files, vec![Verb::Read]);
+        profile.allowed_agents = vec!["alpha".into()];
+        let ctx = enforcement_ctx(config.clone());
+        let (mut dispatcher, _original_rx) = roster_peer(&ctx, 4242).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        dispatcher.rpc = Arc::new(RpcOutbound::new(tx));
+        assert!(dispatcher.rpc.try_send_raw("occupied".into()));
+        assert!(dispatcher.local_file_diffs_allowed("alpha"));
+
+        let event = private_file_diff_event();
+        dispatcher
+            .forward_local_file_diff("s1", "alpha", &event)
+            .now_or_never()
+            .expect("a full writer queue must drop the private diff without waiting");
+
+        config
+            .permission_profiles
+            .get_mut("reader")
+            .unwrap()
+            .grants
+            .remove(&Resource::Files);
+        ctx.auth.refresh_from_config(&config).unwrap();
+        assert!(!dispatcher.local_file_diffs_allowed("alpha"));
+        assert_eq!(rx.recv().await.as_deref(), Some("occupied"));
+        // Reopening the slot must not release a private payload retained by a
+        // waiting send. A new event is also denied by the now-revoked grant.
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        dispatcher
+            .forward_local_file_diff("s1", "alpha", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -22028,8 +22832,8 @@ mod tests {
     }
 
     /// `sop_as_loaded` restates how `save_sop` writes steps and how the loader
-    /// reads them back. Save and reload real procedures, including injected
-    /// overrides and extra steps, and require the same steps and agents.
+    /// reads them back. Save and reload real procedures and require the same
+    /// steps and agents; injected overrides and extra steps are refused.
     #[test]
     fn sop_as_loaded_matches_a_real_save_and_reload() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -22051,7 +22855,14 @@ mod tests {
             gated_sop("plain", "alpha"),
         ] {
             if let Err(e) = crate::sop::save_sop(tmp.path(), &sop) {
-                assert_ne!(sop.name, "in-body", "the body case must save: {e}");
+                // A strict save refuses text that SOP.md would load back as
+                // an agent bullet or another step.
+                assert!(
+                    ["in-body", "in-title", "extra-step"].contains(&sop.name.as_str())
+                        && e.to_string().contains("SOP.md"),
+                    "{}: {e}",
+                    sop.name
+                );
                 continue;
             }
             saved += 1;
@@ -22073,7 +22884,7 @@ mod tests {
             );
             assert_eq!(predicted.agent, reloaded.agent, "{}", sop.name);
         }
-        assert!(saved >= 3, "most fixtures must save, saved {saved}");
+        assert_eq!(saved, 2, "the overridden and plain fixtures must save");
     }
 
     #[tokio::test]
@@ -27878,6 +28689,91 @@ mod tests {
         ctx
     }
 
+    #[tokio::test]
+    async fn memory_store_reports_disabled_agent_without_claiming_persistence() {
+        for audit_enabled in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let ctx = two_agent_memory_ctx(&tmp);
+            let mut config = ctx.config.read().clone();
+            config.memory.audit_enabled = audit_enabled;
+            let audit_db = config.data_dir.join("memory/audit.db");
+            config.agents.get_mut("test-agent").unwrap().memory.backend =
+                zeroclaw_config::multi_agent::MemoryBackendKind::None;
+            ctx.config_authority.publish_for_test(config);
+
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut operator = RpcDispatcher::new(ctx, tx, "unix:test".into());
+            operator.set_authenticated_for_test();
+
+            let store = |agent: &str| json!({"agent": agent, "key": "plan", "content": "sample"});
+            let get = |agent: &str| json!({"agent": agent, "key": "plan"});
+            let result = operator.handle_memory_store(&store("test-agent")).await;
+            let missing = operator
+                .handle_memory_get(&get("test-agent"))
+                .await
+                .unwrap_err();
+            assert!(missing.message.contains("not found"));
+            let error = result.expect_err("disabled memory must not acknowledge a stored entry");
+            assert!(error.message.contains("disabled"), "{}", error.message);
+            if audit_enabled {
+                let conn = rusqlite::Connection::open(audit_db).unwrap();
+                let attempts: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM memory_audit WHERE operation = 'store' AND key = 'plan'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(attempts, 1);
+            }
+
+            let stored = operator
+                .handle_memory_store(&store("other-agent"))
+                .await
+                .unwrap();
+            assert_eq!(stored["stored"], true);
+            let found = operator
+                .handle_memory_get(&get("other-agent"))
+                .await
+                .unwrap();
+            assert_eq!(found["entry"]["content"], "sample");
+        }
+    }
+
+    /// A dotted `session_id` sent over `memory/store`/`memory/list` keeps
+    /// matching after the SQLite store reopens: the RPC folds it to the
+    /// sanitized form the backend stores (and migrates raw ids to on open).
+    #[tokio::test]
+    async fn memory_rpc_sanitizes_session_ids_so_they_survive_store_reopen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // First pass: store and list. Second pass: same directory, so the
+        // SQLite store is opened again and runs its on-open normalization.
+        for first in [true, false] {
+            let ctx = two_agent_memory_ctx(&tmp);
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut rpc = RpcDispatcher::new(ctx, tx, "unix:test".into());
+            rpc.set_authenticated_for_test();
+            if first {
+                let stored = rpc
+                    .handle_memory_store(
+                        &json!({"key":"example","content":"fixture","session_id":"project.1"}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(stored["stored"], true);
+            }
+            let listed = rpc
+                .handle_memory_list(&json!({"session_id":"project.1"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                listed["count"], 1,
+                "the dotted id must keep finding the entry (first={first})"
+            );
+            assert_eq!(listed["entries"][0]["key"], "example");
+        }
+    }
+
     /// A principal entitled to one agent cannot name another agent's memory.
     #[tokio::test]
     async fn memory_agent_parameter_is_bound_by_the_agent_selector() {
@@ -32212,6 +33108,38 @@ mod tests {
     }
 
     #[test]
+    fn delegate_activity_notification_is_flat_and_round_trips() {
+        let activity = zeroclaw_api::agent::DelegateActivity {
+            parent_tool_call_id: "parent-call".into(),
+            agent: "researcher".into(),
+            depth: 0,
+            tool_call_id: "c1".into(),
+            tool_name: "shell".into(),
+            phase: zeroclaw_api::agent::DelegateActivityPhase::Finished {
+                success: true,
+                output_preview: "ok".into(),
+            },
+        };
+        let json =
+            notification_for_turn_event("s1", &TurnEvent::DelegateActivity(activity.clone()))
+                .unwrap();
+        let v = parse(&json);
+        assert_eq!(v["params"]["type"], "delegate_activity");
+        assert_eq!(v["params"]["session_id"], "s1");
+        assert_eq!(v["params"]["parent_tool_call_id"], "parent-call");
+        assert_eq!(v["params"]["phase"], "finished");
+        assert_eq!(v["params"]["success"], true);
+        let round: SessionUpdateEvent = serde_json::from_value(v["params"].clone()).unwrap();
+        let SessionUpdateEvent::DelegateActivity {
+            activity: round, ..
+        } = round
+        else {
+            panic!("expected delegate activity");
+        };
+        assert_eq!(round, activity);
+    }
+
+    #[test]
     fn chunk_notification() {
         let event = TurnEvent::Chunk {
             delta: "hello".into(),
@@ -34585,6 +35513,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_new_restore_time_trim_keeps_created_at_of_retained_chat_rows() {
+        // The restore-time trim replaces the stored transcript. With the
+        // SQLite chat backend the retained rows must keep the time they were
+        // first persisted, and only the new breadcrumb gets the time of the
+        // write.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_acp_test_config(&tmp);
+        config.agents.get_mut("test-agent").unwrap().runtime_profile = "default".into();
+        config.runtime_profiles.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                max_history_messages: Some(2),
+                ..Default::default()
+            },
+        );
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, _sessions, chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+
+        let sid = "session-new-restore-trim-times";
+        let session_key = format!("rpc_{sid}");
+        let over_cap = [
+            ChatMessage::user("turn one request"),
+            ChatMessage::assistant("turn one answer"),
+            ChatMessage::user("turn two request"),
+            ChatMessage::assistant("turn two answer"),
+            ChatMessage::user("turn three request"),
+            ChatMessage::assistant("turn three answer"),
+        ];
+        // One prefix at a time, so that every row gets a time of its own.
+        for len in 1..=over_cap.len() {
+            chat_backend
+                .replace_conversation_state(&session_key, &over_cap[..len], false)
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let seeded: std::collections::HashMap<_, _> = chat_backend
+            .load_with_timestamps(&session_key)
+            .into_iter()
+            .map(|row| (row.message.content, row.created_at.expect("seeded time")))
+            .collect();
+        assert_eq!(seeded.len(), over_cap.len());
+
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "chat_mode": "chat",
+                "session_id": sid,
+            }))
+            .await
+            .expect("session/new must succeed");
+
+        let stored = chat_backend.load_with_timestamps(&session_key);
+        assert!(
+            stored.len() < over_cap.len(),
+            "the restore-time trim must persist a capped transcript: {stored:?}"
+        );
+        let retained: Vec<_> = stored
+            .iter()
+            .filter(|row| seeded.contains_key(&row.message.content))
+            .collect();
+        assert!(
+            !retained.is_empty(),
+            "some seeded rows must survive the trim"
+        );
+        for row in retained {
+            assert_eq!(
+                row.created_at.expect("retained time"),
+                seeded[&row.message.content],
+                "retained row {:?} must keep the time it was first persisted",
+                row.message.content
+            );
+        }
+        let newest_seeded = seeded.values().max().unwrap();
+        let breadcrumb = &stored[0];
+        assert!(
+            !seeded.contains_key(&breadcrumb.message.content),
+            "the first row is the new breadcrumb: {breadcrumb:?}"
+        );
+        assert!(
+            breadcrumb.created_at.expect("breadcrumb time") > *newest_seeded,
+            "the new breadcrumb takes the time of the write"
+        );
+    }
+
+    #[tokio::test]
     async fn rpc_acp_agents_receive_owned_session_tools_on_create_and_rehydrate() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_acp_test_config(&tmp);
@@ -36779,6 +37793,30 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_projection_never_records_delegate_activity() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        for phase in [
+            DelegateActivityPhase::Started {
+                arguments_summary: "command: pwd".into(),
+            },
+            DelegateActivityPhase::Finished {
+                success: false,
+                output_preview: "failed".into(),
+            },
+        ] {
+            let event = TurnEvent::DelegateActivity(DelegateActivity {
+                parent_tool_call_id: "parent".into(),
+                agent: "researcher".into(),
+                depth: 0,
+                tool_call_id: "call_1".into(),
+                tool_name: "shell".into(),
+                phase,
+            });
+            assert!(checkpoint_fragment_for_event(&event).is_none());
+        }
+    }
+
+    #[test]
     fn checkpoint_projection_bounds_tool_output() {
         let output = "x".repeat(16 * 1024 + 10);
         let fragment = checkpoint_fragment_for_event(&TurnEvent::ToolResult {
@@ -38192,6 +39230,61 @@ mod tests {
     }
 
     #[test]
+    fn conversation_message_entries_carry_each_source_message_time() {
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "shell".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        let messages = [
+            ConversationMessage::Chat(ChatMessage::user("question")),
+            ConversationMessage::AssistantToolCalls {
+                text: Some("checking".into()),
+                tool_calls: vec![call],
+                reasoning_content: None,
+            },
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                content: "ok".into(),
+                tool_name: "shell".into(),
+            }]),
+            ConversationMessage::Chat(ChatMessage::assistant("done")),
+        ];
+        let times = [
+            Some("2026-10-08T17:00:00+00:00".to_string()),
+            Some("2026-10-08T17:05:00+00:00".to_string()),
+            Some("2026-10-08T17:06:00+00:00".to_string()),
+            None,
+        ];
+        let entries = conversation_message_entries_with_times(&messages, &times);
+        let got: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.kind, entry.created_at.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (MessageEntryKind::Message, Some("2026-10-08T17:00:00+00:00")),
+                (MessageEntryKind::Message, Some("2026-10-08T17:05:00+00:00")),
+                // The folded result keeps its call's time.
+                (
+                    MessageEntryKind::ToolCall,
+                    Some("2026-10-08T17:05:00+00:00")
+                ),
+                (MessageEntryKind::Message, None),
+            ]
+        );
+        let wire = serde_json::to_value(&entries[3]).unwrap();
+        assert!(
+            wire.get("created_at").is_none(),
+            "an unknown time stays off the wire for older clients: {wire}"
+        );
+        let wire = serde_json::to_value(&entries[0]).unwrap();
+        assert_eq!(wire["created_at"], "2026-10-08T17:00:00+00:00");
+    }
+
+    #[test]
     fn conversation_message_entries_projects_typed_tool_exchange() {
         use zeroclaw_api::model_provider::{ChatMessage, ToolCall, ToolResultMessage};
 
@@ -38862,17 +39955,35 @@ mod tests {
         chat_backend
             .append("rpc-plain", &ChatMessage::assistant("world"))
             .unwrap();
+        chat_backend
+            .rewrite_messages("rpc-plain", &chat_backend.load("rpc-plain"))
+            .unwrap();
+        assert!(
+            chat_backend
+                .load_with_timestamps("rpc-plain")
+                .iter()
+                .all(|entry| entry.created_at.is_some()),
+            "the SQLite fixture has timestamps which must stay off the wire"
+        );
 
         let result = dispatcher
             .handle_session_messages_for_test(&json!({ "session_id": "rpc-plain" }))
             .await
             .expect("plain session/messages should succeed");
+        assert!(
+            result["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry.get("created_at").is_none())
+        );
         let parsed: SessionMessagesResult = from_value(result).unwrap();
         assert_eq!(parsed.total, 2);
         assert!(parsed.messages.iter().all(|entry| {
             entry.kind == MessageEntryKind::Message
                 && entry.tool_call_id.is_none()
                 && entry.tool_output.is_none()
+                && entry.created_at.is_none()
         }));
     }
 
@@ -38990,8 +40101,12 @@ mod tests {
             )
             .unwrap();
 
-        let durable = acp_store.load_session(sid).unwrap().unwrap().messages;
-        let expected = serde_json::to_value(conversation_message_entries(&durable)).unwrap();
+        let durable = acp_store.load_session(sid).unwrap().unwrap();
+        let expected = serde_json::to_value(conversation_message_entries_with_times(
+            &durable.messages,
+            &durable.message_created_at,
+        ))
+        .unwrap();
         let mut pages = Vec::new();
         let mut cursor = serde_json::Value::Null;
         loop {
@@ -42960,6 +44075,134 @@ mod tests {
             Some("sk-live-secret"),
             "live secret must NOT be clobbered by a masked write"
         );
+    }
+
+    /// One secret of each kind, with the value it holds: a plain secret and
+    /// a secret inside a per-alias table.
+    const RPC_REPLAY_SECRETS: &[(&str, &str)] = &[
+        ("gateway.webhook_secret", "rpc-replay-plain-secret"),
+        (
+            "channels.gmail_push.review.webhook_secret",
+            "rpc-replay-alias-secret",
+        ),
+    ];
+
+    /// The value stored at a dotted config path, read from the serialized
+    /// config rather than through a getter, which would mask it.
+    fn stored_config_value(config: &Config, path: &str) -> Option<toml::Value> {
+        let mut node = toml::Value::try_from(config).ok()?;
+        for segment in path.split('.') {
+            node = node.as_table()?.get(segment)?.clone();
+        }
+        Some(node)
+    }
+
+    /// Whether an RPC error is the placeholder refusal for a secret.
+    fn is_placeholder_refusal(code: &Value, message: &Value) -> bool {
+        *code == json!(INVALID_PARAMS)
+            && message
+                .as_str()
+                .is_some_and(|message| message.contains("placeholder"))
+    }
+
+    /// A client that sends back what an RPC read showed for a secret must
+    /// not store that text as the secret: `config/get` for the one property
+    /// and the masked whole-config `config/get`, replayed through
+    /// `config/set`, `config/set-many` and a raw `config/set` frame, for one
+    /// secret of each kind. Each write is refused as a placeholder and the
+    /// stored value is unchanged.
+    #[tokio::test]
+    async fn config_set_refuses_the_reply_of_each_rpc_read_for_each_kind_of_secret() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = make_secret_test_config(&tmp);
+        cfg.create_map_key("channels.gmail_push", "review").unwrap();
+        for (path, value) in RPC_REPLAY_SECRETS {
+            cfg.set_prop(path, value).unwrap();
+        }
+        let before: Vec<Option<toml::Value>> = RPC_REPLAY_SECRETS
+            .iter()
+            .map(|(path, _)| stored_config_value(&cfg, path))
+            .collect();
+        assert!(before.iter().all(Option::is_some));
+
+        // A supervised daemon: a channel write passes the channel-generation
+        // checks and reaches the value checks. `framed` is a second
+        // connection to it that sends and reads raw JSON-RPC frames.
+        let (dispatcher, _clears) = make_supervised_generation_dispatcher(cfg);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut framed = RpcDispatcher::new(Arc::clone(&dispatcher.ctx), tx, "test-frame".into());
+        framed.set_authenticated_for_test();
+
+        let mut id = 0;
+        for (path, _) in RPC_REPLAY_SECRETS {
+            id += 1;
+            let single = rpc(
+                &mut framed,
+                &mut rx,
+                id,
+                "config/get",
+                json!({"prop": path}),
+            )
+            .await;
+            id += 1;
+            let whole = rpc(&mut framed, &mut rx, id, "config/get", json!({})).await;
+            let mut snapshot_leaf = whole["result"].clone();
+            for segment in path.split('.') {
+                snapshot_leaf = snapshot_leaf[segment].clone();
+            }
+            for (read, reply) in [
+                (
+                    "config/get for the property",
+                    single["result"]["value"].clone(),
+                ),
+                ("whole-config config/get", snapshot_leaf),
+            ] {
+                let reply_len = reply.as_str().map_or(0, str::len);
+                assert!(reply_len > 0, "{path}: the {read} reply must be a string");
+
+                let single_write = dispatcher
+                    .handle_config_set(&json!({"prop": path, "value": reply}))
+                    .await;
+                assert!(
+                    single_write.as_ref().err().is_some_and(|error| {
+                        is_placeholder_refusal(&json!(error.code), &json!(error.message))
+                    }),
+                    "{path}: config/set must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+
+                let batch_write = dispatcher
+                    .handle_config_set_many(&json!({"sets": [{"prop": path, "value": reply}]}))
+                    .await;
+                assert!(
+                    batch_write.as_ref().err().is_some_and(|error| {
+                        is_placeholder_refusal(&json!(error.code), &json!(error.message))
+                    }),
+                    "{path}: config/set-many must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+
+                id += 1;
+                let frame = rpc(
+                    &mut framed,
+                    &mut rx,
+                    id,
+                    "config/set",
+                    json!({"prop": path, "value": reply}),
+                )
+                .await;
+                assert!(
+                    is_placeholder_refusal(&frame["error"]["code"], &frame["error"]["message"]),
+                    "{path}: a config/set frame must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+            }
+        }
+
+        let after = dispatcher.ctx.config.read().clone();
+        for ((path, _), before) in RPC_REPLAY_SECRETS.iter().zip(&before) {
+            assert!(
+                stored_config_value(&after, path) == *before,
+                "{path}: replaying a read reply changed the stored secret"
+            );
+        }
     }
 
     #[tokio::test]
@@ -57027,6 +58270,1791 @@ mod tests {
                 .expect("the task does not panic");
             assert_eq!(sessions.list_ids().await, vec![session]);
             assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    mod oidc_refresh_rpc_tests {
+        use super::*;
+        use crate::security::auth_provider::{
+            GrantBinding, PendingGrant, enrollment::ClientAuthentication,
+        };
+        use crate::security::cert_ledger::{
+            CertLedger, CertStatus, LedgerEntry, RefreshProviderBinding,
+        };
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        enum NextTokenReply {
+            Granted {
+                access_token: String,
+                refresh_token: Option<String>,
+                expires_in: Option<u64>,
+            },
+            Refused {
+                error: String,
+            },
+        }
+
+        #[derive(Clone, Debug)]
+        struct RecordedTokenRequest {
+            refresh_token: Option<String>,
+            had_scope: bool,
+            basic_auth: bool,
+        }
+
+        #[derive(Clone, Debug)]
+        struct RecordedRevocation {
+            token: Option<String>,
+            basic_auth: bool,
+            form_client_secret: Option<String>,
+        }
+
+        struct MockIdpState {
+            issuer: String,
+            advertise_revocation: AtomicBool,
+            revocation_fails: AtomicBool,
+            token_calls: AtomicUsize,
+            introspect_calls: AtomicUsize,
+            token_requests: parking_lot::Mutex<Vec<RecordedTokenRequest>>,
+            revocations: parking_lot::Mutex<Vec<RecordedRevocation>>,
+            token_replies: parking_lot::Mutex<VecDeque<NextTokenReply>>,
+            token_pause:
+                parking_lot::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+            introspect_subject: parking_lot::Mutex<String>,
+            introspect_groups: parking_lot::Mutex<Vec<String>>,
+            introspect_exp_offset_secs: parking_lot::Mutex<u64>,
+        }
+
+        struct MockRefreshIdp {
+            issuer: String,
+            state: Arc<MockIdpState>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl Drop for MockRefreshIdp {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        fn parse_form_pairs(body: &str) -> std::collections::HashMap<String, String> {
+            reqwest::Url::parse(&format!("http://form.invalid/?{body}"))
+                .ok()
+                .map(|url| {
+                    url.query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        impl MockRefreshIdp {
+            async fn start(advertise_revocation: bool) -> Self {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let issuer = format!("http://{addr}");
+                let state = Arc::new(MockIdpState {
+                    issuer: issuer.clone(),
+                    advertise_revocation: AtomicBool::new(advertise_revocation),
+                    revocation_fails: AtomicBool::new(false),
+                    token_calls: AtomicUsize::new(0),
+                    introspect_calls: AtomicUsize::new(0),
+                    token_requests: parking_lot::Mutex::new(Vec::new()),
+                    revocations: parking_lot::Mutex::new(Vec::new()),
+                    token_replies: parking_lot::Mutex::new(VecDeque::new()),
+                    token_pause: parking_lot::Mutex::new(None),
+                    introspect_subject: parking_lot::Mutex::new("alice".to_string()),
+                    introspect_groups: parking_lot::Mutex::new(vec!["ops".to_string()]),
+                    introspect_exp_offset_secs: parking_lot::Mutex::new(300),
+                });
+
+                let app = Router::new()
+                    .route(
+                        "/.well-known/openid-configuration",
+                        get(|State(st): State<Arc<MockIdpState>>| async move {
+                            let mut doc = serde_json::json!({
+                                "issuer": st.issuer,
+                                "authorization_endpoint": format!("{}/authorize", st.issuer),
+                                "token_endpoint": format!("{}/token", st.issuer),
+                                "introspection_endpoint": format!("{}/introspect", st.issuer),
+                            });
+                            if st.advertise_revocation.load(Ordering::SeqCst) {
+                                doc["revocation_endpoint"] =
+                                    serde_json::Value::String(format!("{}/revoke", st.issuer));
+                            }
+                            Json(doc)
+                        }),
+                    )
+                    .route(
+                        "/token",
+                        post(
+                            |State(st): State<Arc<MockIdpState>>,
+                             headers: HeaderMap,
+                             body: String| async move {
+                                st.token_calls.fetch_add(1, Ordering::SeqCst);
+                                let form = parse_form_pairs(&body);
+                                let basic_auth = headers
+                                    .get(axum::http::header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok())
+                                    .is_some_and(|v| v.starts_with("Basic "));
+                                st.token_requests.lock().push(RecordedTokenRequest {
+                                    refresh_token: form.get("refresh_token").cloned(),
+                                    had_scope: form.contains_key("scope"),
+                                    basic_auth,
+                                });
+                                let pause = st.token_pause.lock().take();
+                                if let Some((arrived, release)) = pause {
+                                    arrived.notify_one();
+                                    release.notified().await;
+                                }
+                                let reply = st.token_replies.lock().pop_front().unwrap_or(
+                                    NextTokenReply::Granted {
+                                        access_token: "at-default".to_string(),
+                                        refresh_token: Some("rt-rotated".to_string()),
+                                        expires_in: Some(900),
+                                    },
+                                );
+                                match reply {
+                                    NextTokenReply::Granted {
+                                        access_token,
+                                        refresh_token,
+                                        expires_in,
+                                    } => {
+                                        let mut payload = serde_json::json!({
+                                            "access_token": access_token,
+                                            "token_type": "Bearer",
+                                        });
+                                        if let Some(rt) = refresh_token {
+                                            payload["refresh_token"] =
+                                                serde_json::Value::String(rt);
+                                        }
+                                        if let Some(exp) = expires_in {
+                                            payload["expires_in"] = serde_json::Value::from(exp);
+                                        }
+                                        (StatusCode::OK, Json(payload))
+                                    }
+                                    NextTokenReply::Refused { error } => (
+                                        StatusCode::BAD_REQUEST,
+                                        Json(serde_json::json!({ "error": error })),
+                                    ),
+                                }
+                            },
+                        ),
+                    )
+                    .route(
+                        "/introspect",
+                        post(
+                            |State(st): State<Arc<MockIdpState>>, _body: String| async move {
+                                st.introspect_calls.fetch_add(1, Ordering::SeqCst);
+                                let now = unix_now();
+                                let exp_offset = *st.introspect_exp_offset_secs.lock();
+                                let sub = st.introspect_subject.lock().clone();
+                                let groups = st.introspect_groups.lock().clone();
+                                Json(serde_json::json!({
+                                    "active": true,
+                                    "token_type": "Bearer",
+                                    "client_id": "daemon-client",
+                                    "iss": st.issuer,
+                                    "sub": sub,
+                                    "aud": "zeroclaw",
+                                    "exp": now + exp_offset,
+                                    "groups": groups,
+                                }))
+                            },
+                        ),
+                    )
+                    .route(
+                        "/revoke",
+                        post(
+                            |State(st): State<Arc<MockIdpState>>,
+                             headers: HeaderMap,
+                             body: String| async move {
+                                let form = parse_form_pairs(&body);
+                                let basic_auth = headers
+                                    .get(axum::http::header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok())
+                                    .is_some_and(|v| v.starts_with("Basic "));
+                                st.revocations.lock().push(RecordedRevocation {
+                                    token: form.get("token").cloned(),
+                                    basic_auth,
+                                    form_client_secret: form.get("client_secret").cloned(),
+                                });
+                                if st.revocation_fails.load(Ordering::SeqCst) {
+                                    StatusCode::INTERNAL_SERVER_ERROR
+                                } else {
+                                    StatusCode::OK
+                                }
+                            },
+                        ),
+                    )
+                    .with_state(Arc::clone(&state));
+
+                let task = zeroclaw_spawn::spawn!(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                Self {
+                    issuer,
+                    state,
+                    task,
+                }
+            }
+
+            fn push_reply(&self, reply: NextTokenReply) {
+                self.state.token_replies.lock().push_back(reply);
+            }
+
+            fn pause_next_token(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+                let arrived = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+                *self.state.token_pause.lock() = Some((Arc::clone(&arrived), Arc::clone(&release)));
+                (arrived, release)
+            }
+
+            fn token_calls(&self) -> usize {
+                self.state.token_calls.load(Ordering::SeqCst)
+            }
+
+            fn token_requests(&self) -> Vec<RecordedTokenRequest> {
+                self.state.token_requests.lock().clone()
+            }
+
+            fn revocations(&self) -> Vec<RecordedRevocation> {
+                self.state.revocations.lock().clone()
+            }
+        }
+
+        struct TestClientCert {
+            cert_pem: String,
+            key_pem: String,
+            fingerprint: String,
+            not_before: i64,
+            not_after: i64,
+        }
+
+        fn mint_client_cert(
+            ca_cert_pem: &str,
+            ca_key_pem: &str,
+            device_id: &str,
+        ) -> TestClientCert {
+            let (csr_pem, key_pem) = zeroclaw_tls::testing::gen_client_csr(device_id);
+            let issued =
+                zeroclaw_tls::sign_csr(ca_cert_pem, ca_key_pem, device_id, &csr_pem).unwrap();
+            TestClientCert {
+                cert_pem: issued.cert_pem,
+                key_pem,
+                fingerprint: issued.fingerprint,
+                not_before: issued.not_before,
+                not_after: issued.not_after,
+            }
+        }
+
+        struct RefreshHarness {
+            _tmp: tempfile::TempDir,
+            config: zeroclaw_config::schema::Config,
+            ctx: Arc<RpcContext>,
+            ca_cert_pem: String,
+            ca_key_pem: String,
+            active_cert: TestClientCert,
+            device_id: String,
+        }
+
+        impl RefreshHarness {
+            async fn new(
+                issuer: &str,
+                client_auth: ClientAuthentication,
+                initial_rt: &str,
+            ) -> Self {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                let tmp = tempfile::tempdir().unwrap();
+                let data_dir = tmp.path().join("data");
+                std::fs::create_dir_all(&data_dir).unwrap();
+                let mats =
+                    zeroclaw_tls::ensure_server_materials(&data_dir.join("tls"), &[]).unwrap();
+                let ca_cert_pem = std::fs::read_to_string(&mats.ca_cert_path).unwrap();
+                let ca_key_pem = std::fs::read_to_string(&mats.ca_key_path).unwrap();
+
+                let mut config = zeroclaw_config::schema::Config {
+                    data_dir: data_dir.clone(),
+                    config_path: tmp.path().join("config.toml"),
+                    ..zeroclaw_config::schema::Config::default()
+                };
+                config.secrets.encrypt = true;
+                config.wss.enabled = true;
+                config.permission_profiles.insert(
+                    "operator".to_string(),
+                    zeroclaw_config::schema::PermissionProfileConfig {
+                        grants: std::collections::HashMap::from([
+                            (
+                                zeroclaw_api::grants::Resource::System,
+                                vec![zeroclaw_api::grants::Verb::Read],
+                            ),
+                            (
+                                zeroclaw_api::grants::Resource::Config,
+                                vec![
+                                    zeroclaw_api::grants::Verb::Read,
+                                    zeroclaw_api::grants::Verb::Update,
+                                    zeroclaw_api::grants::Verb::Delete,
+                                ],
+                            ),
+                        ]),
+                        config_write_paths: vec!["*".to_string()],
+                        ..zeroclaw_config::schema::PermissionProfileConfig::default()
+                    },
+                );
+                config.oidc.insert(
+                    "corp".to_string(),
+                    zeroclaw_config::schema::OidcConfig {
+                        issuer: issuer.to_string(),
+                        audience: "zeroclaw".to_string(),
+                        client_id: "daemon-client".to_string(),
+                        client_secret: Some("s3cret".to_string()),
+                        validation: zeroclaw_config::schema::OidcValidation::Introspection,
+                        claim_path: "groups".to_string(),
+                        profile_map: std::collections::HashMap::from([(
+                            "ops".to_string(),
+                            "operator".to_string(),
+                        )]),
+                        interactive_clients: vec!["daemon-client".to_string()],
+                        device_refresh: true,
+                        ..zeroclaw_config::schema::OidcConfig::default()
+                    },
+                );
+                config.save().await.unwrap();
+
+                let device_id = "dev_alice".to_string();
+                let active_cert = mint_client_cert(&ca_cert_pem, &ca_key_pem, &device_id);
+                {
+                    let ledger = CertLedger::open(&data_dir, None).unwrap();
+                    let binding = RefreshProviderBinding {
+                        alias: "corp".to_string(),
+                        issuer: issuer.to_string(),
+                        client_id: "daemon-client".to_string(),
+                    };
+                    ledger
+                        .reconcile_refresh_provider_bindings(std::slice::from_ref(&binding))
+                        .unwrap();
+                    let incarnation = ledger
+                        .lookup_refresh_provider_binding(&binding)
+                        .unwrap()
+                        .expect("corp incarnation");
+                    let store = zeroclaw_config::secrets::SecretStore::new(
+                        &config.install_root_dir(),
+                        true,
+                    );
+                    let sealed = PendingGrant::new(
+                        GrantBinding {
+                            alias: "corp".to_string(),
+                            issuer: issuer.to_string(),
+                            client_id: "daemon-client".to_string(),
+                            principal: zeroclaw_api::principal::PrincipalId::for_oidc(
+                                issuer, "alice",
+                            ),
+                        },
+                        client_auth,
+                        initial_rt.to_string(),
+                        incarnation,
+                    )
+                    .seal(&store)
+                    .unwrap();
+                    let now = unix_now() as i64;
+                    ledger
+                        .record_issued_with_refresh_grant(
+                            &LedgerEntry {
+                                device_id: device_id.clone(),
+                                fingerprint: active_cert.fingerprint.clone(),
+                                not_before: active_cert.not_before,
+                                not_after: active_cert.not_after,
+                                status: CertStatus::Active,
+                                token_hash: String::new(),
+                                actor: format!("oidc:{issuer}:alice"),
+                                issued_at: now,
+                            },
+                            &sealed,
+                        )
+                        .unwrap();
+                    ledger.mark_delivered(&active_cert.fingerprint).unwrap();
+                }
+
+                let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+                    4, 10, 60,
+                ));
+                let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+                let mut ctx = RpcContext::minimal_with_cert_audit(config.clone(), sessions);
+                Arc::get_mut(&mut ctx).unwrap().tui_registry =
+                    Arc::new(crate::rpc::tui_identity::TuiRegistry::new(tmp.path()));
+                ctx.auth.attach_device_refresh(&config, true).unwrap();
+
+                Self {
+                    _tmp: tmp,
+                    config,
+                    ctx,
+                    ca_cert_pem,
+                    ca_key_pem,
+                    active_cert,
+                    device_id,
+                }
+            }
+
+            fn wss_dispatcher(
+                &self,
+                fingerprint: Option<String>,
+            ) -> (RpcDispatcher, tokio::sync::mpsc::Receiver<String>) {
+                let (tx, rx) = tokio::sync::mpsc::channel(64);
+                let disp = RpcDispatcher::new(Arc::clone(&self.ctx), tx, "wss:test".into())
+                    .with_transport(
+                        crate::rpc::transport::TransportKind::Wss,
+                        crate::security::auth_provider::Credential::None,
+                    )
+                    .with_peer_cert_fingerprint(fingerprint);
+                (disp, rx)
+            }
+
+            fn open_second_ledger(&self) -> CertLedger {
+                CertLedger::open_existing_for_refresh(&self.config.data_dir)
+                    .unwrap()
+                    .expect("ledger exists")
+            }
+        }
+
+        async fn dispatch_json(
+            disp: &mut RpcDispatcher,
+            rx: &mut tokio::sync::mpsc::Receiver<String>,
+            payload: serde_json::Value,
+        ) -> serde_json::Value {
+            disp.process_line(&payload.to_string()).await;
+            let raw = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("response arrives")
+                .expect("channel open");
+            serde_json::from_str(&raw).unwrap()
+        }
+
+        #[tokio::test]
+        async fn oidc_refresh_pre_auth_flow_rotation_and_no_principal_binding() {
+            let idp = MockRefreshIdp::start(true).await;
+            idp.push_reply(NextTokenReply::Granted {
+                access_token: "at-1".to_string(),
+                refresh_token: Some("rt-2".to_string()),
+                expires_in: Some(900),
+            });
+            idp.push_reply(NextTokenReply::Granted {
+                access_token: "at-2".to_string(),
+                refresh_token: Some("rt-3".to_string()),
+                expires_in: Some(120),
+            });
+            let h =
+                RefreshHarness::new(&idp.issuer, ClientAuthentication::ClientSecretBasic, "rt-1")
+                    .await;
+            let (mut disp, mut rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+
+            // Ordinary RPC method still requires initialize.
+            let pre_status = dispatch_json(
+                &mut disp,
+                &mut rx,
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "status", "params": {}}),
+            )
+            .await;
+            assert_eq!(pre_status["error"]["code"], AUTH_REQUIRED);
+
+            // Enrolled device refreshes BEFORE initialize.
+            let refresh1 = dispatch_json(
+                &mut disp,
+                &mut rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert!(refresh1.get("error").is_none(), "{refresh1}");
+            let result1 = refresh1["result"].as_object().unwrap();
+            assert_eq!(result1["access_token"], "at-1");
+            // Verified exp is now + 300, so expires_in (900 from IdP) must be clamped <= 300.
+            let exp1 = result1["expires_in"].as_u64().unwrap();
+            assert!(exp1 > 0 && exp1 <= 300, "unexpected expires_in: {exp1}");
+            assert_eq!(
+                result1.len(),
+                2,
+                "result must contain only access_token and expires_in: {refresh1}"
+            );
+            assert!(result1.get("refresh_token").is_none());
+
+            // `auth/refresh` must NOT bind a principal: `status` is still refused.
+            let mid_status = dispatch_json(
+                &mut disp,
+                &mut rx,
+                serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "status", "params": {}}),
+            )
+            .await;
+            assert_eq!(mid_status["error"]["code"], AUTH_REQUIRED);
+
+            // Second refresh sends the durably rotated refresh token (`rt-2`) and omits `scope`.
+            let refresh2 = dispatch_json(
+                &mut disp,
+                &mut rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(refresh2["result"]["access_token"], "at-2");
+            let reqs = idp.token_requests();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].refresh_token.as_deref(), Some("rt-1"));
+            assert!(!reqs[0].had_scope, "refresh must omit scope");
+            assert!(reqs[0].basic_auth);
+            assert_eq!(reqs[1].refresh_token.as_deref(), Some("rt-2"));
+            assert!(!reqs[1].had_scope);
+
+            // `initialize` with the refreshed access token binds the principal.
+            let init = dispatch_json(
+                &mut disp,
+                &mut rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": RPC_PROTOCOL_VERSION,
+                        "auth_token": "at-2",
+                        "auth_provider": "oidc.corp"
+                    }
+                }),
+            )
+            .await;
+            assert!(init.get("error").is_none(), "{init}");
+            let post_status = dispatch_json(
+                &mut disp,
+                &mut rx,
+                serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "status", "params": {}}),
+            )
+            .await;
+            assert!(post_status.get("error").is_none(), "{post_status}");
+        }
+
+        #[tokio::test]
+        async fn oidc_refresh_and_sign_out_reject_notifications_non_wss_invalid_certs_and_other_principals()
+         {
+            let idp = MockRefreshIdp::start(true).await;
+            let h =
+                RefreshHarness::new(&idp.issuer, ClientAuthentication::ClientSecretBasic, "rt-1")
+                    .await;
+
+            // 1. Notifications must neither redeem nor delete a grant.
+            let (mut notif_disp, mut notif_rx) =
+                h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+            notif_disp
+                .process_line(
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "auth/refresh",
+                        "params": { "auth_provider": "oidc.corp" }
+                    })
+                    .to_string(),
+                )
+                .await;
+            notif_disp
+                .process_line(
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "auth/sign_out",
+                        "params": { "auth_provider": "oidc.corp" }
+                    })
+                    .to_string(),
+                )
+                .await;
+            assert!(
+                notif_rx.try_recv().is_err(),
+                "notifications produce no reply"
+            );
+            assert_eq!(idp.token_calls(), 0);
+            assert!(
+                h.open_second_ledger()
+                    .refresh_grant("corp", &h.device_id)
+                    .unwrap()
+                    .is_some(),
+                "sign_out notification must not delete grant"
+            );
+
+            // 2. Extra unknown parameters are rejected closed.
+            let bad_params = dispatch_json(
+                &mut notif_disp,
+                &mut notif_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp", "device_id": "dev_alice" }
+                }),
+            )
+            .await;
+            assert_eq!(bad_params["error"]["code"], INVALID_PARAMS);
+
+            // 3. Local socket transport is denied.
+            let (tx_local, mut rx_local) = tokio::sync::mpsc::channel(16);
+            let mut local_disp =
+                RpcDispatcher::new(Arc::clone(&h.ctx), tx_local, "unix:test".into())
+                    .with_transport(
+                        crate::rpc::transport::TransportKind::Local,
+                        crate::security::auth_provider::Credential::None,
+                    )
+                    .with_peer_cert_fingerprint(Some(h.active_cert.fingerprint.clone()));
+            let local_res = dispatch_json(
+                &mut local_disp,
+                &mut rx_local,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(local_res["error"]["code"], AUTH_REQUIRED);
+
+            // 4. In-process / dashboard transport is denied.
+            let (tx_inproc, mut rx_inproc) = tokio::sync::mpsc::channel(16);
+            let mut inproc_disp =
+                RpcDispatcher::new(Arc::clone(&h.ctx), tx_inproc, "inproc:test".into())
+                    .with_transport(
+                        crate::rpc::transport::TransportKind::Inproc,
+                        crate::security::auth_provider::Credential::None,
+                    )
+                    .with_peer_cert_fingerprint(Some(h.active_cert.fingerprint.clone()));
+            let inproc_res = dispatch_json(
+                &mut inproc_disp,
+                &mut rx_inproc,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(inproc_res["error"]["code"], AUTH_REQUIRED);
+
+            // 5. Missing peer cert on WSS is denied.
+            let (mut missing_disp, mut missing_rx) = h.wss_dispatcher(None);
+            let missing_res = dispatch_json(
+                &mut missing_disp,
+                &mut missing_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(missing_res["error"]["code"], AUTH_REQUIRED);
+
+            // 6. CA-signed cert UNKNOWN to ledger is denied.
+            let unknown_cert = mint_client_cert(&h.ca_cert_pem, &h.ca_key_pem, "dev_unknown");
+            let (mut unknown_disp, mut unknown_rx) =
+                h.wss_dispatcher(Some(unknown_cert.fingerprint));
+            let unknown_res = dispatch_json(
+                &mut unknown_disp,
+                &mut unknown_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(unknown_res["error"]["code"], AUTH_REQUIRED);
+
+            // 7. Initialized connection with non-OIDC identity cannot refresh or sign out.
+            let (mut native_disp, mut native_rx) =
+                h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+            native_disp.auth = Some(crate::rpc::auth::ConnectionAuth {
+                identity: zeroclaw_api::principal::AuthenticatedIdentity::shared_operator(
+                    zeroclaw_api::principal::AuthMethod::Native,
+                ),
+                principal: zeroclaw_api::principal::Principal::shared_operator(),
+                grants: zeroclaw_api::grants::ResolvedGrants::all(),
+                generation: h.ctx.auth.generation(),
+                native_token_hash: None,
+                local_evidence: crate::rpc::auth::LocalCredentialEvidence::NativeTokenHash,
+            });
+            let native_refresh = dispatch_json(
+                &mut native_disp,
+                &mut native_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(native_refresh["error"]["code"], AUTH_REQUIRED);
+            let native_sign_out = dispatch_json(
+                &mut native_disp,
+                &mut native_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "auth/sign_out",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(native_sign_out["error"]["code"], AUTH_REQUIRED);
+
+            // 8. Initialized OIDC connection as another principal (`bob`) cannot refresh or sign out `alice`'s grant.
+            let (mut bob_disp, mut bob_rx) =
+                h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+            let serde_json::Value::Object(bob_claims) = serde_json::json!({ "groups": ["ops"] })
+            else {
+                unreachable!()
+            };
+            let bob_identity = zeroclaw_api::principal::AuthenticatedIdentity::new(
+                zeroclaw_api::principal::IdentitySubject::Oidc {
+                    issuer: idp.issuer.clone(),
+                    subject: "bob".to_string(),
+                },
+                zeroclaw_api::principal::AuthMethod::Oidc,
+            )
+            .with_provider_alias("corp")
+            .with_claims(bob_claims);
+            bob_disp.bind_identity_for_test(
+                bob_identity,
+                crate::rpc::auth::LocalCredentialEvidence::Oidc,
+            );
+            let bob_refresh = dispatch_json(
+                &mut bob_disp,
+                &mut bob_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(bob_refresh["error"]["code"], AUTH_REQUIRED);
+            let bob_sign_out = dispatch_json(
+                &mut bob_disp,
+                &mut bob_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "auth/sign_out",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(bob_sign_out["error"]["code"], AUTH_REQUIRED);
+
+            // 9. Expired cert and revoked cert are denied with zero IdP calls.
+            let now = unix_now() as i64;
+            let expired_cert = mint_client_cert(&h.ca_cert_pem, &h.ca_key_pem, &h.device_id);
+            let revoked_cert = mint_client_cert(&h.ca_cert_pem, &h.ca_key_pem, "dev_revoked");
+            {
+                let led = CertLedger::open(&h.config.data_dir, None).unwrap();
+                led.record_issued(
+                    &LedgerEntry {
+                        device_id: h.device_id.clone(),
+                        fingerprint: expired_cert.fingerprint.clone(),
+                        not_before: now - 3600,
+                        not_after: now - 10,
+                        status: CertStatus::Active,
+                        token_hash: String::new(),
+                        actor: "test".to_string(),
+                        issued_at: now - 3600,
+                    },
+                    false,
+                )
+                .unwrap();
+                led.mark_delivered(&expired_cert.fingerprint).unwrap();
+                led.record_issued(
+                    &LedgerEntry {
+                        device_id: "dev_revoked".to_string(),
+                        fingerprint: revoked_cert.fingerprint.clone(),
+                        not_before: now - 60,
+                        not_after: now + 3600,
+                        status: CertStatus::Active,
+                        token_hash: String::new(),
+                        actor: "test".to_string(),
+                        issued_at: now,
+                    },
+                    false,
+                )
+                .unwrap();
+                led.mark_delivered(&revoked_cert.fingerprint).unwrap();
+                led.mark_revoked(&revoked_cert.fingerprint, "op").unwrap();
+            }
+            for (id, fp) in [
+                (10, expired_cert.fingerprint),
+                (11, revoked_cert.fingerprint),
+            ] {
+                let (mut d, mut r) = h.wss_dispatcher(Some(fp));
+                let resp = dispatch_json(
+                    &mut d,
+                    &mut r,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "auth/refresh",
+                        "params": { "auth_provider": "oidc.corp" }
+                    }),
+                )
+                .await;
+                assert_eq!(resp["error"]["code"], AUTH_REQUIRED, "{resp}");
+            }
+
+            // 10. Live secrets.encrypt = false refuses refresh with zero IdP calls.
+            let mut no_enc = h.ctx.config.snapshot();
+            no_enc.secrets.encrypt = false;
+            h.ctx.config_authority.publish_for_test(no_enc);
+            let (mut no_enc_disp, mut no_enc_rx) =
+                h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+            let no_enc_res = dispatch_json(
+                &mut no_enc_disp,
+                &mut no_enc_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(no_enc_res["error"]["code"], AUTH_REQUIRED);
+
+            assert_eq!(
+                idp.token_calls(),
+                0,
+                "every rejected transport, cert, principal, and policy case must make zero IdP calls"
+            );
+            assert!(
+                h.open_second_ledger()
+                    .refresh_grant("corp", &h.device_id)
+                    .unwrap()
+                    .is_some(),
+                "Alice's grant must survive unauthorized attempts"
+            );
+        }
+
+        #[tokio::test]
+        async fn oidc_refresh_renewed_cert_keeps_device_grant_and_cannot_use_another_device() {
+            let idp = MockRefreshIdp::start(true).await;
+            idp.push_reply(NextTokenReply::Granted {
+                access_token: "at-renewed".to_string(),
+                refresh_token: Some("rt-renewed".to_string()),
+                expires_in: Some(200),
+            });
+            let h =
+                RefreshHarness::new(&idp.issuer, ClientAuthentication::ClientSecretBasic, "rt-1")
+                    .await;
+
+            // Renew Device A's certificate via `cert/renew`.
+            let (renew_csr, _) = zeroclaw_tls::testing::gen_client_csr("ignored");
+            let (mut disp_a, mut rx_a) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+            let renew_resp = dispatch_json(
+                &mut disp_a,
+                &mut rx_a,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "cert/renew",
+                    "params": { "csr_pem": renew_csr }
+                }),
+            )
+            .await;
+            assert!(renew_resp.get("error").is_none(), "{renew_resp}");
+            let renewed_pem = renew_resp["result"]["cert_pem"].as_str().unwrap();
+            let renewed_fp = zeroclaw_tls::single_cert_pem_sha256_fingerprint(renewed_pem).unwrap();
+            assert_ne!(renewed_fp, h.active_cert.fingerprint);
+
+            // Another active device (Device B) cannot use Device A's grant.
+            let dev_b_cert = mint_client_cert(&h.ca_cert_pem, &h.ca_key_pem, "dev_bob");
+            {
+                let led = CertLedger::open(&h.config.data_dir, None).unwrap();
+                led.record_issued(
+                    &LedgerEntry {
+                        device_id: "dev_bob".to_string(),
+                        fingerprint: dev_b_cert.fingerprint.clone(),
+                        not_before: dev_b_cert.not_before,
+                        not_after: dev_b_cert.not_after,
+                        status: CertStatus::Active,
+                        token_hash: String::new(),
+                        actor: "test".to_string(),
+                        issued_at: unix_now() as i64,
+                    },
+                    false,
+                )
+                .unwrap();
+                led.mark_delivered(&dev_b_cert.fingerprint).unwrap();
+            }
+            let (mut disp_b, mut rx_b) = h.wss_dispatcher(Some(dev_b_cert.fingerprint));
+            let b_resp = dispatch_json(
+                &mut disp_b,
+                &mut rx_b,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(b_resp["error"]["code"], AUTH_REQUIRED);
+            assert_eq!(idp.token_calls(), 0);
+
+            // Device A's renewed cert uses the same device grant.
+            let (mut disp_renewed, mut rx_renewed) = h.wss_dispatcher(Some(renewed_fp));
+            let ok_resp = dispatch_json(
+                &mut disp_renewed,
+                &mut rx_renewed,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(ok_resp["result"]["access_token"], "at-renewed");
+            assert_eq!(idp.token_calls(), 1);
+        }
+
+        #[tokio::test]
+        async fn oidc_refresh_deletes_grant_on_subject_mismatch_lost_entitlement_and_invalid_grant()
+        {
+            // Case 1: Subject mismatch deletes grant and revokes rotated token.
+            {
+                let idp = MockRefreshIdp::start(true).await;
+                *idp.state.introspect_subject.lock() = "bob".to_string();
+                idp.push_reply(NextTokenReply::Granted {
+                    access_token: "at-bob".to_string(),
+                    refresh_token: Some("rt-bob-rotated".to_string()),
+                    expires_in: Some(200),
+                });
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretBasic,
+                    "rt-1",
+                )
+                .await;
+                let (mut disp, mut rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let resp = dispatch_json(
+                    &mut disp,
+                    &mut rx,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "auth/refresh",
+                        "params": { "auth_provider": "oidc.corp" }
+                    }),
+                )
+                .await;
+                assert_eq!(resp["error"]["code"], AUTH_REQUIRED);
+                assert!(
+                    h.open_second_ledger()
+                        .refresh_grant("corp", &h.device_id)
+                        .unwrap()
+                        .is_none()
+                );
+                let revocations = idp.revocations();
+                assert_eq!(revocations.len(), 1);
+                assert_eq!(revocations[0].token.as_deref(), Some("rt-bob-rotated"));
+            }
+
+            // Case 2: Lost entitlement deletes grant and revokes rotated token.
+            {
+                let idp = MockRefreshIdp::start(true).await;
+                *idp.state.introspect_groups.lock() = vec!["unmapped".to_string()];
+                idp.push_reply(NextTokenReply::Granted {
+                    access_token: "at-unentitled".to_string(),
+                    refresh_token: Some("rt-unentitled".to_string()),
+                    expires_in: Some(200),
+                });
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretBasic,
+                    "rt-1",
+                )
+                .await;
+                let (mut disp, mut rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let resp = dispatch_json(
+                    &mut disp,
+                    &mut rx,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "auth/refresh",
+                        "params": { "auth_provider": "oidc.corp" }
+                    }),
+                )
+                .await;
+                assert_eq!(resp["error"]["code"], AUTH_REQUIRED);
+                assert!(
+                    h.open_second_ledger()
+                        .refresh_grant("corp", &h.device_id)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(idp.revocations().len(), 1);
+            }
+
+            // Case 3: OAuth `invalid_grant` deletes grant.
+            {
+                let idp = MockRefreshIdp::start(true).await;
+                idp.push_reply(NextTokenReply::Refused {
+                    error: "invalid_grant".to_string(),
+                });
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretBasic,
+                    "rt-1",
+                )
+                .await;
+                let (mut disp, mut rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let resp = dispatch_json(
+                    &mut disp,
+                    &mut rx,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "auth/refresh",
+                        "params": { "auth_provider": "oidc.corp" }
+                    }),
+                )
+                .await;
+                assert_eq!(resp["error"]["code"], AUTH_REQUIRED);
+                assert!(
+                    h.open_second_ledger()
+                        .refresh_grant("corp", &h.device_id)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn oidc_sign_out_deletes_locally_before_revocation_and_handles_missing_or_failing_idp()
+         {
+            // Case 1: With revocation endpoint + ClientSecretPost auth.
+            {
+                let idp = MockRefreshIdp::start(true).await;
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretPost,
+                    "rt-post-secret",
+                )
+                .await;
+                let (mut disp, mut rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let resp = dispatch_json(
+                    &mut disp,
+                    &mut rx,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "auth/sign_out",
+                        "params": { "auth_provider": "oidc.corp" }
+                    }),
+                )
+                .await;
+                assert_eq!(resp["result"], serde_json::json!({}));
+                assert!(
+                    h.open_second_ledger()
+                        .refresh_grant("corp", &h.device_id)
+                        .unwrap()
+                        .is_none()
+                );
+                let revs = idp.revocations();
+                assert_eq!(revs.len(), 1);
+                assert_eq!(revs[0].token.as_deref(), Some("rt-post-secret"));
+                assert!(!revs[0].basic_auth);
+                assert_eq!(revs[0].form_client_secret.as_deref(), Some("s3cret"));
+
+                // Repeat sign-out when already absent still succeeds with no extra IdP call.
+                let repeat = dispatch_json(
+                    &mut disp,
+                    &mut rx,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "auth/sign_out",
+                        "params": { "auth_provider": "oidc.corp" }
+                    }),
+                )
+                .await;
+                assert_eq!(repeat["result"], serde_json::json!({}));
+                assert_eq!(idp.revocations().len(), 1);
+            }
+
+            // Case 2: Without revocation endpoint advertised.
+            {
+                let idp = MockRefreshIdp::start(false).await;
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretBasic,
+                    "rt-no-rev",
+                )
+                .await;
+                let (mut disp, mut rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let resp = dispatch_json(
+                    &mut disp,
+                    &mut rx,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "auth/sign_out",
+                        "params": { "auth_provider": "oidc.corp" }
+                    }),
+                )
+                .await;
+                assert_eq!(resp["result"], serde_json::json!({}));
+                assert!(
+                    h.open_second_ledger()
+                        .refresh_grant("corp", &h.device_id)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(idp.revocations().is_empty());
+            }
+
+            // Case 3: Revocation endpoint fails with HTTP 500 -> local deletion still stands.
+            {
+                let idp = MockRefreshIdp::start(true).await;
+                idp.state.revocation_fails.store(true, Ordering::SeqCst);
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretBasic,
+                    "rt-fail-rev",
+                )
+                .await;
+                let (mut disp, mut rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let resp = dispatch_json(
+                    &mut disp,
+                    &mut rx,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "auth/sign_out",
+                        "params": { "auth_provider": "oidc.corp" }
+                    }),
+                )
+                .await;
+                assert_eq!(resp["result"], serde_json::json!({}));
+                assert!(
+                    h.open_second_ledger()
+                        .refresh_grant("corp", &h.device_id)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(idp.revocations().len(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn oidc_refresh_provider_repointing_and_restoration_via_rpc_config_write() {
+            let idp = MockRefreshIdp::start(true).await;
+            let h =
+                RefreshHarness::new(&idp.issuer, ClientAuthentication::ClientSecretBasic, "rt-1")
+                    .await;
+
+            // Local operator repoints `oidc.corp.client_id` through RPC `config/set`.
+            let (tx_op, mut rx_op) = tokio::sync::mpsc::channel(32);
+            let mut op = RpcDispatcher::new(Arc::clone(&h.ctx), tx_op, "unix:op".into())
+                .with_transport(
+                    crate::rpc::transport::TransportKind::Local,
+                    crate::security::auth_provider::Credential::None,
+                );
+            let init_op = dispatch_json(
+                &mut op,
+                &mut rx_op,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": RPC_PROTOCOL_VERSION }
+                }),
+            )
+            .await;
+            assert!(init_op.get("error").is_none(), "{init_op}");
+
+            let repoint = dispatch_json(
+                &mut op,
+                &mut rx_op,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "config/set",
+                    "params": { "prop": "oidc.corp.client_id", "value": "replacement-client" }
+                }),
+            )
+            .await;
+            assert!(repoint.get("error").is_none(), "{repoint}");
+
+            // Grant is now unredeemable with zero IdP calls.
+            let (mut dev, mut dev_rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+            let after_repoint = dispatch_json(
+                &mut dev,
+                &mut dev_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(after_repoint["error"]["code"], AUTH_REQUIRED);
+            assert_eq!(idp.token_calls(), 0);
+
+            // Restoring the original client_id creates a fresh incarnation: the
+            // retired grant must NOT become redeemable again.
+            let restore = dispatch_json(
+                &mut op,
+                &mut rx_op,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "config/set",
+                    "params": { "prop": "oidc.corp.client_id", "value": "daemon-client" }
+                }),
+            )
+            .await;
+            assert!(restore.get("error").is_none(), "{restore}");
+
+            let after_restore = dispatch_json(
+                &mut dev,
+                &mut dev_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(after_restore["error"]["code"], AUTH_REQUIRED);
+            assert_eq!(idp.token_calls(), 0);
+        }
+
+        #[tokio::test]
+        async fn oidc_refresh_opt_out_retires_existing_grants_and_opt_in_does_not_resurrect() {
+            let idp = MockRefreshIdp::start(true).await;
+            let h = RefreshHarness::new(
+                &idp.issuer,
+                ClientAuthentication::ClientSecretBasic,
+                "rt-opt-out",
+            )
+            .await;
+
+            // Opt out of device_refresh through live RPC config/set.
+            let (tx_op, mut rx_op) = tokio::sync::mpsc::channel(32);
+            let mut op = RpcDispatcher::new(Arc::clone(&h.ctx), tx_op, "unix:op".into())
+                .with_transport(
+                    crate::rpc::transport::TransportKind::Local,
+                    crate::security::auth_provider::Credential::None,
+                );
+            let init_op = dispatch_json(
+                &mut op,
+                &mut rx_op,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "initialize",
+                    "params": { "protocolVersion": RPC_PROTOCOL_VERSION }
+                }),
+            )
+            .await;
+            assert!(init_op.get("error").is_none(), "{init_op}");
+
+            let disable = dispatch_json(
+                &mut op,
+                &mut rx_op,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "config/set",
+                    "params": { "prop": "oidc.corp.device_refresh", "value": false }
+                }),
+            )
+            .await;
+            assert!(disable.get("error").is_none(), "{disable}");
+
+            // Grant is retired and unredeemable with zero IdP calls.
+            let (mut dev, mut dev_rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+            let after_disable = dispatch_json(
+                &mut dev,
+                &mut dev_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(after_disable["error"]["code"], AUTH_REQUIRED);
+            assert_eq!(idp.token_calls(), 0);
+
+            // Re-enabling device_refresh mints a fresh incarnation; the
+            // retired grant must not become redeemable again.
+            let reenable = dispatch_json(
+                &mut op,
+                &mut rx_op,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "config/set",
+                    "params": { "prop": "oidc.corp.device_refresh", "value": true }
+                }),
+            )
+            .await;
+            assert!(reenable.get("error").is_none(), "{reenable}");
+
+            let after_reenable = dispatch_json(
+                &mut dev,
+                &mut dev_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(after_reenable["error"]["code"], AUTH_REQUIRED);
+            assert_eq!(idp.token_calls(), 0);
+        }
+
+        #[tokio::test]
+        async fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+            // Race 1: Sign-out during in-flight IdP token exchange.
+            {
+                let idp = MockRefreshIdp::start(true).await;
+                idp.push_reply(NextTokenReply::Granted {
+                    access_token: "at-losing-signout".to_string(),
+                    refresh_token: Some("rt-losing-signout".to_string()),
+                    expires_in: Some(300),
+                });
+                let (arrived, release) = idp.pause_next_token();
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretBasic,
+                    "rt-1",
+                )
+                .await;
+                let (mut refresh_disp, mut refresh_rx) =
+                    h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let (mut signout_disp, mut signout_rx) =
+                    h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+
+                let refresh_task = zeroclaw_spawn::spawn!(async move {
+                    dispatch_json(
+                        &mut refresh_disp,
+                        &mut refresh_rx,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "auth/refresh",
+                            "params": { "auth_provider": "oidc.corp" }
+                        }),
+                    )
+                    .await
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+                    .await
+                    .expect("refresh reached IdP");
+
+                let so = dispatch_json(
+                    &mut signout_disp,
+                    &mut signout_rx,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "auth/sign_out",
+                        "params": { "auth_provider": "oidc.corp" }
+                    }),
+                )
+                .await;
+                assert_eq!(so["result"], serde_json::json!({}));
+
+                release.notify_one();
+                let losing = refresh_task.await.unwrap();
+                assert_eq!(losing["error"]["code"], AUTH_REQUIRED, "{losing}");
+                assert!(losing.get("result").is_none());
+                assert!(
+                    !losing.to_string().contains("at-losing-signout"),
+                    "losing token must never be released"
+                );
+                assert!(
+                    h.open_second_ledger()
+                        .refresh_grant("corp", &h.device_id)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+
+            // Race 2: Certificate revocation via a second ledger connection right before response enqueue.
+            {
+                let idp = MockRefreshIdp::start(true).await;
+                idp.push_reply(NextTokenReply::Granted {
+                    access_token: "at-losing-revoke".to_string(),
+                    refresh_token: Some("rt-2".to_string()),
+                    expires_in: Some(300),
+                });
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretBasic,
+                    "rt-1",
+                )
+                .await;
+                let (arrived, release) = h.ctx.auth.pause_next_refresh_release();
+                let (mut disp, mut rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let refresh_task = zeroclaw_spawn::spawn!(async move {
+                    dispatch_json(
+                        &mut disp,
+                        &mut rx,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "auth/refresh",
+                            "params": { "auth_provider": "oidc.corp" }
+                        }),
+                    )
+                    .await
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+                    .await
+                    .expect("refresh reached pre-enqueue boundary");
+
+                let other_ledger = CertLedger::open(&h.config.data_dir, None).unwrap();
+                other_ledger
+                    .mark_revoked(&h.active_cert.fingerprint, "operator")
+                    .unwrap();
+                release.notify_one();
+
+                let losing = refresh_task.await.unwrap();
+                assert_eq!(losing["error"]["code"], AUTH_REQUIRED, "{losing}");
+                assert!(!losing.to_string().contains("at-losing-revoke"));
+            }
+
+            // Race 3: Accepted policy publication right before response enqueue.
+            {
+                let idp = MockRefreshIdp::start(true).await;
+                idp.push_reply(NextTokenReply::Granted {
+                    access_token: "at-losing-policy".to_string(),
+                    refresh_token: Some("rt-2".to_string()),
+                    expires_in: Some(300),
+                });
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretBasic,
+                    "rt-1",
+                )
+                .await;
+                let (arrived, release) = h.ctx.auth.pause_next_refresh_release();
+                let (mut disp, mut rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let refresh_task = zeroclaw_spawn::spawn!(async move {
+                    dispatch_json(
+                        &mut disp,
+                        &mut rx,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "auth/refresh",
+                            "params": { "auth_provider": "oidc.corp" }
+                        }),
+                    )
+                    .await
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+                    .await
+                    .expect("refresh reached pre-enqueue boundary");
+
+                let mut moved = h.config.clone();
+                moved.permission_profiles.insert(
+                    "other".to_string(),
+                    zeroclaw_config::schema::PermissionProfileConfig::default(),
+                );
+                let next_rev = h.ctx.auth.accepted_revision() + 1;
+                h.ctx.auth.publish_accepted(&moved, next_rev).unwrap();
+                release.notify_one();
+
+                let losing = refresh_task.await.unwrap();
+                assert_eq!(losing["error"]["code"], AUTH_REQUIRED, "{losing}");
+                assert!(!losing.to_string().contains("at-losing-policy"));
+            }
+
+            // Race 4: Single-flight waiter whose own cert expires mid-flight vs leader with active cert.
+            {
+                let idp = MockRefreshIdp::start(true).await;
+                idp.push_reply(NextTokenReply::Granted {
+                    access_token: "at-shared-flight".to_string(),
+                    refresh_token: Some("rt-2".to_string()),
+                    expires_in: Some(300),
+                });
+                let (arrived, release) = idp.pause_next_token();
+                let h = RefreshHarness::new(
+                    &idp.issuer,
+                    ClientAuthentication::ClientSecretBasic,
+                    "rt-1",
+                )
+                .await;
+                // Issue a second active cert for the SAME device_id (as after renewal),
+                // expiring in 2 seconds so it passes admission while the leader is in flight
+                // and expires before the waiter's release check.
+                let cert2 = mint_client_cert(&h.ca_cert_pem, &h.ca_key_pem, &h.device_id);
+                let now = unix_now() as i64;
+                {
+                    let led = CertLedger::open(&h.config.data_dir, None).unwrap();
+                    led.record_issued(
+                        &LedgerEntry {
+                            device_id: h.device_id.clone(),
+                            fingerprint: cert2.fingerprint.clone(),
+                            not_before: now - 60,
+                            not_after: now + 2,
+                            status: CertStatus::Active,
+                            token_hash: String::new(),
+                            actor: "renew".to_string(),
+                            issued_at: now,
+                        },
+                        true,
+                    )
+                    .unwrap();
+                    led.mark_delivered(&cert2.fingerprint).unwrap();
+                }
+                let (mut leader_disp, mut leader_rx) =
+                    h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+                let (mut waiter_disp, mut waiter_rx) =
+                    h.wss_dispatcher(Some(cert2.fingerprint.clone()));
+
+                let leader_task = zeroclaw_spawn::spawn!(async move {
+                    dispatch_json(
+                        &mut leader_disp,
+                        &mut leader_rx,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "auth/refresh",
+                            "params": { "auth_provider": "oidc.corp" }
+                        }),
+                    )
+                    .await
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+                    .await
+                    .expect("leader reached IdP");
+
+                // Start waiter while leader is in flight and cert2 is still valid.
+                let waiter_task = zeroclaw_spawn::spawn!(async move {
+                    dispatch_json(
+                        &mut waiter_disp,
+                        &mut waiter_rx,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "auth/refresh",
+                            "params": { "auth_provider": "oidc.corp" }
+                        }),
+                    )
+                    .await
+                });
+                // Wait for cert2's `not_after` to pass while cert1 stays active.
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                release.notify_one();
+
+                let leader_res = leader_task.await.unwrap();
+                let waiter_res = waiter_task.await.unwrap();
+                assert_eq!(leader_res["result"]["access_token"], "at-shared-flight");
+                assert_eq!(
+                    waiter_res["error"]["code"], AUTH_REQUIRED,
+                    "waiter must recheck its own presenting cert, not inherit the leader's: {waiter_res}"
+                );
+                assert!(!waiter_res.to_string().contains("at-shared-flight"));
+                assert_eq!(idp.token_calls(), 1, "single-flight must make one IdP call");
+            }
+        }
+
+        #[tokio::test]
+        async fn oidc_refresh_end_to_end_over_real_mtls_wss() {
+            use futures_util::{SinkExt as _, StreamExt as _};
+            use tokio_tungstenite::tungstenite::Message;
+
+            let idp = MockRefreshIdp::start(true).await;
+            idp.push_reply(NextTokenReply::Granted {
+                access_token: "at-mtls-live".to_string(),
+                refresh_token: Some("rt-mtls-rotated".to_string()),
+                expires_in: Some(250),
+            });
+            let h = RefreshHarness::new(
+                &idp.issuer,
+                ClientAuthentication::ClientSecretBasic,
+                "rt-mtls-1",
+            )
+            .await;
+
+            let tls_dir = h.config.data_dir.join("tls");
+            let acceptor = crate::rpc::wss::build_tls_acceptor(
+                tls_dir.join("server.crt").to_str().unwrap(),
+                tls_dir.join("server.key").to_str().unwrap(),
+                tls_dir.join("ca.crt").to_str().unwrap(),
+                &[],
+                "",
+            )
+            .unwrap();
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = probe.local_addr().unwrap();
+            drop(probe);
+
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let client_count = Arc::new(AtomicUsize::new(0));
+            let server_ctx = Arc::clone(&h.ctx);
+            let server_cancel = cancel.clone();
+            let server_clients = Arc::clone(&client_count);
+            let server_task = zeroclaw_spawn::spawn!(crate::rpc::wss::run_wss_listener(
+                server_ctx,
+                server_cancel,
+                server_clients,
+                acceptor,
+                addr,
+                crate::rpc::wss::WssLimits::default(),
+            ));
+
+            // Build real rustls mTLS client connector with Device A's enrolled cert.
+            let mut cert_reader = std::io::BufReader::new(h.active_cert.cert_pem.as_bytes());
+            let chain: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+                .map(|c| c.unwrap())
+                .collect();
+            let mut key_reader = std::io::BufReader::new(h.active_cert.key_pem.as_bytes());
+            let key = rustls_pemfile::private_key(&mut key_reader)
+                .unwrap()
+                .unwrap();
+            let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert))
+            .with_client_auth_cert(chain, key)
+            .unwrap();
+            let connector = tokio_tungstenite::Connector::Rustls(Arc::new(client_cfg));
+            let url = format!("wss://{addr}/");
+
+            let mut ws = None;
+            for _ in 0..30 {
+                if let Ok((stream, _)) = tokio_tungstenite::connect_async_tls_with_config(
+                    &url,
+                    None,
+                    false,
+                    Some(connector.clone()),
+                )
+                .await
+                {
+                    ws = Some(stream);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let mut ws = ws.expect("connected to real mTLS WSS listener");
+
+            // 1. Pre-auth `auth/refresh` over mTLS.
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let frame1 = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let resp1: serde_json::Value = serde_json::from_str(&frame1).unwrap();
+            assert_eq!(resp1["result"]["access_token"], "at-mtls-live");
+
+            // 2. `initialize` with the refreshed access token.
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": RPC_PROTOCOL_VERSION,
+                        "auth_token": "at-mtls-live",
+                        "auth_provider": "oidc.corp"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let frame2 = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let resp2: serde_json::Value = serde_json::from_str(&frame2).unwrap();
+            assert!(resp2.get("error").is_none(), "{resp2}");
+
+            // 3. `status` succeeds after initialize.
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "status",
+                    "params": {}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let frame3 = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let resp3: serde_json::Value = serde_json::from_str(&frame3).unwrap();
+            assert!(resp3.get("error").is_none(), "{resp3}");
+
+            // 4. `auth/sign_out` deletes the rotated grant and calls IdP revocation.
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "auth/sign_out",
+                    "params": { "auth_provider": "oidc.corp" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let frame4 = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let resp4: serde_json::Value = serde_json::from_str(&frame4).unwrap();
+            assert_eq!(resp4["result"], serde_json::json!({}));
+            assert!(
+                h.open_second_ledger()
+                    .refresh_grant("corp", &h.device_id)
+                    .unwrap()
+                    .is_none()
+            );
+            let revs = idp.revocations();
+            assert_eq!(revs.len(), 1);
+            assert_eq!(revs[0].token.as_deref(), Some("rt-mtls-rotated"));
+
+            let _ = ws.close(None).await;
+            cancel.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server_task).await;
         }
     }
 }
