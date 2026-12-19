@@ -54,6 +54,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         compiled: cfg!(feature = "channel-signal"),
     },
     ChannelCompileSpec {
+        schema_name: Some("WebApp"),
+        type_keys: &["webapp"],
+        compiled: cfg!(feature = "channel-webapp"),
+    },
+    ChannelCompileSpec {
         schema_name: Some("WhatsApp"),
         type_keys: &["whatsapp"],
         compiled: cfg!(feature = "channel-whatsapp-cloud"),
