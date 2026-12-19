@@ -638,14 +638,6 @@ mod tests {
                         },
                         executor.clone(),
                     )),
-                    Box::new(GeminiCliTool::new_with_executor(
-                        security.clone(),
-                        GeminiCliConfig {
-                            max_output_bytes: cap,
-                            ..GeminiCliConfig::default()
-                        },
-                        executor.clone(),
-                    )),
                     Box::new(OpenCodeCliTool::new_with_executor(
                         security.clone(),
                         OpenCodeCliConfig {
