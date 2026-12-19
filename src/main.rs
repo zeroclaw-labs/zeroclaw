@@ -3257,20 +3257,63 @@ fn mark_new_map_alias_dirty(config: &mut Config, alias_path: &str) {
     }
 }
 
-// Single-property writes only. These consumers already read the daemon's
-// published config or receive its commit effects. A whole section can also
-// contain settings that require reconstruction.
+// Resolve against the installation before the CLI materializes a missing
+// map key. Structural changes retain their existing lifecycle.
 #[cfg(feature = "agent-runtime")]
-fn supervised_config_set(path: &str) -> bool {
-    zeroclaw_config::alias_refs::agent_alias_for_prop_path(path).is_some()
-        || matches!(
-            path,
-            "pacing.step_timeout_secs" | "cost.daily_limit_usd" | "cost.monthly_limit_usd"
-        )
-        || path
-            .strip_prefix("runtime_profiles.")
-            .and_then(|suffix| suffix.strip_suffix(".max_history_messages"))
-            .is_some_and(|alias| !alias.is_empty() && !alias.contains('.'))
+fn supervised_config_set(config: &Config, path: &str) -> bool {
+    if zeroclaw_config::alias_refs::agent_alias_for_prop_path(path).is_some() {
+        return true;
+    }
+    match path {
+        "pacing.step_timeout_secs"
+        | "cost.daily_limit_usd"
+        | "cost.monthly_limit_usd"
+        | "scheduler.max_concurrent"
+        | "scheduler.max_tasks"
+        | "scheduler.max_run_history"
+        | "reliability.scheduler_retries"
+        | "reliability.scheduler_poll_secs"
+        | "heartbeat.interval_minutes"
+        | "heartbeat.min_interval_minutes"
+        | "heartbeat.max_interval_minutes"
+        | "heartbeat.adaptive"
+        | "heartbeat.task_timeout_secs"
+        | "heartbeat.max_run_history"
+        | "knowledge.max_nodes"
+        | "observability.log_persistence_max_entries" => return true,
+        _ => {}
+    }
+    if let Some(rest) = path.strip_prefix("runtime_profiles.")
+        && let Some((alias, field)) = rest.split_once('.')
+    {
+        return !alias.is_empty()
+            && matches!(
+                field,
+                "max_history_messages"
+                    | "max_tool_iterations"
+                    | "max_tool_result_chars"
+                    | "max_system_prompt_chars"
+                    | "keep_tool_context_turns"
+                    | "memory_recall_limit"
+            );
+    }
+    if let Some(rest) = path.strip_prefix("plugins.entries.")
+        && let Some((key, field)) = rest.split_once('.')
+    {
+        return !key.is_empty()
+            && config.plugins.entries.iter().any(|entry| entry.name == key)
+            && (field == "egress_hosts"
+                || field
+                    .strip_prefix("config.")
+                    .is_some_and(|name| !name.is_empty() && !name.contains('.')));
+    }
+    let Some(rest) = path.strip_prefix("providers.models.") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(family), Some(alias), Some("model" | "temperature" | "max_tokens" | "timeout_secs" | "api_key" | "uri"), None)
+        if !family.is_empty() && !alias.is_empty() && config.providers.models.find(family, alias).is_some())
 }
 
 #[cfg(any(feature = "agent-runtime", test))]
@@ -13336,6 +13379,8 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let known_paths: Vec<String> =
                     config.prop_fields().into_iter().map(|f| f.name).collect();
                 let mut path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
+                #[cfg(feature = "agent-runtime")]
+                let supervised = supervised_config_set(&config, &path);
                 if ensure_map_key_for_prop_path(&mut config, &path)? {
                     let known_paths: Vec<String> =
                         config.prop_fields().into_iter().map(|f| f.name).collect();
@@ -13499,7 +13544,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership = if supervised_config_set(&path) {
+                let _offline_ownership = if supervised {
                     match crate::alias_cli::route_config_mutation(
                         &mut config,
                         "config/set",
@@ -20960,29 +21005,107 @@ mod tests {
 
     #[test]
     #[cfg(feature = "agent-runtime")]
+    fn config_set_scopes_provider_plugin_and_scheduler_updates() {
+        let mut config = Config::default();
+        config.providers.models.ensure("openai", "fast").unwrap();
+        config.providers.models.ensure("custom", "local").unwrap();
+        for name in ["chat-work", "a"] {
+            config
+                .plugins
+                .entries
+                .push(zeroclaw_config::schema::PluginEntryConfig {
+                    name: name.into(),
+                    ..Default::default()
+                });
+        }
+        for path in [
+            "providers.models.custom.local.model",
+            "providers.models.custom.local.temperature",
+            "providers.models.custom.local.max_tokens",
+            "providers.models.custom.local.timeout_secs",
+            "providers.models.openai.fast.api_key",
+            "providers.models.openai.fast.uri",
+            "plugins.entries.chat-work.config.label",
+            "plugins.entries.a.config.step_timeout_secs",
+            "plugins.entries.chat-work.egress_hosts",
+            "scheduler.max_tasks",
+            "scheduler.max_concurrent",
+            "scheduler.max_run_history",
+            "reliability.scheduler_retries",
+        ] {
+            assert!(supervised_config_set(&config, path), "{path}");
+        }
+        for path in [
+            "providers.models..local.model",
+            "providers.models.custom..model",
+            "providers.models.custom.local.extra_headers.temperature",
+            "providers.models.custom.local.model.suffix",
+            "plugins.entries..config.key",
+            "plugins.entries.chat-work.config.",
+            "plugins.entries.chat-work.egress_allow_private",
+            "plugins.entries.chat-work.egress_hosts.extra",
+            "plugins.entries.chat-work.config.nested.name",
+            "plugins.entries.chat-work.other.egress_hosts",
+            "plugins.entries.missing.egress_hosts",
+            "providers.models.other.local.temperature",
+            "heartbeat.enabled",
+            "knowledge.enabled",
+            "observability.log_persistence",
+            "scheduler.enabled",
+            "reliability.provider_retries",
+        ] {
+            assert!(!supervised_config_set(&config, path), "{path}");
+        }
+        assert!(Config::prop_is_secret(
+            "providers.models.openai.fast.api_key"
+        ));
+        assert!(Config::prop_is_secret(
+            "plugins.entries.chat-work.config.label"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
     fn config_set_routes_only_supported_single_properties_to_the_daemon() {
+        let config = Config::default();
         for path in [
             "agents.research.model_provider",
             "agents.support.runtime_profile",
             "runtime_profiles.morning-shift.max_history_messages",
+            "runtime_profiles.default.max_tool_iterations",
+            "runtime_profiles.default.max_system_prompt_chars",
+            "runtime_profiles.default.memory_recall_limit",
+            "runtime_profiles.default.keep_tool_context_turns",
+            "runtime_profiles.default.max_tool_result_chars",
+            "reliability.scheduler_poll_secs",
+            "heartbeat.interval_minutes",
+            "heartbeat.adaptive",
+            "heartbeat.min_interval_minutes",
+            "heartbeat.max_interval_minutes",
+            "heartbeat.task_timeout_secs",
+            "heartbeat.max_run_history",
+            "knowledge.max_nodes",
+            "observability.log_persistence_max_entries",
             "pacing.step_timeout_secs",
             "cost.daily_limit_usd",
             "cost.monthly_limit_usd",
         ] {
-            assert!(supervised_config_set(path), "{path}");
+            assert!(supervised_config_set(&config, path), "{path}");
         }
         for path in [
             "runtime_profiles..max_history_messages",
             "runtime_profiles.a.b.max_history_messages",
             "runtime_profiles.a.max_history_messages.extra",
-            "runtime_profiles.default.max_tool_iterations",
+            "runtime_profiles.default.tool_dispatcher",
             "cost.enabled",
             "cost.daily_limit_usd.extra",
             "pacing",
             "pacing.loop_detection_enabled",
-            "plugins.entries.a.config.step_timeout_secs",
+            "plugins.entries.a.other.step_timeout_secs",
+            "plugins.entries.missing.config.label",
+            "providers.models.custom.unconfigured.uri",
         ] {
-            assert!(!supervised_config_set(path), "{path}");
+            assert!(!supervised_config_set(&config, path), "{path}");
         }
     }
 
