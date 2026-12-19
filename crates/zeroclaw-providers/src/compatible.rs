@@ -2545,6 +2545,43 @@ fn stream_tool_call_delta_slot(
     tool_calls.len() - 1
 }
 
+/// Most tool-call slots one streamed response may open.
+const MAX_STREAM_TOOL_CALL_SLOTS: usize = 128;
+
+/// How far past the open tool-call slots a streamed `index` may jump.
+const MAX_STREAM_TOOL_CALL_INDEX_STEP: usize = 8;
+
+/// Apply one streamed tool-call delta to the slot it names, opening slots up
+/// to that one.
+///
+/// The provider's `index` sizes the slot list, so an index at or past
+/// [`MAX_STREAM_TOOL_CALL_SLOTS`], or more than
+/// [`MAX_STREAM_TOOL_CALL_INDEX_STEP`] past the open slots, is a malformed
+/// chunk and fails like one that does not parse.
+fn apply_stream_tool_call_delta(
+    tool_calls: &mut Vec<StreamToolCallAccumulator>,
+    delta: &StreamToolCallDelta,
+) -> StreamResult<()> {
+    let index = stream_tool_call_delta_slot(delta, tool_calls);
+    // `tool_calls.len()` stays at or below the slot cap, so this sum cannot overflow.
+    if index >= MAX_STREAM_TOOL_CALL_SLOTS
+        || index > tool_calls.len() + MAX_STREAM_TOOL_CALL_INDEX_STEP
+    {
+        return Err(StreamError::Json(serde::de::Error::custom(format_args!(
+            "tool call index {index} is out of range ({} open, at most \
+             {MAX_STREAM_TOOL_CALL_SLOTS})",
+            tool_calls.len()
+        ))));
+    }
+    if index >= tool_calls.len() {
+        tool_calls.resize_with(index + 1, Default::default);
+    }
+    if let Some(acc) = tool_calls.get_mut(index) {
+        acc.apply_delta(delta);
+    }
+    Ok(())
+}
+
 impl StreamToolCallAccumulator {
     fn apply_delta(&mut self, delta: &StreamToolCallDelta) {
         if let Some(id) = delta.id.as_ref().filter(|value| !value.is_empty()) {
@@ -3005,12 +3042,11 @@ fn sse_bytes_to_events_for_contract(
 
                             if let Some(deltas) = choice.delta.tool_calls.as_ref() {
                                 for delta in deltas {
-                                    let index = stream_tool_call_delta_slot(delta, &tool_calls);
-                                    if index >= tool_calls.len() {
-                                        tool_calls.resize_with(index + 1, Default::default);
-                                    }
-                                    if let Some(acc) = tool_calls.get_mut(index) {
-                                        acc.apply_delta(delta);
+                                    if let Err(e) =
+                                        apply_stream_tool_call_delta(&mut tool_calls, delta)
+                                    {
+                                        let _ = tx.send(Err(e)).await;
+                                        return;
                                     }
                                 }
                             }
@@ -14873,6 +14909,82 @@ mod tests {
         assert_eq!(second.id, "call_b");
         assert_eq!(second.name, "shell");
         assert_eq!(second.arguments, r#"{"command":"date"}"#);
+    }
+
+    fn tool_call_delta_at(index: usize) -> StreamToolCallDelta {
+        StreamToolCallDelta {
+            index: Some(index),
+            id: None,
+            function: Some(StreamFunctionDelta {
+                name: Some("shell".to_string()),
+                arguments: None,
+            }),
+            name: None,
+            arguments: None,
+            extra_content: None,
+        }
+    }
+
+    #[test]
+    fn stream_tool_call_index_of_usize_max_is_a_malformed_stream() {
+        let mut tool_calls = vec![StreamToolCallAccumulator::default()];
+        let result = apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(usize::MAX));
+        assert!(matches!(result, Err(StreamError::Json(_))), "{result:?}");
+        assert_eq!(tool_calls.len(), 1);
+    }
+
+    #[test]
+    fn stream_tool_call_index_far_past_the_open_calls_is_a_malformed_stream() {
+        let mut tool_calls = Vec::new();
+        let result = apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(1_000_000));
+        assert!(matches!(result, Err(StreamError::Json(_))), "{result:?}");
+        assert!(tool_calls.is_empty());
+    }
+
+    #[test]
+    fn stream_tool_call_index_may_skip_a_few_slots_but_not_more() {
+        let mut tool_calls = Vec::new();
+        let step = MAX_STREAM_TOOL_CALL_INDEX_STEP;
+        assert!(apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(step)).is_ok());
+        assert_eq!(tool_calls.len(), step + 1);
+
+        let too_far = tool_calls.len() + step + 1;
+        assert!(
+            apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(too_far)).is_err()
+        );
+        assert_eq!(tool_calls.len(), step + 1);
+    }
+
+    #[test]
+    fn stream_tool_call_slots_stop_at_the_cap() {
+        let mut tool_calls = Vec::new();
+        for index in 0..MAX_STREAM_TOOL_CALL_SLOTS {
+            assert!(
+                apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(index)).is_ok(),
+                "slot {index} is within the cap"
+            );
+        }
+        let over = tool_call_delta_at(MAX_STREAM_TOOL_CALL_SLOTS);
+        assert!(apply_stream_tool_call_delta(&mut tool_calls, &over).is_err());
+        assert_eq!(tool_calls.len(), MAX_STREAM_TOOL_CALL_SLOTS);
+    }
+
+    #[tokio::test]
+    async fn sse_tool_call_index_out_of_range_ends_the_stream_with_an_error() {
+        let events = collect_stream_events(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1000000,\"function\":{\"name\":\"x\",\"arguments\":\"\"}}]}}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        assert!(
+            matches!(events.last(), Some(Err(StreamError::Json(_)))),
+            "expected a malformed-stream error: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::ToolCall(_)))),
+            "no tool call may be emitted from a malformed stream: {events:?}"
+        );
     }
 
     #[test]

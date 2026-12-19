@@ -10945,12 +10945,37 @@ impl TelegramChannel {
              {tap_instruction}",
         );
 
+        // Single source of truth: this list drives both the rendered buttons
+        // and the offered_actions recorded on the pending entry, so the
+        // resolver can never accept an action the card did not present.
+        let approval_choices = [
+            (
+                ChannelApprovalResponse::Approve,
+                format!("✅ {btn_approve}"),
+                "approve",
+            ),
+            (
+                ChannelApprovalResponse::Deny,
+                format!("❌ {btn_deny}"),
+                "deny",
+            ),
+            (
+                ChannelApprovalResponse::AlwaysApprove,
+                format!("✅✅ {btn_always}"),
+                "always",
+            ),
+        ];
+        let keyboard: Vec<serde_json::Value> = approval_choices
+            .iter()
+            .map(|(_, label, action)| {
+                serde_json::json!({
+                    "text": label,
+                    "callback_data": format!("approval:{approval_id}:{action}"),
+                })
+            })
+            .collect();
         let reply_markup = serde_json::json!({
-            "inline_keyboard": [[
-                { "text": format!("✅ {btn_approve}"),  "callback_data": format!("approval:{}:approve", approval_id) },
-                { "text": format!("❌ {btn_deny}"),     "callback_data": format!("approval:{}:deny", approval_id) },
-                { "text": format!("✅✅ {btn_always}"), "callback_data": format!("approval:{}:always", approval_id) },
-            ]]
+            "inline_keyboard": [keyboard],
         });
 
         let mut body = serde_json::json!({
@@ -10972,6 +10997,12 @@ impl TelegramChannel {
                 sender: tx,
                 destination: chat_id.to_string(),
                 tool_name: request.tool_name.clone(),
+                offered_actions: Some(
+                    approval_choices
+                        .iter()
+                        .map(|(action, _, _)| action.clone())
+                        .collect(),
+                ),
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -21488,6 +21519,7 @@ mod tests {
                 sender: tx,
                 destination: "-100200300".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -21519,6 +21551,7 @@ mod tests {
                 sender: tx,
                 destination: "-100200300:42".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -23801,7 +23834,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
         assert_eq!(body["chat_id"], "456");
         let text = body["text"].as_str().unwrap();
-        assert!(text.contains("5s limit"), "notice names the limit: {text}");
+        assert_eq!(text, VoiceDropReason::TooLong { limit_secs: 5 }.notice());
     }
 
     #[tokio::test]
@@ -24022,30 +24055,19 @@ mod tests {
 
     #[tokio::test]
     async fn voice_drop_notices_name_the_reason_without_internals() {
+        // Notices follow the process locale, so only check what every
+        // translation shares; the English wording is pinned in
+        // `zeroclaw-runtime`'s `telegram_voice_drop_en_wording_fits_audio_uploads`.
         let too_long = VoiceDropReason::TooLong { limit_secs: 900 }.notice();
-        assert!(too_long.contains("900s limit"));
-
-        // The parser accepts audio uploads as well as voice notes, and a
-        // permanent retrieval failure includes files that are too big — the
-        // advice must fit both, not steer a music-file sender to a microphone
-        // or tell them to resend a file Telegram just refused.
-        let unavailable = VoiceDropReason::FileUnavailable.notice();
-        assert!(
-            unavailable.contains("smaller or shorter"),
-            "retrieval-failure advice must cover the too-big case: {unavailable}"
-        );
+        assert!(too_long.contains("900"), "{too_long}");
 
         for notice in [
             too_long,
-            unavailable,
+            VoiceDropReason::FileUnavailable.notice(),
             VoiceDropReason::EmptyTranscript.notice(),
         ] {
             assert!(
-                !notice.contains("microphone") && !notice.contains("voice"),
-                "wording must fit audio uploads, not just voice notes: {notice}"
-            );
-            assert!(
-                notice.starts_with("⚠️ Audio message skipped:"),
+                notice.starts_with("⚠️ "),
                 "every notice says what happened up front: {notice}"
             );
             assert!(
@@ -25019,6 +25041,7 @@ mod tests {
                     sender,
                     destination: "-2001".to_string(),
                     tool_name: format!("tool-{i}"),
+                    offered_actions: None,
                 },
             );
             approval_receivers.push((i, receiver));
@@ -29490,6 +29513,7 @@ mod tests {
                 sender: tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -29545,6 +29569,7 @@ mod tests {
                 sender: approve_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         assert_eq!(
@@ -29658,6 +29683,7 @@ mod tests {
                 sender: approval_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         let (message_tx, mut message_rx) = tokio::sync::mpsc::channel(1);
@@ -29771,6 +29797,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -30040,6 +30067,7 @@ mod tests {
                 sender: resp_tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -30394,6 +30422,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         // the callback claims the entry first and its response is already in
@@ -30425,6 +30454,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -30573,6 +30603,72 @@ mod tests {
         }
         assert_eq!(ids.len(), 1, "all three buttons share one approval id");
         assert_eq!(actions, vec!["approve", "deny", "always"]);
+    }
+
+    #[tokio::test]
+    async fn approval_card_records_the_offered_actions_for_the_pending_entry() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 1 }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "fake-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_mock_api_base(mock_server.uri())
+            .with_approval_timeout_secs(1),
+        );
+
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+
+        let requester = Arc::clone(&ch);
+        let request_task = zeroclaw_spawn::spawn!(async move {
+            let _ = requester.request_approval("12345", &request).await;
+        });
+
+        // Inspect the pending entry while the short approval timeout is still
+        // ticking: the prod Telegram path must record Some(offered) so the
+        // resolver rejects actions the card never presented.
+        let mut offered = None;
+        for _ in 0..100 {
+            let guard = ch.pending_approvals.lock().await;
+            if let Some(pending) = guard.values().next() {
+                offered = Some(pending.offered_actions.clone());
+                break;
+            }
+            drop(guard);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let offered = offered.expect("approval entry was registered");
+        assert_eq!(
+            offered,
+            Some(vec![
+                zeroclaw_api::channel::ChannelApprovalResponse::Approve,
+                zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove,
+            ]),
+            "prod Telegram card must record exactly the actions its buttons offer"
+        );
+
+        request_task.await.unwrap();
     }
 
     #[tokio::test]

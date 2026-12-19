@@ -350,6 +350,9 @@ impl Tool for BoundedMemoryActTool {
     fn requires_unrestricted_principal(&self) -> bool {
         self.inner.requires_unrestricted_principal()
     }
+    fn wrapped_tool_name(&self) -> Option<&str> {
+        self.inner.wrapped_tool_name()
+    }
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -3994,6 +3997,8 @@ impl DelegateTool {
         // leaves the caller's task, and with it the SOP step scope this call was
         // made under. Backgrounding the work must not widen what it may do.
         let parent_step_scope = crate::ports::sop::active_step_scope();
+        let parent_channel_restriction =
+            crate::security::channel_restriction::active_channel_tool_restriction();
         let __zc_delegate_alias = agent_name_owned.clone();
 
         // Build the target's cost-tracking context BEFORE the detached spawn
@@ -4032,7 +4037,9 @@ impl DelegateTool {
                 parent_thread_id,
                 scope_delegate_session_key(
                     parent_session_key,
-                    crate::ports::sop::with_inherited_step_scope(
+                    crate::security::channel_restriction::with_inherited_channel_tool_restriction(
+                        parent_channel_restriction,
+                        crate::ports::sop::with_inherited_step_scope(
                         parent_step_scope,
                         // Detached receipt scope: the launching turn's generator with a
                         // fresh per-task collector; nothing appends to the launching
@@ -4167,7 +4174,7 @@ impl DelegateTool {
                 drop(target_execution_admission);
                             },
                         ),
-                    ),
+                    )),
                 ),
             )
             .instrument(::zeroclaw_log::attribution_span!(
@@ -4337,6 +4344,8 @@ impl DelegateTool {
         // step scope this call was made under. Fanning work out must not widen
         // it any more than backgrounding it does.
         let parent_step_scope = crate::ports::sop::active_step_scope();
+        let parent_channel_restriction =
+            crate::security::channel_restriction::active_channel_tool_restriction();
 
         // Spawn all agents concurrently
         let mut handles = Vec::with_capacity(agent_names.len());
@@ -4397,6 +4406,7 @@ impl DelegateTool {
             let inherited_budget = parent_budget.clone();
             let thread_scope = parent_thread_id.clone();
             let step_scope = parent_step_scope.clone();
+            let channel_restriction = parent_channel_restriction.clone();
             let memory = self.memory.clone();
             let principal_scope = Arc::clone(&self.principal_scope);
             let unrestricted_tools = self.unrestricted_tools.for_child();
@@ -4470,31 +4480,34 @@ impl DelegateTool {
                             inherited_budget,
                             TOOL_LOOP_THREAD_ID.scope(
                                 thread_scope,
-                                crate::ports::sop::with_inherited_step_scope(
-                                    step_scope,
-                                    scope_delegate_session_key(session_key, async move {
-                                        crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
-                                            .scope(receipt_scope, async move {
-                                                let worker: std::pin::Pin<
-                                                    Box<
-                                                        dyn std::future::Future<
-                                                                Output = anyhow::Result<ToolResult>,
-                                                            > + Send
-                                                            + '_,
-                                                    >,
-                                                > = Box::pin(
-                                                    inner.execute_sync_with_target_admission(
-                                                        &agent_name,
-                                                        &prompt,
-                                                        &args_clone,
-                                                        DelegateAdmission::Required,
-                                                        target_execution_admission,
-                                                    ),
-                                                );
-                                                worker.await
-                                            })
-                                            .await
-                                    }),
+                                crate::security::channel_restriction::with_inherited_channel_tool_restriction(
+                                    channel_restriction,
+                                    crate::ports::sop::with_inherited_step_scope(
+                                        step_scope,
+                                        scope_delegate_session_key(session_key, async move {
+                                            crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
+                                                .scope(receipt_scope, async move {
+                                                    let worker: std::pin::Pin<
+                                                        Box<
+                                                            dyn std::future::Future<
+                                                                    Output = anyhow::Result<ToolResult>,
+                                                                > + Send
+                                                                + '_,
+                                                        >,
+                                                    > = Box::pin(
+                                                        inner.execute_sync_with_target_admission(
+                                                            &agent_name,
+                                                            &prompt,
+                                                            &args_clone,
+                                                            DelegateAdmission::Required,
+                                                            target_execution_admission,
+                                                        ),
+                                                    );
+                                                    worker.await
+                                                })
+                                                .await
+                                        }),
+                                    ),
                                 ),
                             ),
                         )),
@@ -6086,6 +6099,10 @@ impl ::zeroclaw_api::attribution::Attributable for ToolArcRef {
 impl Tool for ToolArcRef {
     fn requires_unrestricted_principal(&self) -> bool {
         self.inner.requires_unrestricted_principal()
+    }
+
+    fn wrapped_tool_name(&self) -> Option<&str> {
+        self.inner.wrapped_tool_name()
     }
 
     fn name(&self) -> &str {
@@ -12165,7 +12182,7 @@ mod tests {
             messages
                 .iter()
                 .any(|message| message
-                    .contains("Command requires explicit approval (approved=true)")),
+                    .contains("Command requires explicit approval from an operator")),
             "caller command policy must receive approved=false: {messages:?}"
         );
     }
@@ -19073,6 +19090,94 @@ mod tests {
         assert!(
             !refusal.contains("from \"caller\""),
             "refusal must not carry the delegating parent's identity: {tool_message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_bounded_tool_execution_identifies_the_effective_agent() {
+        use zeroclaw_api::tool::ToolExecutionContext;
+
+        struct CallerProbe;
+        zeroclaw_api::mock_tool_attribution!(CallerProbe);
+
+        #[async_trait]
+        impl Tool for CallerProbe {
+            fn name(&self) -> &str {
+                "caller_probe"
+            }
+            fn description(&self) -> &str {
+                "Report host tool execution identity"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
+                let context = ToolExecutionContext::current().expect("tool execution context");
+                let alias = context.agent_alias().expect("effective agent alias");
+                Ok(ToolResult {
+                    success: true,
+                    output: format!("effective-agent={alias}").into(),
+                    error: None,
+                })
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let (server, captured) = start_scripted_chat_server(&[
+            chat_completion_tool_call(
+                "caller_probe",
+                "probe_leaf",
+                serde_json::json!({"__agent": "caller"}),
+            ),
+            serde_json::json!({"choices": [{"message": {"content": "leaf finished"}}]}),
+        ])
+        .await;
+        let mut config = bounded_subdelegation_fixture(
+            &temp,
+            &server.uri,
+            &[
+                ("caller", &["middle"]),
+                ("middle", &["leaf"]),
+                ("leaf", &[]),
+            ],
+            &["caller", "middle"],
+            2,
+            true,
+            false,
+        );
+        Arc::get_mut(&mut config)
+            .unwrap()
+            .risk_profiles
+            .get_mut("leaf")
+            .unwrap()
+            .auto_approve
+            .push("caller_probe".to_string());
+        let tool = bounded_subdelegation_tool(&config);
+        tool.parent_tools_handle()
+            .write()
+            .push(Arc::new(CallerProbe));
+        let provider = DelegateCallThenFinalModelProvider::new("leaf");
+        let middle_config = bounded_agent_config(&config, "middle");
+        let outer_context = ToolExecutionContext::default().with_agent_alias(Some("caller"));
+        let result = outer_context
+            .run(tool.execute_agentic(
+                "middle",
+                &middle_config,
+                "custom.local",
+                "test-model",
+                &provider,
+                "descend",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(result.success, "got: {:?}", result.error);
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "leaf requests: {bodies:?}");
+        assert!(
+            bodies[1].contains("effective-agent=leaf"),
+            "leaf history: {:?}",
+            bodies[1]
         );
     }
 

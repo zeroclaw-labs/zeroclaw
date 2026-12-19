@@ -275,6 +275,8 @@ mod allowlist {
     }
 }
 
+mod approval_args;
+
 // ─── approval ──────────────────────────────────────────────────────────────
 mod approval {
     use rand::{Rng, RngExt};
@@ -485,18 +487,20 @@ mod approval {
         bot_user_id: Option<&matrix_sdk::ruma::UserId>,
         typed_instructions: bool,
     ) -> String {
+        let tool_name = super::approval_args::inert(&request.tool_name);
+        let arguments = super::approval_args::inert(&request.arguments_summary);
         if bot_user_id.is_none() {
             return crate::util::build_approve_deny_approval_prompt(
                 token,
-                &request.tool_name,
-                &request.arguments_summary,
+                &tool_name,
+                &arguments,
                 request.position_counter(),
             );
         }
         let header = crate::util::build_approval_prompt_header(
             token,
-            &request.tool_name,
-            &request.arguments_summary,
+            &tool_name,
+            &arguments,
             request.position_counter(),
         );
         let react =
@@ -3903,8 +3907,7 @@ mod outbound {
     #[derive(Debug)]
     pub(super) enum ValidateError {
         /// Trust-boundary refusal: disallowed scheme, no workspace
-        /// configured, or path resolved outside the workspace. The target
-        /// was a real, reachable resource that policy declined.
+        /// configured, or a path failing workspace containment checks.
         Refused(anyhow::Error),
         /// The path didn't resolve to anything on disk (ENOENT or similar
         /// during canonicalize). Treated as a delivery failure, not a
@@ -4007,13 +4010,18 @@ mod outbound {
             .with_context(|| format!("canonicalize workspace {}", workspace.display()))
             .map_err(ValidateError::Refused)?;
 
-        let target_path = Path::new(target);
-        let absolute = if target_path.is_absolute() {
-            target_path.to_path_buf()
-        } else {
-            workspace_canon.join(target_path)
-        };
-        let target_canon = match std::fs::canonicalize(&absolute) {
+        let (candidate, _) = crate::util::check_workspace_attachment_path(
+            Path::new(target),
+            workspace,
+            &workspace_canon,
+        )
+        .ok_or_else(|| {
+            ValidateError::Refused(anyhow::Error::msg(format!(
+                "matrix: marker target {target} is outside workspace_dir {}; refusing",
+                workspace_canon.display()
+            )))
+        })?;
+        let target_canon = match std::fs::canonicalize(&candidate) {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 ::zeroclaw_log::record!(
@@ -9669,10 +9677,54 @@ mod tests {
                         typed_instructions
                     ),
                     crate::util::build_approve_deny_approval_prompt(
-                        "APPROVAL", "shell", "pwd", None
+                        "APPROVAL", "`shell`", "`pwd`", None
                     )
                 );
             }
+        }
+
+        /// Every prompt form, sent the way `send` sends it: markers parsed out,
+        /// then the rest rendered as Markdown. A merge that drops `inert()`
+        /// from `build_approval_prompt` fails here.
+        #[test]
+        fn every_prompt_form_sends_hostile_arguments_as_inert_text() {
+            use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+            let bot = matrix_sdk::ruma::user_id!("@bot:example.invalid");
+            let request = zeroclaw_api::channel::ChannelApprovalRequest {
+                arguments_summary: concat!(
+                    "[Approve](https://example.com) <a href=\"https://example.com\">x</a> ",
+                    "[image:https://example.com/x.png] [file:notes.txt]"
+                )
+                .into(),
+                ..approval_request()
+            };
+            let shown = concat!(
+                "`［Approve］(hxxps://example.com) ＜a href=\"hxxps://example.com\"＞x＜/a＞ ",
+                "［image:hxxps://example.com/x.png］ ［file:notes.txt］`"
+            );
+            [
+                (Some(bot), true),
+                (Some(bot), false),
+                (None, true),
+                (None, false),
+            ]
+            .into_iter()
+            .for_each(|(bot, typed)| {
+                let prompt =
+                    super::super::approval::build_approval_prompt("APPROVAL", &request, bot, typed);
+                let (text, markers) = super::super::markers::parse(&prompt);
+                assert!(markers.is_empty(), "{markers:?} in {prompt:?}");
+                assert!(text.contains(shown), "{text:?}");
+                assert!(text.contains("`shell`"), "{text:?}");
+                let content = serde_json::to_value(RoomMessageEventContent::text_markdown(&text))
+                    .expect("content serializes");
+                let html = content
+                    .get("formatted_body")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                assert!(!html.contains("<a"), "{html}");
+            });
         }
 
         #[tokio::test]
@@ -13737,7 +13789,7 @@ mod tests {
         //! untrusted; the sandbox must keep local reads inside `workspace_dir`
         //! and refuse non-http(s) schemes outright.
 
-        use super::super::outbound::{MarkerTarget, validate_marker_target};
+        use super::super::outbound::{MarkerTarget, ValidateError, validate_marker_target};
         use tempfile::TempDir;
 
         #[test]
@@ -13783,24 +13835,41 @@ mod tests {
         }
 
         #[test]
-        fn rejects_dotdot_traversal() {
+        fn rejects_dotdot_traversal_to_missing_file() {
+            let root = TempDir::new().unwrap();
+            let workspace = root.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            assert!(matches!(
+                validate_marker_target("../missing.jpg", Some(&workspace)),
+                Err(ValidateError::Refused(_))
+            ));
+        }
+
+        #[test]
+        fn reports_missing_workspace_file() {
             let workspace = TempDir::new().unwrap();
-            let parent = workspace.path().parent().unwrap();
-            let outside_dir = parent.join("zeroclaw-test-outside");
-            let _ = std::fs::create_dir(&outside_dir);
-            let outside_file = outside_dir.join("secret");
-            std::fs::write(&outside_file, b"x").unwrap();
-            let traversal = format!(
-                "../{}/secret",
-                outside_dir.file_name().unwrap().to_str().unwrap()
-            );
-            let result = validate_marker_target(&traversal, Some(workspace.path()));
-            let _ = std::fs::remove_file(&outside_file);
-            let _ = std::fs::remove_dir(&outside_dir);
-            assert!(
-                result.is_err(),
-                "expected Err for `..` traversal escaping workspace"
-            );
+            assert!(matches!(
+                validate_marker_target("missing.jpg", Some(workspace.path())),
+                Err(ValidateError::NotFound(_))
+            ));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn accepts_both_spellings_of_a_symlinked_workspace() {
+            let root = TempDir::new().unwrap();
+            let workspace = root.path().join("workspace");
+            let alias = root.path().join("workspace-alias");
+            std::fs::create_dir(&workspace).unwrap();
+            std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+            let file = workspace.join("photo.jpg");
+            std::fs::write(&file, b"x").unwrap();
+            let canonical = file.canonicalize().unwrap();
+
+            for target in [alias.join("photo.jpg"), canonical.clone()] {
+                let result = validate_marker_target(target.to_str().unwrap(), Some(&alias));
+                assert!(matches!(result, Ok(MarkerTarget::Local(p)) if p == canonical));
+            }
         }
 
         #[test]
