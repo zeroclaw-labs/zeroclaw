@@ -62,6 +62,8 @@ An agent can recall a sibling’s shared notes. When automatic consolidation mer
 
 Cross-backend cross-agent memory is not supported: the schema validator at config load rejects `read_memory_from` entries that point at a sibling on a different backend. Category grants are exact-match and non-transitive; an unknown category matches no rows.
 
+SQLite, Postgres, and Lucid's local SQLite store update an existing key for the same owner in place. Lucid's remote service has no agent IDs. SQLite checks `memory.policy.max_entries_per_namespace` and `memory.policy.max_entries_per_category` independently in the write transaction, including local writes through Lucid. If you lower a limit below the current count, you can still edit active entries in that scope. Adding an entry or moving one into a full or over-limit scope requires a free slot. Read-only namespaces still reject updates. Postgres and Lucid report zero entries per scope during preflight. Postgres does not enforce these limits.
+
 ## Rename and delete lifecycle
 
 Use the gateway dashboard's agent controls or the dedicated `zeroclaw agents` CLI for rename and delete. In the standard build with `gateway` and `agent-runtime` enabled, both surfaces run the reference and owned-state cascades; directly removing or re-keying `agents.<alias>` in TOML or through a generic config setter does not. A reduced-feature CLI still updates config references but warns that owned state was not cascaded, so use a build with both features enabled for lifecycle operations.
