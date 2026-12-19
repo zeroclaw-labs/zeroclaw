@@ -422,11 +422,34 @@ fn channel_generation_projection(config: &zeroclaw_config::schema::Config) -> se
             )
         })
         .collect();
-    serde_json::json!({
+    let mut projection = serde_json::json!({
         "channels": &config.channels,
         "peer_groups": &config.peer_groups,
         "agents": agents,
-    })
+    });
+    // Compare actual projected values, including full replacements where
+    // dirty paths are incomplete. Drop only leaves the adapter reads live.
+    // Retain the alias itself so creation, deletion and renames still drain.
+    if let Some(channels) = projection["channels"].as_object_mut() {
+        channels.retain(|key, _| {
+            !config
+                .channels
+                .is_live_delivery_prop(&format!("channels.{key}"))
+        });
+        for (family, instances) in channels {
+            let Some(instances) = instances.as_object_mut() else {
+                continue;
+            };
+            for (alias, entry) in instances {
+                if let Some(fields) = entry.as_object_mut() {
+                    fields.retain(|key, _| {
+                        !config.channels.is_live_delivery_field(family, alias, key)
+                    });
+                }
+            }
+        }
+    }
+    projection
 }
 
 fn schedule_channel_generation_reload(
@@ -4061,6 +4084,128 @@ mod tests {
             channel_generation_projection(&new),
             "peer authorization is captured by the running channel generation"
         );
+    }
+
+    #[test]
+    fn gateway_live_delivery_preserves_map_key_boundaries() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config
+            .channels
+            .telegram
+            .insert("prod.alerts".into(), Default::default());
+        let before = channel_generation_projection(&config);
+        let alias = config.channels.telegram.get_mut("prod.alerts").unwrap();
+        alias.rich_messages = !alias.rich_messages;
+        assert_eq!(before, channel_generation_projection(&config));
+        config.channels.telegram.remove("prod.alerts");
+        assert_ne!(before, channel_generation_projection(&config));
+    }
+
+    #[test]
+    fn gateway_live_delivery_keeps_alias_and_credential_changes_in_projection() {
+        let old = zeroclaw_config::schema::Config::default();
+        let mut created = old.clone();
+        created
+            .create_map_key("channels.telegram", "alerts")
+            .unwrap();
+        created
+            .channels
+            .telegram
+            .get_mut("alerts")
+            .unwrap()
+            .rich_messages = true;
+        assert_ne!(
+            channel_generation_projection(&old),
+            channel_generation_projection(&created)
+        );
+        let mut rotated = created.clone();
+        let channel = rotated.channels.telegram.get_mut("alerts").unwrap();
+        channel.rich_messages = false;
+        channel.bot_token = "fixture-only".into();
+        assert_ne!(
+            channel_generation_projection(&created),
+            channel_generation_projection(&rotated)
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_live_delivery_keeps_listeners_until_a_structural_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .create_map_key("channels.telegram", "alerts")
+            .unwrap();
+        config.create_map_key("channels.slack", "team").unwrap();
+        config.save().await.unwrap();
+        let mut state = test_state(config);
+        let clears = Arc::new(AtomicUsize::new(0));
+        let clear_count = Arc::clone(&clears);
+        let mut reload = install_channel_generation_controls(
+            &mut state,
+            Arc::new(move || {
+                clear_count.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let before = state.config_authority.published_revision();
+        let (status, response) = response_json(
+            handle_prop_put(
+                State(state.clone()),
+                None,
+                Json(PropPutBody {
+                    path: "channels.telegram.alerts.rich_messages".into(),
+                    value: serde_json::json!(true),
+                    comment: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_ne!(state.config_authority.published_revision(), before);
+        assert!(state.config.read().channels.telegram["alerts"].rich_messages);
+        assert_eq!(clears.load(Ordering::SeqCst), 0, "PUT retired listeners");
+
+        let patch = |ops| handle_patch(State(state.clone()), None, HeaderMap::new(), Json(ops));
+        let (status, response) = response_json(
+            patch(serde_json::json!([
+                {"op":"replace","path":"/channels/model_fallback_notice","value":"redacted"},
+                {"op":"replace","path":"/channels/provider_fallback_footer","value":"separate"},
+                {"op":"replace","path":"/channels/telegram/alerts/multi_message_delay_ms","value":25},
+                {"op":"add","path":"/channels/telegram/alerts/unauthorized_message","value":"Contact support"},
+                {"op":"add","path":"/channels/slack/team/thread_context_max_messages","value":3}
+            ]))
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            state.config.read().channels.slack["team"].thread_context_max_messages,
+            Some(3)
+        );
+        assert_eq!(clears.load(Ordering::SeqCst), 0, "PATCH retired listeners");
+        assert!(!*reload.borrow_and_update());
+
+        let (status, response) = response_json(
+            patch(serde_json::json!([
+                {"op":"replace","path":"/channels/telegram/alerts/rich_messages","value":false},
+                {"op":"replace","path":"/channels/cli","value":false}
+            ]))
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            clears.load(Ordering::SeqCst),
+            1,
+            "mixed patch must still retire"
+        );
+        tokio::time::timeout(Duration::from_secs(1), reload.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*reload.borrow());
     }
 
     #[tokio::test]

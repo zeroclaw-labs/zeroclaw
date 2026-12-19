@@ -759,8 +759,8 @@ fn session_should_initialize_mcp(chat_mode: &crate::rpc::types::ChatMode) -> boo
     !matches!(chat_mode, crate::rpc::types::ChatMode::Acp)
 }
 
-fn is_channel_generation_prop(prop: &str) -> bool {
-    prop.starts_with("channels.")
+fn is_channel_generation_prop(config: &zeroclaw_config::schema::Config, prop: &str) -> bool {
+    (prop.starts_with("channels.") && !config.channels.is_live_delivery_prop(prop))
         || prop.starts_with("peer_groups.")
         || agent_alias_from_channel_auth_prop(prop).is_some()
 }
@@ -10812,7 +10812,7 @@ impl RpcDispatcher {
         self.recheck_config_write_authority(Method::ConfigSet, Some(&req.prop), &config_commit)?;
         let old_config = self.ctx.config.read().clone();
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
-            is_channel_generation_prop(&req.prop),
+            is_channel_generation_prop(&old_config, &req.prop),
             &old_config,
         )?;
         // Clone the published config and perform every mutation — alias
@@ -10977,7 +10977,7 @@ impl RpcDispatcher {
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
             req.sets
                 .iter()
-                .any(|entry| is_channel_generation_prop(&entry.prop)),
+                .any(|entry| is_channel_generation_prop(&old_config, &entry.prop)),
             &old_config,
         )?;
         let mut config = old_config.clone();
@@ -11567,7 +11567,7 @@ impl RpcDispatcher {
         self.recheck_config_write_authority(Method::ConfigDelete, Some(&req.prop), &config_commit)?;
         let old_config = self.ctx.config.read().clone();
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
-            is_channel_generation_prop(&req.prop),
+            is_channel_generation_prop(&old_config, &req.prop),
             &old_config,
         )?;
         let mut working = old_config.clone();
@@ -42825,6 +42825,130 @@ mod tests {
                 .reserve_turn_at("rename_from", from_generation)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn live_delivery_exceptions_exclude_structural_changes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config
+            .channels
+            .telegram
+            .insert("chat".into(), Default::default());
+        config
+            .channels
+            .slack
+            .insert("team".into(), Default::default());
+        for path in [
+            "channels.telegram.new.rich_messages",
+            "channels.slack.new.thread_context_max_messages",
+            "channels.telegram.chat.rich_messages.extra",
+            "channels.telegram.chat.bot_token",
+            "channels.telegram.chat.enabled",
+            "channels.telegram.chat.trusted_groups",
+            "channels.telegram.chat.per_user_session",
+            "channels.telegram.chat.stream_mode",
+            "channels.telegram.chat.thread_context_max_messages",
+            "channels.slack.team.multi_message_delay_ms",
+            "channels.model_fallback_notice.extra",
+            "channels.discord.chat.multi_message_delay_ms",
+            "channels.cli",
+            "agents.owner.enabled",
+            "agents.owner.channels",
+            "peer_groups.team.members",
+        ] {
+            assert!(is_channel_generation_prop(&config, path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_delivery_edits_keep_the_channel_generation() {
+        use std::sync::atomic::Ordering;
+        use zeroclaw_config::schema::{ModelFallbackNotice, ProviderFallbackFooter};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config
+            .channels
+            .telegram
+            .insert("chat".into(), Default::default());
+        config
+            .channels
+            .slack
+            .insert("team".into(), Default::default());
+        config.save().await.unwrap();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+        let live = dispatcher.ctx.config.clone();
+        let revision = dispatcher.ctx.config_authority.published_revision();
+
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "channels.telegram.chat.rich_messages", "value": true
+            }))
+            .await
+            .expect("live Telegram formatting");
+        assert!(live.read().channels.telegram["chat"].rich_messages);
+        assert_ne!(
+            dispatcher.ctx.config_authority.published_revision(),
+            revision
+        );
+        assert_eq!(
+            clears.load(Ordering::SeqCst),
+            0,
+            "single write retired listeners"
+        );
+
+        dispatcher
+            .handle_config_set_many(&json!({"sets": [
+                {"prop": "channels.telegram.chat.multi_message_delay_ms", "value": 25},
+                {"prop": "channels.telegram.chat.unauthorized_message", "value": "Contact support"},
+                {"prop": "channels.slack.team.thread_context_max_messages", "value": 3},
+                {"prop": "channels.model_fallback_notice", "value": "redacted"},
+                {"prop": "channels.provider_fallback_footer", "value": "separate"},
+            ]}))
+            .await
+            .expect("live delivery batch");
+        {
+            let published = live.read();
+            let channels = &published.channels;
+            assert_eq!(channels.telegram["chat"].multi_message_delay_ms, 25);
+            assert_eq!(
+                channels.telegram["chat"].unauthorized_message.as_deref(),
+                Some("Contact support")
+            );
+            assert_eq!(channels.slack["team"].thread_context_max_messages, Some(3));
+            assert_eq!(
+                channels.model_fallback_notice,
+                ModelFallbackNotice::Redacted
+            );
+            assert_eq!(
+                channels.provider_fallback_footer,
+                ProviderFallbackFooter::Separate
+            );
+        }
+        assert_eq!(
+            clears.load(Ordering::SeqCst),
+            0,
+            "delivery batch retired listeners"
+        );
+        dispatcher
+            .handle_config_delete(&json!({"prop": "channels.telegram.chat.unauthorized_message"}))
+            .await
+            .expect("remove custom notice without retiring the channel");
+        assert_eq!(
+            clears.load(Ordering::SeqCst),
+            0,
+            "notice reset retired listeners"
+        );
+
+        dispatcher
+            .handle_config_set_many(&json!({"sets": [
+                {"prop": "channels.telegram.chat.rich_messages", "value": false},
+                {"prop": "channels.cli", "value": false},
+            ]}))
+            .await
+            .expect("structural batch");
+        assert_eq!(clears.load(Ordering::SeqCst), 1, "mixed batch must retire");
     }
 
     #[tokio::test]
