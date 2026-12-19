@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["decode_shell_output","decode_truncated_shell_output"]};

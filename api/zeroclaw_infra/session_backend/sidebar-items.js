@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["StaleSettlement"],"struct":["SessionContext","SessionMetadata","SessionQuery","SessionState","TimestampedMessage"],"trait":["SessionBackend","SessionEffectGuard"],"type":["SessionEffectAuthorization"]};

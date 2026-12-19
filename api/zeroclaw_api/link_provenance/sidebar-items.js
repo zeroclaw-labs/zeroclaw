@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_HOSTS_PER_CONVERSATION","MAX_LINKS_PER_CONVERSATION"],"struct":["LinkProvenance"]};

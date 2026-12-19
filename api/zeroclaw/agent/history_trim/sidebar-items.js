@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_ITERATION_SUMMARY_PROMPT_SUFFIX"],"fn":["breadcrumb","insert_breadcrumb_deduped","is_max_iteration_summary_prompt","trim_to_recent_turns","trim_to_recent_turns_with_crumb","trim_to_reported_budget","trim_to_reported_budget_with_crumb"],"struct":["TrimResult"]};

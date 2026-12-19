@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["install"],"mod":["defaults"],"struct":["DefaultCapabilities"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BudgetWarningPeriod","DelegateActivityPhase","TokenCountSource","TurnEvent"],"struct":["DelegateActivity","RetainedContextSnapshot","ToolArtifact"]};

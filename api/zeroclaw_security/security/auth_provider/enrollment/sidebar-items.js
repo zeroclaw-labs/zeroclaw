@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ClientAuthentication","DevicePollOutcome","RefreshFailure","RefreshOutcome","RevocationOutcome"],"struct":["DeviceGrantStart","EnrolledToken","Enrollment","LoopbackListener","PkceFlow","RefreshRefusal"]};
