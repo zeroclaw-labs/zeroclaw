@@ -255,7 +255,8 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
                 let recovery_eligible = incomplete.recovery_eligible;
                 let err = StreamError::AnthropicIncomplete(incomplete);
                 if delivered_chunk_len != 0 {
-                    let delivered = &forwarded_text[..delivered_chunk_len];
+                    forwarded_text.truncate(delivered_chunk_len);
+                    let delivered = forwarded_text.as_str();
                     // A fresh protocol guard can withhold text the live stream already sent.
                     let partial_text = if delivered.trim().is_empty() {
                         String::new()
