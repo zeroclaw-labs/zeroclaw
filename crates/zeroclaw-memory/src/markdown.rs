@@ -159,7 +159,9 @@ impl MarkdownMemory {
 
         // Never read-modify-write: another handle or process can add a row, or
         // be mid-truncate, between our read and our write. One `write_all` on an
-        // append handle lets the kernel place the row at the current end.
+        // append handle lets the kernel place the row at the current end. The
+        // encoding probe reads only the BOM; existing contents are never copied
+        // or rewritten.
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             use std::fs::OpenOptions;
             use std::io::Write;
@@ -691,8 +693,8 @@ mod tests {
             .await
             .unwrap();
         fs::create_dir_all(mem.memory_dir()).await.unwrap();
-        // Invalid UTF-8 without a Unicode BOM remains unreadable.
-        fs::write(mem.daily_path(), b"\xff").await.unwrap();
+        // A malformed UTF-16LE log remains unreadable.
+        fs::write(mem.daily_path(), b"\xff\xfeX").await.unwrap();
 
         let core = mem.list(Some(&MemoryCategory::Core), None).await.unwrap();
         assert_eq!(core.len(), 1);
