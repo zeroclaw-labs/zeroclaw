@@ -1757,7 +1757,48 @@ pub fn run_tool_call_loop(
     ))
 }
 
+/// The link provenance store to scope over a turn, or `None` when its config
+/// has `web_fetch.provenance` off, so that nothing is recorded. A turn without
+/// a config gets a store: its fetch tool may still enforce the rule.
+/// `conversation` names the conversation for an entry point that scopes no
+/// session key.
+pub(crate) fn link_provenance_for_turn(
+    config: Option<&zeroclaw_config::schema::Config>,
+    conversation: Option<&str>,
+) -> Option<Arc<zeroclaw_api::link_provenance::LinkProvenance>> {
+    let off = config.is_some_and(|config| {
+        config.web_fetch.provenance == zeroclaw_config::schema::WebFetchProvenanceMode::Off
+    });
+    (!off).then(|| zeroclaw_tools::helpers::link_provenance::store_for_turn(conversation))
+}
+
+/// Scope the conversation's link provenance store over the loop. A nested
+/// loop, or one round of an Agent turn, keeps the store already scoped. Each
+/// input is recorded where it is admitted: the opening message and loop-drained
+/// steering in the loop below, steering between rounds in `Agent`. The loop
+/// future is boxed so this wrapper does not add its full size to the caller's
+/// stack.
 async fn run_tool_call_loop_impl<'a>(
+    p: ToolLoop<'a>,
+    initial_ingress: Option<InitialIngressSubject<'a>>,
+    seed_reported_usage: Option<ReportedRequestUsage>,
+    repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+) -> Result<String> {
+    let store = link_provenance_for_turn(p.exec.config, None);
+    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+        .scope(
+            store,
+            Box::pin(run_tool_call_loop_scoped(
+                p,
+                initial_ingress,
+                seed_reported_usage,
+                repetition_guard,
+            )),
+        )
+        .await
+}
+
+async fn run_tool_call_loop_scoped<'a>(
     mut p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
     seed_reported_usage: Option<ReportedRequestUsage>,
@@ -1907,6 +1948,19 @@ async fn run_tool_call_loop_impl<'a>(
                 ));
             }
         }
+    }
+
+    // The admitted input is the raw text the sender wrote. The history row is
+    // not used for it: by now it can carry recalled memory, a site-built
+    // preamble or a tool result, none of which names an address on the
+    // sender's authority. A loop without the raw text records nothing.
+    let admitted_text = match &initial_ingress {
+        Some(InitialIngressSubject::Original(text)) => Some(*text),
+        Some(InitialIngressSubject::AlreadyAdmitted) => None,
+        None => memory.as_ref().map(|memory| memory.query.as_str()),
+    };
+    if let Some(text) = admitted_text {
+        zeroclaw_tools::helpers::link_provenance::record_admitted_input(&ingress, text);
     }
 
     // Pre-turn tool-elicitation hint. The DECISION was made at the
@@ -2188,6 +2242,12 @@ async fn run_tool_call_loop_impl<'a>(
                     // Not reachable under the default policy; drop the injection
                     // (do not append it) when it is.
                     IngressDecision::Drop { .. } => continue,
+                }
+                if let Some(ingress) = steering_input.ingress() {
+                    zeroclaw_tools::helpers::link_provenance::record_admitted_input(
+                        ingress,
+                        steering_input.text(),
+                    );
                 }
                 let msg = ChatMessage::user(steering_input.into_text());
                 has_new_user_input |= !msg.content.trim_start().starts_with("[Tool results]");
