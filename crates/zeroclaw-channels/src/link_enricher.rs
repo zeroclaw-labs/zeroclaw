@@ -98,11 +98,11 @@ fn http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
 pub fn extract_title(html: &str) -> Option<String> {
     // Case-insensitive search for <title>...</title>
     let lower = html.to_lowercase();
-    let start = lower.find("<title")? + "<title".len();
+    let (_, after_tag_name) = lower.split_once("<title")?;
     // Skip attributes if any (e.g. <title lang="en">)
-    let start = lower[start..].find('>')? + start + 1;
-    let end = lower[start..].find("</title")? + start;
-    let title = lower[start..end].trim().to_string();
+    let (_, after_open_tag) = after_tag_name.split_once('>')?;
+    let (title, _) = after_open_tag.split_once("</title")?;
+    let title = title.trim().to_string();
     if title.is_empty() {
         None
     } else {
@@ -536,6 +536,14 @@ mod tests {
         assert!(result.is_some());
         let title = result.unwrap();
         assert!(title.contains("stanbul"));
+    }
+
+    #[test]
+    fn extract_title_reads_multibyte_title_after_attributes() {
+        let html = "<TITLE lang=\"日\">日本語のタイトル</TITLE><p>本文</p>";
+        assert_eq!(extract_title(html), Some("日本語のタイトル".to_string()));
+        assert_eq!(extract_title("<title>日本語</p>"), None);
+        assert_eq!(extract_title("<title 日本語"), None);
     }
 
     #[test]
