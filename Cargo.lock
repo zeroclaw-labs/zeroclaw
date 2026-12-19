@@ -14310,6 +14310,7 @@ dependencies = [
  "sha2 0.10.9",
  "socket2 0.6.5",
  "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -15034,6 +15035,7 @@ dependencies = [
  "zeroclaw-memory",
  "zeroclaw-providers",
  "zeroclaw-spawn",
+ "zeroize",
 ]
 
 [[package]]
