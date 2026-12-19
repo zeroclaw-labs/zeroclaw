@@ -2,7 +2,7 @@ import { displayMessageText } from '@/lib/chatMessageText';
 import BrowserVoiceControls from '@/components/BrowserVoiceControls';
 import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
-import { Send, Square, Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
+import { Send, Square, Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, ArrowDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useAgent, type ChatMessage } from '@/contexts/AgentContext';
@@ -328,6 +328,14 @@ export function AgentChatInner({
   // native scrollbar drags all behave the same — and the component's own
   // scroll-to-bottom cannot be mistaken for a manual scroll-up.
   const followTailRef = useRef(true);
+  // The ref gates incoming chunks synchronously. Render only when the reader
+  // crosses the threshold, not on every scroll event.
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const setFollowingTail = useCallback((follow: boolean) => {
+    if (followTailRef.current === follow) return;
+    followTailRef.current = follow;
+    setShowJumpToLatest(!follow);
+  }, []);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
   const modelButtonRef = useRef<HTMLButtonElement>(null);
@@ -455,13 +463,13 @@ export function AgentChatInner({
 
   const handleMessagesScroll = useCallback(() => {
     const pane = messagesContainerRef.current;
-    if (!pane) return;
-    followTailRef.current = isNearBottom({
-      scrollHeight: pane.scrollHeight,
-      scrollTop: pane.scrollTop,
-      clientHeight: pane.clientHeight,
-    });
-  }, []);
+    if (pane && pane.clientHeight > 0) setFollowingTail(isNearBottom(pane));
+  }, [setFollowingTail]);
+
+  const jumpToLatest = useCallback(() => {
+    setFollowingTail(true);
+    scrollToTail();
+  }, [setFollowingTail, scrollToTail]);
 
   // Scroll to the tail on new messages / streaming, but only while the reader
   // is following. Reading the position instead of tracking gestures is what
@@ -476,10 +484,21 @@ export function AgentChatInner({
 
   // A conversation switch is a fresh transcript; follow its tail again even
   // if the reader had scrolled up in the previous one.
+  useEffect(jumpToLatest, [sessionId, jumpToLatest]);
+
+  // Content can shrink without moving scrollTop (for example Clear all at
+  // the very top). Resume only if a paused reader is now near the end.
   useEffect(() => {
-    followTailRef.current = true;
-    scrollToTail();
-  }, [sessionId, scrollToTail]);
+    if (showJumpToLatest) handleMessagesScroll();
+  }, [showJumpToLatest, messages, typing, compact, showToolActivity, handleMessagesScroll]);
+
+  // A Thinking or tool disclosure can collapse without a scroll event.
+  useEffect(() => {
+    const pane = messagesContainerRef.current;
+    if (!pane || !showJumpToLatest) return;
+    pane.addEventListener('toggle', handleMessagesScroll, true);
+    return () => pane.removeEventListener('toggle', handleMessagesScroll, true);
+  }, [showJumpToLatest, handleMessagesScroll]);
 
   // Close model dropdown when clicking outside
   useEffect(() => {
@@ -522,6 +541,8 @@ export function AgentChatInner({
     if (!isSlashCommand(trimmed)) return false;
 
     const { command, args } = parseCommand(trimmed);
+    // The operator's /upload only opens a picker; it adds no message.
+    if (command !== 'upload' || !operator) setFollowingTail(true);
     switch (command) {
       case 'help':
         addLocalMessage(helpText(commands));
@@ -600,7 +621,7 @@ export function AgentChatInner({
         addLocalMessage(t('agent.cmd_unknown').replace('{cmd}', `/${command}`));
         return true;
     }
-  }, [addLocalMessage, clearAllMessages, startNewSession, currentModel, availableModels, switchModel, modelLoading, operator, commands]);
+  }, [addLocalMessage, clearAllMessages, startNewSession, currentModel, availableModels, switchModel, modelLoading, operator, commands, setFollowingTail]);
 
   const [voiceSubmitRequested, setVoiceSubmitRequested] = useState<string | null>(null);
   const cancelVoiceCapture = useRef<(() => void) | null>(null);
@@ -611,9 +632,6 @@ export function AgentChatInner({
     if (!command && !canSend) return;
     cancelVoiceCapture.current?.();
 
-    // Sending is an explicit return to the live end of the conversation.
-    followTailRef.current = true;
-
     // Slash commands are dispatched BEFORE the connectivity check so purely
     // local commands like /help still work during transient disconnects.
     // Network-dependent commands (/clear, /model) self-recover via their own
@@ -622,6 +640,7 @@ export function AgentChatInner({
       runCommand(trimmed);
     } else {
       if (!canSend) return;
+      setFollowingTail(true);
       // `//` is the documented escape for a literal leading slash;
       // strip one `/` so `//foo` is sent to the agent as `/foo`.
       sendMessage(trimmed.startsWith('//') ? trimmed.slice(1) : trimmed);
@@ -656,7 +675,9 @@ export function AgentChatInner({
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isComposingRef.current) {
       e.preventDefault();
-      handleSend();
+      // Holding Enter on Jump to latest can move focus here mid-keypress.
+      // Only a new press in the composer may send its draft.
+      if (!e.repeat) handleSend();
     }
   };
 
@@ -1099,6 +1120,29 @@ export function AgentChatInner({
           </div>
         )}
       </div>
+
+      {showJumpToLatest && (
+        <div className="relative h-0 shrink-0">
+          <button
+            type="button"
+            aria-label={t('agent.jump_to_latest')}
+            title={t('agent.jump_to_latest')}
+            className="absolute bottom-3 left-1/2 -translate-x-1/2 grid size-11 place-items-center rounded-full border border-pc-border bg-pc-elevated text-pc-text shadow-lg hover:border-pc-border-strong hover:text-pc-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            onMouseDown={(event) => {
+              if (document.activeElement === inputRef.current) event.preventDefault();
+            }}
+            onClick={(event) => {
+              jumpToLatest();
+              // The button disappears. Keep keyboard users past the message
+              // controls, without raising the soft keyboard on touch. During
+              // a turn the disabled box gets focus back via the existing effect.
+              if (event.detail === 0 && !composerDisabled) inputRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            <ArrowDown className="size-5" aria-hidden />
+          </button>
+        </div>
+      )}
 
       {/* Tool approval banner — supervised-mode consent prompt. */}
       {pendingApproval && (
