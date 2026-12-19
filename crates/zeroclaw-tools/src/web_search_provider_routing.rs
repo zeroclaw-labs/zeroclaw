@@ -221,6 +221,17 @@ mod tests {
     }
 
     #[test]
+    fn resolve_aliases_to_perplexity() {
+        let perplexity_aliases = ["perplexity", "perplexity-search", "perplexity_search"];
+        for alias in perplexity_aliases {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::Perplexity);
+            assert_eq!(resolved.canonical_provider, "perplexity");
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
     fn resolve_unknown_provider_falls_back_to_default() {
         let resolved = resolve_web_search_provider("bing");
         assert_eq!(resolved.route, WebSearchProviderRoute::DuckDuckGo);
