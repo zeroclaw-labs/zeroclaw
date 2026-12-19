@@ -78,6 +78,95 @@ impl Drop for DiagnosticTail {
     }
 }
 
+/// OpenSSH's own log is separate from the remote command's inherited stderr.
+/// The pipe is continuously drained into the same bounded, wiped tail as the
+/// master. OpenSSH closes extra inherited descriptors, so it opens the write
+/// end through this live parent's procfs entry instead.
+struct ClientDiagnostics {
+    writer: std::os::fd::OwnedFd,
+    reader: tokio::net::unix::pipe::Receiver,
+}
+
+impl ClientDiagnostics {
+    fn new() -> Result<Self> {
+        let (writer, reader) = tokio::net::unix::pipe::pipe()?;
+        Ok(Self {
+            writer: writer.into_blocking_fd()?,
+            reader,
+        })
+    }
+
+    fn path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            self.writer.as_raw_fd()
+        )
+        .into()
+    }
+
+    async fn wait(self, mut child: Child) -> Result<i32> {
+        let Self { writer, mut reader } = self;
+        let wait = async move {
+            let status = child.wait().await;
+            drop(writer);
+            status
+        };
+        let drain = async move {
+            let mut tail = DiagnosticTail::default();
+            let mut buffer = zeroize::Zeroizing::new([0u8; 2048]);
+            loop {
+                let count = reader.read(&mut buffer[..]).await?;
+                if count == 0 {
+                    return Ok::<_, std::io::Error>(tail);
+                }
+                tail.push(&buffer[..count]);
+            }
+        };
+        let (status, diagnostics) = tokio::join!(wait, drain);
+        let status = status.context(message("tool-native-ssh-connection"))?;
+        let diagnostics = diagnostics.context(message("tool-native-ssh-connection"))?;
+        let code = status.code().unwrap_or(255);
+        ensure!(code != 255, "{}", message(diagnostics.failure_key()));
+        Ok(code)
+    }
+}
+
+fn multiplexed_client(
+    options: &[String],
+    host: &str,
+    command: &[String],
+    path: &Path,
+    diagnostic_path: &Path,
+) -> Result<Command> {
+    let mut client = Command::new(SSH);
+    client
+        .env("PATH", openssh_path()?)
+        .arg("-E")
+        .arg(diagnostic_path)
+        .arg("-S")
+        .arg(path)
+        .args(FOREGROUND)
+        .args([
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPersist=no",
+            "-o",
+            "ProxyCommand=/usr/bin/false",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ForwardAgent=no",
+        ])
+        .args(options)
+        .args(["--", host])
+        .args(command)
+        .kill_on_drop(true);
+    Ok(client)
+}
+
 fn validate_state_root(path: &Path) -> Result<()> {
     let info = path.symlink_metadata()?;
     ensure!(
@@ -921,7 +1010,9 @@ async fn client(mut args: Vec<String>) -> Result<i32> {
         None
     };
     let (options, host, command) = parse(&args)?;
-    let mut stream = UnixStream::connect(directory().join(id).join("broker")).await?;
+    let mut stream = UnixStream::connect(directory().join(id).join("broker"))
+        .await
+        .context(message("tool-native-ssh-connection"))?;
     write(
         &mut stream,
         &Request {
@@ -942,30 +1033,11 @@ async fn client(mut args: Vec<String>) -> Result<i32> {
         })
         .unwrap_or("tool-native-ssh-denied");
     let path = reply.path.context(message(error_key))?;
-    let status = Command::new(SSH)
-        .env("PATH", openssh_path()?)
-        .arg("-S")
-        .arg(path)
-        .args(FOREGROUND)
-        .args([
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ControlPersist=no",
-            "-o",
-            "ProxyCommand=/usr/bin/false",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ForwardAgent=no",
-        ])
-        .args(options)
-        .args(["--", host])
-        .args(command)
-        .kill_on_drop(true)
-        .status()
-        .await?;
-    Ok(status.code().unwrap_or(255))
+    let diagnostics = ClientDiagnostics::new().context(message("tool-native-ssh-connection"))?;
+    let child = multiplexed_client(options, host, command, &path, &diagnostics.path())?
+        .spawn()
+        .context(message("tool-native-ssh-connection"))?;
+    diagnostics.wait(child).await
 }
 
 pub fn run(args: Vec<String>) -> i32 {
@@ -1120,6 +1192,92 @@ mod tests {
         tail.push(&vec![b'y'; 20000]);
         tail.push(b"Host key verification failed");
         assert_eq!(tail.failure_key(), "tool-native-ssh-host-key");
+    }
+
+    async fn collect_client_stderr(
+        mut command: Command,
+        diagnostics: super::ClientDiagnostics,
+    ) -> (anyhow::Result<i32>, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        command.stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let read = async move {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(diagnostics.wait(child), read)
+        })
+        .await
+        .expect("client logs must drain without blocking")
+    }
+
+    #[tokio::test]
+    async fn client_log_flood_preserves_only_remote_stderr_and_exit_status() {
+        let diagnostics = super::ClientDiagnostics::new().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("head -c 200000 /dev/zero > \"$1\"; printf 'SYNTHETIC_PRIVATE_LOG Permission denied\\n' >> \"$1\"; printf 'REMOTE_STDERR' >&2; exit 42")
+            .arg("client-fixture")
+            .arg(diagnostics.path())
+            .kill_on_drop(true);
+        let (status, stderr) = collect_client_stderr(command, diagnostics).await;
+        assert_eq!(status.unwrap(), 42);
+        assert_eq!(stderr, b"REMOTE_STDERR");
+    }
+
+    #[tokio::test]
+    async fn client_failure_returns_fixed_authentication_category() {
+        let diagnostics = super::ClientDiagnostics::new().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("printf 'SYNTHETIC_PRIVATE_LOG Permission denied\\n' > \"$1\"; exit 255")
+            .arg("client-fixture")
+            .arg(diagnostics.path())
+            .kill_on_drop(true);
+        let (status, stderr) = collect_client_stderr(command, diagnostics).await;
+        assert_eq!(
+            status.unwrap_err().to_string(),
+            super::message("tool-native-ssh-authentication")
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn real_client_debug_missing_socket_never_exposes_openssh_diagnostics() {
+        let diagnostics = super::ClientDiagnostics::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let options = [
+            "-F",
+            "/dev/null",
+            "-o",
+            "LogLevel=DEBUG3",
+            "-o",
+            "ConnectTimeout=1",
+        ]
+        .map(String::from);
+        let mut command = super::multiplexed_client(
+            &options,
+            "localhost",
+            &["true".into()],
+            &dir.path().join("missing-control-socket"),
+            &diagnostics.path(),
+        )
+        .unwrap();
+        command.stdout(std::process::Stdio::null());
+        let (status, stderr) = collect_client_stderr(command, diagnostics).await;
+        assert_eq!(
+            status.unwrap_err().to_string(),
+            super::message("tool-native-ssh-connection")
+        );
+        assert!(
+            stderr.is_empty(),
+            "OpenSSH diagnostics bypassed its log pipe"
+        );
     }
 
     #[test]
