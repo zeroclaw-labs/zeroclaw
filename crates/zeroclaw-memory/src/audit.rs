@@ -74,6 +74,7 @@ impl<M: Memory> AuditedMemory<M> {
                  metadata TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON memory_audit(timestamp);
+             CREATE INDEX IF NOT EXISTS idx_audit_timestamp_instant ON memory_audit(julianday(timestamp));
              CREATE INDEX IF NOT EXISTS idx_audit_operation ON memory_audit(operation);",
         )?;
         check_sqlite_storage(&db_path)?;
@@ -762,6 +763,27 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(left, vec!["recent".to_string()]);
+    }
+
+    #[test]
+    fn audit_prune_by_instant_uses_an_index() {
+        let tmp = TempDir::new().unwrap();
+        let _audited = AuditedMemory::new(NoneMemory::new("none"), tmp.path()).unwrap();
+        let conn = Connection::open(tmp.path().join("memory").join("audit.db")).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN DELETE FROM memory_audit WHERE julianday(timestamp) < julianday(?1)",
+            )
+            .unwrap()
+            .query_map(params!["2026-01-01T00:00:00+00:00"], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_audit_timestamp_instant")),
+            "audit pruning should not scan the whole table: {plan:?}"
+        );
     }
 
     #[cfg(unix)]
