@@ -180,6 +180,9 @@ jobs:
       - name: Test early Apple release credential validation
         run: python3 scripts/release/apple_preflight_test.py
 
+      - name: Test macOS CLI signing and publication
+        run: python3 scripts/release/sign_macos_cli_test.py
+
       - name: Test monthly outdated result classification
         run: bash scripts/ci/monthly_outdated_result.test.sh
 
@@ -384,6 +387,9 @@ jobs:
       run: ${{ steps.changed.outputs.run }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Keep both PR merge parents so the base diff normally needs no fetch.
+          fetch-depth: 2
       - name: Detect targeted Windows Clippy changes
         id: changed
         shell: bash
@@ -394,8 +400,8 @@ jobs:
 
           case "${{ github.event_name }}" in
             pull_request)
-              # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-              git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+              # Reuse the pinned base from checkout; fetch only if absent.
+              bash scripts/ci/ensure_ci_base.sh "${{ github.event.pull_request.base.sha }}"
               git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD > "$changed_files"
               ;;
             push|merge_group)
@@ -457,6 +463,8 @@ jobs:
       windows_service: ${{ steps.select.outputs.windows_service }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Test Windows scope contracts
         run: |
           bash scripts/ci/windows_recovery_change_filter.test.sh
@@ -476,8 +484,8 @@ jobs:
           changed_files="$(mktemp)"
           metadata_file="$(mktemp)"
           if [[ "$EVENT_NAME" == pull_request ]]; then
-            # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-            if ! git fetch --no-tags --depth=1 origin "$BASE_SHA" \
+            # Reuse checkout's pinned base; bound recovery if it is absent.
+            if ! bash scripts/ci/ensure_ci_base.sh "$BASE_SHA" \
               || ! git diff --name-only "$BASE_SHA" HEAD > "$changed_files"; then
               # Discard partial evidence so it cannot authorize a skip.
               : > "$changed_files"
@@ -848,17 +856,19 @@ jobs:
         with:
           # Depth 2 keeps the parents of a pull request's test merge commit,
           # which the admission proof records. The change detector below
-          # fetches the one base commit it compares against.
+          # reuses the local base, fetching it only when absent.
           fetch-depth: 2
       - name: Verify plugin backend change filter
-        run: bash scripts/ci/plugin_backend_change_filter.test.sh
+        run: |
+          bash scripts/ci/plugin_backend_change_filter.test.sh
+          bash scripts/ci/ensure_ci_base.test.sh
       - name: Detect plugin backend changes
         id: changed
         run: |
           base="${{ github.event.pull_request.base.sha }}"
           if [ -z "$base" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          # Fetch only the base commit. A two-dot diff needs no merge base.
-          git fetch --no-tags --depth=1 origin "$base"
+          # A two-dot diff needs only the base commit, not a merge base.
+          bash scripts/ci/ensure_ci_base.sh "$base"
           run="$(git diff --name-only "$base" HEAD | bash scripts/ci/plugin_backend_change_filter.sh)"
           echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
@@ -1624,7 +1634,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      # The root package enables runtime/test-util in its dev-dependencies.
+      # The root package enables runtime/test-util and its forwarded kernel/test-util.
       # Select only the external consumer to exercise its public API contract.
       - name: Test runtime composition as an external consumer
         run: cargo test --locked -p runtime-composition-consumer
@@ -2260,6 +2270,9 @@ jobs:
       - name: Run permission and catalog regressions
         working-directory: web
         run: npm run test:permissions
+      - name: Run config draft Save all regression
+        working-directory: web
+        run: npm run test:config-draft-save-all
       - name: Run turn-stream regressions
         working-directory: web
         run: npm run test:contexts
@@ -2306,7 +2319,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           # Depth 2 keeps both parents of a pull request's test merge commit,
-          # which the trigger reads. The step below fetches the event's base.
+          # so the trigger can normally reuse the event's base locally.
           fetch-depth: 2
       - name: Detect workspace version change
         id: bump
@@ -2318,7 +2331,7 @@ jobs:
           set -euo pipefail
           # Pushes to master have no base and the trigger skips them.
           if [[ -n "$BASE_SHA" ]]; then
-            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            bash scripts/ci/ensure_ci_base.sh "$BASE_SHA"
           fi
           bash scripts/ci/crates_preflight_trigger.sh "$EVENT_NAME" "$BASE_SHA" >> "$GITHUB_OUTPUT"
 

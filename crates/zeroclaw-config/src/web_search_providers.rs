@@ -22,11 +22,12 @@ pub enum WebSearchProvider {
     Autom,
     Sofya,
     SearchApi,
+    Perplexity,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -41,6 +42,7 @@ impl WebSearchProvider {
         Self::Autom,
         Self::Sofya,
         Self::SearchApi,
+        Self::Perplexity,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -63,6 +65,7 @@ impl WebSearchProvider {
             Self::Autom => "autom",
             Self::Sofya => "sofya",
             Self::SearchApi => "searchapi",
+            Self::Perplexity => "perplexity",
         }
     }
 
@@ -92,6 +95,7 @@ impl WebSearchProvider {
             "autom" | "autom-dev" | "autom_dev" => Self::Autom,
             "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
             "searchapi" | "searchapi-io" | "searchapi_io" => Self::SearchApi,
+            "perplexity" | "perplexity-search" | "perplexity_search" => Self::Perplexity,
             _ => return None,
         };
         Some(provider)
