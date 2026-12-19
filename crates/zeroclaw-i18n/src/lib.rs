@@ -388,6 +388,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn task_deadline_falls_back_safely_with_legacy_translation_overrides() {
+        let key = "channel-runtime-task-deadline";
+        for locale in ["es", "fr", "ja", "zh-CN"] {
+            let sources = CliFtlSources {
+                locale: locale.to_string(),
+                builtin: Some("channel-runtime-request-timeout = Legacy built-in retry suggestion"),
+                disk: Some("channel-runtime-request-timeout = Legacy retry suggestion".to_string()),
+            };
+            let message = format_cli_string_with_args(&sources, key, &[]).unwrap();
+            assert_eq!(
+                message,
+                "⚠️ The task reached its processing deadline. Some actions may have completed; verify their state before retrying."
+            );
+        }
+    }
+
+    #[test]
     fn english_descriptions_are_embedded() {
         let map = format_ftl_messages(include_str!("../locales/en/tools.ftl"), "en");
         assert!(map.contains_key("tool-shell"));
@@ -1913,6 +1930,27 @@ mod tests {
     }
 
     #[test]
+    fn skill_wrapper_refusal_formats_in_all_locales() {
+        let args = [("tool", "ops__fetch"), ("target", "http_request")];
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            let value = format_ftl_message(source, locale, "skill-tool-target-excluded", &args)
+                .unwrap_or_else(|| panic!("skill-tool-target-excluded should format in {locale}"));
+            for expected in ["ops__fetch", "http_request"] {
+                assert!(
+                    value.contains(expected),
+                    "skill-tool-target-excluded in {locale} should preserve {expected:?}; got: {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cli_approval_prompt_strings_format_in_all_locales() {
         let tool = "shell";
         let cases = [
@@ -2646,7 +2684,7 @@ mod tests {
         /// One parity case: the Fluent key, its arguments, and the substrings
         /// every locale's rendering must contain.
         type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
-        let cases: [ParityCase; 8] = [
+        let cases: [ParityCase; 13] = [
             (
                 "cli-plugin-list-entry-loads",
                 &row,
@@ -2656,6 +2694,26 @@ mod tests {
                 "cli-plugin-list-entry-failed",
                 &failed_row,
                 &[NAME, VERSION, DESCRIPTION, ERROR],
+            ),
+            (
+                "cli-plugin-list-entry-signature-refused",
+                &failed_row,
+                &[NAME, VERSION, DESCRIPTION, ERROR],
+            ),
+            (
+                "cli-plugin-info-signature-refused",
+                &[("name", NAME), ("version", VERSION)],
+                &[NAME, VERSION],
+            ),
+            (
+                "cli-plugin-info-signature-refused-reason",
+                &[("reason", ERROR)],
+                &["signature_mode = strict", ERROR],
+            ),
+            (
+                "cli-plugin-info-signature-refused-exit",
+                &[("name", NAME)],
+                &[NAME],
             ),
             (
                 "cli-plugin-list-entry-no-component",
@@ -2670,6 +2728,11 @@ mod tests {
                 &["WIT", CONFIG_ERROR, KEY, "config_schema"],
             ),
             ("cli-plugin-info-load-not-applicable", &[], &[]),
+            (
+                "cli-plugin-info-load-signature-refused",
+                &[("error", ERROR)],
+                &[ERROR],
+            ),
             (
                 "cli-plugin-info-load-failed-exit",
                 &[("name", NAME)],
@@ -2868,6 +2931,12 @@ mod tests {
     #[test]
     fn channel_runtime_committed_cli_catalogs_format_from_fluent() {
         let cases = [
+            ("channel-runtime-task-deadline", &[][..], [].as_slice()),
+            (
+                "channel-runtime-still-working",
+                &[("seconds", "60")][..],
+                ["60"].as_slice(),
+            ),
             (
                 "channel-runtime-malformed-tool-output",
                 &[][..],
@@ -2908,7 +2977,6 @@ mod tests {
                 ]
                 .as_slice(),
             ),
-            ("channel-runtime-request-timeout", &[][..], [].as_slice()),
             (
                 "channel-runtime-no-reply-refused",
                 &[][..],
@@ -3798,6 +3866,43 @@ mod tests {
                     "{locale}: reply-instruction-approve-deny should preserve {expected:?} verbatim; got {approve_deny:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn telegram_voice_drop_en_wording_fits_audio_uploads() {
+        // The parser accepts audio uploads as well as voice notes, and a
+        // permanent retrieval failure includes files that are too big — the
+        // advice must fit both, not steer a music-file sender to a microphone
+        // or tell them to resend a file Telegram just refused.
+        let en = include_str!("../locales/en/cli.ftl");
+        let notice = |key, args| {
+            format_ftl_message(en, "en", key, args)
+                .unwrap_or_else(|| panic!("en: {key} should format"))
+        };
+        let too_long = notice(
+            "channel-telegram-voice-drop-too-long",
+            &[("limit_secs", "900")],
+        );
+        assert!(too_long.contains("900s limit"), "{too_long}");
+        let unavailable = notice("channel-telegram-voice-drop-file-unavailable", &[]);
+        assert!(
+            unavailable.contains("smaller or shorter"),
+            "retrieval-failure advice must cover the too-big case: {unavailable}"
+        );
+        for notice in [
+            too_long,
+            unavailable,
+            notice("channel-telegram-voice-drop-empty-transcript", &[]),
+        ] {
+            assert!(
+                notice.starts_with("⚠️ Audio message skipped:"),
+                "every notice says what happened up front: {notice}"
+            );
+            assert!(
+                !notice.contains("microphone") && !notice.contains("voice"),
+                "wording must fit audio uploads, not just voice notes: {notice}"
+            );
         }
     }
 

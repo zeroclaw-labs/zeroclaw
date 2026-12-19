@@ -1,5 +1,6 @@
-#![allow(clippy::to_string_in_format_args)]
 //! Memory subsystem: backends, embeddings, consolidation, retrieval.
+
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 /// Opening delimiter for recalled memory injected into provider context.
 pub const MEMORY_CONTEXT_OPEN: &str = "[Memory context]";
@@ -34,6 +35,7 @@ pub mod policy_gate;
 pub mod postgres;
 pub mod principal_plane;
 pub mod qdrant;
+pub mod rag;
 pub mod redact;
 pub mod rerank;
 pub mod response_cache;
@@ -48,7 +50,6 @@ pub mod vector;
 
 pub use agent_scoped::{AgentMemoryGrant, AgentScopedMemory};
 pub use agent_scoped_markdown::{AgentScopedMarkdownMemory, MarkdownPeer};
-#[allow(unused_imports)]
 use anyhow::Context;
 pub use audit::AuditedMemory;
 pub use backend::{
@@ -674,7 +675,6 @@ fn build_memory_with_storage(
         let embedder = create_embedder(resolved_embedding);
         let has_embedder = embedder.dimensions() > 0;
 
-        #[allow(clippy::cast_possible_truncation)]
         let mem = SqliteMemory::with_embedder(
             "sqlite",
             workspace_dir,
@@ -685,7 +685,8 @@ fn build_memory_with_storage(
             sqlite_open_timeout_secs,
             config.search_mode.clone(),
         )?
-        .with_query_prefix(config.embedding_query_prefix.clone());
+        .with_query_prefix(config.embedding_query_prefix.clone())
+        .with_keyword_global_reach(config.keyword_recall_includes_global_rows);
 
         if let Some(resolved_embedding) = resolved_embedding
             && has_embedder
@@ -1270,11 +1271,13 @@ mod tests {
             .push(MemoryGrant::Agent(AgentAlias::new("beta")));
         alpha.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         let mut beta = AliasedAgentConfig::default();
         beta.workspace.path = Some(beta_dir.clone());
         beta.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         config.agents.insert("alpha".into(), alpha);
         config.agents.insert("beta".into(), beta);
@@ -1344,11 +1347,13 @@ mod tests {
         });
         alpha.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         let mut beta = AliasedAgentConfig::default();
         beta.workspace.path = Some(beta_dir);
         beta.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         config.agents.insert("alpha".into(), alpha);
         config.agents.insert("beta".into(), beta);
@@ -1677,6 +1682,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1740,6 +1746,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1777,6 +1784,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::None,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1824,6 +1832,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1858,6 +1867,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Sqlite,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -2373,6 +2383,7 @@ url = "http://localhost:6333"
                 AliasedAgentConfig {
                     memory: AgentMemoryConfig {
                         backend: agent_backend,
+                        ..Default::default()
                     },
                     ..AliasedAgentConfig::default()
                 },
@@ -2949,7 +2960,6 @@ url = "http://localhost:6333"
         assert_eq!(embedder.name(), "openai");
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn resolve_embedding_config_no_endpoint_emits_loud_warning() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
