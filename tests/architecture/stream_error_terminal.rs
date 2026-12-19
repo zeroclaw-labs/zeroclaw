@@ -41,7 +41,7 @@ fn stream_error_terminal_is_produced_only_by_router_synthesis() {
 #[test]
 fn synthesized_failure_logging_keeps_fallback_and_terminal_lines_distinct() {
     let src = fs::read_to_string(
-        workspace_root().join("crates/zeroclaw-runtime/src/agent/turn/provider_call.rs"),
+        workspace_root().join("crates/zeroclaw-kernel/src/agent/turn/provider_call.rs"),
     )
     .expect("provider_call.rs must exist");
     let fallback_lines = src.matches("llm_stream_fallback").count();

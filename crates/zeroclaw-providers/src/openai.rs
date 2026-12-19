@@ -951,10 +951,12 @@ pub(crate) async fn run_responses_sse(
         // without shifting on each event, then compact once per read.
         let mut cursor = 0;
         let mut stop_stream = false;
-        while let Some(rel_idx) = chunk_buf[cursor..].find("\n\n") {
-            let end = cursor + rel_idx;
-            let chunk_str = &chunk_buf[cursor..end];
-            cursor = end + 2;
+        // `cursor` only ever lands just past a `\n\n`, so `get` always succeeds.
+        while let Some((chunk_str, _)) = chunk_buf
+            .get(cursor..)
+            .and_then(|rest| rest.split_once("\n\n"))
+        {
+            cursor += chunk_str.len() + "\n\n".len();
 
             match process_sse_chunk(chunk_str, &mut state) {
                 Ok(events) => {
