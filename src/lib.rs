@@ -61,6 +61,7 @@ pub mod providers;
 pub mod rag;
 #[cfg(feature = "agent-runtime")]
 pub mod routines;
+pub mod terminal_text;
 #[cfg(feature = "agent-runtime")]
 pub mod tools;
 #[cfg(feature = "agent-runtime")]
