@@ -715,7 +715,7 @@ impl<'a> BreadcrumbRow<'a> {
                 }
                 // The model's summary may contain the marker, the client
                 // context never does (see `breadcrumb_row`): the last one is real.
-                let summary = &rest[..rest.rfind(SUMMARY_CLOSE)?];
+                let summary = rest.get(..rest.rfind(SUMMARY_CLOSE)?)?;
                 let len = header.len() + SUMMARY_OPEN.len() + summary.len() + SUMMARY_CLOSE.len();
                 (len, Some(summary))
             }
