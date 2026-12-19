@@ -298,8 +298,8 @@ pub(crate) fn clean_title(answer: &str) -> Option<String> {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.ends_with(':'))?;
-    let line = match line.get(..6) {
-        Some(label) if label.eq_ignore_ascii_case("title:") => &line[6..],
+    let line = match line.split_at_checked(6) {
+        Some((label, rest)) if label.eq_ignore_ascii_case("title:") => rest,
         _ => line,
     };
     let line: String = line
@@ -338,8 +338,8 @@ fn shorten(text: &str, max: usize) -> String {
         return text.to_string();
     }
     let kept: String = text.chars().take(max.saturating_sub(1)).collect();
-    let kept = match kept.rfind(char::is_whitespace) {
-        Some(space) if space >= kept.len() * 2 / 3 => &kept[..space],
+    let kept = match kept.rsplit_once(char::is_whitespace) {
+        Some((head, _)) if head.len() >= kept.len() * 2 / 3 => head,
         _ => kept.as_str(),
     };
     format!("{}…", kept.trim_end())
