@@ -220,6 +220,99 @@ pub fn enum_variants<T: schemars::JsonSchema>() -> String {
     "(unknown variants)".to_string()
 }
 
+// ── Text shown in place of a secret ─────────────────────────────────────
+//
+// No read returns a secret. Each shows one of the texts below in its place,
+// and every writer refuses a value that is one of them, so a client that
+// sends back what it read cannot store the placeholder as the secret.
+// Produce these texts only from here and recognise them only with
+// `is_secret_placeholder`.
+
+/// Shown for a set secret in a property row (`prop_fields`, which `config
+/// list` prints), for each entry of a secret map, and for a secret inside an
+/// object display.
+pub const SECRET_MASK: &str = "****";
+
+/// Shown for any secret by a single-property read (`get_prop`, which RPC
+/// `config/get` returns for a `prop`).
+pub const SECRET_READBACK: &str = "**** (encrypted)";
+
+/// The property-row text for a list of `len` secrets.
+pub fn secret_list_mask(len: usize) -> String {
+    format!("[{}]", vec![SECRET_MASK; len].join(", "))
+}
+
+/// Whether `value` is a text a read shows in place of a secret: one of the
+/// texts above, the whole-config mask [`crate::traits::MASKED_SECRET`], or a
+/// non-empty list of them (the property-row list, or a JSON array built
+/// from a masked snapshot). A value is a placeholder only as a whole: a
+/// secret that contains asterisks among other characters is not one.
+pub fn is_secret_placeholder(value: &str) -> bool {
+    let is_single = |text: &str| {
+        text == SECRET_MASK || text == SECRET_READBACK || crate::traits::is_masked_secret(text)
+    };
+    if is_single(value) {
+        return true;
+    }
+    let Some(items) = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let mut items = items
+        .split(',')
+        .map(|item| {
+            let item = item.trim();
+            item.strip_prefix('"')
+                .and_then(|unquoted| unquoted.strip_suffix('"'))
+                .unwrap_or(item)
+        })
+        .peekable();
+    items.peek().is_some() && items.all(is_single)
+}
+
+/// The message every writer gives when it refuses a placeholder for the
+/// secret `path`. It names the path, never the value.
+pub fn secret_placeholder_refusal(path: &str) -> String {
+    format!(
+        "Refusing to set secret `{path}`: the value sent is the placeholder a read shows \
+         in place of the secret, not a secret. Send the real value, or leave `{path}` out \
+         of the write to keep the stored one"
+    )
+}
+
+/// Why the config API and RPC refuse to set the secret `path` to `value`,
+/// or `None` when they accept it. Besides a placeholder they refuse an
+/// empty value: a secret is cleared by deleting the property.
+pub fn secret_api_write_refusal(path: &str, value: &str) -> Option<String> {
+    if value.is_empty() {
+        Some(format!(
+            "Refusing to overwrite secret `{path}` with an empty value; delete the property to clear it"
+        ))
+    } else if is_secret_placeholder(value) {
+        Some(secret_placeholder_refusal(path))
+    } else {
+        None
+    }
+}
+
+/// Refuse to write a placeholder (see [`is_secret_placeholder`]) to the
+/// secret `path`.
+pub fn refuse_secret_placeholder(path: &str, value: &str) -> anyhow::Result<()> {
+    if is_secret_placeholder(value) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"path": path, "got_len": value.len()})),
+            "refused a secret placeholder as a secret value"
+        );
+        anyhow::bail!(secret_placeholder_refusal(path));
+    }
+    Ok(())
+}
+
 /// Build a `PropFieldInfo` by reading the display value from a serialized TOML table.
 #[expect(
     clippy::too_many_arguments,
@@ -244,10 +337,8 @@ pub fn make_prop_field(
 ) -> PropFieldInfo {
     let display_value = if is_secret || derived_from_secret {
         match table.and_then(|t| t.get(serde_name)) {
-            Some(toml::Value::String(s)) if !s.is_empty() => "****".to_string(),
-            Some(toml::Value::Array(arr)) if !arr.is_empty() => {
-                format!("[{}]", vec!["****"; arr.len()].join(", "))
-            }
+            Some(toml::Value::String(s)) if !s.is_empty() => SECRET_MASK.to_string(),
+            Some(toml::Value::Array(arr)) if !arr.is_empty() => secret_list_mask(arr.len()),
             _ => crate::traits::UNSET_DISPLAY.to_string(),
         }
     } else {
@@ -286,7 +377,7 @@ pub fn serde_get_prop<T: serde::Serialize>(
     display_secret_terminals: &[&str],
 ) -> anyhow::Result<String> {
     if is_secret {
-        return Ok("**** (encrypted)".to_string());
+        return Ok(SECRET_READBACK.to_string());
     }
     let serde_name = prop_name_to_serde_field(prefix, name)?;
     let table = toml::Value::try_from(target)?;
@@ -308,7 +399,9 @@ pub fn serde_set_prop<T: serde::Serialize + serde::de::DeserializeOwned>(
 ) -> anyhow::Result<()> {
     let serde_name = prop_name_to_serde_field(prefix, name)?;
     let mut table: toml::Table = toml::from_str(&toml::to_string(target)?)?;
-    if (value_str.is_empty() || value_str == crate::traits::UNSET_DISPLAY || value_str == "****")
+    if (value_str.is_empty()
+        || value_str == crate::traits::UNSET_DISPLAY
+        || value_str == SECRET_MASK)
         && is_option
     {
         table.remove(&serde_name);
@@ -440,7 +533,7 @@ fn mask_json_value(value: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Null => {}
-        _ => *value = serde_json::Value::String("****".to_string()),
+        _ => *value = serde_json::Value::String(SECRET_MASK.to_string()),
     }
 }
 
@@ -456,7 +549,7 @@ fn mask_toml_value(value: &mut toml::Value) {
                 mask_toml_value(nested);
             }
         }
-        _ => *value = toml::Value::String("****".to_string()),
+        _ => *value = toml::Value::String(SECRET_MASK.to_string()),
     }
 }
 
@@ -757,6 +850,65 @@ pub fn kebab_to_snake(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every text a read produces in place of a secret is recognised, from
+    /// the same definitions that produce it.
+    #[test]
+    fn is_secret_placeholder_recognises_every_read_placeholder() {
+        let masked_snapshot_list =
+            serde_json::to_string(&[crate::traits::MASKED_SECRET, crate::traits::MASKED_SECRET])
+                .unwrap();
+        for placeholder in [
+            SECRET_MASK.to_string(),
+            SECRET_READBACK.to_string(),
+            crate::traits::MASKED_SECRET.to_string(),
+            secret_list_mask(1),
+            secret_list_mask(3),
+            masked_snapshot_list,
+        ] {
+            assert!(
+                is_secret_placeholder(&placeholder),
+                "`{placeholder}` is a read placeholder"
+            );
+        }
+    }
+
+    /// Only a whole placeholder counts: a value with asterisks among other
+    /// characters, or a list with one real item, is a value.
+    #[test]
+    fn is_secret_placeholder_rejects_values_that_only_contain_asterisks() {
+        for value in [
+            "",
+            "*",
+            "***",
+            "*****",
+            "****x",
+            "x****",
+            " ****",
+            "**** (encrypted) ",
+            "***MASKED***x",
+            "[]",
+            "[****, x]",
+            "[\"***MASKED***\", \"real\"]",
+            "****, ****",
+        ] {
+            assert!(
+                !is_secret_placeholder(value),
+                "a {}-byte value is not a placeholder",
+                value.len()
+            );
+        }
+    }
+
+    #[test]
+    fn secret_placeholder_refusal_says_it_is_a_placeholder_and_names_only_the_path() {
+        let error = refuse_secret_placeholder("channels.x.alias.token", SECRET_READBACK)
+            .expect_err("a placeholder is refused");
+        let message = error.to_string();
+        assert!(message.contains("channels.x.alias.token"));
+        assert!(message.contains("placeholder"));
+        assert!(refuse_secret_placeholder("channels.x.alias.token", "real-value").is_ok());
+    }
 
     #[test]
     fn route_hashmap_path_handles_deep_inner_paths() {

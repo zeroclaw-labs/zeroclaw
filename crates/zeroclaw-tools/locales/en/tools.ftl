@@ -102,9 +102,11 @@ tool-file-download-error-flush = Failed to flush downloaded file: { $err }
 tool-file-download-error-move = Failed to move downloaded file into place: { $err }
 tool-file-download-success = Downloaded { $written } bytes to { $dest_path } ({ $status })
 
-tool-file-read = Read file contents with line numbers. Supports partial reading via offset and limit. Binary and image files are rejected (use the image_info tool for images). Set encoding="base64" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode.
+tool-file-read = Read file contents with line numbers. Supports partial reading via offset and limit. Binary and image files are rejected (use the read_image tool to view png, jpeg, webp, gif, and tiff, or image_info for metadata). Set encoding="base64" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode.
 
 tool-file-write = Write contents to a file in the workspace
+tool-file-write-result-existing = Written { $bytes } bytes to { $path }. Before write: existing file, { $previous_bytes } bytes. Previous contents are omitted from this result.
+tool-file-write-result-absent = Written { $bytes } bytes to { $path }. Before write: file absent. Previous contents are omitted from this result.
 tool-file-write-error-path-blocked = Path blocked by security policy: '{ $path }'
 tool-file-write-error-missing-parent = Invalid path: missing parent directory
 tool-file-write-error-no-existing-parent = Failed to resolve an existing parent directory
@@ -170,12 +172,17 @@ tool-image-info = Read image file metadata (format, dimensions, size) and option
 tool-jira = Interact with Jira: read tickets, search with JQL, add comments, list projects and per-issue transitions, transition an issue through its workflow, and create new issues.
 
 tool-knowledge = Manage a knowledge graph of architecture decisions, solution patterns, lessons learned, experts, and relationship links.
+tool-knowledge-desc-filters = Filter by node type, source project and all listed tags. Text search returns the 20 highest-ranked matches across the filtered nodes.
 
 tool-linkedin = Manage LinkedIn: create posts, list your posts, comment, react, delete posts, view engagement, get profile info, and read the configured content strategy. Requires LINKEDIN_* credentials in .env file.
 
 tool-discord-search = Search Discord message history stored in discord.db. Use to find past messages, summarize channel activity, or look up what users said. Supports keyword search and optional filters: channel_id, since, until.
 
 tool-memory-forget = Remove a memory by key. Use to delete outdated facts or sensitive data. Returns whether the memory was found and removed.
+
+tool-memory-purge = Delete all memories in a namespace or session and report how many were deleted. If you supply both, the tool purges the namespace first. Those memories stay deleted even if the session purge fails. This operation cannot be undone.
+tool-memory-purge-namespace = Purged { $count } memories from namespace '{ $namespace }'
+tool-memory-purge-error-session = Failed to purge session: { $error }
 
 tool-memory-recall = Search long-term memory for relevant facts, preferences, or context. Returns scored results ranked by relevance. Omit the query or pass bare * to return recent memories.
 
@@ -200,6 +207,24 @@ tool-project-intel = Project delivery intelligence: generate status reports, det
 tool-proxy-config = Manage ZeroClaw proxy settings (scope: environment | zeroclaw | services), including runtime and process env application
 
 tool-pushover = Send a Pushover notification to your device. Requires PUSHOVER_TOKEN and PUSHOVER_USER_KEY in .env file.
+
+tool-read-image = Load a local image file into visual context so you can see it, the way file_read loads text and a user attachment submits a file. Accepts png, jpeg, webp, and gif directly, and tiff by transcoding it to png (first page only for a multi-page tiff). The name and bytes must agree. The image is declared as an attachment on this result and sent to vision-capable models on the next call of this turn; it is not written into the result text. Use image_info for metadata only, or file_read with encoding="base64" for raw bytes.
+tool-read-image-entered = Entered image into context: { $path } ({ $format }, { $size } bytes). The image is attached for vision-capable models on this turn.
+tool-read-image-entered-transcoded = Entered image into context: { $path } (source { $source_format }, attached as { $format }, { $size } bytes). The image is attached for vision-capable models on this turn.
+tool-read-image-error-missing-path = Missing 'path' parameter
+tool-read-image-error-not-found = File not found: { $path }
+tool-read-image-error-resolve = Failed to resolve file path: { $error }
+tool-read-image-error-not-readable = Resolved image path is outside the allowed readable roots.
+tool-read-image-error-not-file = Path is not a file: { $path }
+tool-read-image-error-metadata = Failed to read file metadata: { $error }
+tool-read-image-error-too-large = Image too large: { $size } bytes (max { $max } bytes)
+tool-read-image-error-read = Failed to read image file: { $error }
+tool-read-image-error-not-loadable = { $path } is not a vision-loadable image. read_image accepts png, jpeg, webp, gif, and tiff whose name and bytes agree. Use image_info for metadata, or file_read with encoding="base64" for raw bytes.
+tool-read-image-error-transcode = Could not transcode { $path } from { $format }: { $error }
+tool-read-image-error-transcode-too-large = Transcoded image of { $path } is { $size } bytes, over the { $max } byte attachment limit.
+tool-read-image-error-contents = { $path } is named as an image but its bytes are not png, jpeg, webp, or gif.
+tool-read-image-error-mismatch = { $path } is named as { $declared } but the bytes are { $actual }. read_image will not attach an image the vision path would drop.
+tool-read-image-error-unreadable = { $path } is a { $format } image but could not be decoded: { $error }. read_image will not declare an image it cannot read.
 
 tool-read-skill = Read the full source file for an available skill by name. Use this when its prompt entry says the instructions load on demand.
 

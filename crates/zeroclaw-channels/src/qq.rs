@@ -131,8 +131,9 @@ fn marker_kind_to_qq_file_type(marker: &str, target: &str) -> Option<QQMediaFile
     }
 }
 
-/// Find the matching closing bracket, handling nested brackets.
-fn find_matching_close(s: &str) -> Option<usize> {
+/// Split the text after an opening `[` at its matching `]`, handling nested
+/// brackets. Returns the text inside and the text after the `]`.
+fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
         match ch {
@@ -140,7 +141,8 @@ fn find_matching_close(s: &str) -> Option<usize> {
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    let (inner, closing) = s.split_at_checked(i)?;
+                    return Some((inner, closing.strip_prefix(']')?));
                 }
             }
             _ => {}
@@ -155,24 +157,17 @@ fn find_matching_close(s: &str) -> Option<usize> {
 fn parse_qq_attachment_markers(content: &str) -> (String, Vec<QQMediaAttachment>) {
     let mut cleaned = String::with_capacity(content.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0;
+    let mut rest = content;
 
-    while cursor < content.len() {
-        let Some(open_rel) = content[cursor..].find('[') else {
-            cleaned.push_str(&content[cursor..]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
+
+        let Some((marker, after_close)) = split_at_matching_close(after_open) else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-
-        let open = cursor + open_rel;
-        cleaned.push_str(&content[cursor..open]);
-
-        let Some(close_rel) = find_matching_close(&content[open + 1..]) else {
-            cleaned.push_str(&content[open..]);
-            break;
-        };
-
-        let close = open + 1 + close_rel;
-        let marker = &content[open + 1..close];
 
         let parsed = marker.split_once(':').and_then(|(kind, target)| {
             let target = target.trim();
@@ -189,11 +184,14 @@ fn parse_qq_attachment_markers(content: &str) -> (String, Vec<QQMediaAttachment>
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&content[open..=close]);
+            cleaned.push('[');
+            cleaned.push_str(marker);
+            cleaned.push(']');
         }
 
-        cursor = close + 1;
+        rest = after_close;
     }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -721,11 +719,10 @@ impl QQChannel {
 
     fn normalized_voice_source_id(url: &str) -> String {
         let fixed = fix_qq_url(url);
-        let end = fixed
-            .char_indices()
-            .find_map(|(idx, ch)| (ch == '?' || ch == '#').then_some(idx))
-            .unwrap_or(fixed.len());
-        fixed[..end].to_string()
+        fixed
+            .split_once(['?', '#'])
+            .map_or(fixed.as_str(), |(base, _)| base)
+            .to_string()
     }
 
     fn voice_attachment_source_id(att: &serde_json::Value) -> Option<String> {
@@ -1229,7 +1226,7 @@ impl QQChannel {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        let unique = &Uuid::new_v4().to_string()[..8];
+        let unique: String = Uuid::new_v4().to_string().chars().take(8).collect();
         let safe_name = if ext.is_empty() {
             format!("{stem}_{unique}")
         } else {

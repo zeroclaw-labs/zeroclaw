@@ -1507,7 +1507,7 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         &self,
         alias: &str,
         key: Option<&str>,
-        _api_url: Option<&str>,
+        api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
         let state_dir = opts.zeroclaw_dir.clone().unwrap_or_else(|| {
@@ -1518,8 +1518,16 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         });
         let auth_service = crate::auth::AuthService::new(&state_dir, opts.secrets_encrypt);
         let mut b = crate::gemini::GeminiModelProvider::builder(alias)
+            .base_url(api_url)
             .api_key(key)
             .max_tokens(opts.provider_max_tokens)
+            .extra_headers(opts.extra_headers.clone())
+            .provider_extra(opts.provider_extra.clone())
+            .reasoning_effort(opts.reasoning_effort.clone())
+            .think(opts.think)
+            .vision_enabled(opts.vision)
+            .native_tools_enabled(opts.native_tools)
+            .replay_assistant_reasoning(opts.replay_assistant_reasoning)
             .managed_auth(auth_service, opts.auth_profile_override.clone())
             .oauth_project_seed(self.oauth_project.clone())
             .oauth_client(
@@ -1640,6 +1648,11 @@ impl FamilyProviderFactory for BedrockModelProviderConfig {
         };
         let builder = if let Some(mt) = opts.provider_max_tokens {
             builder.max_tokens(mt)
+        } else {
+            builder
+        };
+        let builder = if let Some(t) = opts.provider_timeout_secs {
+            builder.timeout_secs(t)
         } else {
             builder
         };
@@ -1773,13 +1786,15 @@ impl FamilyProviderFactory for CopilotModelProviderConfig {
         alias: &str,
         key: Option<&str>,
         _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::copilot::CopilotModelProvider::builder(alias)
-                .github_token(key)
-                .build(),
-        ))
+        let mut b = crate::copilot::CopilotModelProvider::builder(alias)
+            .github_token(key)
+            .max_tokens(opts.provider_max_tokens);
+        if let Some(t) = opts.provider_timeout_secs {
+            b = b.timeout_secs(t);
+        }
+        Ok(Box::new(b.build()))
     }
 
     fn fallback_auth_ready(&self, _key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
@@ -1914,6 +1929,7 @@ impl FamilyProviderFactory for KiloCliModelProviderConfig {
         Ok(Box::new(
             crate::kilocli::KiloCliModelProvider::builder(alias)
                 .binary_path(self.binary_path.as_deref())
+                .timeout_secs(self.base.timeout_secs)
                 .build(),
         ))
     }
@@ -2514,6 +2530,51 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kilocli_factory_forwards_timeout_secs() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let script = temp.path().join("kilo");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 5\necho late\n")
+            .expect("write fake kilo");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake kilo executable");
+
+        let config = KiloCliModelProviderConfig {
+            base: ModelProviderConfig {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+            binary_path: Some(script.display().to_string()),
+        };
+        let provider = config
+            .create_provider(
+                "default",
+                None,
+                None,
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("kilocli provider builds");
+
+        let started = Instant::now();
+        let error = provider
+            .chat_with_system(None, "hello", "default", None)
+            .await
+            .expect_err("a 1s timeout_secs should stop a 5s kilo run");
+        assert!(
+            error.to_string().contains("timed out after 1s"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "request waited {:?} instead of using timeout_secs",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn grok_cli_factory_accepts_typed_api_key_but_not_with_env_passthrough_key() {
         let working_directory = tempfile::tempdir().expect("temporary working directory");
@@ -3079,6 +3140,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copilot_factory_honors_runtime_options() {
+        let config = CopilotModelProviderConfig::default();
+        for (max_tokens, timeout_secs, expected_max_tokens, expect_timeout) in
+            [(512, 1, Some(512), true), (0, 0, None, false)]
+        {
+            let opts = ModelProviderRuntimeOptions {
+                provider_max_tokens: Some(max_tokens),
+                provider_timeout_secs: Some(timeout_secs),
+                ..Default::default()
+            };
+            crate::copilot::tests::assert_chat_options(
+                || config.create_provider("test", None, None, &opts).unwrap(),
+                expected_max_tokens,
+                expect_timeout,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn openai_factory_forwards_timeout_to_native_provider() {
         use axum::{Json, Router, routing::post};
         use serde_json::json;
@@ -3232,6 +3313,57 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn bedrock_factory_forwards_timeout_secs() -> anyhow::Result<()> {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/model/test-model/converse"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                        "stopReason": "end_turn"
+                    }))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let config = BedrockModelProviderConfig::default();
+        let create_provider = |secs| {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(secs),
+                ..Default::default()
+            };
+            crate::bedrock::TEST_BASE_URL.sync_scope(server.uri(), || {
+                config.create_provider("test", Some("test-token"), None, &opts)
+            })
+        };
+        let configured = create_provider(1)?;
+        let zero = create_provider(0)?;
+        let (configured, zero) = tokio::join!(
+            configured.simple_chat("hello", "test-model", None),
+            zero.simple_chat("hello", "test-model", None)
+        );
+
+        let error = configured.expect_err("factory should forward the one-second timeout");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+        assert_eq!(zero?, "ok", "zero should keep the default timeout");
+        Ok(())
     }
 
     #[tokio::test]
