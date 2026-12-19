@@ -8661,7 +8661,6 @@ fn spawn_scoped_typing_task(
 /// A proper general lifecycle still requires event-subsystem ownership.
 struct MatrixSingleMessageTypingScope {
     cancellation: CancellationToken,
-                steering: None,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
