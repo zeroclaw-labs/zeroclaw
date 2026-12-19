@@ -2709,10 +2709,15 @@ async fn safety_net_guard_held_narration_suffix_reaches_event_consumer_live_befo
             .collect()
     };
 
+    let pre_tool_text = chunk_text(&events[..pos_tool_call]);
+    assert!(
+        pre_tool_text.ends_with('\n'),
+        "the tool-call round must close with the segment separator"
+    );
     assert_eq!(
-        chunk_text(&events[..pos_tool_call]),
+        pre_tool_text.trim_end(),
         "About to check the <tool",
-        "pre-ToolCall Chunks must concatenate to the full narration, live, exactly once"
+        "pre-ToolCall Chunks must carry the full narration, live, exactly once"
     );
     assert!(
         !events[pos_tool_call..pos_tool_result]
@@ -2723,7 +2728,7 @@ async fn safety_net_guard_held_narration_suffix_reaches_event_consumer_live_befo
     assert_eq!(
         chunk_text(&events[pos_tool_result..]),
         "all done",
-        "post-ToolResult Chunks must concatenate to the final-round text"
+        "post-ToolResult Chunks must carry the final-round text"
     );
     assert_eq!(
         chunk_text(&events).matches("About to ").count(),
