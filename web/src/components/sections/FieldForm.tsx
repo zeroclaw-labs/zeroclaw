@@ -34,6 +34,7 @@ import {
   ExternalLink,
   FolderOpen,
   List as ListIcon,
+  LoaderCircle,
   MessageSquarePlus,
   Plus,
   Save,
@@ -1607,7 +1608,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                 disabled={saving || unsavedCount === 0 || invalidPath !== undefined}
                 className="flex-shrink-0"
               >
-                <Save className="h-4 w-4" />
+                {saving ? (
+                  <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden />
+                ) : (
+                  <Save className="h-4 w-4" />
+                )}
                 {saving ? t("fieldform.saving") : t("common.save")}
               </Button>
             </div>

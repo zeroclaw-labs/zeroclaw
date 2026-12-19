@@ -1,3 +1,4 @@
+use super::policy::PolicyEnforcer;
 use super::traits::{
     ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, StoreOptions,
     is_recent_recall_query,
@@ -42,6 +43,9 @@ pub struct SqliteMemory {
     search_mode: SearchMode,
     /// Prepended to a recall query, never to stored content, before embedding.
     query_prefix: Option<String>,
+    /// Whether session-scoped recall on the keyword-only path also returns
+    /// durable global rows, as the vector path always does.
+    keyword_global_reach: bool,
 }
 
 impl SqliteMemory {
@@ -73,6 +77,7 @@ impl SqliteMemory {
             cache_max: 10_000,
             search_mode: SearchMode::default(),
             query_prefix: None,
+            keyword_global_reach: false,
         })
     }
 
@@ -98,6 +103,7 @@ impl SqliteMemory {
             cache_max,
             search_mode,
             query_prefix: None,
+            keyword_global_reach: false,
         })
     }
 
@@ -107,6 +113,17 @@ impl SqliteMemory {
     #[must_use]
     pub fn with_query_prefix(mut self, prefix: Option<String>) -> Self {
         self.query_prefix = prefix.filter(|prefix| !prefix.is_empty());
+        self
+    }
+
+    /// Let session-scoped recall without a live vector stage return durable
+    /// global rows (`core` and `daily` rows saved without a session) alongside
+    /// the session's own rows. Off by default: keyword matching alone admits
+    /// loosely related global rows, so callers that turn this on should pair
+    /// it with a relevance gate on what they inject.
+    #[must_use]
+    pub fn with_keyword_global_reach(mut self, enabled: bool) -> Self {
+        self.keyword_global_reach = enabled;
         self
     }
 
@@ -399,6 +416,64 @@ impl SqliteMemory {
         Ok(())
     }
 
+    fn scope_count(
+        conn: &Connection,
+        namespace: Option<&str>,
+        category: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let count = match (namespace, category) {
+            (Some(ns), Some(cat)) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND category = ?2 AND superseded_by IS NULL",
+                params![ns, cat],
+                |row| row.get::<_, u64>(0),
+            )?,
+            (Some(ns), None) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND superseded_by IS NULL",
+                params![ns],
+                |row| row.get::<_, u64>(0),
+            )?,
+            (None, Some(cat)) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE category = ?1 AND superseded_by IS NULL",
+                params![cat],
+                |row| row.get::<_, u64>(0),
+            )?,
+            (None, None) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE superseded_by IS NULL",
+                [],
+                |row| row.get::<_, u64>(0),
+            )?,
+        };
+        Ok(count)
+    }
+
+    // Count the final scope inside the same transaction as the upsert.
+    // The limit checks expect the number of *other* active entries, so an
+    // in-place update does not consume a second slot.
+    fn commit_store(
+        tx: rusqlite::Transaction<'_>,
+        policy: &PolicyEnforcer,
+        key: &str,
+        namespace: &str,
+        category: &str,
+    ) -> anyhow::Result<()> {
+        let others = |ns, cat| -> anyhow::Result<usize> {
+            let count = Self::scope_count(&tx, ns, cat)?;
+            Ok(usize::try_from(count.saturating_sub(1))?)
+        };
+        if policy.limits_namespaces() {
+            policy
+                .check_namespace_limit(others(Some(namespace), None)?)
+                .map_err(|e| e.store_error(key, namespace))?;
+        }
+        if policy.limits_categories() {
+            policy
+                .check_category_limit(others(None, Some(category))?)
+                .map_err(|e| e.store_error(key, namespace))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     async fn store_row_with_metadata(
         &self,
         key: &str,
@@ -441,6 +516,7 @@ impl SqliteMemory {
         let tenant_id = options.tenant_id;
         let aid = agent_id.map(String::from);
 
+        let policy = PolicyEnforcer::current_store();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
             let now = Local::now().to_rfc3339();
@@ -458,6 +534,10 @@ impl SqliteMemory {
                     Self::PRIVATE_KEY_PREFIX
                 );
             }
+            let tx = policy
+                .as_ref()
+                .map(|_| conn.unchecked_transaction())
+                .transpose()?;
             let changed = conn.execute(
                 "INSERT INTO memories (
                     id, key, content, category, embedding, created_at, updated_at,
@@ -502,6 +582,9 @@ impl SqliteMemory {
                     "memory key {key:?} is held by a private-plane row; the shared plane \
                      cannot overwrite it"
                 );
+            }
+            if let (Some(tx), Some(policy)) = (tx, policy) {
+                Self::commit_store(tx, &policy, &key, &ns, &cat)?;
             }
             Ok(())
         })
@@ -1134,6 +1217,7 @@ impl SqliteMemory {
         let vector_weight = self.vector_weight;
         let keyword_weight = self.keyword_weight;
         let search_mode = self.search_mode.clone();
+        let keyword_global_reach = self.keyword_global_reach;
         let allowed = allowed_agent_ids;
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
@@ -1147,10 +1231,13 @@ impl SqliteMemory {
                 Some(allowed.as_slice())
             };
             // The vector stage is live only when an embedder produced a query
-            // vector; it selects the scoped FTS variant. The BM25-only path
-            // (stock `embedding_provider = "none"` => Noop embedder, and
-            // explicit `search_mode = "bm25"`) keeps its strict session filter.
+            // vector. Durable global rows reach a session-scoped recall when
+            // it is live, or on the BM25-only path (stock
+            // `embedding_provider = "none"` => Noop embedder, and explicit
+            // `search_mode = "bm25"`) when keyword reach is enabled; otherwise
+            // the BM25-only path keeps its strict session filter.
             let vector_live = query_embedding.is_some();
+            let global_reach = vector_live || keyword_global_reach;
             // Runtime profiles use usize::MAX for unlimited recall.
             let candidate_limit = limit.saturating_mul(2);
 
@@ -1158,7 +1245,7 @@ impl SqliteMemory {
             let keyword_results = if search_mode == SearchMode::Embedding {
                 Vec::new()
             } else if let Some(agent_filter) = agent_filter {
-                if vector_live {
+                if global_reach {
                     Self::fts5_search_for_session_and_agents(
                         &conn,
                         &query,
@@ -1171,7 +1258,7 @@ impl SqliteMemory {
                     Self::fts5_search_scoped(&conn, &query, candidate_limit, None, Some(agent_filter))
                         .unwrap_or_default()
                 }
-            } else if vector_live {
+            } else if global_reach {
                 Self::fts5_search_for_session(&conn, &query, candidate_limit, session_ref)
                     .unwrap_or_default()
             } else {
@@ -1332,13 +1419,13 @@ impl SqliteMemory {
                             agent_id: aid,
                         };
                         // Session filter for the hybrid stage. With a live
-                        // vector stage, durable global rows are exempt so
-                        // they reach recall from any session, whichever
-                        // stage (vector or keyword) surfaced them; the
+                        // vector stage or keyword reach, durable global rows
+                        // are exempt so they reach recall from any session,
+                        // whichever stage surfaced them; otherwise the
                         // BM25-only path keeps the strict legacy filter.
                         if let Some(filter_sid) = session_ref
                             && entry.session_id.as_deref() != Some(filter_sid)
-                            && !(vector_live
+                            && !(global_reach
                                 && Self::is_durable_global_row(
                                     &entry.category,
                                     entry.session_id.as_deref(),
@@ -1893,6 +1980,7 @@ impl Memory for SqliteMemory {
         let content = content.to_string();
         let sid = session_id.map(String::from);
 
+        let policy = PolicyEnforcer::current_store();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
             let now = Local::now().to_rfc3339();
@@ -1913,6 +2001,10 @@ impl Memory for SqliteMemory {
             // scope dimension: the guard fails the update to zero rows and the
             // write is refused rather than reported as stored. `IS` is used
             // throughout so a NULL tenant compares equal to a NULL tenant.
+            let tx = policy
+                .as_ref()
+                .map(|_| conn.unchecked_transaction())
+                .transpose()?;
             let changed = conn.execute(
                 "INSERT INTO memories (
                     id, key, content, category, created_at, updated_at,
@@ -1952,6 +2044,9 @@ impl Memory for SqliteMemory {
                     "memory key {visible_key:?} is held by another plane under agent \
                      {agent_alias:?}; the private plane cannot overwrite it"
                 );
+            }
+            if let (Some(tx), Some(policy)) = (tx, policy) {
+                Self::commit_store(tx, &policy, &visible_key, &namespace, &cat)?;
             }
             Ok(())
         })
@@ -2757,29 +2852,7 @@ impl Memory for SqliteMemory {
         let category = category.map(Self::category_to_str);
         tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
             let conn = conn.lock();
-            let count = match (namespace, category) {
-                (Some(ns), Some(cat)) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND category = ?2 AND superseded_by IS NULL",
-                    params![ns, cat],
-                    |row| row.get::<_, u64>(0),
-                )?,
-                (Some(ns), None) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND superseded_by IS NULL",
-                    params![ns],
-                    |row| row.get::<_, u64>(0),
-                )?,
-                (None, Some(cat)) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE category = ?1 AND superseded_by IS NULL",
-                    params![cat],
-                    |row| row.get::<_, u64>(0),
-                )?,
-                (None, None) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE superseded_by IS NULL",
-                    [],
-                    |row| row.get::<_, u64>(0),
-                )?,
-            };
-            Ok(count)
+            Self::scope_count(&conn, namespace.as_deref(), category.as_deref())
         })
         .await?
     }
@@ -4690,6 +4763,71 @@ mod tests {
         }
     }
 
+    /// With keyword reach on, a session-scoped recall on the BM25-only path
+    /// also returns durable global rows (session-less `core`/`daily`), while
+    /// another session's rows and session-less rows of other categories stay
+    /// out.
+    #[tokio::test]
+    async fn keyword_global_reach_admits_durable_global_rows_without_embeddings() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::new("test", tmp.path())
+            .unwrap()
+            .with_keyword_global_reach(true);
+        for (key, content, category, session) in [
+            (
+                "vault_fact",
+                "the orbital vault passphrase is quokka-vellum",
+                MemoryCategory::Core,
+                None,
+            ),
+            (
+                "vault_day",
+                "orbital vault inspection booked for Tuesday",
+                MemoryCategory::Daily,
+                None,
+            ),
+            (
+                "vault_chat_global",
+                "orbital vault chatter with no session",
+                MemoryCategory::Conversation,
+                None,
+            ),
+            (
+                "this_chat",
+                "current chat about the orbital vault",
+                MemoryCategory::Conversation,
+                Some("sess-1"),
+            ),
+            (
+                "other_chat",
+                "another chat about the orbital vault",
+                MemoryCategory::Conversation,
+                Some("sess-2"),
+            ),
+            (
+                "other_core",
+                "orbital vault fact bound to another session",
+                MemoryCategory::Core,
+                Some("sess-2"),
+            ),
+        ] {
+            mem.store(key, content, category, session).await.unwrap();
+        }
+
+        let hits = mem
+            .recall("orbital vault", 10, Some("sess-1"), None, None)
+            .await
+            .unwrap();
+        let mut keys: Vec<&str> = hits.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["this_chat", "vault_day", "vault_fact"]);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.score.is_some_and(|score| (0.0..=1.0).contains(&score))),
+            "keyword scores stay on the normalized [0, 1] scale"
+        );
+    }
+
     /// Threshold-scale seam: when the vector stage is live but returns
     /// nothing (query vector orthogonal to every stored row), FTS-only
     /// survivors must be scored on the [0, 1] axis the downstream
@@ -4906,6 +5044,111 @@ mod tests {
             }
             KeyedEmbedding.embed(texts).await
         }
+    }
+
+    #[tokio::test]
+    async fn quota_is_rechecked_after_embedding_across_sqlite_connections() {
+        for (namespace, category, expected) in
+            [(1, 0, "namespace"), (0, 1, "category"), (2, 0, "namespace")]
+        {
+            let (tmp, db) = temp_sqlite_keyed();
+            let other = SqliteMemory::new("test", tmp.path()).unwrap();
+            let paused = Arc::new(PausedKeyedEmbedding::default());
+            db.swap_embedder(paused.clone());
+            let policy = zeroclaw_config::schema::MemoryPolicyConfig {
+                max_entries_per_namespace: namespace,
+                max_entries_per_category: category,
+                ..Default::default()
+            };
+            let slow = crate::ScannedMemory::new(db, &policy);
+            let fast = crate::ScannedMemory::new(other, &policy);
+            let agent = slow.ensure_agent_uuid("default").await.unwrap();
+            let left = |key| {
+                fast.store_with_metadata(
+                    key,
+                    "entry",
+                    MemoryCategory::Core,
+                    None,
+                    Some("left"),
+                    None,
+                )
+            };
+            // With two slots the original update passes preflight. While it is
+            // embedding, move its key away and fill both slots with other keys.
+            let moving = namespace == 2;
+            if moving {
+                left("a").await.unwrap();
+            }
+            let first = slow.store_with_agent(
+                "a",
+                OLD_TEXT,
+                MemoryCategory::Core,
+                None,
+                Some("left"),
+                None,
+                Some(&agent),
+            );
+            let second = async {
+                paused.started.notified().await;
+                if moving {
+                    fast.store("a", "moved", MemoryCategory::Daily, None)
+                        .await
+                        .unwrap();
+                    left("c").await.unwrap();
+                }
+                left("b").await.unwrap();
+                paused.resume.notify_one();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(first, second)
+            })
+            .await
+            .expect("embedding must not hold the writer lock");
+            let limit = namespace.max(category);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "memory write denied by policy: {expected} quota exceeded: {limit}/{limit} entries"
+                )
+            );
+            assert_eq!(
+                slow.count_in_scope(Some("left"), Some(&MemoryCategory::Core))
+                    .await
+                    .unwrap(),
+                limit as u64
+            );
+            let original = slow.get("a").await.unwrap();
+            if moving {
+                let entry = original.unwrap();
+                assert_eq!(entry.namespace, "default");
+                assert_eq!(entry.content, "moved");
+            } else {
+                assert!(original.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn private_store_counts_the_principals_namespace() {
+        let (_tmp, db) = temp_sqlite();
+        let policy = zeroclaw_config::schema::MemoryPolicyConfig {
+            max_entries_per_namespace: 1,
+            ..Default::default()
+        };
+        let mem = crate::ScannedMemory::new(db, &policy);
+        let scope = PrincipalScope::new("test-principal").with_namespace(Some("left".into()));
+        mem.store("default-key", "shared", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store_for_principal(&scope, "one", "first", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let err = mem
+            .store_for_principal(&scope, "two", "second", MemoryCategory::Core, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("namespace quota exceeded"));
+        assert_eq!(mem.count_in_scope(Some("left"), None).await.unwrap(), 1);
     }
 
     async fn reindex_during_write(
