@@ -147,4 +147,7 @@ expect "other api source" "false" "crates/zeroclaw-api/src/lib.rs"
 expect "other infra source" "false" "crates/zeroclaw-infra/src/session_queue.rs"
 expect "empty input" "false"
 
+expect "shared base helper" "true" "scripts/ci/ensure_ci_base.sh"
+expect "shared base regression" "true" "scripts/ci/ensure_ci_base.test.sh"
+
 echo "plugin backend change filter tests: pass"

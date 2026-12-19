@@ -673,6 +673,7 @@ pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSe
             "email_search" | "email_read" => {
                 config.channels.email.values().any(|email| email.enabled)
             }
+            "git_forge" => config.channels.git.values().any(|git| git.enabled),
             "delegate" => !config.agents.is_empty(),
             "sop_list" | "sop_status" | "sop_advance" | "sop_execute" | "sop_approve" => {
                 config.sop.runtime_enabled()
