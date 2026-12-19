@@ -478,6 +478,7 @@ target = "spawn_subagent"
     let withheld: Vec<&str> = crate::tools::SESSION_DATA_TOOL_NAMES
         .iter()
         .copied()
+        .filter(|name| *name != "sessions_prompt")
         .chain(["spawn_subagent", alias.as_str()])
         .collect();
     let before = target_tool_names(&tool).await;
@@ -616,6 +617,7 @@ target = "sessions_history"
     let withheld: Vec<&str> = crate::tools::SESSION_DATA_TOOL_NAMES
         .iter()
         .copied()
+        .filter(|name| *name != "sessions_prompt")
         .chain(["spawn_subagent", alias.as_str()])
         .collect();
     let before = target_tool_names(&tool).await;
@@ -1143,6 +1145,7 @@ target = "memory_recall"
         None,
         None,
         None,
+        false,
     )
     .unwrap();
     let parent_tools: Vec<Arc<dyn Tool>> = built

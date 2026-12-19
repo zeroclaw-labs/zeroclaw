@@ -726,6 +726,13 @@ fn sanitize_agent(
     );
     drop_key(
         &mut table,
+        "session_prompt_targets",
+        !agent.session_prompt_targets.is_empty(),
+        DropReason::DefaultClosed,
+        "session prompting is explicit operator permission; grant it on the target install",
+    );
+    drop_key(
+        &mut table,
         "cron_jobs",
         !agent.cron_jobs.is_empty(),
         DropReason::NotYetPortable,
@@ -2039,6 +2046,10 @@ mod tests {
         let plan = plan_export(&fixture(), "researcher").unwrap();
         let paths: Vec<&str> = plan.dropped.iter().map(|d| d.path.as_str()).collect();
         assert!(!paths.contains(&"agents.researcher.delegates"), "{paths:?}");
+        assert!(
+            !paths.contains(&"agents.researcher.session_prompt_targets"),
+            "{paths:?}"
+        );
         assert!(!paths.contains(&"agents.researcher.cron_jobs"), "{paths:?}");
         assert!(!paths.contains(&"agents.researcher.a2a"), "{paths:?}");
     }
@@ -2464,6 +2475,7 @@ mod tests {
             agent.skill_bundles = vec!["research_tools".to_string()];
             agent.knowledge_bundles = vec!["house_docs".to_string()];
             agent.delegates = vec![crate::schema::DelegateTargetConfig::bounded("assistant")];
+            agent.session_prompt_targets = vec!["researcher".into(), "assistant".into()];
             agent.identity.aieos_path = Some("/srv/identities/researcher.json".to_string());
         }
 
@@ -2487,11 +2499,23 @@ mod tests {
             let agent = &imported.agents["researcher"];
             assert!(agent.channels.is_empty(), "{text}");
             assert!(agent.delegates.is_empty(), "{text}");
+            assert!(agent.session_prompt_targets.is_empty(), "{text}");
 
             imported.validate().unwrap_or_else(|err| {
                 panic!("closure must validate on an empty install: {err}\n{text}")
             });
         }
+    }
+
+    #[test]
+    fn session_prompt_grants_do_not_travel_in_agent_bundles() {
+        let plan = plan_export(&loaded_fixture(), "researcher").unwrap();
+        assert!(plan.dropped.iter().any(|entry| {
+            entry.path == "agents.researcher.session_prompt_targets"
+                && entry.reason.as_wire() == "default_closed"
+        }));
+        let imported: Config = toml::from_str(&render_config_toml(&plan).unwrap()).unwrap();
+        assert!(!imported.has_session_prompt_grant("researcher"));
     }
 
     /// Every reference family the closure carries, made to dangle one at a

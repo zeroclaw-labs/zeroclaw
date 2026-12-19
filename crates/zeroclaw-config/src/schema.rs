@@ -4708,6 +4708,14 @@ pub struct AliasedAgentConfig {
     #[serde(default)]
     pub delegates: Vec<DelegateTargetConfig>,
 
+    /// Explicit targets for synchronous RPC Chat session prompting.
+    /// Empty grants no prompting; the source's own agent alias is allowed.
+    /// A grant does not bypass existing delegation reach or session ownership.
+    #[tab(General)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[alias_source(Agents)]
+    pub session_prompt_targets: Vec<String>,
+
     // ── Resolved runtime tunables (populated by `resolved_agent_config`
     // from the runtime profile; not config-settable on the agent). ──
     #[serde(skip)]
@@ -4773,6 +4781,7 @@ impl Default for AliasedAgentConfig {
             summary_provider: crate::providers::ModelProviderRef::default(),
             delegate_same_risk_profile: true,
             delegates: Vec::new(),
+            session_prompt_targets: Vec::new(),
             resolved: ResolvedRuntime::default(),
             workspace: crate::multi_agent::AgentWorkspaceConfig::default(),
             memory: crate::multi_agent::AgentMemoryConfig::default(),
@@ -5728,6 +5737,30 @@ impl Config {
     #[must_use]
     pub fn agent(&self, agent_alias: &str) -> Option<&AliasedAgentConfig> {
         self.agents.get(agent_alias)
+    }
+
+    /// Whether the live config explicitly grants synchronous prompting from
+    /// the source to the enabled target agent. Other admission checks still apply.
+    #[must_use]
+    pub fn grants_session_prompt(&self, source: &str, target: &str) -> bool {
+        self.agents.get(source).is_some_and(|agent| {
+            agent.enabled
+                && agent
+                    .session_prompt_targets
+                    .iter()
+                    .any(|alias| alias == target)
+        }) && self.agents.get(target).is_some_and(|agent| agent.enabled)
+    }
+
+    /// Whether a source has any effective prompt grant. Used at registration.
+    #[must_use]
+    pub fn has_session_prompt_grant(&self, source: &str) -> bool {
+        self.agents.get(source).is_some_and(|agent| {
+            agent
+                .session_prompt_targets
+                .iter()
+                .any(|target| self.grants_session_prompt(source, target))
+        })
     }
 
     /// Resolve the runtime-active agent alias the orchestrator binds
@@ -27855,6 +27888,24 @@ impl Config {
                         InvalidFormat,
                         format!("agents.{alias}.delegates[{i}].agent"),
                         "agents.{alias}.delegates[{i}].agent = {target_str:?} duplicates an earlier delegate target",
+                    );
+                }
+            }
+
+            let mut seen_prompt_targets = std::collections::BTreeSet::new();
+            for (i, target) in agent.session_prompt_targets.iter().enumerate() {
+                if !self.agents.contains_key(target) {
+                    validation_bail!(
+                        DanglingReference,
+                        format!("agents.{alias}.session_prompt_targets[{i}]"),
+                        "agents.{alias}.session_prompt_targets[{i}] = {target:?} must name a configured agent",
+                    );
+                }
+                if !seen_prompt_targets.insert(target) {
+                    validation_bail!(
+                        InvalidFormat,
+                        format!("agents.{alias}.session_prompt_targets[{i}]"),
+                        "agents.{alias}.session_prompt_targets[{i}] = {target:?} duplicates an earlier prompt target",
                     );
                 }
             }
@@ -60318,6 +60369,43 @@ group_policy = "all"
             cfg.reachable_delegate_targets("aaa").is_empty(),
             "disabled explicit delegate must not be reachable"
         );
+    }
+
+    #[test]
+    async fn session_prompt_grants_are_explicit_and_default_off() {
+        let mut cfg = delegate_roster_config();
+        assert!(!cfg.has_session_prompt_grant("aaa"));
+        assert!(!cfg.grants_session_prompt("aaa", "aaa"));
+        assert!(!cfg.grants_session_prompt("aaa", "aaatools"));
+        cfg.agents.get_mut("aaa").unwrap().session_prompt_targets =
+            vec!["aaa".into(), "aaatools".into()];
+        cfg.validate().unwrap();
+        assert!(cfg.has_session_prompt_grant("aaa"));
+        assert!(cfg.grants_session_prompt("aaa", "aaa"));
+        assert!(cfg.grants_session_prompt("aaa", "aaatools"));
+        assert!(!cfg.grants_session_prompt("aaa", "aaalore"));
+        assert!(!cfg.grants_session_prompt("aaatools", "aaa"));
+        cfg.agents.get_mut("aaatools").unwrap().enabled = false;
+        assert!(!cfg.grants_session_prompt("aaa", "aaatools"));
+        cfg.agents.get_mut("aaa").unwrap().enabled = false;
+        assert!(!cfg.has_session_prompt_grant("aaa"));
+    }
+
+    #[test]
+    async fn session_prompt_grants_reject_unknown_and_duplicate_targets() {
+        for (targets, reason) in [
+            (vec!["ghost".to_string()], "configured agent"),
+            (vec!["aaa".to_string(), "aaa".to_string()], "duplicates"),
+            (vec!["*".to_string()], "configured agent"),
+            (vec![" aaa".to_string()], "configured agent"),
+        ] {
+            let mut cfg = delegate_roster_config();
+            cfg.agents.get_mut("aaa").unwrap().session_prompt_targets = targets;
+            let err = cfg.validate().unwrap_err();
+            let error = format!("{err:#}");
+            assert!(error.contains("session_prompt_targets"), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]

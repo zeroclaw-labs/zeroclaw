@@ -509,8 +509,12 @@ pub const TOOLS_MOD_SOURCE_FOR_TEST: &[u8] = include_bytes!("mod.rs");
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
-pub const SESSION_DATA_TOOL_NAMES: &[&str] =
-    &["sessions_list", "sessions_history", "sessions_send"];
+pub const SESSION_DATA_TOOL_NAMES: &[&str] = &[
+    "sessions_list",
+    "sessions_history",
+    "sessions_send",
+    "sessions_prompt",
+];
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -1912,6 +1916,7 @@ pub fn all_tools_with_runtime_context(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
+    session_prompts: bool,
 ) -> anyhow::Result<AllToolsResult> {
     let owner = memory.principal_scope();
     #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
@@ -1951,6 +1956,7 @@ pub fn all_tools_with_runtime_context(
             live_config,
             execution_capability,
             acp_sessions,
+            session_prompts,
         )
     };
     std::thread::scope(|scope| -> anyhow::Result<AllToolsResult> {
@@ -2037,6 +2043,7 @@ pub fn all_tools_with_runtime_and_acp_sessions(
         live_config,
         None,
         acp_sessions,
+        false,
     )
 }
 
@@ -2095,6 +2102,7 @@ pub fn all_tools_with_runtime_and_execution_capability(
         live_config,
         execution_capability,
         None,
+        false,
     )
 }
 
@@ -2128,6 +2136,7 @@ fn all_tools_with_runtime_on_thread(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
+    session_prompts: bool,
 ) -> anyhow::Result<AllToolsResult> {
     #[cfg(feature = "tools-external")]
     let browser_config = _browser_config;
@@ -2323,6 +2332,14 @@ fn all_tools_with_runtime_on_thread(
         capability_slots.push(tool.capabilities_slot());
         Arc::new(tool)
     });
+    if session_prompts && root_config.has_session_prompt_grant(agent_alias) {
+        register_tool!(
+            "sessions_prompt",
+            Arc::new(zeroclaw_tools::sessions_prompt::SessionsPromptTool::new(
+                agent_alias
+            ))
+        );
+    }
     register_tool!(
         "model_routing_config",
         Arc::new(ModelRoutingConfigTool::new(

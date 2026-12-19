@@ -25,6 +25,7 @@ const PROBE_MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// retryable error instead of a transport timeout.
 const SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 use crate::agent::agent::TurnEvent;
+use crate::agent::execution_tree_budget::ExecutionTreeBudget;
 use crate::sop::SopGraphExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1002,6 +1003,16 @@ struct LiveSessionEffect<'a> {
     grants: Option<zeroclaw_api::grants::ResolvedGrants>,
     _authority: crate::rpc::auth::AuthorityLease<'a>,
     _config: zeroclaw_config::live::LiveConfigReadGuard<'a>,
+}
+
+#[derive(Clone)]
+struct SessionPromptOrigin {
+    session_id: String,
+    generation: u64,
+    agent_alias: String,
+    owner: Option<String>,
+    cancel: CancellationToken,
+    budget: ExecutionTreeBudget,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2911,6 +2922,228 @@ impl RpcDispatcher {
             return Ok(());
         }
         Err(self.stale_session_incarnation_error())
+    }
+
+    /// Whether the calling agent may prompt the target agent's sessions: the
+    /// same agent, or one of the caller's reachable delegate targets.
+    fn agent_prompt_reaches(config: &Config, caller_alias: &str, target_alias: &str) -> bool {
+        if target_alias == caller_alias {
+            return true;
+        }
+        // Another agent's session runs that agent's own turn, so only a
+        // delegation the caller may make, to an independent target, reaches
+        // it. A bounded target must run under the caller's limits, which an
+        // existing session cannot carry.
+        config
+            .risk_profile_for_agent(caller_alias)
+            .is_some_and(|profile| profile.delegation_policy.permits())
+            && config
+                .reachable_delegate_target_configs(caller_alias)
+                .iter()
+                .any(|target| {
+                    target.agent == target_alias
+                        && target.mode
+                            == zeroclaw_config::schema::DelegateExecutionMode::Independent
+                })
+    }
+
+    fn prompt_grant_allows(config: &Config, source: &str, target: &str) -> bool {
+        config.grants_session_prompt(source, target)
+            && config.tools.is_enabled("sessions_prompt")
+            && Self::agent_prompt_reaches(config, source, target)
+            && config.risk_profile_for_agent(source).is_some_and(|risk| {
+                let policy = zeroclaw_config::policy::SecurityPolicy::from_profiles(
+                    risk,
+                    config.runtime_profile_for_agent(source),
+                    &config.agent_workspace_dir(source),
+                );
+                policy.is_tool_allowed("sessions_prompt")
+                    && policy
+                        .authorize_tool_operation(
+                            zeroclaw_config::policy::ToolOperation::Act,
+                            "sessions_prompt",
+                        )
+                        .is_ok()
+            })
+    }
+
+    fn prompt_origin_matches(
+        &self,
+        origin: &SessionPromptOrigin,
+        source: &super::session::RpcSession,
+    ) -> bool {
+        source.generation == origin.generation
+            && source.agent_alias == origin.agent_alias
+            && source.owner_principal_id == origin.owner
+            && source.owner_tui_id() == self.tui_id.as_deref()
+            && source.chat_mode == ChatMode::Chat
+    }
+
+    fn injected_prompt_allowed(
+        &self,
+        origin: &SessionPromptOrigin,
+        target: &super::session::RpcSession,
+        authority: &LiveSessionEffect<'_>,
+    ) -> bool {
+        !origin.cancel.is_cancelled()
+            && origin.budget.remaining() > 1
+            && origin.owner == target.owner_principal_id
+            && origin.owner == self.owner_principal_id()
+            && self.tui_id.is_some()
+            && target.owner_tui_id() == self.tui_id.as_deref()
+            && target.chat_mode == ChatMode::Chat
+            && authority
+                .grants
+                .as_ref()
+                .is_some_and(|grants| grants.admin && grants.may_use_tool("sessions_prompt"))
+            && Self::prompt_grant_allows(
+                &authority._config,
+                &origin.agent_alias,
+                &target.agent_alias,
+            )
+    }
+
+    /// The runner holds the originating turn's exact identity and shared limits,
+    /// including when tools invoke it from a separately spawned pipeline step.
+    fn session_prompt_runner(
+        &self,
+        origin: SessionPromptOrigin,
+    ) -> Arc<zeroclaw_tools::sessions_prompt::SessionPromptFn> {
+        let caller = Arc::new(self.spawn_handle());
+        Arc::new(Box::new(move |session_id, message, caller_alias| {
+            let caller = Arc::clone(&caller);
+            let origin = origin.clone();
+            Box::pin(async move {
+                let source = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                    .try_with(Clone::clone)
+                    .ok()
+                    .flatten();
+                if caller_alias != origin.agent_alias
+                    || source.as_deref() != Some(origin.session_id.as_str())
+                {
+                    return Err(
+                        zeroclaw_tools::sessions_prompt::SessionPromptRefusal::Failed(
+                            "Session prompt origin changed".into(),
+                        ),
+                    );
+                }
+                caller
+                    .run_agent_injected_session_prompt(session_id, message, origin)
+                    .await
+            })
+        }))
+    }
+
+    /// Run one `session/prompt` turn in a live session for a calling agent
+    /// (the `sessions_prompt` tool). The target must be a session of the
+    /// caller's agent or of one of its reachable delegate targets, attached
+    /// to this connection so its owner sees the turn, and idle: admission is
+    /// a single non-waiting claim. The prompt then goes through the ordinary
+    /// `session/prompt` path and its authorization for this connection.
+    ///
+    /// The target runs in its own task with a child cancellation token so it
+    /// can finish persistence and terminal notification after caller cancellation.
+    async fn run_agent_injected_session_prompt(
+        &self,
+        session_id: String,
+        message: String,
+        origin: SessionPromptOrigin,
+    ) -> Result<
+        zeroclaw_tools::sessions_prompt::SessionPromptOutcome,
+        zeroclaw_tools::sessions_prompt::SessionPromptRefusal,
+    > {
+        use zeroclaw_tools::sessions_prompt::{
+            SessionPromptOutcome, SessionPromptRefusal, SessionPromptScope,
+        };
+
+        // One snapshot of the incarnation: its agent and owner are fixed for
+        // its generation, and admission below requires that generation, so
+        // a same-ID replacement cannot inherit this check.
+        let Some((target_alias, attached_here, generation, owner, chat_mode)) = self
+            .ctx
+            .sessions
+            .with_session_effect(&session_id, |session| {
+                session.map(|session| {
+                    (
+                        session.agent_alias.clone(),
+                        self.tui_id.is_some() && session.owner_tui_id() == self.tui_id.as_deref(),
+                        session.generation,
+                        session.owner_principal_id.clone(),
+                        session.chat_mode.clone(),
+                    )
+                })
+            })
+            .await
+        else {
+            return Err(SessionPromptRefusal::NotFound);
+        };
+        if origin.session_id == session_id {
+            return Err(SessionPromptRefusal::Busy);
+        }
+        if origin.cancel.is_cancelled() || origin.budget.remaining() <= 1 {
+            return Err(SessionPromptRefusal::Failed(
+                "Session prompt origin cancelled or execution budget exhausted".into(),
+            ));
+        }
+        if owner != origin.owner
+            || origin.owner != self.owner_principal_id()
+            || chat_mode != ChatMode::Chat
+        {
+            return Err(SessionPromptRefusal::NotFound);
+        }
+        if !Self::prompt_grant_allows(&self.ctx.config.read(), &origin.agent_alias, &target_alias) {
+            return Err(SessionPromptRefusal::NotReachable { target_alias });
+        }
+        if !attached_here {
+            return Err(SessionPromptRefusal::OtherConnection);
+        }
+        self.ctx
+            .sessions
+            .wait_test_effect_pause("injected-prompt-checked")
+            .await;
+
+        let req: SessionPromptParams = serde_json::from_value(serde_json::json!({
+            "session_id": session_id,
+            "prompt": message,
+        }))
+        .map_err(|e| SessionPromptRefusal::Failed(e.to_string()))?;
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Invoke)
+                .with_category(::zeroclaw_log::EventCategory::Agent)
+                .with_attrs(::serde_json::json!({
+                    "caller_alias": origin.agent_alias,
+                    "target_alias": target_alias,
+                    "session_id": session_id,
+                })),
+            "agent-injected session prompt accepted"
+        );
+
+        let dispatcher = self.spawn_handle();
+        let scope = SessionPromptScope::capture();
+        let turn = zeroclaw_spawn::spawn!(scope.scope(async move {
+            dispatcher
+                .run_session_prompt_with(
+                    req,
+                    Some(generation),
+                    crate::rpc::session::PromptAdmission::IfIdle,
+                    Some(origin),
+                )
+                .await
+        }));
+        match turn.await {
+            Ok(Ok((result, _usage))) => Ok(SessionPromptOutcome {
+                content: result.content,
+                stop_reason: result.stop_reason,
+            }),
+            Ok(Err(error)) => Err(match error.code {
+                SESSION_BUSY => SessionPromptRefusal::Busy,
+                SESSION_NOT_FOUND | FORBIDDEN => SessionPromptRefusal::NotFound,
+                _ => SessionPromptRefusal::Failed(error.message),
+            }),
+            Err(join) => Err(SessionPromptRefusal::Failed(join.to_string())),
+        }
     }
 
     fn stale_session_incarnation_error(&self) -> JsonRpcError {
@@ -7199,6 +7432,31 @@ impl RpcDispatcher {
         ),
         JsonRpcError,
     > {
+        self.run_session_prompt_with(
+            req,
+            expected_generation,
+            crate::rpc::session::PromptAdmission::Wait,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::run_session_prompt`] with a choice of admission: under
+    /// [`crate::rpc::session::PromptAdmission::IfIdle`] a busy session is
+    /// refused with `SESSION_BUSY` instead of queued.
+    async fn run_session_prompt_with(
+        &self,
+        req: SessionPromptParams,
+        expected_generation: Option<u64>,
+        admission: crate::rpc::session::PromptAdmission,
+        injected_origin: Option<SessionPromptOrigin>,
+    ) -> Result<
+        (
+            SessionPromptResult,
+            Option<crate::rpc::types::TurnUsageTotals>,
+        ),
+        JsonRpcError,
+    > {
         let sid = &req.session_id;
         let authorized = self
             .authorize_session_owner(sid, Method::SessionPrompt)
@@ -7227,18 +7485,33 @@ impl RpcDispatcher {
         // Admission fences the complete session incarnation: agent, mode,
         // attachments, durable writes, and terminal state are all resolved
         // while same-ID replacement is excluded.
-        let cancel = self.connection_cancel.child_token();
+        let cancel = injected_origin.as_ref().map_or_else(
+            || self.connection_cancel.child_token(),
+            |origin| origin.cancel.child_token(),
+        );
+        // Detached prompt tasks must not outlive an origin whose handler exits.
+        let _cancel_on_exit = cancel.clone().drop_guard();
         let (_guard, cancel_registration) = tokio::select! {
             biased;
-            _ = self.connection_cancel.cancelled() => {
+            _ = cancel.cancelled() => {
                 return Err(rpc_err(SESSION_BUSY, "RPC connection closed before prompt admission"));
             }
-            result = self.ctx.sessions.acquire_prompt(
+            result = self.ctx.sessions.acquire_prompt_with(
                 sid,
                 live_generation_at_entry,
                 cancel.clone(),
+                admission,
             ) => {
-                result.map_err(|e| rpc_err(SESSION_BUSY, format!("Session busy: {e}")))?
+                match result {
+                    Ok(Some(admitted)) => admitted,
+                    Ok(None) => {
+                        return Err(rpc_err(
+                            SESSION_BUSY,
+                            "Session busy: a turn is running or queued",
+                        ));
+                    }
+                    Err(e) => return Err(rpc_err(SESSION_BUSY, format!("Session busy: {e}"))),
+                }
             }
         };
         if self.connection_cancel.is_cancelled() {
@@ -7708,12 +7981,57 @@ impl RpcDispatcher {
         let cost_context = self.ctx.cost_tracker.as_ref().map(|tracker| {
             let cfg_guard = self.ctx.config.read();
             let pricing = crate::agent::cost::build_model_provider_pricing(&cfg_guard);
-            crate::agent::cost::ToolLoopCostTrackingContext::new(
+            let context = crate::agent::cost::ToolLoopCostTrackingContext::new(
                 tracker.clone(),
                 std::sync::Arc::new(pricing),
-            )
-            .with_agent_alias(&attribution_agent_alias)
+            );
+            match injected_origin.as_ref() {
+                Some(origin) => context
+                    .with_agent_alias(&origin.agent_alias)
+                    .with_conversation_id(origin.session_id.clone()),
+                None => context.with_agent_alias(&attribution_agent_alias),
+            }
         });
+        let (execution_budget, prompt_runner) = {
+            let cfg = self.ctx.config.read();
+            if let Some(origin) = injected_origin.as_ref() {
+                (
+                    Some(origin.budget.child_with_limit(
+                        cfg.effective_max_execution_tree_iterations(&agent_alias),
+                    )),
+                    None,
+                )
+            } else if let Some(generation) = expected_generation
+                && chat_mode == ChatMode::Chat
+                && self.tui_id.is_some()
+                && admitted
+                    .as_ref()
+                    .is_some_and(|record| record.owner == self.owner_principal_id())
+                && grants
+                    .as_ref()
+                    .is_some_and(|grants| grants.admin && grants.may_use_tool("sessions_prompt"))
+                && cfg.has_session_prompt_grant(&agent_alias)
+                && cfg.tools.is_enabled("sessions_prompt")
+            {
+                let limit = cfg
+                    .effective_max_execution_tree_iterations(&agent_alias)
+                    .filter(|limit| *limit > 0)
+                    .unwrap_or_else(|| cfg.effective_max_tool_iterations(&agent_alias));
+                let budget = ExecutionTreeBudget::root(limit);
+                let owner = admitted.as_ref().and_then(|record| record.owner.clone());
+                let runner = self.session_prompt_runner(SessionPromptOrigin {
+                    session_id: sid.to_string(),
+                    generation,
+                    agent_alias: agent_alias.clone(),
+                    owner,
+                    cancel: cancel.clone(),
+                    budget: budget.clone(),
+                });
+                (Some(budget), Some(runner))
+            } else {
+                (None, None)
+            }
+        };
         let local_file_diffs = self.local_file_diffs_allowed(&agent_alias);
         let local_diff_agent_alias = agent_alias.clone();
         let local_diff_delivery = Arc::new(self.spawn_handle());
@@ -7728,13 +8046,17 @@ impl RpcDispatcher {
         let preparation_prompt = prompt.clone();
         let preparation_turn_id = turn_id.clone();
         let preparation_error_for_task = Arc::clone(&preparation_error);
+        let preparation_origin = injected_origin.clone();
         let prepare = move |mut guard: tokio::sync::OwnedMutexGuard<crate::agent::agent::Agent>| async move {
             current
                 .ctx
                 .sessions
                 .wait_test_effect_pause("prompt-task")
                 .await;
-            let checked = current.ctx.sessions.with_session_effect(&preparation_sid, |session| {
+            let checked = current.ctx.sessions.with_prompt_session_effect(&preparation_sid, preparation_origin.as_ref().map(|origin| origin.session_id.as_str()), |source, session| {
+                if preparation_origin.as_ref().is_some_and(|origin| !source.is_some_and(|source| current.prompt_origin_matches(origin, source))) {
+                    return Err(rpc_err(FORBIDDEN, "Session prompt origin changed"));
+                }
                 let session = session.filter(|s| Arc::ptr_eq(&s.agent, &preparation_agent))
                     .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session was replaced"))?;
                 let expected_owner = session.owner_principal_id.clone();
@@ -7746,6 +8068,9 @@ impl RpcDispatcher {
                         current.ensure_session_agent_channel_access(&guard).map_err(SessionEffectDenied)?;
                     }
                     let authority = current.live_effect_lease(Method::SessionPrompt, session).map_err(SessionEffectDenied)?;
+                    if preparation_origin.as_ref().is_some_and(|origin| !current.injected_prompt_allowed(origin, session, &authority)) {
+                        return Err(SessionEffectDenied(rpc_err(FORBIDDEN, "Session prompt grant or origin changed")).into());
+                    }
                     if let Some(grants) = authority.grants.as_ref() {
                         current.apply_principal_grants_to_agent(grants, &mut guard);
                     }
@@ -7862,18 +8187,32 @@ impl RpcDispatcher {
                 }
             }),
         );
-        tokio::pin!(turn);
-        let mut outcome = tokio::select! {
-            biased;
-            _ = self.connection_cancel.cancelled() => {
-                self.ctx.sessions.record_cancel_cause_if_absent(
-                    sid,
-                    crate::rpc::session::CancelCause::ConnectionClosed,
-                );
-                cancel.cancel();
-                turn.await
+
+        // The turn's tools reach other sessions through a runner bound to
+        // this connection.
+        let turn_future = async {
+            tokio::pin!(turn);
+            tokio::select! {
+                biased;
+                _ = self.connection_cancel.cancelled() => {
+                    self.ctx.sessions.record_cancel_cause_if_absent(
+                        sid,
+                        crate::rpc::session::CancelCause::ConnectionClosed,
+                    );
+                    cancel.cancel();
+                    turn.await
+                }
+                outcome = &mut turn => outcome,
             }
-            outcome = &mut turn => outcome,
+        };
+        let turn_future = zeroclaw_tools::sessions_prompt::scope_session_prompt_runner(
+            prompt_runner,
+            turn_future,
+        );
+        let mut outcome = if let Some(budget) = execution_budget {
+            ExecutionTreeBudget::scope(budget, Box::pin(turn_future)).await
+        } else {
+            turn_future.await
         };
 
         let refused_preparation = preparation_error
@@ -34654,6 +34993,7 @@ mod tests {
                     "sessions_history",
                     "sessions_current",
                     "sessions_send",
+                    "sessions_prompt",
                 ]
                 .into_iter()
                 .map(str::to_string)
@@ -35684,6 +36024,11 @@ mod tests {
         // The shared fixture selects a minimal built-in set; select
         // spawn_subagent so the operator control arm constructs it.
         config.tools.optional.push("spawn_subagent".into());
+        config
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .session_prompt_targets = vec!["test-agent".into()];
         // Hold the coarse `tools:execute` grant so the wildcard tool selector
         // is in force instead of narrowing every tool away.
         config
@@ -35744,32 +36089,38 @@ mod tests {
             "bob's transcript must be unchanged"
         );
 
-        // The shared operator keeps the tools, and its delegate withholds
-        // nothing from its children.
-        operator
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "session_id": "operator-acp",
-                "chat_mode": "acp",
-            }))
-            .await
-            .expect("the operator creates a session");
-        let operator_agent = sessions.get_agent("operator-acp").await.unwrap();
-        let operator_agent = operator_agent.lock().await;
-        let names = operator_agent.tool_names();
-        for name in crate::tools::SESSION_DATA_TOOL_NAMES
-            .iter()
-            .chain(&["sessions_current", "spawn_subagent"])
-        {
-            assert!(names.contains(name), "the operator keeps {name}: {names:?}");
+        // The shared operator keeps the legacy session tools in both modes;
+        // the explicitly granted prompt tool is available only in Chat.
+        for (sid, chat_mode) in [("operator-acp", "acp"), ("operator-chat", "chat")] {
+            operator
+                .handle_session_new_for_test(&json!({
+                    "agent_alias": "test-agent",
+                    "session_id": sid,
+                    "chat_mode": chat_mode,
+                }))
+                .await
+                .expect("the operator creates a session");
+            let operator_agent = sessions.get_agent(sid).await.unwrap();
+            let operator_agent = operator_agent.lock().await;
+            let names = operator_agent.tool_names();
+            for name in crate::tools::SESSION_DATA_TOOL_NAMES
+                .iter()
+                .chain(&["sessions_current", "spawn_subagent"])
+            {
+                assert_eq!(
+                    names.contains(name),
+                    *name != "sessions_prompt" || chat_mode == "chat",
+                    "unexpected {name} availability in {chat_mode}: {names:?}"
+                );
+            }
+            assert!(
+                !operator_agent
+                    .delegate_tool
+                    .as_ref()
+                    .expect("the registry built a delegate")
+                    .withholds_unrestricted_tools()
+            );
         }
-        assert!(
-            !operator_agent
-                .delegate_tool
-                .as_ref()
-                .expect("the registry built a delegate")
-                .withholds_unrestricted_tools()
-        );
     }
 
     /// Withholding follows the principal's current grants: an administrator's
@@ -35782,6 +36133,11 @@ mod tests {
         // The shared fixture selects a minimal built-in set; select
         // spawn_subagent so the administrator control arm constructs it.
         config.tools.optional.push("spawn_subagent".into());
+        config
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .session_prompt_targets = vec!["test-agent".into()];
         config
             .risk_profiles
             .get_mut("test-profile")
@@ -55435,6 +55791,447 @@ mod tests {
             .unwrap();
         let (ctx, backend, _acp_store) = persistence_enforcement_ctx(config);
         (ctx, backend, workspace)
+    }
+
+    /// The `sessions_prompt` runner's checks, driven through the dispatcher:
+    /// a live `test-agent` session owned by Alice, and a config whose
+    /// `caller` agent gets `delegation` and a delegate entry for `test-agent`.
+    mod injected_session_prompt {
+        use super::*;
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, DelegateExecutionMode, DelegateTargetConfig, RiskProfileConfig,
+        };
+        use zeroclaw_tools::sessions_prompt::SessionPromptRefusal;
+
+        const SID: &str = "s-injected-target";
+
+        struct Fixture {
+            ctx: Arc<RpcContext>,
+            handles: RecordingHandles,
+            _tmp: tempfile::TempDir,
+        }
+
+        async fn fixture(
+            caller_delegation: Option<(
+                zeroclaw_config::autonomy::DelegationMode,
+                DelegateExecutionMode,
+            )>,
+            owner_tui_id: Option<&str>,
+            gated: bool,
+        ) -> Fixture {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = session_cwd_config(&tmp, 4242, None);
+            config
+                .permission_profiles
+                .get_mut("session-scoped")
+                .unwrap()
+                .admin = true;
+            config
+                .agents
+                .get_mut("test-agent")
+                .unwrap()
+                .session_prompt_targets = vec!["test-agent".into()];
+            // An agent Alice may prompt but `caller` cannot reach.
+            let mut unreachable = config.agents["test-agent"].clone();
+            unreachable.workspace.path = Some(tmp.path().join("unreachable-workspace"));
+            std::fs::create_dir_all(tmp.path().join("unreachable-workspace")).unwrap();
+            config
+                .agents
+                .insert("unreachable-agent".into(), unreachable);
+            config
+                .permission_profiles
+                .get_mut("session-scoped")
+                .expect("the fixture profile exists")
+                .allowed_agents
+                .push("unreachable-agent".into());
+            let has_caller = caller_delegation.is_some();
+            if let Some((mode, target_mode)) = caller_delegation {
+                config.risk_profiles.insert(
+                    "caller-profile".into(),
+                    RiskProfileConfig {
+                        delegation_policy: zeroclaw_config::autonomy::DelegationPolicy { mode },
+                        ..Default::default()
+                    },
+                );
+                config.agents.insert(
+                    "caller".into(),
+                    AliasedAgentConfig {
+                        enabled: true,
+                        risk_profile: "caller-profile".into(),
+                        delegates: vec![DelegateTargetConfig {
+                            agent: "test-agent".into(),
+                            mode: target_mode,
+                        }],
+                        session_prompt_targets: vec!["test-agent".into()],
+                        ..Default::default()
+                    },
+                );
+            }
+            let workspace = config
+                .agent_workspace_dir("test-agent")
+                .canonicalize()
+                .unwrap();
+            let (ctx, backend, _acp_store) = persistence_enforcement_ctx(config);
+            let handles = install_recording_session_with(
+                &ctx,
+                &backend,
+                SID,
+                "user:alice",
+                &workspace,
+                Vec::new(),
+                gated,
+                SessionExtras {
+                    owner_tui_id: Some(owner_tui_id.unwrap_or("tui-origin").to_string()),
+                    ..SessionExtras::default()
+                },
+            )
+            .await;
+            let (source_provider, _) = recording_provider(false);
+            let source_alias = if has_caller { "caller" } else { "test-agent" };
+            let source_agent = crate::agent::agent::Agent::builder()
+                .model_provider(Box::new(source_provider))
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    Vec::new(),
+                ))
+                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+                .observer(Arc::new(crate::observability::noop::NoopObserver))
+                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+                .workspace_dir(workspace.clone())
+                .agent_alias(source_alias.to_string())
+                .build()
+                .unwrap();
+            ctx.sessions
+                .insert(
+                    "s-caller".into(),
+                    crate::rpc::session::RpcSession::new(
+                        source_agent,
+                        source_alias,
+                        workspace.to_str().unwrap(),
+                        ChatMode::Chat,
+                    )
+                    .with_owner_principal(Some("user:alice".into()))
+                    .with_owner(Some("tui-origin".into())),
+                )
+                .await
+                .unwrap();
+            Fixture {
+                ctx,
+                handles,
+                _tmp: tmp,
+            }
+        }
+
+        async fn connection(ctx: &Arc<RpcContext>, tui_id: Option<&str>) -> RpcDispatcher {
+            let (mut dispatcher, _rx) = roster_peer(ctx, 4242).await;
+            dispatcher.set_tui_id_for_test(Some(tui_id.unwrap_or("tui-origin").to_string()));
+            dispatcher
+        }
+
+        async fn test_origin(
+            dispatcher: &RpcDispatcher,
+            caller_alias: &str,
+            cancel: CancellationToken,
+        ) -> SessionPromptOrigin {
+            SessionPromptOrigin {
+                session_id: "s-caller".into(),
+                generation: dispatcher
+                    .ctx
+                    .sessions
+                    .get_generation("s-caller")
+                    .await
+                    .unwrap(),
+                agent_alias: caller_alias.into(),
+                owner: Some("user:alice".into()),
+                cancel,
+                budget: ExecutionTreeBudget::root(10),
+            }
+        }
+
+        async fn inject(
+            dispatcher: &RpcDispatcher,
+            session_id: &str,
+            caller_alias: &str,
+        ) -> Result<zeroclaw_tools::sessions_prompt::SessionPromptOutcome, SessionPromptRefusal>
+        {
+            dispatcher
+                .run_agent_injected_session_prompt(
+                    session_id.to_string(),
+                    "[from agent caller, session s-caller]\nstatus?".to_string(),
+                    test_origin(
+                        dispatcher,
+                        caller_alias,
+                        dispatcher.connection_cancel.child_token(),
+                    )
+                    .await,
+                )
+                .await
+        }
+
+        #[tokio::test]
+        async fn an_unknown_session_is_not_found() {
+            let fixture = fixture(None, None, false).await;
+            let dispatcher = connection(&fixture.ctx, None).await;
+            let refusal = inject(&dispatcher, "s-missing", "test-agent").await;
+            assert!(matches!(refusal, Err(SessionPromptRefusal::NotFound)));
+            assert!(fixture.handles.calls().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_same_alias_session_on_this_connection_runs_the_turn() {
+            let fixture = fixture(None, None, false).await;
+            let dispatcher = connection(&fixture.ctx, None).await;
+            let outcome = inject(&dispatcher, SID, "test-agent").await;
+            assert!(outcome.is_ok(), "{:?}", outcome.err().map(|_| ()));
+            let calls = fixture.handles.calls().await;
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].0.contains("status?"), "{}", calls[0].0);
+        }
+
+        #[tokio::test]
+        async fn an_agent_with_no_delegate_entry_cannot_reach_the_session() {
+            let fixture = fixture(None, None, false).await;
+            let dispatcher = connection(&fixture.ctx, None).await;
+            let refusal = inject(&dispatcher, SID, "stranger").await;
+            assert!(matches!(
+                refusal,
+                Err(SessionPromptRefusal::NotReachable { ref target_alias }) if target_alias == "test-agent"
+            ));
+            assert!(fixture.handles.calls().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_independent_delegate_target_is_reached_when_delegation_is_allowed() {
+            let fixture = fixture(
+                Some((
+                    zeroclaw_config::autonomy::DelegationMode::Allow,
+                    DelegateExecutionMode::Independent,
+                )),
+                None,
+                false,
+            )
+            .await;
+            let dispatcher = connection(&fixture.ctx, None).await;
+            assert!(inject(&dispatcher, SID, "caller").await.is_ok());
+            assert_eq!(fixture.handles.calls().await.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_caller_whose_policy_forbids_delegation_cannot_reach_the_session() {
+            let fixture = fixture(
+                Some((
+                    zeroclaw_config::autonomy::DelegationMode::Forbidden,
+                    DelegateExecutionMode::Independent,
+                )),
+                None,
+                false,
+            )
+            .await;
+            let dispatcher = connection(&fixture.ctx, None).await;
+            assert!(matches!(
+                inject(&dispatcher, SID, "caller").await,
+                Err(SessionPromptRefusal::NotReachable { .. })
+            ));
+            assert!(fixture.handles.calls().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_bounded_delegate_target_cannot_be_prompted_in_its_own_session() {
+            let fixture = fixture(
+                Some((
+                    zeroclaw_config::autonomy::DelegationMode::Allow,
+                    DelegateExecutionMode::Bounded,
+                )),
+                None,
+                false,
+            )
+            .await;
+            let dispatcher = connection(&fixture.ctx, None).await;
+            assert!(matches!(
+                inject(&dispatcher, SID, "caller").await,
+                Err(SessionPromptRefusal::NotReachable { .. })
+            ));
+            assert!(fixture.handles.calls().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_revoked_prompt_grant_is_refused_after_target_check() {
+            let fixture = fixture(None, None, false).await;
+            let (arrived, release) = fixture
+                .ctx
+                .sessions
+                .set_test_effect_pause("injected-prompt-checked");
+            let dispatcher = connection(&fixture.ctx, None).await;
+            let prompt =
+                zeroclaw_spawn::spawn!(async move { inject(&dispatcher, SID, "test-agent").await });
+            tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+                .await
+                .unwrap();
+            publish_test_config(&fixture.ctx, |config| {
+                config
+                    .agents
+                    .get_mut("test-agent")
+                    .unwrap()
+                    .session_prompt_targets
+                    .clear()
+            });
+            release.notify_one();
+            assert!(prompt.await.unwrap().is_err());
+            assert!(fixture.handles.calls().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn cancelling_the_origin_cancels_an_admitted_target() {
+            let mut fixture = fixture(None, None, true).await;
+            let dispatcher = connection(&fixture.ctx, None).await;
+            let cancel = CancellationToken::new();
+            let origin = test_origin(&dispatcher, "test-agent", cancel.clone()).await;
+            let prompt = zeroclaw_spawn::spawn!(async move {
+                dispatcher
+                    .run_agent_injected_session_prompt(SID.into(), "status?".into(), origin)
+                    .await
+            });
+            fixture.handles.await_start().await;
+            cancel.cancel();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), prompt)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.unwrap().stop_reason, "cancelled");
+        }
+
+        #[tokio::test]
+        async fn a_session_attached_to_another_tui_is_refused() {
+            let fixture = fixture(None, Some("tui-owner"), false).await;
+            let dispatcher = connection(&fixture.ctx, Some("tui-second")).await;
+            assert!(matches!(
+                inject(&dispatcher, SID, "test-agent").await,
+                Err(SessionPromptRefusal::OtherConnection)
+            ));
+            assert!(fixture.handles.calls().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_session_running_a_turn_is_busy() {
+            let mut fixture = fixture(None, None, true).await;
+            let owner = connection(&fixture.ctx, None).await;
+            let running = zeroclaw_spawn::spawn!(async move {
+                owner
+                    .handle_session_prompt(&json!({"session_id": SID, "prompt": "long task"}))
+                    .await
+            });
+            fixture.handles.await_start().await;
+            let dispatcher = connection(&fixture.ctx, None).await;
+            assert!(matches!(
+                inject(&dispatcher, SID, "test-agent").await,
+                Err(SessionPromptRefusal::Busy)
+            ));
+            fixture.handles.release();
+            tokio::time::timeout(std::time::Duration::from_secs(10), running)
+                .await
+                .expect("the owner's turn finishes")
+                .expect("the owner's turn does not panic")
+                .expect("the owner's turn succeeds");
+            assert_eq!(fixture.handles.calls().await.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_session_replaced_after_the_check_is_not_prompted() {
+            let fixture = fixture(
+                Some((
+                    zeroclaw_config::autonomy::DelegationMode::Allow,
+                    DelegateExecutionMode::Independent,
+                )),
+                None,
+                false,
+            )
+            .await;
+            let (arrived, release) = fixture
+                .ctx
+                .sessions
+                .set_test_effect_pause("injected-prompt-checked");
+            let dispatcher = connection(&fixture.ctx, None).await;
+            let prompt =
+                zeroclaw_spawn::spawn!(async move { inject(&dispatcher, SID, "caller").await });
+            tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+                .await
+                .expect("the prompt passes its reach check");
+
+            let (provider, replacement) = recording_provider(false);
+            let workspace = fixture
+                .ctx
+                .config
+                .read()
+                .agent_workspace_dir("unreachable-agent")
+                .canonicalize()
+                .unwrap();
+            let agent = crate::agent::agent::Agent::builder()
+                .model_provider(Box::new(provider))
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    Vec::new(),
+                ))
+                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+                .observer(Arc::new(crate::observability::noop::NoopObserver))
+                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+                .workspace_dir(workspace.clone())
+                .agent_alias("unreachable-agent".to_string())
+                .build()
+                .expect("replacement agent should build");
+            assert!(fixture.ctx.sessions.remove(SID).await);
+            fixture
+                .ctx
+                .sessions
+                .insert(
+                    SID.to_string(),
+                    crate::rpc::session::RpcSession::new(
+                        agent,
+                        "unreachable-agent",
+                        workspace.to_str().unwrap(),
+                        ChatMode::Chat,
+                    )
+                    .with_owner_principal(Some("user:alice".to_string())),
+                )
+                .await
+                .unwrap();
+            release.notify_one();
+
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), prompt)
+                .await
+                .expect("the prompt settles")
+                .expect("the prompt task does not panic");
+            assert!(matches!(result, Err(SessionPromptRefusal::NotFound)));
+            assert!(
+                replacement.calls().await.is_empty(),
+                "the replacement agent never runs the injected turn"
+            );
+            assert!(fixture.handles.calls().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn two_injected_prompts_racing_for_an_idle_session_admit_one() {
+            let mut fixture = fixture(None, None, true).await;
+            let first = connection(&fixture.ctx, None).await;
+            let second = connection(&fixture.ctx, None).await;
+            let a = zeroclaw_spawn::spawn!(async move { inject(&first, SID, "test-agent").await });
+            let b = zeroclaw_spawn::spawn!(async move { inject(&second, SID, "test-agent").await });
+            fixture.handles.await_start().await;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !(a.is_finished() || b.is_finished()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the losing prompt is refused without waiting");
+            fixture.handles.release();
+            let a = a.await.unwrap();
+            let b = b.await.unwrap();
+            let busy = [&a, &b]
+                .iter()
+                .filter(|r| matches!(r, Err(SessionPromptRefusal::Busy)))
+                .count();
+            let ran = [&a, &b].iter().filter(|r| r.is_ok()).count();
+            assert_eq!((ran, busy), (1, 1));
+            assert_eq!(fixture.handles.calls().await.len(), 1);
+        }
     }
 
     const STEER_TEXT: &str = "please also check the second file";

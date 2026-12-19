@@ -661,6 +661,16 @@ async fn registered_sop_tools_persist_audit_trail() {
 /// placeholder credentials, and the MCP registry is a test stub whose one
 /// server is never contacted.
 async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+    maximal_registry_names_for(tmp, true, true).await
+}
+
+/// The maximal registry for an RPC or non-RPC entry point, with or without
+/// an explicit per-agent session-prompt grant.
+async fn maximal_registry_names_for(
+    tmp: &TempDir,
+    session_prompts: bool,
+    prompt_granted: bool,
+) -> std::collections::BTreeSet<String> {
     use zeroclaw_config::schema::{
         DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
         OpenAIModelProviderConfig, SkillsPromptInjectionMode,
@@ -778,6 +788,11 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
             enabled: true,
             model_provider: "openai.inventory".into(),
             mcp_bundles: vec!["inventory".into()],
+            session_prompt_targets: if prompt_granted {
+                vec!["test-agent".into()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         },
     );
@@ -805,7 +820,7 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
     let sop_engine = Arc::new(Mutex::new(SopEngine::new(cfg.sop.clone())));
     let sop_audit = Arc::new(crate::sop::SopAuditLogger::new(Arc::clone(&mem)));
 
-    let built = all_tools_with_runtime(
+    let built = all_tools_with_runtime_context(
         Arc::new(cfg.clone()),
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
@@ -827,6 +842,9 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
         Some(sop_engine.into()),
         Some(sop_audit.into()),
         None,
+        None,
+        None,
+        session_prompts,
     )
     .expect("tool registry builds");
 
@@ -854,6 +872,27 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
         .iter()
         .map(|tool| tool.name().to_string())
         .collect()
+}
+
+/// Both the RPC entry point and an explicit grant are necessary for offering the tool.
+#[tokio::test]
+async fn only_granted_rpc_session_registries_offer_sessions_prompt() {
+    let tmp = TempDir::new().unwrap();
+    assert!(
+        maximal_registry_names_for(&tmp, true, true)
+            .await
+            .contains("sessions_prompt")
+    );
+    let tmp = TempDir::new().unwrap();
+    let default_off = maximal_registry_names_for(&tmp, true, false).await;
+    assert!(!default_off.contains("sessions_prompt"), "{default_off:?}");
+    let tmp = TempDir::new().unwrap();
+    let other = maximal_registry_names_for(&tmp, false, true).await;
+    assert!(
+        other.contains("sessions_send"),
+        "positive control: {other:?}"
+    );
+    assert!(!other.contains("sessions_prompt"), "{other:?}");
 }
 
 #[tokio::test]

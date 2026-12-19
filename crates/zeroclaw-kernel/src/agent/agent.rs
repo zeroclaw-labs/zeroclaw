@@ -2697,6 +2697,7 @@ impl Agent {
             None,
             None,
             CapabilityBinding::ConfigBacked,
+            false,
         )
         .await
     }
@@ -2757,6 +2758,7 @@ impl Agent {
             None,
             execution_capability,
             CapabilityBinding::ConfigBacked,
+            false,
         )
         .await
     }
@@ -2791,6 +2793,7 @@ impl Agent {
             None,
             None,
             CapabilityBinding::ConfigBacked,
+            false,
         )
         .await
     }
@@ -2855,6 +2858,7 @@ impl Agent {
             None,
             execution_capability,
             CapabilityBinding::ConfigBacked,
+            false,
         )
         .await
     }
@@ -2947,6 +2951,7 @@ impl Agent {
             None,
             execution_capability,
             CapabilityBinding::ConfigBacked,
+            false,
         )
         .await
     }
@@ -3009,6 +3014,7 @@ impl Agent {
             None,
             execution_capability,
             CapabilityBinding::ConfigBacked,
+            false,
         )
         .await
     }
@@ -3216,6 +3222,7 @@ impl Agent {
             None,
             None,
             execution,
+            false,
         )
         .await
     }
@@ -3255,6 +3262,7 @@ impl Agent {
             None,
             None,
             None,
+            false,
         )
         .await
     }
@@ -3347,6 +3355,7 @@ impl Agent {
             .as_ref()
             .map(|capability| capability.admit(agent_alias))
             .transpose()?;
+        let session_prompts = acp_session_store.is_none();
         let config = Box::new(config.clone());
         let handle = tokio::runtime::Handle::current();
         let agent_alias = agent_alias.to_string();
@@ -3374,6 +3383,7 @@ impl Agent {
                 principal_allowed_tools,
                 execution_capability,
                 binding,
+                session_prompts,
             ));
             drop(construction_admission);
             result
@@ -3405,6 +3415,7 @@ impl Agent {
         principal_allowed_tools: Option<Vec<String>>,
         execution_capability: Option<AgentExecutionCapability>,
         binding: CapabilityBinding,
+        session_prompts: bool,
     ) -> Result<Self> {
         let (capabilities, principal, supplied) = match binding {
             CapabilityBinding::ConfigBacked => (
@@ -3444,6 +3455,7 @@ impl Agent {
             live_model_config,
             principal_allowed_tools,
             execution_capability,
+            session_prompts,
         )
         .await
     }
@@ -3473,6 +3485,8 @@ impl Agent {
         // agent). Fed by the RPC dispatcher from the resolved grants.
         principal_allowed_tools: Option<Vec<String>>,
         execution_capability: Option<AgentExecutionCapability>,
+        // RPC session agents offer `sessions_prompt`; no other entry does.
+        session_prompts: bool,
     ) -> Result<Self> {
         let agent_cfg = config
             .agent(agent_alias)
@@ -3599,6 +3613,7 @@ impl Agent {
                 live_config: live_config.clone(),
                 execution_capability,
                 acp_sessions,
+                session_prompts,
             })?,
             None => tools::supplied_registry_base()?,
         };
@@ -5437,8 +5452,10 @@ impl Agent {
         let receipt_scope = crate::agent::tool_receipts::ReceiptScope::from_config(
             &self.config.resolved.tool_receipts,
         );
-        let execution_tree_budget =
-            ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
+        let execution_tree_limit = self.config.resolved.max_execution_tree_iterations;
+        let execution_tree_budget = ExecutionTreeBudget::current()
+            .map(|budget| budget.tighten_to_limit(execution_tree_limit))
+            .or_else(|| ExecutionTreeBudget::from_limit(execution_tree_limit));
 
         // ── Round loop: one tool-call-loop run per steering round ──────────
         // Sink the loop writes the final serving route into each round, so the
@@ -5749,13 +5766,12 @@ impl Agent {
                     let notice = self.trim_history(Some(&turn_id));
                     forward_history_trim_notice(&event_tx, notice).await;
 
-                    // Spending the root's reserved final slot is terminal for
-                    // the whole turn. Steering that arrives during that
-                    // tools-free completion cannot start another round on the
-                    // already exhausted tree budget.
+                    // An exhausted tree or child allowance is terminal for
+                    // the whole turn, even if the origin's reserved completion
+                    // slot remains. Queued steering cannot start another round.
                     let tree_budget_finalized = execution_tree_budget
                         .as_ref()
-                        .is_some_and(|budget| budget.remaining() == 0);
+                        .is_some_and(ExecutionTreeBudget::is_exhausted);
                     let repetition_exhausted = repetition_guard
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7072,6 +7088,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
@@ -7398,6 +7415,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         let registry = crate::tools::scoped::ScopedToolRegistry::assemble(
@@ -16269,6 +16287,7 @@ mod tests {
             )])),
             turn_usage: turn_usage.clone(),
             agent_alias: None,
+            conversation_id_override: None,
         };
         let mut agent = Agent::builder()
             .model_provider(Box::new(RequestCaptureProvider {
