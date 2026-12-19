@@ -20,7 +20,7 @@ The daemon verifies every access token with the same rules, whether it arrives t
 - **The audience.** The access token's `aud` must contain the configured `audience`.
 - **Roles or groups in the token.** The values at `claim_path` must be in the access token (or the introspection answer). ZeroClaw requests only `openid` unless the entry sets `scopes` (for the device grant and browser sign-in) or `service_scopes` (for `client_credentials`), so a provider that releases groups only for another scope needs that scope listed there. Otherwise, map people one by one, for example with `claim_path = "sub"`.
 - **Client authentication by request.** The authorization-code exchange (dashboard sign-in, `zeroclaw oidc login --browser` and the gateway's browser enrollment) sends the `client_secret` in the form body (`client_secret_post`). Introspection, the device grant and `client_credentials` send it with HTTP Basic (`client_secret_basic`). A provider that accepts only the method registered for a client may need a separate `[oidc.<alias>]` entry and client for the device grant or `client_credentials`. Dashboard sign-in with `introspection` can't be split that way: one client makes both the exchange and the introspection call, so it has to accept both methods.
-- **A working-session token lifetime,** such as one to eight hours. The dashboard doesn't use refresh tokens, so a session ends when its access token expires.
+- **Access-token lifetime.** Browser dashboard sign-in does not use refresh tokens, so a dashboard client needs a working-session access-token lifetime (such as one to eight hours) before users sign in again. For device-bound clients (`zerocode`) with `[oidc.<alias>] device_refresh = true` and `[secrets] encrypt = true`, keep access tokens short (for example, five to fifteen minutes) and let the IdP's refresh and session lifetime govern the device session; ZeroClaw never requests `offline_access` implicitly.
 
 ## Tested providers
 
@@ -34,11 +34,17 @@ Each provider below signed in an administrator and a member account through dash
 
 ### Keycloak
 
-- Turn on the client's RFC 9068 access-token header (`access.token.header.type.rfc9068 = true`), require PKCE `S256`, and set an access-token lifespan of one to eight hours. Keycloak's default is five minutes.
+- Turn on the client's RFC 9068 access-token header (`access.token.header.type.rfc9068 = true`) and require PKCE `S256`.
 - Add an audience mapper that puts the configured `audience` in the access token.
 - Add a group membership mapper with the token claim name `groups`, without full paths, for `claim_path = "groups"`.
 - The tested client also had a hard-coded `client_id` claim mapper. Without one, see [Keycloak access-token client attribution](./authentication.md#keycloak-access-token-client-attribution).
 - For `introspection`, also add an audience mapper with the client's own client ID. Keycloak 26.6.2 and later answer introspection as inactive for a token that doesn't name the asking client.
+- **Access-token lifespan and device refresh:**
+  - For device-bound clients (`zerocode`) with `[oidc.<alias>] device_refresh = true` and `[secrets] encrypt = true`, keep Keycloak's short access-token lifespan (the 5-minute default, or 5 to 15 minutes) rather than stretching it to hours. Short access tokens bound offline `jwks` exposure so disabling a user or ending their session in Keycloak takes effect within one access-token lifetime, without requiring introspection.
+  - For browser dashboard sign-in, which never uses refresh tokens, use a working-session access-token lifespan (such as one to eight hours) on the dashboard client, or keep a separate `[oidc.<alias>]` entry and Keycloak client for dashboard sign-in.
+- **SSO Session Idle and SSO Session Max:** Without `offline_access`, Keycloak binds each refresh token to the user's SSO session. Realm (or client override) **SSO Session Idle** and **SSO Session Max** therefore set how long a `zerocode` device stays signed in across proactive refreshes and laptop sleep/resume. Ending the SSO session or disabling the user in Keycloak causes the daemon's next `auth/refresh` call to fail closed and delete the grant, forcing one interactive sign-in.
+- **`offline_access` semantics:** ZeroClaw never adds `offline_access` implicitly. Adding `"offline_access"` to `[oidc.<alias>].scopes` tells Keycloak to issue an offline refresh token that outlives the SSO session and follows **Offline Session Idle** and **Offline Session Max** instead of the normal SSO session timeouts. Request `offline_access` only when you intentionally want device sessions to survive SSO logout and SSO idle expiry, and note that offline sessions must be revoked separately from SSO sessions in Keycloak.
+- **Refresh-token rotation:** Turning on **Revoke Refresh Token** in Keycloak (single-use refresh tokens, with **Refresh Token Max Reuse** left at `0`) is recommended; both rotating and non-rotating refresh tokens are supported. Because the daemon is the sole owner of each device's refresh token, serializes refreshes single-flight, and stores each rotated token durably before releasing the new access token, multiple `zerocode` windows or reconnects on the same device do not trip reuse detection. If a refresh exchange has an unknown outcome (such as a daemon crash mid-request), the daemon retries at most once; if Keycloak rejects the old token on reuse detection, the daemon deletes the grant and `zerocode` falls back to one interactive sign-in.
 
 ### Zitadel
 
