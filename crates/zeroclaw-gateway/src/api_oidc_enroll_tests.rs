@@ -138,6 +138,12 @@ impl Fixture {
         }
     }
 
+    fn enable_device_refresh(&self) {
+        let mut config = self.state.config.read().clone();
+        config.oidc.get_mut("corp").unwrap().device_refresh = true;
+        self.state.config_authority.publish_for_test(config);
+    }
+
     fn request(&self, token: Option<&str>) -> Request<Body> {
         let mut request = Request::builder()
             .method("POST")
@@ -326,6 +332,36 @@ impl Fixture {
     }
 }
 
+fn current_incarnation(f: &Fixture) -> String {
+    seed_current_provider(f);
+    let binding = zeroclaw_runtime::rpc::auth::OidcBinding::of(&f.state.config.read().oidc["corp"]);
+    CertLedger::open(&f.state.config.read().data_dir, None)
+        .unwrap()
+        .lookup_refresh_provider_binding(
+            &zeroclaw_security::security::cert_ledger::RefreshProviderBinding {
+                alias: "corp".into(),
+                issuer: binding.issuer,
+                client_id: binding.client_id,
+            },
+        )
+        .unwrap()
+        .unwrap()
+}
+
+fn seed_current_provider(f: &Fixture) {
+    let binding = zeroclaw_runtime::rpc::auth::OidcBinding::of(&f.state.config.read().oidc["corp"]);
+    let ledger = CertLedger::open(&f.state.config.read().data_dir, None).unwrap();
+    ledger
+        .reconcile_refresh_provider_bindings(&[
+            zeroclaw_security::security::cert_ledger::RefreshProviderBinding {
+                alias: "corp".into(),
+                issuer: binding.issuer,
+                client_id: binding.client_id,
+            },
+        ])
+        .unwrap();
+}
+
 async fn device_start(router: &Router) {
     let response = send_enrollment(
         router,
@@ -361,8 +397,10 @@ async fn device_poll(router: &Router) {
 #[tokio::test]
 async fn interleaved_device_and_browser_sign_ins_attach_only_their_own_grants() {
     let f = Fixture::new(true, false).await;
+    f.enable_device_refresh();
     f.mount_enrollment().await;
-    let handoff = Arc::new(RefreshHandoff::for_test(f.inbound.clone(), "corp"));
+    seed_current_provider(&f);
+    let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
     let router = crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff))
         .with_state(f.state.clone());
 
@@ -426,8 +464,10 @@ async fn interleaved_device_and_browser_sign_ins_attach_only_their_own_grants() 
 #[tokio::test]
 async fn device_poll_without_a_live_start_still_returns_the_access_token() {
     let f = Fixture::new(true, false).await;
+    f.enable_device_refresh();
     f.mount_enrollment().await;
-    let handoff = Arc::new(RefreshHandoff::for_test(f.inbound.clone(), "corp"));
+    seed_current_provider(&f);
+    let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
     let router =
         crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff.clone()))
             .with_state(f.state.clone());
@@ -441,6 +481,7 @@ async fn device_poll_without_a_live_start_still_returns_the_access_token() {
 async fn production_policy_discards_enrollment_refresh_tokens_despite_encryption() {
     let f = Fixture::new(true, false).await;
     f.mount_enrollment().await;
+    seed_current_provider(&f);
     assert!(f.state.config.read().secrets.encrypt);
     let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
     let router =
@@ -456,7 +497,9 @@ async fn production_policy_discards_enrollment_refresh_tokens_despite_encryption
 #[tokio::test]
 async fn device_poll_keeps_the_access_token_when_verification_refuses_staging() {
     let f = Fixture::new(true, false).await;
+    f.enable_device_refresh();
     f.mount_enrollment().await;
+    seed_current_provider(&f);
     Mock::given(method("POST"))
         .and(path("/introspect"))
         .and(body_string_contains("token=at-laptop"))
@@ -467,7 +510,7 @@ async fn device_poll_keeps_the_access_token_when_verification_refuses_staging() 
         .expect(1)
         .mount(&f._idp)
         .await;
-    let handoff = Arc::new(RefreshHandoff::for_test(f.inbound.clone(), "corp"));
+    let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
     let router =
         crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff.clone()))
             .with_state(f.state.clone());
@@ -481,7 +524,8 @@ async fn pending_device_grant_expires_with_verified_token_even_without_expires_i
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     let f = Fixture::new(true, false).await;
-    let handoff = RefreshHandoff::for_test(f.inbound.clone(), "corp");
+    f.enable_device_refresh();
+    let handoff = RefreshHandoff::new(f.inbound.clone());
     let binding = zeroclaw_runtime::rpc::auth::OidcBinding::of(&f.state.config.read().oidc["corp"]);
     let expiry = chrono::Utc::now().timestamp() as u64 + 3;
     Mock::given(method("POST"))
@@ -508,6 +552,7 @@ async fn pending_device_grant_expires_with_verified_token_even_without_expires_i
             &mut token,
             ClientAuthentication::DEVICE_GRANT,
             std::time::Instant::now() + Duration::from_secs(600),
+            current_incarnation(&f).as_str(),
         )
         .await;
     assert_eq!(handoff.pending.len(), 1, "verified grant initially stages");
@@ -541,8 +586,10 @@ async fn profile_unmapped_after_token_verification_cannot_stage_a_grant() {
     use crate::oidc_refresh_handoff::STAGING_VERIFIED;
 
     let f = Fixture::new(true, false).await;
+    f.enable_device_refresh();
     f.mount_enrollment().await;
-    let handoff = Arc::new(RefreshHandoff::for_test(f.inbound.clone(), "corp"));
+    seed_current_provider(&f);
+    let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
     let router =
         crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff.clone()))
             .with_state(f.state.clone());
@@ -582,11 +629,13 @@ async fn dashboard_sign_in_does_not_stage_a_grant_for_an_eligible_provider() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
     let f = Fixture::new(true, false).await;
-    f.mount_enrollment().await; // Supplies introspection for at-phone.
+    f.enable_device_refresh();
+    f.mount_enrollment().await;
+    seed_current_provider(&f); // Supplies introspection for at-phone.
     let mut config = f.state.config.read().clone();
     config.gateway.dashboard_sign_in.oidc = vec!["corp".into()];
     let state = crate::api::tests::test_state(config);
-    let handoff = Arc::new(RefreshHandoff::for_test(f.inbound.clone(), "corp"));
+    let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
     let auth = Arc::new(DashboardAuth::new(
         Arc::new(DashboardSessions::default()),
         f.inbound.clone(),
@@ -643,9 +692,83 @@ async fn dashboard_sign_in_does_not_stage_a_grant_for_an_eligible_provider() {
 }
 
 #[tokio::test]
+async fn restoring_a_provider_cannot_claim_an_older_pending_grant() {
+    let f = Fixture::new(true, false).await;
+    f.mount_enrollment().await;
+    seed_current_provider(&f);
+    let ledger = CertLedger::open(f.state.config.read().data_dir.as_path(), None).unwrap();
+    let binding = zeroclaw_runtime::rpc::auth::OidcBinding::of(&f.state.config.read().oidc["corp"]);
+    ledger
+        .reconcile_refresh_provider_bindings(&[
+            zeroclaw_security::security::cert_ledger::RefreshProviderBinding {
+                alias: "corp".into(),
+                issuer: binding.issuer.clone(),
+                client_id: binding.client_id.clone(),
+            },
+        ])
+        .unwrap();
+    let original = ledger
+        .lookup_refresh_provider_binding(
+            &zeroclaw_security::security::cert_ledger::RefreshProviderBinding {
+                alias: "corp".into(),
+                issuer: binding.issuer.clone(),
+                client_id: binding.client_id,
+            },
+        )
+        .unwrap()
+        .expect("the flow starts against a current incarnation");
+    f.enable_device_refresh();
+    let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
+    let router = crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff))
+        .with_state(f.state.clone());
+    device_start(&router).await;
+
+    let mut changed = f.state.config.read().clone();
+    changed.oidc.get_mut("corp").unwrap().issuer = "https://other.example".into();
+    ledger
+        .reconcile_refresh_provider_bindings(&[
+            zeroclaw_security::security::cert_ledger::RefreshProviderBinding {
+                alias: "corp".into(),
+                issuer: changed.oidc["corp"].issuer.clone(),
+                client_id: changed.oidc["corp"].effective_client_id().to_owned(),
+            },
+        ])
+        .unwrap();
+    let restored = f.state.config.read().clone();
+    ledger
+        .reconcile_refresh_provider_bindings(&[
+            zeroclaw_security::security::cert_ledger::RefreshProviderBinding {
+                alias: "corp".into(),
+                issuer: restored.oidc["corp"].issuer.clone(),
+                client_id: restored.oidc["corp"].effective_client_id().to_owned(),
+            },
+        ])
+        .unwrap();
+    let current = ledger
+        .lookup_refresh_provider_binding(
+            &zeroclaw_security::security::cert_ledger::RefreshProviderBinding {
+                alias: "corp".into(),
+                issuer: restored.oidc["corp"].issuer.clone(),
+                client_id: restored.oidc["corp"].effective_client_id().to_owned(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_ne!(original, current, "restoration must mint a new incarnation");
+
+    device_poll(&router).await;
+    let id = f.issue(&router, "at-laptop").await;
+    assert!(
+        f.ledger().refresh_grant("corp", &id).unwrap().is_none(),
+        "the old pending sign-in must not inherit the restored incarnation"
+    );
+}
+
+#[tokio::test]
 async fn a_signed_in_refresh_grant_is_claimed_sealed_and_never_returned() {
     let f = Fixture::new(true, false).await;
-    let handoff = Arc::new(RefreshHandoff::for_test(f.inbound.clone(), "corp"));
+    f.enable_device_refresh();
+    let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
     let issuer = f._idp.uri();
     let principal = zeroclaw_api::principal::PrincipalId::for_oidc(&issuer, "new-user");
     assert!(handoff.pending.hold(
@@ -659,6 +782,7 @@ async fn a_signed_in_refresh_grant_is_claimed_sealed_and_never_returned() {
             },
             ClientAuthentication::ClientSecretPost,
             "synthetic-refresh-token".into(),
+            current_incarnation(&f).as_str(),
         ),
         std::time::Duration::from_secs(300),
     ));
@@ -737,7 +861,8 @@ async fn a_signed_in_refresh_grant_is_claimed_sealed_and_never_returned() {
 #[tokio::test]
 async fn a_pending_grant_for_another_principal_is_dropped_certificate_only() {
     let f = Fixture::new(true, false).await;
-    let handoff = Arc::new(RefreshHandoff::for_test(f.inbound.clone(), "corp"));
+    f.enable_device_refresh();
+    let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
     let issuer = f._idp.uri();
     assert!(handoff.pending.hold(
         "synthetic-access-token",
@@ -751,6 +876,7 @@ async fn a_pending_grant_for_another_principal_is_dropped_certificate_only() {
             },
             ClientAuthentication::ClientSecretPost,
             "synthetic-refresh-token".into(),
+            current_incarnation(&f).as_str(),
         ),
         std::time::Duration::from_secs(300),
     ));
@@ -781,7 +907,8 @@ async fn a_pending_grant_for_another_principal_is_dropped_certificate_only() {
 #[tokio::test]
 async fn refusing_to_store_plaintext_leaves_a_certificate_without_a_grant() {
     let f = Fixture::new(true, false).await;
-    let handoff = Arc::new(RefreshHandoff::for_test(f.inbound.clone(), "corp"));
+    f.enable_device_refresh();
+    let handoff = Arc::new(RefreshHandoff::new(f.inbound.clone()));
     let issuer = f._idp.uri();
     assert!(handoff.pending.hold(
         "synthetic-access-token",
@@ -794,6 +921,7 @@ async fn refusing_to_store_plaintext_leaves_a_certificate_without_a_grant() {
             },
             ClientAuthentication::ClientSecretPost,
             "synthetic-refresh-token".into(),
+            current_incarnation(&f).as_str(),
         ),
         std::time::Duration::from_secs(300),
     ));
