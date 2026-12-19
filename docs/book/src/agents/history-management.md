@@ -125,6 +125,91 @@ logs only, without the breadcrumb or `HistoryTrimmed` event. This path serves
 interactive use as well as one-shot and non-interactive daemon, cron, subagent,
 and SOP callers.
 
+## Summary compaction
+
+With `context_compression.enabled = true` in the runtime profile, the oldest
+turns are summarized instead of dropped. After a turn's final answer, if the
+provider-reported input tokens (or the estimate, whichever is larger; the
+estimate alone when the response carries no usage) reach `threshold_ratio` of
+the token budget, the runtime:
+
+1. Keeps the newest turns that fit within 80% of that threshold, after reserving
+   room for the system prompt, tool schemas and the summary. The newest turn is
+   always kept. When the provider reports more tokens than the estimate, the
+   kept tail shrinks in proportion.
+2. Sends the older whole turns to the turn's own model as a plain-text
+   transcript, with no tool definitions, so every provider accepts it. Tool
+   results are cut to `tool_result_retrim_chars`, and the transcript is limited
+   to its newest `source_max_chars`. The summarizer is told to treat the
+   transcript as data, not instructions.
+3. Replaces those turns with one summary row in the breadcrumb slot. A later
+   compaction passes the existing summary back as `<previous-summary>` so the
+   model updates it rather than starting over; there is never more than one
+   summary row. The summary is capped at `summary_max_chars`.
+4. Emits `HistoryTrimmed` with the summarized reason.
+
+The summary call is metered and budget-gated like any other model call, honors
+turn cancellation, and gives up after `timeout_secs` (`0` disables the
+deadline). If it fails, times out, is cancelled or returns nothing, history is
+left unchanged and the regular token-budget trim runs as before. That trim
+always runs after compaction and remains the hard bound.
+
+When the token budget is `0`, the threshold applies to the model's configured
+context window; with an unknown window compaction does not run.
+
+Compaction applies to structured agent sessions and the interactive CLI, which
+both keep the rewritten history for the next turn. Channel conversations,
+one-shot runs and other callers rebuild history from their own stores, so they
+keep whole-turn trimming only. `protect_first_n`, `protect_last_n`,
+`max_passes`, `summary_provider`, `identifier_policy` and
+`tool_result_trim_exempt` are not read; setting them produces a
+`context_compression_unsupported` warning.
+
+## Tool context retention
+
+`keep_tool_context_turns` (runtime profile, default `2`) is the number of
+completed turns before the running one whose tool-call and tool-result rows are
+still sent to the model. Every older turn is sent as its user prompt and its
+closing assistant reply, so the model still sees what was asked and what was
+answered without the raw tool output, and user and assistant rows keep
+alternating on every provider. A turn that no reply closed (it ended on a call
+or a result) is sent as its prompt and one
+`[Tool exchange: N tool call(s) — results collapsed]` summary row, so the model
+sees that calls were made rather than a prompt answered by nothing. The running
+turn is always sent whole because the model needs its own results, so `0` keeps
+tool context for the running turn only; the local-model preset's `1` keeps it
+for one prior turn as well, and the `unbounded` preset uses `8`.
+
+This is a request-time bound, not a transcript edit. The tool loop builds each
+provider request from a collapsed copy; the working history and every store an
+owner persists from it (channel sender cache, ACP transcript, CLI session file)
+keep all their rows, so raising the value later shows older tool rows again. The
+summary row is the pruning marker the providers already recognise, and it only
+ever follows a user prompt, so no route sees two assistant rows in a row.
+
+A turn collapses as a unit, in both native (`role=tool`) and prompt-mode
+(`[Tool results]` carrier) shapes, so no orphan call or result is created. A
+turn that ended on a call or a result keeps only its prompt and the summary. An
+assistant row counts as a tool-call carrier when it names a tool the loop can
+execute, the same test the loop applies before it runs a call, so an interrupted
+exchange (a call whose results never arrived) is still summarised; a reply whose
+JSON merely contains a `tool_calls` array naming no such tool, such as a quoted
+API trace, executed nothing and is kept whole as the turn's reply.
+Leading system messages and the trim breadcrumb are copied through. Rows the
+loop itself appends inside a turn belong to the turn they interrupt and do not
+open a new one for retention: its mid-turn feedback row (`[Tool call parse
+error]`, user-role because no tool call id exists to attach it to) and the
+prompt of each live SOP step (`[SOP: …]`), so a caller that resumes after its
+steps still sends the tool round that opened its turn. Two loops that run on the
+caller's own history as part of the caller's turn never collapse: live SOP steps
+and the skill-review fork, since each step or review prompt is a user row and
+the caller's turn would otherwise look older from inside them. The first request of a turn that collapses anything logs a `Tool
+context collapsed` record with the row and turn counts; no `HistoryTrimmed`
+event is emitted because no turn is lost.
+
+On channels the same key also decides whether the current turn's tool rows are
+persisted into the sender cache at all (`0` skips them).
+
 ## Pairing safety
 
 Whole-turn retention is the primary tool-pairing guarantee: a tool call and its

@@ -25,10 +25,11 @@ POLICY_PATH = ROOT / ".github/risk-labeler.yml"
 WORKFLOW_PATH = ROOT / ".github/workflows/pr-risk-labeler.yml"
 HEAD = "a" * 40
 BASE = "b" * 40
+MERGE_BASE = "d" * 40
 EXPECTED_HIGH_GLOBS = (
-    "crates/zeroclaw-runtime/src/security/**",
-    "crates/zeroclaw-runtime/src/approval/**",
-    "crates/zeroclaw-runtime/src/trust/**",
+    "crates/zeroclaw-security/src/security/**",
+    "crates/zeroclaw-security/src/approval/**",
+    "src/trust/**",
     "crates/zeroclaw-providers/src/auth/**",
     "wit/**",
     ".cargo/**",
@@ -87,6 +88,18 @@ def changed_file(
     return value
 
 
+def removed_file(path: str, revision: str = MERGE_BASE, **extra: object) -> dict[str, object]:
+    """A removed file as GitHub reports it: bound to the merge-base, not head."""
+    return changed_file(
+        path,
+        0,
+        1,
+        status="removed",
+        contents_url=f"https://api.github.com/repos/zeroclaw-labs/zeroclaw/contents/{path}?ref={revision}",
+        **extra,
+    )
+
+
 def workflow_step_run(step_name: str) -> str:
     lines = WORKFLOW_PATH.read_text(encoding="utf-8").splitlines()
     step_index = lines.index(f"      - name: {step_name}")
@@ -110,6 +123,12 @@ class FakeAPI:
         self.pr["changed_files"] = len(files)
         self.sources: dict[tuple[str, str], dict[str, str]] = {}
         self.paginated_paths: list[str] = []
+        self.merge_base = MERGE_BASE
+        self.merge_base_requests: list[tuple[str, str]] = []
+
+    def get_merge_base(self, base_sha: str, head_sha: str) -> str:
+        self.merge_base_requests.append((base_sha, head_sha))
+        return self.merge_base
 
     def get_pull(self, number: int) -> dict[str, object]:
         return self.pr
@@ -157,6 +176,17 @@ class RelabelingAPI(FakeAPI):
         kept = [label for label in self.pr["labels"] if label["name"] not in self.removed]
         relabeled["labels"] = [*kept, *({"name": name} for name in self.added)]
         return relabeled
+
+
+class RecordingAPI(classifier.GitHubAPI):
+    def __init__(self, response: object) -> None:
+        super().__init__("zeroclaw-labs/zeroclaw", "token")
+        self.response = response
+        self.calls: list[str] = []
+
+    def request(self, method: str, path: str) -> object:
+        self.calls.append(path)
+        return self.response
 
 
 class PaginatedAPI(classifier.GitHubAPI):
@@ -591,6 +621,62 @@ class RiskClassifierTest(unittest.TestCase):
                 )
             )
 
+    def test_removed_file_evidence_binds_to_merge_base(self) -> None:
+        # GitHub reports a removed file at the merge-base, which differs from
+        # the PR base SHA once the base branch has moved past the fork point.
+        api = FakeAPI(pull(), [changed_file("src/lib.rs"), removed_file("src/old.rs")])
+        self.assertEqual(evaluate(api)["proposed_risk"], "risk:medium")
+        self.assertEqual(api.merge_base_requests, [(BASE, HEAD)])
+
+    def test_pr_of_only_removed_files_is_bound_to_merge_base(self) -> None:
+        api = FakeAPI(pull(), [removed_file("src/old.rs"), removed_file("docs/old.md")])
+        self.assertEqual(evaluate(api)["proposed_risk"], "risk:medium")
+        self.assertEqual(api.merge_base_requests, [(BASE, HEAD)])
+
+    def test_merge_base_is_not_resolved_for_ordinary_modified_files(self) -> None:
+        api = FakeAPI(pull(), [changed_file("src/lib.rs")])
+        evaluate(api)
+        self.assertEqual(api.merge_base_requests, [])
+
+    def test_removed_file_evidence_must_match_merge_base(self) -> None:
+        for revision in (HEAD, BASE, "c" * 40):
+            with self.subTest(revision=revision):
+                with self.assertRaisesRegex(classifier.RiskReportError, "captured merge-base SHA"):
+                    evaluate(FakeAPI(pull(), [removed_file("src/old.rs", revision)]))
+
+    def test_removed_file_evidence_without_merge_base_fails_closed(self) -> None:
+        with self.assertRaisesRegex(classifier.RiskReportError, "captured merge-base SHA"):
+            classifier.validate_files([removed_file("src/old.rs")], 1, HEAD)
+
+    def test_non_removed_file_bound_to_merge_base_fails_closed(self) -> None:
+        with self.assertRaisesRegex(classifier.RiskReportError, "captured head SHA"):
+            classifier.validate_files(
+                [changed_file("src/lib.rs", contents_url=removed_file("src/lib.rs")["contents_url"])],
+                1,
+                HEAD,
+                MERGE_BASE,
+            )
+
+    def test_github_api_resolves_merge_base_from_captured_compare(self) -> None:
+        api = RecordingAPI({"base_commit": {"sha": BASE}, "merge_base_commit": {"sha": MERGE_BASE}})
+        self.assertEqual(api.get_merge_base(BASE, HEAD), MERGE_BASE)
+        self.assertEqual(
+            api.calls,
+            [f"/repos/zeroclaw-labs/zeroclaw/compare/{BASE}...{HEAD}?per_page=1"],
+        )
+
+    def test_github_api_merge_base_fails_closed_on_unbound_or_malformed_compare(self) -> None:
+        for response in (
+            [],
+            {"merge_base_commit": {"sha": MERGE_BASE}},
+            {"base_commit": {"sha": "c" * 40}, "merge_base_commit": {"sha": MERGE_BASE}},
+            {"base_commit": {"sha": BASE}},
+            {"base_commit": {"sha": BASE}, "merge_base_commit": {"sha": "not-a-sha"}},
+        ):
+            with self.subTest(response=response):
+                with self.assertRaises(classifier.RiskReportError):
+                    RecordingAPI(response).get_merge_base(BASE, HEAD)
+
     def test_pagination_stops_at_expected_count_and_fails_on_overflow(self) -> None:
         api = PaginatedAPI([[{}] * 100, [{}] * 50, [{}]])
         self.assertEqual(len(api.paginate("/repos/zeroclaw-labs/zeroclaw/pulls/1/files", 150)), 150)
@@ -662,16 +748,48 @@ class RiskClassifierTest(unittest.TestCase):
             self.assertIn('"path": "wit/```escape.wit"', text)
 
     def test_9530_positive_test_only_rust_high_path_proposes_medium(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
+        api.merge_base = BASE
         api.add_source(path, BASE, TEST_SOURCE)
         api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
         report = evaluate(api)
         self.assertEqual(report["proposed_risk"], "risk:medium")
         self.assertTrue(report["exception_9530"]["applied"])
 
+    def test_9530_test_only_rust_uses_merge_base_when_base_branch_advances(self) -> None:
+        path = "crates/zeroclaw-security/src/security/policy.rs"
+        for with_removed_doc in (False, True):
+            with self.subTest(with_removed_doc=with_removed_doc):
+                files = [changed_file(path, 1, 1, TEST_PATCH)]
+                if with_removed_doc:
+                    files.append(removed_file("docs/old.md"))
+                api = FakeAPI(pull(), files)
+                api.add_source(path, BASE, "// Unrelated comment added on master\n" + TEST_SOURCE)
+                api.add_source(path, MERGE_BASE, TEST_SOURCE)
+                api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
+
+                report = evaluate(api)
+
+                self.assertEqual(report["proposed_risk"], "risk:medium", report["exception_9530"]["detail"])
+                self.assertTrue(report["exception_9530"]["applied"])
+                self.assertEqual(api.merge_base_requests, [(BASE, HEAD)])
+
+    def test_9530_unavailable_merge_base_proposes_high(self) -> None:
+        path = "crates/zeroclaw-security/src/security/policy.rs"
+        api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
+        api.add_source(path, BASE, TEST_SOURCE)
+        api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
+
+        with mock.patch.object(api, "get_merge_base", side_effect=classifier.RiskReportError("compare unavailable")):
+            report = evaluate(api)
+
+        self.assertEqual(report["proposed_risk"], "risk:high")
+        self.assertFalse(report["exception_9530"]["applied"])
+        self.assertIn("compare unavailable", report["exception_9530"]["detail"])
+
     def test_9530_negative_cases_propose_high(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         cases = [
             ("missing patch", changed_file(path, 1, 1, None), TEST_SOURCE, TEST_SOURCE),
             (
@@ -785,21 +903,23 @@ pub fn allowed() -> bool {
         for name, file, base_source, head_source in cases:
             with self.subTest(name=name):
                 api = FakeAPI(pull(), [file])
-                api.add_source(path, BASE, base_source)
+                api.add_source(path, MERGE_BASE, base_source)
                 api.add_source(path, HEAD, head_source)
                 report = evaluate(api)
                 self.assertEqual(report["proposed_risk"], "risk:high")
                 self.assertFalse(report["exception_9530"]["applied"])
 
     def test_9530_negative_statuses_and_mixed_files_propose_high(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         for status in ("added", "removed", "renamed", "copied"):
             with self.subTest(status=status):
                 file = changed_file(path, 1, 1, TEST_PATCH, status=status)
+                if status == "removed":
+                    file = removed_file(path, patch=TEST_PATCH)
                 if status in {"renamed", "copied"}:
                     file["previous_filename"] = path
                 api = FakeAPI(pull(), [file])
-                api.add_source(path, BASE, TEST_SOURCE)
+                api.add_source(path, MERGE_BASE, TEST_SOURCE)
                 api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
                 self.assertEqual(evaluate(api)["proposed_risk"], "risk:high")
 
@@ -810,13 +930,13 @@ pub fn allowed() -> bool {
                 changed_file("crates/zeroclaw-runtime/src/policy.rs"),
             ],
         )
-        api.add_source(path, BASE, TEST_SOURCE)
+        api.add_source(path, MERGE_BASE, TEST_SOURCE)
         api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
         self.assertEqual(evaluate(api)["proposed_risk"], "risk:high")
 
     def test_9530_source_proof_has_bounded_file_count(self) -> None:
         files = [
-            changed_file(f"crates/zeroclaw-runtime/src/security/policy_{index}.rs", 1, 1, TEST_PATCH)
+            changed_file(f"crates/zeroclaw-security/src/security/policy_{index}.rs", 1, 1, TEST_PATCH)
             for index in range(classifier.MAX_TEST_ONLY_SOURCE_FILES + 1)
         ]
         report = evaluate(FakeAPI(pull(), files))
@@ -825,18 +945,18 @@ pub fn allowed() -> bool {
         self.assertIn("too many high-risk Rust files", report["exception_9530"]["detail"])
 
     def test_9530_malformed_source_and_patch_mismatch_propose_high(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         report = evaluate(FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)]))
         self.assertEqual(report["proposed_risk"], "risk:high")
 
         api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
-        api.add_source(path, BASE, "fn broken() {\n")
+        api.add_source(path, MERGE_BASE, "fn broken() {\n")
         api.add_source(path, HEAD, "fn broken() {\n")
         report = evaluate(api)
         self.assertEqual(report["proposed_risk"], "risk:high")
 
     def test_9530_lexer_does_not_extend_test_scope_through_literals_or_comments(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         base_source = '''mod outer {
     #[cfg(test)]
     mod tests {
@@ -855,14 +975,14 @@ pub fn allowed() -> bool {
         head_source = base_source.replace("run_old();", "run_new();")
         patch = "@@ -11,1 +11,1 @@\n-        run_old();\n+        run_new();\n"
         api = FakeAPI(pull(), [changed_file(path, 1, 1, patch)])
-        api.add_source(path, BASE, base_source)
+        api.add_source(path, MERGE_BASE, base_source)
         api.add_source(path, HEAD, head_source)
         report = evaluate(api)
         self.assertEqual(report["proposed_risk"], "risk:high")
         self.assertFalse(report["exception_9530"]["applied"])
 
         api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
-        api.add_source(path, BASE, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(9, 9)"))
+        api.add_source(path, MERGE_BASE, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(9, 9)"))
         api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
         report = evaluate(api)
         self.assertEqual(report["proposed_risk"], "risk:high")
@@ -989,7 +1109,9 @@ class WorkflowContractTest(unittest.TestCase):
             "TRUSTED_REF: ${{ github.event_name == 'pull_request_target' && github.sha || github.event.repository.default_branch }}",
             workflow,
         )
-        self.assertIn("?ref=$TRUSTED_REF", workflow)
+        self.assertIn('gh api "repos/$REPOSITORY/commits/$TRUSTED_REF" --jq .sha', workflow)
+        self.assertIn("?ref=$trusted_sha", workflow)
+        self.assertNotIn("?ref=$TRUSTED_REF", workflow)
         self.assertIn('test -s "$output"', workflow)
         self.assertIn('"$RUNNER_TEMP/pr_risk_label.py"', workflow)
 
@@ -1015,6 +1137,10 @@ class WorkflowContractTest(unittest.TestCase):
                 "#!/bin/sh\n"
                 'case "$1" in api) ;; *) exit 45 ;; esac\n'
                 'case "$FETCH_CASE" in api-failure) exit 42 ;; esac\n'
+                'case "$2" in repos/zeroclaw-labs/zeroclaw/commits/trusted-workflow-sha)\n'
+                '  [ "$FETCH_CASE" = resolve-failure ] || printf "%s\\n" "$RESOLVED_SHA"; exit 0 ;;\n'
+                'esac\n'
+                'case "$2" in *"?ref=$RESOLVED_SHA") ;; *) exit 47 ;; esac\n'
                 'case "$*" in *pr_risk_label.py*) printf "%s" "$ENCODED_CLASSIFIER" ;; *risk-labeler.yml*) printf "%s" "$ENCODED_POLICY" ;; *) exit 46 ;; esac\n',
                 encoding="utf-8",
             )
@@ -1029,7 +1155,14 @@ class WorkflowContractTest(unittest.TestCase):
             gh_stub.chmod(0o755)
             base64_stub.chmod(0o755)
 
-            for fetch_case in ("api-failure", "decode-failure", "empty-classifier", "empty-policy", "success"):
+            for fetch_case in (
+                "api-failure",
+                "resolve-failure",
+                "decode-failure",
+                "empty-classifier",
+                "empty-policy",
+                "success",
+            ):
                 with self.subTest(fetch_case=fetch_case):
                     classifier_path = temp_path / "pr_risk_label.py"
                     policy_path = temp_path / "risk-labeler.yml"
@@ -1046,6 +1179,7 @@ class WorkflowContractTest(unittest.TestCase):
                         "REPOSITORY": "zeroclaw-labs/zeroclaw",
                         "RUNNER_TEMP": str(temp_path),
                         "TRUSTED_REF": "trusted-workflow-sha",
+                        "RESOLVED_SHA": "c" * 40,
                         "PATH": f"{bin_path}{os.pathsep}{os.environ['PATH']}",
                     }
                     result = subprocess.run(
@@ -1062,6 +1196,11 @@ class WorkflowContractTest(unittest.TestCase):
                         self.assertEqual(policy_path.read_text(encoding="utf-8"), '{"risk:high":[]}\n')
                     else:
                         self.assertNotEqual(result.returncode, 0)
+                        if fetch_case == "resolve-failure":
+                            self.assertIn(
+                                "could not resolve the trusted ref to a commit: trusted-workflow-sha",
+                                result.stderr,
+                            )
                         if fetch_case == "empty-classifier":
                             self.assertIn(
                                 "trusted file fetch produced an empty file: scripts/github/pr_risk_label.py",
