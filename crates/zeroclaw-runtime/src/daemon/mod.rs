@@ -2487,13 +2487,61 @@ fn heartbeat_decision_turn<'a>(
     )
 }
 
+// Pin timeout and retention together when the tick is due. A later edit
+// must never interrupt a decision or split the two phases of one tick.
+async fn wait_for_heartbeat_tick(
+    live: &zeroclaw_config::live::LiveConfigHandle,
+    previous: Option<(u64, bool)>,
+) -> (u64, u32) {
+    let start = tokio::time::Instant::now();
+    loop {
+        let (revision, delay, settings) = {
+            let config = live.read();
+            let hb = &config.heartbeat;
+            let base = hb.interval_minutes.max(1);
+            let minutes = if hb.adaptive
+                && let Some((failures, high_priority)) = previous
+            {
+                let min = hb.min_interval_minutes.max(1);
+                crate::heartbeat::engine::compute_adaptive_interval(
+                    base,
+                    min,
+                    hb.max_interval_minutes.max(min),
+                    failures,
+                    high_priority,
+                )
+            } else {
+                base
+            };
+            (
+                config.revision(),
+                Duration::from_secs(u64::from(minutes) * 60),
+                (hb.task_timeout_secs, hb.max_run_history),
+            )
+        };
+        let remaining = delay.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return settings;
+        }
+        // Tokio bounds a relative sleep if an extreme configured interval
+        // exceeds the platform's representable Instant range.
+        tokio::select! {
+            _ = tokio::time::sleep(remaining) => {}
+            changed = live.changed_since(revision) => {
+                if changed.is_none() {
+                    tokio::time::sleep(delay.saturating_sub(start.elapsed())).await;
+                    return settings;
+                }
+            }
+        }
+    }
+}
+
 async fn run_heartbeat_worker(
     config: Config,
     execution_capability: crate::live_config_authority::AgentExecutionCapability,
 ) -> Result<()> {
-    use crate::heartbeat::engine::{
-        HeartbeatEngine, HeartbeatTask, TaskPriority, TaskStatus, compute_adaptive_interval,
-    };
+    use crate::heartbeat::engine::{HeartbeatEngine, HeartbeatTask, TaskPriority, TaskStatus};
     use std::sync::Arc;
 
     let (agent_alias, heartbeat_workspace_dir) = resolve_heartbeat_workspace_dir(&config)?;
@@ -2518,7 +2566,6 @@ async fn run_heartbeat_worker(
     let metrics = engine.metrics();
     let delivery = resolve_heartbeat_delivery(&config)?;
     let two_phase = config.heartbeat.two_phase;
-    let adaptive = config.heartbeat.adaptive;
     let start_time = std::time::Instant::now();
 
     // ── Deadman watcher ──────────────────────────────────────────
@@ -2586,11 +2633,12 @@ async fn run_heartbeat_worker(
         });
     }
 
-    let base_interval = config.heartbeat.interval_minutes.max(1);
-    let mut sleep_mins = base_interval;
+    let live = execution_capability.config_handle();
+    let mut previous_tick = None;
 
     loop {
-        tokio::time::sleep(Duration::from_secs(u64::from(sleep_mins) * 60)).await;
+        let (task_timeout_secs, max_run_history) =
+            wait_for_heartbeat_tick(&live, previous_tick).await;
 
         // Update uptime
         {
@@ -2641,12 +2689,8 @@ async fn run_heartbeat_worker(
                 shared_mcp_registry.as_ref(),
                 &execution_capability,
             ));
-            let phase1_result = if config.heartbeat.task_timeout_secs > 0 {
-                match tokio::time::timeout(
-                    Duration::from_secs(config.heartbeat.task_timeout_secs),
-                    phase1_fut,
-                )
-                .await
+            let phase1_result = if task_timeout_secs > 0 {
+                match tokio::time::timeout(Duration::from_secs(task_timeout_secs), phase1_fut).await
                 {
                     Ok(r) => r,
                     Err(_) => {
@@ -2659,13 +2703,13 @@ async fn run_heartbeat_worker(
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_attrs(::serde_json::json!({
                                 "phase": "phase1_decision",
-                                "timeout_secs": config.heartbeat.task_timeout_secs,
+                                "timeout_secs": task_timeout_secs,
                             })),
                             "heartbeat: phase1 decision timed out"
                         );
                         Err(anyhow::Error::msg(format!(
                             "Phase 1 decision timed out ({}s)",
-                            config.heartbeat.task_timeout_secs
+                            task_timeout_secs
                         )))
                     }
                 }
@@ -2767,12 +2811,8 @@ async fn run_heartbeat_worker(
                     ..crate::agent::loop_::AgentRunOverrides::default()
                 },
             ));
-            let phase2_result = if config.heartbeat.task_timeout_secs > 0 {
-                match tokio::time::timeout(
-                    Duration::from_secs(config.heartbeat.task_timeout_secs),
-                    phase2_fut,
-                )
-                .await
+            let phase2_result = if task_timeout_secs > 0 {
+                match tokio::time::timeout(Duration::from_secs(task_timeout_secs), phase2_fut).await
                 {
                     Ok(r) => r,
                     Err(_) => {
@@ -2785,13 +2825,13 @@ async fn run_heartbeat_worker(
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_attrs(::serde_json::json!({
                                 "phase": "phase2_heartbeat",
-                                "timeout_secs": config.heartbeat.task_timeout_secs,
+                                "timeout_secs": task_timeout_secs,
                             })),
                             "heartbeat task timed out"
                         );
                         Err(anyhow::Error::msg(format!(
                             "Heartbeat task timed out ({}s)",
-                            config.heartbeat.task_timeout_secs
+                            task_timeout_secs
                         )))
                     }
                 }
@@ -2813,7 +2853,7 @@ async fn run_heartbeat_worker(
                         "ok",
                         Some(output.as_str()),
                         duration_ms,
-                        config.heartbeat.max_run_history,
+                        max_run_history,
                     );
                     // Consolidate heartbeat output to memory for cross-session awareness.
                     if config.memory.auto_save
@@ -2925,7 +2965,7 @@ async fn run_heartbeat_worker(
                         "error",
                         Some(&e.to_string()),
                         duration_ms,
-                        config.heartbeat.max_run_history,
+                        max_run_history,
                     );
                     crate::health::mark_component_error("heartbeat", e.to_string());
                     ::zeroclaw_log::record!(
@@ -2951,19 +2991,7 @@ async fn run_heartbeat_worker(
             }
         }
 
-        // Compute next sleep interval
-        if adaptive {
-            let failures = metrics.lock().consecutive_failures;
-            sleep_mins = compute_adaptive_interval(
-                base_interval,
-                config.heartbeat.min_interval_minutes,
-                config.heartbeat.max_interval_minutes,
-                failures,
-                has_high_priority,
-            );
-        } else {
-            sleep_mins = base_interval;
-        }
+        previous_tick = Some((metrics.lock().consecutive_failures, has_high_priority));
     }
 }
 
@@ -3252,6 +3280,28 @@ mod tests {
     use zeroclaw_config::schema::MattermostListenMode;
 
     const DAEMON_DEADLOCK_GUARD: Duration = Duration::from_secs(30);
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_retimes_without_resetting_on_unrelated_edits() {
+        let mut config = Config::default();
+        config.heartbeat.interval_minutes = 45;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let live = authority.live_handle();
+        let start = tokio::time::Instant::now();
+        let mut wait = std::pin::pin!(wait_for_heartbeat_tick(&live, None));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        config.heartbeat.interval_minutes = 1;
+        authority.publish_for_test(config.clone());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(20)).await;
+        config.heartbeat.task_timeout_secs = 7;
+        config.heartbeat.max_run_history = 12;
+        authority.publish_for_test(config);
+        assert_eq!(wait.await, (7, 12));
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
 
     /// The reload drain must report the connections that were still unwinding
     /// when its budget expired, not silently declare the generation retired.

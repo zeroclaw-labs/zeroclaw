@@ -24,6 +24,15 @@ use zeroclaw_config::schema::{CronJobDecl, CronScheduleDecl, CronShellOutputForm
 use zeroclaw_log::Instrument;
 
 const MIN_POLL_SECONDS: u64 = 5;
+
+// Tokio advances an interval by adding the period to an Instant. Keep the
+// conversion representable even for u64::MAX from an edited file.
+fn scheduler_period(seconds: u64) -> Duration {
+    // A 32-bit platform may use signed seconds and cannot represent even
+    // u32::MAX as a timer deadline. Never wrap a long poll to zero.
+    const MAX_TIMER_SECONDS: u64 = 365 * 24 * 60 * 60;
+    Duration::from_secs(seconds.clamp(MIN_POLL_SECONDS, MAX_TIMER_SECONDS))
+}
 const SHELL_JOB_TIMEOUT_SECS: u64 = 120;
 const SCHEDULER_COMPONENT: &str = "scheduler";
 const CRON_AGENT_DEFAULT_EXCLUDED_TOOLS: &[&str] = &[
@@ -481,15 +490,65 @@ pub async fn run(
     run_with_capability(config, event_tx, cancel, None).await
 }
 
+// Keep the existing interval (including its skip policy) for ordinary
+// publications. A changed cadence is measured from the last actual poll,
+// never from the time an unrelated setting was saved.
+async fn next_scheduler_tick(
+    interval: &mut time::Interval,
+    last_poll: Option<time::Instant>,
+    live: Option<&zeroclaw_config::live::LiveConfigHandle>,
+) -> time::Instant {
+    let (Some(last_poll), Some(live)) = (last_poll, live) else {
+        return interval.tick().await;
+    };
+    let mut reanchor = false;
+    loop {
+        let (period, revision) = {
+            let config = live.read();
+            (
+                scheduler_period(config.reliability.scheduler_poll_secs),
+                config.revision(),
+            )
+        };
+        if reanchor || interval.period() != period {
+            let now = time::Instant::now();
+            let next = last_poll.checked_add(period).unwrap_or(now).max(now);
+            *interval = time::interval_at(next, period);
+            interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+            reanchor = false;
+        }
+        tokio::select! {
+            tick = interval.tick() => {
+                // A longer period may have been published just as the old
+                // deadline fired. Check the cadence again before claiming.
+                if scheduler_period(live.read().reliability.scheduler_poll_secs) == period {
+                    return tick;
+                }
+                // tick() already advanced the old timer. If another edit
+                // restores the period, this skipped tick still needs repair.
+                reanchor = true;
+            }
+            changed = live.changed_since(revision) => {
+                if changed.is_none() {
+                    return interval.tick().await;
+                }
+            }
+        }
+    }
+}
+
 pub async fn run_with_capability(
     config: Config,
     event_tx: EventBroadcast,
     cancel: CancellationToken,
     execution_capability: Option<AgentExecutionCapability>,
 ) -> Result<()> {
-    let poll_secs = config.reliability.scheduler_poll_secs.max(MIN_POLL_SECONDS);
-    let mut interval = time::interval(Duration::from_secs(poll_secs));
+    let mut interval = time::interval(scheduler_period(config.reliability.scheduler_poll_secs));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let live = execution_capability
+        .as_ref()
+        .map(AgentExecutionCapability::config_handle);
+    let mut last_poll = None;
 
     crate::health::mark_component_ok(SCHEDULER_COMPONENT);
 
@@ -575,7 +634,8 @@ pub async fn run_with_capability(
 
     loop {
         tokio::select! {
-            _ = interval.tick() => {
+            _ = next_scheduler_tick(&mut interval, last_poll, live.as_ref()) => {
+                last_poll = Some(time::Instant::now());
                 // Keep scheduler liveness fresh even when there are no due jobs.
                 crate::health::mark_component_ok(SCHEDULER_COMPONENT);
 
@@ -1753,6 +1813,66 @@ mod tests {
     use zeroclaw_config::schema::{Config, RuntimeKind};
 
     const TEST_AGENT: &str = "test-agent";
+
+    #[test]
+    fn schedule_period_accepts_the_full_range_without_instant_overflow() {
+        assert_eq!(scheduler_period(0), Duration::from_secs(MIN_POLL_SECONDS));
+        assert!(
+            time::Instant::now()
+                .checked_add(scheduler_period(u64::MAX))
+                .is_some()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_scheduler_period_anchors_to_last_poll() {
+        let mut config = Config::default();
+        config.reliability.scheduler_poll_secs = 60;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let handle = authority.live_handle();
+        let mut interval = time::interval(Duration::from_secs(60));
+        let start = interval.tick().await;
+        let mut pending = std::pin::pin!(next_scheduler_tick(
+            &mut interval,
+            Some(start),
+            Some(&handle)
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        time::advance(Duration::from_secs(2)).await;
+        config.reliability.scheduler_poll_secs = 1;
+        authority.publish_for_test(config.clone());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        time::advance(Duration::from_secs(2)).await;
+        config.scheduler.max_tasks = 1;
+        authority.publish_for_test(config);
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        let next = pending.await;
+        assert_eq!(next - start, Duration::from_secs(MIN_POLL_SECONDS));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_scheduler_period_can_lengthen_or_shorten_past_a_busy_batch() {
+        let mut config = Config::default();
+        config.reliability.scheduler_poll_secs = 30;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let handle = authority.live_handle();
+        let mut interval = time::interval(Duration::from_secs(5));
+        let start = next_scheduler_tick(&mut interval, None, Some(&handle)).await;
+        let next = next_scheduler_tick(&mut interval, Some(start), Some(&handle)).await;
+        assert_eq!(next - start, Duration::from_secs(30));
+        time::advance(Duration::from_secs(45)).await;
+        config.reliability.scheduler_poll_secs = 10;
+        authority.publish_for_test(config);
+        let ready = time::Instant::now();
+        let next = next_scheduler_tick(&mut interval, Some(next), Some(&handle)).await;
+        assert_eq!(next, ready);
+        assert_eq!(
+            interval.missed_tick_behavior(),
+            time::MissedTickBehavior::Skip
+        );
+        assert_eq!(interval.tick().await - ready, Duration::from_secs(10));
+    }
 
     fn build_configured_shell_command(
         config: &Config,
