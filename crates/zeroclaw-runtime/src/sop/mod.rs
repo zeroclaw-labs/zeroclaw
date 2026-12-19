@@ -378,7 +378,7 @@ struct AuthoringLock {
     _file: std::fs::File,
 }
 
-/// Serialize every write to a SOP root: create, save, delete, and rename.
+/// Serialize creation, saves, deletions, renames, and proposal application in a SOP root.
 ///
 /// Each of those is a multi-step read-modify-write over a SOP directory, and
 /// the daemon runs them concurrently. Independent RPC connections each get

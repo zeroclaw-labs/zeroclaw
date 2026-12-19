@@ -47,6 +47,7 @@ use zeroclaw_api::jsonrpc::{
 };
 use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall, ToolResultMessage};
 use zeroclaw_api::runtime_status::{RuntimeConfigKind, RuntimeShellProfile};
+use zeroclaw_api::session_keys::sanitize_session_key;
 use zeroclaw_commands::{CommandSurface, commands_for_surface};
 
 // The method table, wire types, notification names and protocol version are
@@ -11681,6 +11682,10 @@ impl RpcDispatcher {
 
     async fn handle_memory_list(&self, params: &Value) -> RpcResult {
         let req: MemoryListParams = parse_params(params)?;
+        // Fold a client-supplied session id into the sanitized form the
+        // memory backends store (and rewrite to on open); otherwise a
+        // dotted id stops matching after the SQLite store reopens.
+        let session_id = req.session_id.as_deref().map(sanitize_session_key);
         let category = req.category.as_deref().map(Self::parse_memory_category);
         // The plane follows the caller's identity (private for every
         // authenticated principal, shared for the operator), composed with
@@ -11694,12 +11699,12 @@ impl RpcDispatcher {
                 .list_for_principal(
                     &scope.with_agent(agent),
                     category.as_ref(),
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                 )
                 .await
                 .map_err(|e| Self::map_private_memory_err(&e))?,
             None => mem
-                .list(category.as_ref(), req.session_id.as_deref())
+                .list(category.as_ref(), session_id.as_deref())
                 .await
                 .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory list failed: {e}")))?,
         };
@@ -11710,6 +11715,9 @@ impl RpcDispatcher {
 
     async fn handle_memory_search(&self, params: &Value) -> RpcResult {
         let req: MemorySearchParams = parse_params(params)?;
+        // Same sanitization as `memory/list` so the session filter agrees
+        // with what the backend stores.
+        let session_id = req.session_id.as_deref().map(sanitize_session_key);
         let plane = self.memory_plane(req.plane.as_deref(), Method::MemorySearch)?;
         let (mem, agent) = self
             .memory_for_request(Method::MemorySearch, req.agent.as_deref(), plane.is_some())
@@ -11720,7 +11728,7 @@ impl RpcDispatcher {
                     &scope.with_agent(agent),
                     &req.query,
                     req.limit,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                     req.since.as_deref(),
                     req.until.as_deref(),
                 )
@@ -11730,7 +11738,7 @@ impl RpcDispatcher {
                 .recall(
                     &req.query,
                     req.limit,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                     req.since.as_deref(),
                     req.until.as_deref(),
                 )
@@ -11773,6 +11781,9 @@ impl RpcDispatcher {
 
     async fn handle_memory_store(&self, params: &Value) -> RpcResult {
         let req: MemoryStoreParams = parse_params(params)?;
+        // Store under the sanitized form so the id still matches after
+        // the SQLite store reopens (see `session_keys`).
+        let session_id = req.session_id.as_deref().map(sanitize_session_key);
         let category = req
             .category
             .as_deref()
@@ -11789,14 +11800,21 @@ impl RpcDispatcher {
                     &req.key,
                     &req.content,
                     category,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                 )
                 .await
                 .map_err(|e| Self::map_private_memory_err(&e))?,
-            None => mem
-                .store(&req.key, &req.content, category, req.session_id.as_deref())
-                .await
-                .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory store failed: {e}")))?,
+            None => {
+                use zeroclaw_api::attribution::{MemoryKind, Role};
+
+                // Let the audit wrapper record the attempt even on the no-op backend.
+                mem.store(&req.key, &req.content, category, session_id.as_deref())
+                    .await
+                    .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory store failed: {e}")))?;
+                if mem.role() == Role::Memory(MemoryKind::None) {
+                    return Err(rpc_err(INTERNAL_ERROR, "Memory persistence is disabled"));
+                }
+            }
         }
         to_result(MemoryStoreResult {
             key: req.key,
@@ -30302,6 +30320,91 @@ mod tests {
         ctx.auth.refresh_from_config(&config).unwrap();
         ctx.config_authority.publish_for_test(config);
         ctx
+    }
+
+    #[tokio::test]
+    async fn memory_store_reports_disabled_agent_without_claiming_persistence() {
+        for audit_enabled in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let ctx = two_agent_memory_ctx(&tmp);
+            let mut config = ctx.config.read().clone();
+            config.memory.audit_enabled = audit_enabled;
+            let audit_db = config.data_dir.join("memory/audit.db");
+            config.agents.get_mut("test-agent").unwrap().memory.backend =
+                zeroclaw_config::multi_agent::MemoryBackendKind::None;
+            ctx.config_authority.publish_for_test(config);
+
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut operator = RpcDispatcher::new(ctx, tx, "unix:test".into());
+            operator.set_authenticated_for_test();
+
+            let store = |agent: &str| json!({"agent": agent, "key": "plan", "content": "sample"});
+            let get = |agent: &str| json!({"agent": agent, "key": "plan"});
+            let result = operator.handle_memory_store(&store("test-agent")).await;
+            let missing = operator
+                .handle_memory_get(&get("test-agent"))
+                .await
+                .unwrap_err();
+            assert!(missing.message.contains("not found"));
+            let error = result.expect_err("disabled memory must not acknowledge a stored entry");
+            assert!(error.message.contains("disabled"), "{}", error.message);
+            if audit_enabled {
+                let conn = rusqlite::Connection::open(audit_db).unwrap();
+                let attempts: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM memory_audit WHERE operation = 'store' AND key = 'plan'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(attempts, 1);
+            }
+
+            let stored = operator
+                .handle_memory_store(&store("other-agent"))
+                .await
+                .unwrap();
+            assert_eq!(stored["stored"], true);
+            let found = operator
+                .handle_memory_get(&get("other-agent"))
+                .await
+                .unwrap();
+            assert_eq!(found["entry"]["content"], "sample");
+        }
+    }
+
+    /// A dotted `session_id` sent over `memory/store`/`memory/list` keeps
+    /// matching after the SQLite store reopens: the RPC folds it to the
+    /// sanitized form the backend stores (and migrates raw ids to on open).
+    #[tokio::test]
+    async fn memory_rpc_sanitizes_session_ids_so_they_survive_store_reopen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // First pass: store and list. Second pass: same directory, so the
+        // SQLite store is opened again and runs its on-open normalization.
+        for first in [true, false] {
+            let ctx = two_agent_memory_ctx(&tmp);
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut rpc = RpcDispatcher::new(ctx, tx, "unix:test".into());
+            rpc.set_authenticated_for_test();
+            if first {
+                let stored = rpc
+                    .handle_memory_store(
+                        &json!({"key":"example","content":"fixture","session_id":"project.1"}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(stored["stored"], true);
+            }
+            let listed = rpc
+                .handle_memory_list(&json!({"session_id":"project.1"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                listed["count"], 1,
+                "the dotted id must keep finding the entry (first={first})"
+            );
+            assert_eq!(listed["entries"][0]["key"], "example");
+        }
     }
 
     /// A principal entitled to one agent cannot name another agent's memory.
