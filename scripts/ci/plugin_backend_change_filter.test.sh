@@ -30,10 +30,12 @@ expect "root quickstart plugin step" "true" \
 # Runtime-only changes must run the backend job: it carries the
 # feature-gated live-config regression that protects the Agent
 # constructor's live_config forwarding.
-expect "runtime agent constructor" "true" \
-    "crates/zeroclaw-runtime/src/agent/agent.rs"
-expect "runtime live-config regression" "true" \
-    "crates/zeroclaw-runtime/src/agent/plugin_live_config.rs"
+expect "kernel agent constructor" "true" \
+    "crates/zeroclaw-kernel/src/agent/agent.rs"
+expect "kernel live-config regression" "true" \
+    "crates/zeroclaw-kernel/src/agent/plugin_live_config.rs"
+expect "kernel tools elsewhere" "true" \
+    "crates/zeroclaw-kernel/src/tools/mod.rs"
 expect "runtime elsewhere" "true" \
     "crates/zeroclaw-runtime/src/tools/mod.rs"
 
@@ -75,6 +77,28 @@ expect "plugin update CLI component test" "true" \
 expect "unrelated component test" "false" \
     "tests/component/skills_bundle_cli.rs"
 
+# The gateway's plugin webhook ingress must run the backend job: its handler,
+# HTTP tests, and golden scenarios compile only under the gateway's
+# `plugins-wasm` feature, which the default-feature Test job never enables.
+expect "gateway plugin webhook handler" "true" \
+    "crates/zeroclaw-gateway/src/plugin_webhook.rs"
+expect "gateway plugin webhook tests" "true" \
+    "crates/zeroclaw-gateway/src/plugin_webhook/tests.rs"
+expect "gateway router" "true" "crates/zeroclaw-gateway/src/lib.rs"
+expect "gateway manifest" "true" "crates/zeroclaw-gateway/Cargo.toml"
+expect "gateway golden harness" "true" \
+    "crates/zeroclaw-gateway/tests/golden_frames.rs"
+expect "gateway golden fixture" "true" \
+    "crates/zeroclaw-gateway/tests/golden/plugin_webhook_delivery.json"
+expect "shared webhook types" "true" "crates/zeroclaw-api/src/webhook.rs"
+expect "infra plugin webhook ingress" "true" \
+    "crates/zeroclaw-infra/src/plugin_webhook.rs"
+expect "infra plugin webhook ingress submodule" "true" \
+    "crates/zeroclaw-infra/src/plugin_webhook/tests.rs"
+expect "mixed unrelated then plugin webhook" "true" \
+    "web/src/pages/AgentChat.tsx" \
+    "crates/zeroclaw-gateway/src/plugin_webhook.rs"
+
 expect "wit contracts" "true" "wit/v0/tool-plugin.wit"
 expect "workspace manifest" "true" "Cargo.toml"
 expect "workspace lockfile" "true" "Cargo.lock"
@@ -96,9 +120,12 @@ expect "smoke package builder" "true" \
 expect "mixed unrelated then artifact smoke" "true" \
     "web/src/pages/AgentChat.tsx" \
     "scripts/ci/plugin_artifact_smoke.sh"
-expect "mixed unrelated then runtime" "true" \
+expect "mixed unrelated then kernel" "true" \
     "docs/book/src/plugins/typed-config.md" \
-    "crates/zeroclaw-runtime/src/agent/agent.rs"
+    "crates/zeroclaw-kernel/src/agent/agent.rs"
+
+expect "plugin TLS credential handler" "true" "crates/zeroclaw-gateway/src/api_config.rs"
+expect "plugin TLS credential authorization test" "true" "crates/zeroclaw-gateway/src/principal_gate.rs"
 
 # Unrelated changes must keep the job skipped.
 expect "docs-only changes" "false" \
@@ -112,6 +139,15 @@ expect "other ci scripts" "false" "scripts/ci/check_binary_size.sh"
 # The activation and channel e2e targets are matched by exact path, not by a
 # `tests/*` wildcard, so unrelated root tests must stay outside this job.
 expect "other root tests" "false" "tests/test_live.rs"
+# Only the plugin webhook paths of the gateway, api, and infra crates are
+# listed; the rest of those crates stays with the default-feature Test job.
+expect "other gateway source" "false" "crates/zeroclaw-gateway/src/ws.rs"
+expect "other gateway test" "false" "crates/zeroclaw-gateway/tests/nodes_mdns.rs"
+expect "other api source" "false" "crates/zeroclaw-api/src/lib.rs"
+expect "other infra source" "false" "crates/zeroclaw-infra/src/session_queue.rs"
 expect "empty input" "false"
+
+expect "shared base helper" "true" "scripts/ci/ensure_ci_base.sh"
+expect "shared base regression" "true" "scripts/ci/ensure_ci_base.test.sh"
 
 echo "plugin backend change filter tests: pass"

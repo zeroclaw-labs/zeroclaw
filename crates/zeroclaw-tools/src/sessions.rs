@@ -277,6 +277,11 @@ impl SessionsListTool {
 
 #[async_trait]
 impl Tool for SessionsListTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        // Lists sessions other than the caller's own with no ownership check.
+        true
+    }
+
     fn name(&self) -> &str {
         "sessions_list"
     }
@@ -298,7 +303,6 @@ impl Tool for SessionsListTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
-        #[allow(clippy::cast_possible_truncation)]
         let limit = args
             .get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -396,6 +400,11 @@ impl SessionsHistoryTool {
 
 #[async_trait]
 impl Tool for SessionsHistoryTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        // Reads sessions other than the caller's own with no ownership check.
+        true
+    }
+
     fn name(&self) -> &str {
         "sessions_history"
     }
@@ -451,7 +460,6 @@ impl Tool for SessionsHistoryTool {
             return Ok(error.into_tool_result());
         }
 
-        #[allow(clippy::cast_possible_truncation)]
         let limit = args
             .get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -592,6 +600,11 @@ impl SessionsSendTool {
 
 #[async_trait]
 impl Tool for SessionsSendTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        // Appends to sessions other than the caller's own with no ownership check.
+        true
+    }
+
     fn name(&self) -> &str {
         "sessions_send"
     }
@@ -851,6 +864,11 @@ impl SessionResetTool {
 
 #[async_trait]
 impl Tool for SessionResetTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        // Resets a session by id with no ownership check.
+        true
+    }
+
     fn name(&self) -> &str {
         "sessions_reset"
     }
@@ -972,6 +990,11 @@ impl SessionDeleteTool {
 
 #[async_trait]
 impl Tool for SessionDeleteTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        // Deletes a session by id with no ownership check.
+        true
+    }
+
     fn name(&self) -> &str {
         "sessions_delete"
     }
@@ -1186,6 +1209,7 @@ mod tests {
         SessionMetadata {
             key: key.to_string(),
             name: None,
+            title: None,
             created_at: Utc::now(),
             last_activity: Utc::now(),
             message_count,
@@ -2207,6 +2231,7 @@ mod tests {
         let old_chat = SessionMetadata {
             key: "telegram__old".into(),
             name: None,
+            title: None,
             created_at: Utc::now() - chrono::Duration::days(2),
             last_activity: Utc::now() - chrono::Duration::days(1),
             message_count: 1,

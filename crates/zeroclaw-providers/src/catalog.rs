@@ -5,8 +5,12 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Deserialize;
 
+use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
+
 const NEARAI_CATALOG_URL: &str = "https://cloud-api.near.ai/v1/model/list";
 const ATLASCLOUD_CATALOG_URL: &str = "https://api.atlascloud.ai/v1/models";
+const OBSCURIFY_CATALOG_URL: &str = "https://obscurify.ai/v1/models";
+const INFERENCE_NET_CATALOG_URL: &str = "https://api.inference.net/v1/models";
 const FETCH_TIMEOUT_SECS: u64 = 10;
 const MINIMAX_TEXT_MODELS: [&str; 2] = ["MiniMax-M3.1-Flash", "MiniMax-M3"];
 
@@ -23,8 +27,8 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "azure" => (Some("azure"), None),
         "bedrock" => (Some("amazon-bedrock"), None),
         "gemini" => (Some("google"), Some("google")),
-        "gemini_cli" => (Some("google"), Some("google")),
         "grok_cli" => (Some("xai"), Some("x-ai")),
+        "antigravity_cli" => (Some("google"), Some("google")),
         "openrouter" => (Some("openrouter"), Some("openrouter")),
         "copilot" => (Some("github-copilot"), None),
         "minimax" => (Some("minimax"), Some("minimax")),
@@ -70,9 +74,14 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "nvidia" => (Some("nvidia"), Some("nvidia")),
         "vercel" => (Some("vercel"), None),
         "cloudflare" => (Some("cloudflare-ai-gateway"), None),
-        // Atlas Cloud exposes a no-auth OpenAI-compatible `/models` endpoint.
-        // `list_models_for_family` handles that path before using this tuple.
-        "atlascloud" => (None, None),
+        // These families publish their own OpenAI-compatible model catalogs.
+        "atlascloud" | "lowrefusal" => (None, None),
+        // Obscurify.ai also serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family` like Atlas Cloud.
+        "obscurify" => (None, None),
+        // Inference.net serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family`.
+        "inference_net" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
@@ -85,9 +94,8 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "sambanova" | "hyperbolic" | "anyscale" | "nscale" | "lepton" | "yi" | "baichuan"
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
-        | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "custom" => {
-            (None, None)
-        }
+        | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
+        | "bf16" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -185,16 +193,12 @@ async fn list_nearai_models() -> Result<Vec<String>> {
     parse_nearai_catalog(&bytes)
 }
 
-async fn list_atlascloud_models() -> Result<Vec<String>> {
+async fn list_public_openai_models(url: &str) -> Result<Vec<String>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
         .build()?;
-    let response = client
-        .get(ATLASCLOUD_CATALOG_URL)
-        .send()
-        .await?
-        .error_for_status()?;
-    let bytes = response.bytes().await?;
+    let response = client.get(url).send().await?.error_for_status()?;
+    let bytes = read_body_capped(response, MAX_MODELS_RESPONSE_BYTES).await?;
     parse_openai_models_catalog(&bytes)
 }
 
@@ -213,7 +217,18 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
         return list_nearai_models().await;
     }
     if family == "atlascloud" {
-        return list_atlascloud_models().await;
+        return list_public_openai_models(ATLASCLOUD_CATALOG_URL).await;
+    }
+    if family == "obscurify" {
+        return list_public_openai_models(OBSCURIFY_CATALOG_URL).await;
+    }
+    if family == "inference_net" {
+        return list_public_openai_models(INFERENCE_NET_CATALOG_URL).await;
+    }
+
+    if family == "lowrefusal" {
+        let url = format!("{}/models", zeroclaw_config::schema::LOWREFUSAL_DEFAULT_URL);
+        return list_public_openai_models(&url).await;
     }
 
     let Some((md_key, or_prefix)) = catalog_source_for(family) else {
@@ -502,6 +517,9 @@ mod tests {
             zeroclaw_config::for_each_model_provider_slot!(collect_family_names);
         let mut missing: Vec<&str> = Vec::new();
         for family in &families {
+            if crate::RETIRED_MODEL_PROVIDER_SLOTS.contains(family) {
+                continue;
+            }
             if catalog_source_for(family).is_none() {
                 missing.push(family);
             }
@@ -551,6 +569,20 @@ mod tests {
     #[test]
     fn nearai_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("nearai").expect("nearai is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn obscurify_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("obscurify").expect("obscurify is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn inference_net_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("inference_net").expect("inference_net is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
