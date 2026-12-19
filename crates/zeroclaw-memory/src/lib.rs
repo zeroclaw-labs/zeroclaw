@@ -685,7 +685,8 @@ fn build_memory_with_storage(
             sqlite_open_timeout_secs,
             config.search_mode.clone(),
         )?
-        .with_query_prefix(config.embedding_query_prefix.clone());
+        .with_query_prefix(config.embedding_query_prefix.clone())
+        .with_keyword_global_reach(config.keyword_recall_includes_global_rows);
 
         if let Some(resolved_embedding) = resolved_embedding
             && has_embedder
@@ -1270,11 +1271,13 @@ mod tests {
             .push(MemoryGrant::Agent(AgentAlias::new("beta")));
         alpha.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         let mut beta = AliasedAgentConfig::default();
         beta.workspace.path = Some(beta_dir.clone());
         beta.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         config.agents.insert("alpha".into(), alpha);
         config.agents.insert("beta".into(), beta);
@@ -1344,11 +1347,13 @@ mod tests {
         });
         alpha.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         let mut beta = AliasedAgentConfig::default();
         beta.workspace.path = Some(beta_dir);
         beta.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         config.agents.insert("alpha".into(), alpha);
         config.agents.insert("beta".into(), beta);
@@ -1677,6 +1682,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1740,6 +1746,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1777,6 +1784,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::None,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1824,6 +1832,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1858,6 +1867,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Sqlite,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -2373,6 +2383,7 @@ url = "http://localhost:6333"
                 AliasedAgentConfig {
                     memory: AgentMemoryConfig {
                         backend: agent_backend,
+                        ..Default::default()
                     },
                     ..AliasedAgentConfig::default()
                 },
