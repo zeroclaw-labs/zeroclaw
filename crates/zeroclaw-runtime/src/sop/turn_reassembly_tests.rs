@@ -44,6 +44,7 @@ fn memory_step_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Confi
             risk_profile: "stepper".into(),
             memory: AgentMemoryConfig {
                 backend: MemoryBackendKind::Sqlite,
+                ..Default::default()
             },
             ..AliasedAgentConfig::default()
         },
@@ -473,6 +474,7 @@ async fn check_cross_agent_channel_delivery() {
                 },
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Markdown,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -580,7 +582,7 @@ fn start_single_cross_agent_step(
     start_single_step_for(Some(step_agent), None, None)
 }
 
-fn start_single_step_with_capability(
+pub(super) fn start_single_step_with_capability(
     step_agent: Option<&str>,
     capability: Option<crate::live_config_authority::AgentExecutionCapability>,
 ) -> (
