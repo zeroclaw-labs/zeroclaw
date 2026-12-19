@@ -6281,10 +6281,10 @@ impl TelegramChannel {
         // only calls `handle_unauthorized_message` after every parser declines
         // the update, so admitting the bind text here would turn the one-time
         // code into ordinary model input.
-        let bind_text = message
-            .get("text")
-            .or_else(|| message.get("caption"))
-            .and_then(serde_json::Value::as_str);
+        let rich_or_text = incoming_message_text(message);
+        let bind_text = rich_or_text
+            .as_deref()
+            .or_else(|| message.get("caption").and_then(serde_json::Value::as_str));
         bind_text.is_none_or(|text| Self::extract_bind_code(text).is_none())
     }
 
@@ -21812,11 +21812,22 @@ mod tests {
     #[test]
     fn trusted_dm_bind_command_does_not_reach_the_agent() {
         let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
-        let update = telegram_private_message("/bind 123456", 777, "stranger");
+        let mut update = telegram_private_message("/bind 123456", 777, "stranger");
 
         assert!(
             ch.parse_update_message(&update).is_none(),
             "a trusted-DM bind command must fall through to the pairing handler"
+        );
+
+        let message = update["message"].as_object_mut().unwrap();
+        message.remove("text");
+        message.insert(
+            "rich_message".into(),
+            serde_json::json!({"blocks": [{"type": "paragraph", "text": "/bind 123456"}]}),
+        );
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "a rich-only trusted-DM bind command must fall through to the pairing handler"
         );
     }
 
