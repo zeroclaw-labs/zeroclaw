@@ -401,6 +401,13 @@ function defaultInputValue(entry: ListResponseEntry): string {
   return "";
 }
 
+function savedDraftInputs(entries: ListResponseEntry[]): Record<string, string> {
+  return Object.fromEntries(
+    entries.filter((entry) => !entry.is_secret)
+      .map((entry) => [entry.path, defaultInputValue(entry)]),
+  );
+}
+
 function parseInput(entry: ListResponseEntry, raw: string): unknown {
   switch (rendererFor(entry)) {
     case "bool":
@@ -868,7 +875,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     ref,
   ) {
     const configDraft = useConfigDraft();
-    const { subscribeToSave } = configDraft;
+    const { reconcileSavedInputs, subscribeToSave } = configDraft;
     const [entries, setEntries] = useState<ListResponseEntry[]>([]);
     const loadVersion = useRef(0);
     const [fieldErrors, setFieldErrors] = useState<
@@ -943,7 +950,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       [schema],
     );
 
-    const reload = useCallback(async (showLoading = true) => {
+    const reload = useCallback(async (showLoading = true, refreshedBy?: ReadonlySet<string>) => {
       const version = ++loadVersion.current;
       if (showLoading) setLoading(true);
       try {
@@ -951,6 +958,8 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         if (version === loadVersion.current) {
           setEntries(resp.entries);
           setLoadError(null);
+          // Only an applied server read can prove a staged input is already saved.
+          reconcileSavedInputs(savedDraftInputs(resp.entries), refreshedBy);
         }
       } catch (e) {
         if (version !== loadVersion.current) return;
@@ -964,14 +973,14 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       } finally {
         if (version === loadVersion.current) setLoading(false);
       }
-    }, [prefix]);
+    }, [prefix, reconcileSavedInputs]);
 
     useEffect(() => {
       void reload();
       const unsubscribe = subscribeToSave(async (paths) => {
         if ([...paths].some((path) => !prefix || path === prefix ||
             path.startsWith(prefix.endsWith(".") ? prefix : `${prefix}.`))) {
-          await reload(false);
+          await reload(false, paths);
         }
       });
       return () => {
