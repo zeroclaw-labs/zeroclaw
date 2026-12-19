@@ -13,7 +13,7 @@
 // See `RiskProfileConfig` in crates/zeroclaw-config/src/schema.rs.
 //
 // Deny always wins its axis; Ask-every-time always wins over Auto-approve
-// when a tool is in both — see crates/zeroclaw-runtime/src/approval/mod.rs.
+// when a tool is in both — see crates/zeroclaw-security/src/approval/mod.rs.
 //
 // The component is controlled — it owns no permission state, just reflects
 // `value` and fires `onChange(next)` with the full updated bundle.
