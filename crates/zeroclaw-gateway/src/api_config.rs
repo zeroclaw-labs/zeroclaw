@@ -1587,6 +1587,8 @@ fn ensure_scoped_credential_disk_unchanged(
     }
     for name in dirty_paths
         .iter()
+        // Overrides have their own source and cannot be edited by this route.
+        .filter(|path| !current.prop_is_env_overridden(path))
         .filter_map(|path| path.strip_prefix("http_request.scoped_credentials."))
     {
         let stored = disk
