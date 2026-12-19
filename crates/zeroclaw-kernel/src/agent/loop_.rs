@@ -2133,7 +2133,7 @@ pub async fn run_with_capability_source(
         }
         tool_descs.push((
         "cron_add",
-        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent. Jobs with delivery mode 'none' record output but do not send it to a delivery channel; check delivery_configured before saying a job has a delivery destination.",
+        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent. Omitted delivery defaults back to the conversation only for supported channel turns with a reply target; delivery mode 'none' records output without channel delivery. Check delivery_configured before saying a job has a delivery destination.",
     ));
         tool_descs.push((
             "cron_list",

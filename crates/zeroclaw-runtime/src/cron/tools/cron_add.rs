@@ -193,7 +193,8 @@ impl Tool for CronAddTool {
          delivery={\"mode\":\"announce\",\"channel\":\"discord\",\"to\":\"<channel_id_or_chat_id>\"}. \
          For webhook deliveries that must thread through the originating conversation, also set \
          delivery.thread_id=\"<reply_target>\". \
-         If delivery is omitted or delivery.mode is 'none', the job still runs but output is only \
+         Omitted delivery defaults to the current conversation only in supported channel turns \
+         with a reply target; otherwise it keeps mode 'none'. When delivery.mode is 'none', output is \
          recorded in run history and no channel delivery is attempted. Do not say a reminder \
          has a delivery destination unless the created job output has delivery_configured=true. \
          This is the preferred tool for sending scheduled/delayed messages to users via channels."
@@ -661,6 +662,11 @@ mod tests {
         let cfg = test_config(&tmp).await;
         let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
 
+        assert!(
+            tool.description()
+                .contains("only in supported channel turns with a reply target"),
+            "cron_add description must preserve the supported-channel delivery default"
+        );
         assert!(
             tool.description()
                 .contains("no channel delivery is attempted"),

@@ -438,6 +438,11 @@ mod tests {
 
         let english = format_ftl_messages(include_str!("../locales/en/tools.ftl"), "en");
         assert!(
+            english["tool-cron-add"]
+                .contains("only in supported channel turns with a reply target"),
+            "cron_add must preserve the supported-channel delivery default"
+        );
+        assert!(
             english["tool-cron-add"].contains("no channel delivery is attempted"),
             "cron_add must say what mode 'none' does"
         );
