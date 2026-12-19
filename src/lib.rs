@@ -1,4 +1,5 @@
 #![warn(clippy::all, clippy::pedantic)]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 #![allow(
     clippy::assigning_clones,
     clippy::bool_to_int_with_if,
@@ -41,6 +42,10 @@ use serde::{Deserialize, Serialize};
 pub mod agent;
 #[cfg(feature = "agent-runtime")]
 pub mod channels;
+#[cfg(feature = "agent-runtime")]
+pub mod cli_input;
+#[cfg(feature = "agent-runtime")]
+pub mod composition;
 pub mod config;
 #[cfg(feature = "agent-runtime")]
 pub mod cron;

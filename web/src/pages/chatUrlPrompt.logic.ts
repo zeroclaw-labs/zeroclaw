@@ -21,6 +21,16 @@ export function splitUrlPrompt(search: string): { prompt: string | null; search:
   return { prompt: prompt.trim() ? prompt : null, search: rest ? `?${rest}` : '' };
 }
 
+/** Read a chat link from the router and resolve its URL after it is handled. */
+export function readChatUrl(pathname: string, search: string) {
+  const route = /^(\/agent\/[^/]+)(\/new)?\/*$/i.exec(pathname);
+  if (!route) return null;
+  const fresh = route[2] !== undefined;
+  const { prompt, search: remainingSearch } = splitUrlPrompt(search);
+  if (!fresh && remainingSearch === search) return null;
+  return { fresh, prompt, pathname: fresh ? route[1]! : pathname, search: remainingSearch };
+}
+
 /**
  * Prompts that links have put in a conversation's message box and that have
  * not been sent yet, by draft key. While the box still contains one of them,

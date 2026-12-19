@@ -637,6 +637,27 @@ To bridge an existing `BF16_API_KEY` shell variable into ZeroClaw's
 schema-mirror env surface, set
 `ZEROCLAW_providers__models__bf16__default__api_key="$BF16_API_KEY"`.
 
+**LowRefusal** uses the `lowrefusal` slot for OpenAI Chat Completions.
+Browse the public [model catalog](https://lowrefusal.com/models), then create
+an [API key](https://lowrefusal.com/dashboard/keys) to make inference requests.
+The default API base is `https://lowrefusal.com/v1`.
+
+```toml
+schema_version = 4
+
+[providers.models.lowrefusal.default]
+model = "lowrefusal/deepseek-v4.1-flash"
+
+[agents.main]
+model_provider = "lowrefusal.default"
+```
+
+Set the key through the typed profile's environment override:
+
+```sh
+export ZEROCLAW_providers__models__lowrefusal__default__api_key="$LOWREFUSAL_API_KEY"
+```
+
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
 gateway with one endpoint for models from several labs. Current models and
 prices are on [cheaperinference.com](https://cheaperinference.com/#models). The
