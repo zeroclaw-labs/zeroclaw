@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -204,7 +205,7 @@ async fn check_from(
 
     let download_url = find_asset_url(&release, standard);
     let sha256sums_url = find_sha256sums_url(&release);
-    let is_newer = version_is_newer(&current, &tag);
+    let is_newer = release_precedence(&tag, &current) == Some(Ordering::Greater);
 
     let release_url = release["html_url"].as_str().map(str::to_string);
     let release_notes = release["body"]
@@ -501,14 +502,22 @@ fn current_target_triple() -> Option<&'static str> {
         std::env::consts::OS,
         std::env::consts::ARCH,
         cfg!(target_env = "gnu"),
+        cfg!(target_env = "musl"),
     )
 }
 
-fn target_triple_for(os: &str, arch: &str, windows_gnu: bool) -> Option<&'static str> {
+fn target_triple_for(
+    os: &str,
+    arch: &str,
+    windows_gnu: bool,
+    linux_musl: bool,
+) -> Option<&'static str> {
     match (os, arch) {
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
         ("macos", "x86_64") => Some("x86_64-apple-darwin"),
+        ("linux", "aarch64") if linux_musl => Some("aarch64-unknown-linux-musl"),
         ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+        ("linux", "x86_64") if linux_musl => Some("x86_64-unknown-linux-musl"),
         ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
         ("windows", "aarch64") => Some("aarch64-pc-windows-msvc"),
         ("windows", "x86_64") if windows_gnu => Some("x86_64-pc-windows-gnu"),
@@ -517,11 +526,10 @@ fn target_triple_for(os: &str, arch: &str, windows_gnu: bool) -> Option<&'static
     }
 }
 
-fn version_is_newer(current: &str, candidate: &str) -> bool {
-    let parse = |v: &str| -> Vec<u32> { v.split('.').filter_map(|p| p.parse().ok()).collect() };
-    let cur = parse(current);
-    let cand = parse(candidate);
-    cand > cur
+fn release_precedence(left: &str, right: &str) -> Option<Ordering> {
+    let left = semver::Version::parse(left).ok()?;
+    let right = semver::Version::parse(right).ok()?;
+    Some(left.cmp_precedence(&right))
 }
 
 /// Decide whether to proceed with the install. A newer version always installs;
@@ -531,9 +539,12 @@ fn version_is_newer(current: &str, candidate: &str) -> bool {
 /// the same version, because the build changes; it still downgrades only with
 /// `--force`.
 fn should_install(current: &str, latest: &str, force: bool, switching: bool) -> bool {
-    let is_newer = version_is_newer(current, latest);
-    let is_older = version_is_newer(latest, current);
-    is_newer || force || (switching && !is_older)
+    force
+        || match release_precedence(latest, current) {
+            Some(Ordering::Greater) => true,
+            Some(Ordering::Equal) => switching,
+            _ => false,
+        }
 }
 
 /// Whether `--standard` switches this build: only a CLI-only build (no
@@ -1520,6 +1531,16 @@ mod tests {
             ("0.9.0", "0.8.7", true, false, true),
             ("0.9.0", "0.8.7", false, true, false), // a switch never downgrades alone
             ("0.9.0", "0.8.7", true, true, true),
+            ("0.9.0", "0.9.0-beta.2", false, false, false),
+            ("0.9.0", "0.9.0-beta.2", false, true, false),
+            ("0.9.0", "0.9.0-beta.2", true, false, true),
+            ("0.9.0-beta.2", "0.9.0", false, false, true),
+            ("0.9.0-beta.2", "0.9.0-beta.10", false, false, true),
+            ("0.9.0-beta.10", "0.9.0-beta.2", false, false, false),
+            ("0.9.0+local", "0.9.0+dist.1", false, false, false),
+            ("0.9.0+local", "0.9.0+dist.1", false, true, true),
+            ("0.9.0", "nightly", false, true, false),
+            ("0.9.0", "nightly", true, true, true),
         ];
         for (current, latest, force, switching, expected) in table {
             assert_eq!(
@@ -1544,12 +1565,21 @@ mod tests {
     }
 
     #[test]
-    fn test_version_comparison() {
-        assert!(version_is_newer("0.4.3", "0.5.0"));
-        assert!(version_is_newer("0.4.3", "0.4.4"));
-        assert!(!version_is_newer("0.5.0", "0.4.3"));
-        assert!(!version_is_newer("0.4.3", "0.4.3"));
-        assert!(version_is_newer("1.0.0", "2.0.0"));
+    fn release_precedence_orders_major_minor_and_patch() {
+        assert_eq!(
+            release_precedence("0.5.0", "0.4.3"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            release_precedence("0.4.4", "0.4.3"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(release_precedence("0.4.3", "0.5.0"), Some(Ordering::Less));
+        assert_eq!(release_precedence("0.4.3", "0.4.3"), Some(Ordering::Equal));
+        assert_eq!(
+            release_precedence("2.0.0", "1.0.0"),
+            Some(Ordering::Greater)
+        );
     }
 
     #[test]
@@ -1564,20 +1594,40 @@ mod tests {
 
     #[test]
     fn target_triple_for_rejects_unsupported_architectures() {
-        assert_eq!(target_triple_for("linux", "arm", false), None);
-        assert_eq!(target_triple_for("macos", "powerpc", false), None);
-        assert_eq!(target_triple_for("windows", "x86", false), None);
+        assert_eq!(target_triple_for("linux", "arm", false, false), None);
+        assert_eq!(target_triple_for("macos", "powerpc", false, false), None);
+        assert_eq!(target_triple_for("windows", "x86", false, false), None);
     }
 
     #[test]
     fn target_triple_for_distinguishes_windows_envs() {
         assert_eq!(
-            target_triple_for("windows", "x86_64", false),
+            target_triple_for("windows", "x86_64", false, false),
             Some("x86_64-pc-windows-msvc")
         );
         assert_eq!(
-            target_triple_for("windows", "x86_64", true),
+            target_triple_for("windows", "x86_64", true, false),
             Some("x86_64-pc-windows-gnu")
+        );
+    }
+
+    #[test]
+    fn target_triple_for_distinguishes_linux_libcs() {
+        assert_eq!(
+            target_triple_for("linux", "x86_64", false, false),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            target_triple_for("linux", "x86_64", false, true),
+            Some("x86_64-unknown-linux-musl")
+        );
+        assert_eq!(
+            target_triple_for("linux", "aarch64", false, false),
+            Some("aarch64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            target_triple_for("linux", "aarch64", false, true),
+            Some("aarch64-unknown-linux-musl")
         );
     }
 
@@ -1602,6 +1652,8 @@ mod tests {
             "zeroclaw-aarch64-linux-android.tar.gz",
             "zeroclaw-aarch64-unknown-linux-gnu.tar.gz",
             "zeroclaw-x86_64-unknown-linux-gnu.tar.gz",
+            "zeroclaw-aarch64-unknown-linux-musl.tar.gz",
+            "zeroclaw-x86_64-unknown-linux-musl.tar.gz",
             "zeroclaw-x86_64-apple-darwin.tar.gz",
             "zeroclaw-aarch64-apple-darwin.tar.gz",
             "zeroclaw-x86_64-pc-windows-msvc.tar.gz",
@@ -1816,6 +1868,42 @@ mod tests {
                 "v{release}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_requires_force_for_an_older_prerelease() {
+        let current = env!("CARGO_PKG_VERSION");
+        let base = current.split(['-', '+']).next().unwrap();
+        let release = if current.split('+').next().unwrap().contains('-') {
+            "0.0.0-0".to_string()
+        } else {
+            format!("{base}-beta.1051")
+        };
+        let target = Some(release.as_str());
+
+        let server = releases_api_with(&release, 0).await;
+        let mut out = Vec::new();
+        run_from(&server.uri(), target, false, true, &mut out)
+            .await
+            .expect("the update command should skip the older prerelease");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}\n", update_already_current_message(current))
+        );
+        let check = check_from(&server.uri(), target, true).await.unwrap();
+        assert!(!check.is_newer);
+
+        let server = releases_api_with(&release, 1).await;
+        let mut out = Vec::new();
+        let err = run_from(&server.uri(), target, true, true, &mut out)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("download returned 404"), "{err:#}");
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .starts_with(&update_forcing_reinstall_message(current, &release))
+        );
     }
 
     #[cfg(not(feature = "gateway"))]

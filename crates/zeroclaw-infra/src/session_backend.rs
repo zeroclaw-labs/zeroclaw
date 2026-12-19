@@ -9,7 +9,13 @@ pub struct SessionMetadata {
     /// Session key (e.g. `telegram_user123`).
     pub key: String,
     /// Optional human-readable name (e.g. `eyrie-commander-briefing`).
+    /// Set by an explicit rename, and always preferred over `title`.
     pub name: Option<String>,
+    /// Topic title generated from the conversation's opening turns, for
+    /// sessions nobody has named. Written at most once per session by
+    /// [`SessionBackend::set_generated_session_title`]; `None` until then
+    /// and for backends that don't store one.
+    pub title: Option<String>,
     /// When the session was first created.
     pub created_at: DateTime<Utc>,
     /// When the last message was appended.
@@ -62,15 +68,24 @@ pub struct SessionQuery {
 
 /// One persisted message with the optional `created_at` the backend
 /// stamped on it. JSONL / in-memory backends return `None`; SQLite
-/// returns the row's `created_at` column.
+/// returns the row's `created_at` column: the time that row was first
+/// persisted, which survives transcript replacements that keep the row.
+/// After a trim, identical repeated messages cannot be told apart, so a
+/// retained row may carry the time of an earlier identical one.
 #[derive(Debug, Clone)]
 pub struct TimestampedMessage {
     pub message: ChatMessage,
     pub created_at: Option<DateTime<Utc>>,
 }
 
-/// Trait for session persistence backends.
-/// Implementations must be `Send + Sync` for sharing across async tasks.
+/// A caller-owned, synchronous authority hold. Storage knows no runtime policy.
+pub trait SessionEffectGuard {}
+impl<T> SessionEffectGuard for T {}
+
+pub type SessionEffectAuthorization<'a> =
+    dyn Fn(Option<&str>) -> std::io::Result<Box<dyn SessionEffectGuard + 'a>> + 'a;
+
+/// Trait for session persistence backends shared across async tasks.
 pub trait SessionBackend: Send + Sync {
     /// Load all messages for a session. Returns empty vec if session doesn't exist.
     fn load(&self, session_key: &str) -> Vec<ChatMessage>;
@@ -101,6 +116,35 @@ pub trait SessionBackend: Send + Sync {
 
     /// Append a single message to a session.
     fn append(&self, session_key: &str, message: &ChatMessage) -> std::io::Result<()>;
+
+    /// Append under the storage mutation boundary, resolving its current owner
+    /// there. Retain authorization through commit and the synchronous live-cache
+    /// effect. Unsupported stores fail closed; `committed` must not reenter storage.
+    fn append_authorized(
+        &self,
+        _session_key: &str,
+        _message: &ChatMessage,
+        _authorize: &SessionEffectAuthorization<'_>,
+        _committed: &mut dyn FnMut(),
+    ) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session append unsupported",
+        ))
+    }
+
+    /// Rename an existing row under its mutation lock and current owner lease.
+    fn set_session_name_authorized(
+        &self,
+        _session_key: &str,
+        _name: &str,
+        _authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session rename unsupported",
+        ))
+    }
 
     /// Remove the last message from a session. Returns `true` if a message was removed.
     fn remove_last(&self, session_key: &str) -> std::io::Result<bool>;
@@ -145,6 +189,7 @@ pub trait SessionBackend: Send + Sync {
                 SessionMetadata {
                     key,
                     name: None,
+                    title: None,
                     created_at: Utc::now(),
                     last_activity: Utc::now(),
                     message_count: messages.len(),
@@ -210,6 +255,25 @@ pub trait SessionBackend: Send + Sync {
     /// Get the human-readable name for a session (if set).
     fn get_session_name(&self, _session_key: &str) -> std::io::Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Whether [`Self::set_generated_session_title`] stores anything. A
+    /// caller checks this before spending a model call on a title.
+    fn stores_generated_titles(&self) -> bool {
+        false
+    }
+
+    /// Record a generated topic title for an existing session that has
+    /// neither a name nor a title yet, in one conditional write so a rename
+    /// or delete that lands first wins. Returns whether the title was stored.
+    /// Never creates a session row. Backends without title storage store
+    /// nothing and return `Ok(false)`.
+    fn set_generated_session_title(
+        &self,
+        _session_key: &str,
+        _title: &str,
+    ) -> std::io::Result<bool> {
+        Ok(false)
     }
 
     /// Record the agent alias that owns a session. Called on WebSocket
@@ -329,6 +393,7 @@ pub trait SessionBackend: Send + Sync {
         Some(SessionMetadata {
             key: session_key.to_string(),
             name: self.get_session_name(session_key).ok().flatten(),
+            title: None,
             created_at: Utc::now(),
             last_activity: Utc::now(),
             message_count: messages.len(),
@@ -357,11 +422,49 @@ pub trait SessionBackend: Send + Sync {
         ))
     }
 
-    /// Delete a session ONLY if `owner_principal_id` matches the stored
-    /// owner: the ownership check and the destruction of the ownership row
-    /// are one SQL statement (the RFC 7141 atomic storage predicate), so a
-    /// concurrent re-stamp cannot race them apart. Backends without
-    /// ownership support fail closed: `Ok(false)`, nothing deleted.
+    /// Invoke a disclosure effect under the backend's owner-read boundary.
+    fn with_session_owner(
+        &self,
+        _session_key: &str,
+        _effect: &mut dyn FnMut(Option<&str>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session disclosure unsupported",
+        ))
+    }
+
+    /// Authorize after the backend serialization boundary, retaining the guard
+    /// through the exact-owner mutation. Unsupported stores fail closed.
+    fn delete_session_authorized(
+        &self,
+        _session_key: &str,
+        _expected_owner: Option<&str>,
+        _authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session deletion unsupported",
+        ))
+    }
+
+    /// Backends with no state effect still admit against the caller's locked
+    /// live incarnation. Persisting implementations must resolve the stored owner
+    /// under their mutation lock instead of trusting this fallback identity.
+    fn set_session_state_authorized(
+        &self,
+        _session_key: &str,
+        _state: &str,
+        _turn_id: Option<&str>,
+        live_owner: Option<&str>,
+        authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<()> {
+        let _authority = authorize(live_owner)?;
+        Ok(())
+    }
+
+    /// Delete only a matching stored owner. Backends without ownership support
+    /// fail closed without deleting anything.
     fn delete_session_owned(
         &self,
         _session_key: &str,
@@ -417,6 +520,7 @@ mod tests {
         let meta = SessionMetadata {
             key: "test".into(),
             name: None,
+            title: None,
             created_at: Utc::now(),
             last_activity: Utc::now(),
             message_count: 5,

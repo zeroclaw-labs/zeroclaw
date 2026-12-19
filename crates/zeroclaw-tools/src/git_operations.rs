@@ -1689,8 +1689,12 @@ impl GitOperationsTool {
 
         let branch_name = &sanitized[0];
 
-        // Block dangerous branch names
-        if branch_name.contains('@') || branch_name.contains('^') || branch_name.contains('~') {
+        // Block dangerous branch names and leading-dash option injection
+        if branch_name.starts_with('-')
+            || branch_name.contains('@')
+            || branch_name.contains('^')
+            || branch_name.contains('~')
+        {
             anyhow::bail!("Branch name contains invalid characters");
         }
 
@@ -1752,10 +1756,9 @@ impl GitOperationsTool {
                     cmd.push("-u".into());
                 }
                 if !paths_raw.is_empty() {
+                    let sanitized_paths = self.sanitize_git_args(&paths_raw)?;
                     cmd.push("--".into());
-                    for p in paths_raw.split_whitespace() {
-                        cmd.push(p.to_string());
-                    }
+                    cmd.extend(sanitized_paths);
                 }
                 let cmd_refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
                 self.run_git_command(&cmd_refs, working_dir).await
@@ -1925,12 +1928,21 @@ impl GitOperationsTool {
                     .get("branch")
                     .and_then(|value| value.as_str())
                     .unwrap_or_default();
-                let mut git_args = vec!["worktree", "add", "--", git_worktree_path];
+                let mut git_args: Vec<String> = vec![
+                    "worktree".into(),
+                    "add".into(),
+                    "--".into(),
+                    git_worktree_path.into(),
+                ];
                 if !branch.is_empty() {
-                    self.sanitize_git_args(branch)?;
-                    git_args.push(branch);
+                    let sanitized_branch = self.sanitize_git_args(branch)?;
+                    if sanitized_branch.len() != 1 || sanitized_branch[0].starts_with('-') {
+                        anyhow::bail!("Invalid branch specification for worktree add");
+                    }
+                    git_args.push(sanitized_branch[0].clone());
                 }
-                self.run_git_command(&git_args, working_dir).await?;
+                let arg_refs: Vec<&str> = git_args.iter().map(String::as_str).collect();
+                self.run_git_command(&arg_refs, working_dir).await?;
                 Ok(ToolResult {
                     success: true,
                     output: format!("Worktree added at: {git_worktree_path}").into(),
