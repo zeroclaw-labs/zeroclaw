@@ -1008,9 +1008,19 @@ async fn every_inventoried_tool_registers_under_a_maximal_config() {
 /// `zeroclaw plugin install`, `update`, `list --verify` and `info` answer
 /// from `reserved_builtin_tool_names`, which restates this factory's gates
 /// one tool at a time. For each config its set must be exactly the names the
-/// factory would refuse to a plugin.
+/// factory would refuse to a plugin, apart from the names it reserves without
+/// a gate because the gate is not in the config.
 #[tokio::test]
 async fn cli_reserved_names_match_the_names_refused_to_plugins() {
+    // Names `reserved_builtin_tool_names` reserves on every host, with the
+    // reason their gate cannot be restated from the config. One of these may be
+    // reserved by the CLI alone. Nothing may be refused by the registry alone.
+    let reserved_without_a_gate = std::collections::BTreeMap::from([(
+        "read_skill",
+        "the factory reserves it only when the agent's effective skills need it, and \
+         those are loaded from disk when the registry is built",
+    )]);
+
     let default_tmp = TempDir::new().unwrap();
     let default_config = Config {
         data_dir: default_tmp.path().join("data"),
@@ -1050,6 +1060,7 @@ async fn cli_reserved_names_match_the_names_refused_to_plugins() {
     let maximal_tmp = TempDir::new().unwrap();
     let maximal = maximal_config(&maximal_tmp);
 
+    let mut refused_under_some_config = std::collections::BTreeSet::new();
     for (label, tmp, config, agent_alias) in [
         ("default", &default_tmp, &default_config, "default"),
         ("minimal", &minimal_tmp, &minimal, "lean"),
@@ -1065,7 +1076,18 @@ async fn cli_reserved_names_match_the_names_refused_to_plugins() {
                 .into_iter()
                 .map(String::from)
                 .collect();
-        let cli_only: Vec<&String> = reserved.difference(&refused).collect();
+        for (name, reason) in &reserved_without_a_gate {
+            assert!(
+                reserved.contains(*name),
+                "{label} config: `{name}` is listed here as reserved by the CLI on every \
+                 host ({reason}), but `reserved_builtin_tool_names` leaves it out. Drop it \
+                 from the list so its new gate is compared like the others."
+            );
+        }
+        let cli_only: Vec<&String> = reserved
+            .difference(&refused)
+            .filter(|name| !reserved_without_a_gate.contains_key(name.as_str()))
+            .collect();
         let registry_only: Vec<&String> = refused.difference(&reserved).collect();
         assert!(
             cli_only.is_empty() && registry_only.is_empty(),
@@ -1075,7 +1097,19 @@ async fn cli_reserved_names_match_the_names_refused_to_plugins() {
              `declared_in_this_configuration` in crates/zeroclaw-tools/src/inventory.rs \
              back in line with the gates in `all_tools_with_runtime`."
         );
+        refused_under_some_config.extend(refused);
     }
+
+    let never_refused: Vec<&&str> = reserved_without_a_gate
+        .keys()
+        .filter(|name| !refused_under_some_config.contains(**name))
+        .collect();
+    assert!(
+        never_refused.is_empty(),
+        "names listed as reserved by the CLI on every host that the factory refuses to a \
+         plugin under none of these configs; switch each one's gate on in maximal_config \
+         or stop reserving it: {never_refused:?}"
+    );
 }
 
 #[test]
