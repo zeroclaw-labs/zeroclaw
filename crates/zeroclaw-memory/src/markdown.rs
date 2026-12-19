@@ -516,6 +516,12 @@ mod tests {
         bytes
     }
 
+    fn utf16be_with_bom(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFE, 0xFF];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        bytes
+    }
+
     #[tokio::test]
     async fn markdown_name() {
         let (_tmp, mem) = temp_workspace();
@@ -689,6 +695,53 @@ mod tests {
         let decoded = String::from_utf16(&units).unwrap();
         assert!(decoded.contains("旧日记"));
         assert!(decoded.contains("- **note**: new entry"));
+    }
+
+    #[tokio::test]
+    async fn utf16be_daily_log_is_read_and_appended_in_utf16be() {
+        let (_tmp, mem) = temp_workspace();
+        fs::create_dir_all(mem.memory_dir()).await.unwrap();
+        let before = utf16be_with_bom("# Daily Log\n\n- 旧日记\n");
+        fs::write(mem.daily_path(), &before).await.unwrap();
+
+        mem.store("note", "new entry", MemoryCategory::Daily, None)
+            .await
+            .unwrap();
+
+        let daily = mem.list(Some(&MemoryCategory::Daily), None).await.unwrap();
+        assert_eq!(daily.len(), 2);
+        assert_eq!(daily[0].content, "旧日记");
+        assert_eq!(daily[1].content, "**note**: new entry");
+
+        let bytes = std::fs::read(mem.daily_path()).unwrap();
+        assert!(bytes.starts_with(&before));
+        let appended: Vec<u8> = "\n- **note**: new entry\n"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert_eq!(&bytes[before.len()..], appended.as_slice());
+    }
+
+    #[tokio::test]
+    async fn utf8_bom_daily_log_is_read_and_appended_as_utf8() {
+        let (_tmp, mem) = temp_workspace();
+        fs::create_dir_all(mem.memory_dir()).await.unwrap();
+        let mut before = vec![0xEF, 0xBB, 0xBF];
+        before.extend("# Daily Log\n\n- existing\n".as_bytes());
+        fs::write(mem.daily_path(), &before).await.unwrap();
+
+        mem.store("note", "new entry", MemoryCategory::Daily, None)
+            .await
+            .unwrap();
+
+        let daily = mem.list(Some(&MemoryCategory::Daily), None).await.unwrap();
+        assert_eq!(daily.len(), 2);
+        assert_eq!(daily[0].content, "existing");
+        assert_eq!(daily[1].content, "**note**: new entry");
+
+        let bytes = std::fs::read(mem.daily_path()).unwrap();
+        assert!(bytes.starts_with(&before));
+        assert_eq!(&bytes[before.len()..], b"\n- **note**: new entry\n");
     }
 
     #[tokio::test]
