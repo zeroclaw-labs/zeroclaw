@@ -1513,7 +1513,7 @@ impl OpenAiCodexModelProvider {
             reasoning: ResponsesReasoningOptions {
                 effort: resolve_reasoning_effort(
                     normalized_model,
-                    self.reasoning_effort.as_deref(),
+                    zeroclaw_api::reasoning_effort_override().or(self.reasoning_effort.as_deref()),
                 ),
                 summary: "auto".to_string(),
             },
@@ -1742,6 +1742,8 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let tools = request.tools.map(|items| items.to_vec());
         let model = model.to_string();
         let count_tokens = options.count_tokens;
+        // Task-locals do not cross `spawn!`.
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
         let handle = ::zeroclaw_spawn::spawn!(async move {
@@ -1790,7 +1792,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 reasoning: ResponsesReasoningOptions {
                     effort: resolve_reasoning_effort(
                         normalized_model,
-                        provider.reasoning_effort.as_deref(),
+                        turn_effort.or(provider.reasoning_effort.as_deref()),
                     ),
                     summary: "auto".to_string(),
                 },
