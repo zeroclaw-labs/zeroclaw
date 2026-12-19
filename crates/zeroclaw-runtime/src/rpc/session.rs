@@ -1785,19 +1785,6 @@ impl SessionStore {
             .await
     }
 
-    pub async fn history_slice_from(
-        &self,
-        id: &str,
-        from: usize,
-    ) -> Option<Vec<zeroclaw_api::model_provider::ConversationMessage>> {
-        self.with_current_agent(id, |agent| {
-            // Saturate: trimming may shift indices past `from` between polls.
-            let history = agent.history();
-            history[from.min(history.len())..].to_vec()
-        })
-        .await
-    }
-
     pub async fn remove(&self, id: &str) -> bool {
         if let Some((_, _, token)) = self
             .cancel_tokens

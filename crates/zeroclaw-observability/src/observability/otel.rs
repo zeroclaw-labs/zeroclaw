@@ -601,23 +601,21 @@ impl Observer for OtelObserver {
                 messages,
             } => {
                 let secs = duration.as_secs_f64();
-                let attrs = [
+                let metric_attrs = [
                     KeyValue::new("gen_ai.provider.name", model_provider.clone()),
                     KeyValue::new("gen_ai.request.model", model.clone()),
                     KeyValue::new("gen_ai.response.model", model.clone()),
                     KeyValue::new("gen_ai.operation.name", "llm.response"),
                     KeyValue::new("success", *success),
-                    KeyValue::new("duration_s", secs),
                     KeyValue::new("zeroclaw.channel", channel.clone().unwrap_or_default()),
                     KeyValue::new("gen_ai.agent.name", agent_alias.clone().unwrap_or_default()),
                     KeyValue::new(
                         "zeroclaw.parent_agent_alias",
                         parent_agent_alias.clone().unwrap_or_default(),
                     ),
-                    KeyValue::new("zeroclaw.turn_id", turn_id.clone().unwrap_or_default()),
                 ];
-                self.llm_calls.add(1, &attrs);
-                self.llm_duration.record(secs, &attrs);
+                self.llm_calls.add(1, &metric_attrs);
+                self.llm_duration.record(secs, &metric_attrs);
 
                 let mut span_attrs = vec![
                     KeyValue::new("gen_ai.provider.name", model_provider.clone()),
