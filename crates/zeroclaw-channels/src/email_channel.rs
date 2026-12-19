@@ -2849,6 +2849,7 @@ mod tests {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            unfurl: Default::default(),
         }
     }
 
