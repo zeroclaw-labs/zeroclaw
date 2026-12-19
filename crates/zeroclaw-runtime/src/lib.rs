@@ -3,6 +3,7 @@
     clippy::useless_format,
     clippy::manual_inspect
 )]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 //! Agent runtime — orchestration, security, observability, cron, SOP, skills, hardware, and more.
 
 pub use zeroclaw_i18n as i18n;

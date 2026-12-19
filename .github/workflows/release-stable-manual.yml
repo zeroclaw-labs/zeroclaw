@@ -33,6 +33,7 @@ env:
 jobs:
   validate:
     name: Validate Version
+    needs: [release-notes]
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.check.outputs.tag }}
@@ -43,6 +44,7 @@ jobs:
         id: check
         shell: bash
         env:
+          NOTES_DIGEST: ${{ needs.release-notes.outputs.digest }}
           INPUT_VERSION: ${{ inputs.version || '' }}
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
@@ -69,6 +71,8 @@ jobs:
           fi
 
           tag="v${input_version}"
+          # A missing job output must block every publisher, including Docker.
+          python3 -I scripts/github/stable_release_notes.py check "$tag" "$NOTES_DIGEST"
 
           # Only check tag existence for manual dispatch (tag push means it already exists)
           if [[ "$EVENT_NAME" != "push" ]]; then
@@ -119,88 +123,16 @@ jobs:
     name: Generate Release Notes
     runs-on: ubuntu-latest
     outputs:
-      notes: ${{ steps.notes.outputs.body }}
+      digest: ${{ steps.notes.outputs.digest }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
-      - name: Build release notes
+          persist-credentials: false
+      - name: Validate the reviewed changelog
         id: notes
-        shell: bash
         env:
-          INPUT_VERSION: ${{ inputs.version || '' }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-
-          # Resolve version from tag push or manual input
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            INPUT_VERSION="${REF_NAME#v}"
-          fi
-
-          # Find the previous stable tag (exclude beta tags)
-          PREV_TAG=$(git tag --sort=-creatordate | grep -vE '\-beta\.' | grep -v "^v${INPUT_VERSION}$" | head -1 || echo "")
-          if [ -z "$PREV_TAG" ]; then
-            RANGE="HEAD"
-          else
-            RANGE="${PREV_TAG}..HEAD"
-          fi
-
-          # If a hand-written changelog exists, use it as the release body
-          # and skip the auto-generated notes entirely.
-          if [ -f "CHANGELOG-next.md" ]; then
-            echo "Using CHANGELOG-next.md as release notes"
-            BODY=$(cat CHANGELOG-next.md)
-          else
-            # Extract features only — skip bug fixes for clean release notes
-            FEATURES=$(git log "$RANGE" --pretty=format:"%s" --no-merges \
-              | grep -iE '^feat(\(|:)' \
-              | sed 's/^feat(\([^)]*\)): /\1: /' \
-              | sed 's/^feat: //' \
-              | sed 's/ (#[0-9]*)$//' \
-              | sort -uf \
-              | while IFS= read -r line; do echo "- ${line}"; done || true)
-
-            if [ -z "$FEATURES" ]; then
-              FEATURES="- Incremental improvements and polish"
-            fi
-
-            # Collect ALL unique contributors: git authors + Co-Authored-By
-            GIT_AUTHORS=$(git log "$RANGE" --pretty=format:"%an" --no-merges | sort -uf || true)
-            CO_AUTHORS=$(git log "$RANGE" --pretty=format:"%b" --no-merges \
-              | grep -ioE 'Co-Authored-By: *[^<]+' \
-              | sed 's/Co-Authored-By: *//i' \
-              | sed 's/ *$//' \
-              | sort -uf || true)
-
-            # Merge, deduplicate, and filter out bots
-            ALL_CONTRIBUTORS=$(printf "%s\n%s" "$GIT_AUTHORS" "$CO_AUTHORS" \
-              | sort -uf \
-              | grep -v '^$' \
-              | grep -viE '\[bot\]$|^dependabot|^github-actions|^copilot|^ZeroClaw Bot|^ZeroClaw Runner|^ZeroClaw Agent|^blacksmith' \
-              | while IFS= read -r name; do echo "- ${name}"; done || true)
-
-            BODY=$(cat <<NOTES_EOF
-          ## What's New
-
-          ${FEATURES}
-
-          ## Contributors
-
-          ${ALL_CONTRIBUTORS}
-
-          ---
-          *Full changelog: ${PREV_TAG}...v${INPUT_VERSION}*
-          NOTES_EOF
-            )
-          fi
-
-          {
-            echo "body<<BODY_EOF"
-            echo "$BODY"
-            echo "BODY_EOF"
-          } >> "$GITHUB_OUTPUT"
+          TAG: ${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+        run: python3 -I scripts/github/stable_release_notes.py review "$TAG" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.target }}
@@ -338,8 +270,22 @@ jobs:
           # (2026-10-15 source 88f69013, matched variants B/C).
           BINARY_SIZE_HARD_LIMIT: "83886080"
 
+      # Signing runs on a fresh runner. Only final archives may match the
+      # zeroclaw-* download pattern used by publish.
+      - name: Stage macOS CLI binaries for signing
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: macos-input-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/zeroclaw
+            target/${{ matrix.target }}/release/zerocode
+            target/${{ matrix.target }}/release/zerorelay
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Package (Unix)
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" "${{ matrix.artifact }}" "${{ matrix.ext }}" "$RUNNER_OS"
 
       - name: Package (Windows)
@@ -348,6 +294,7 @@ jobs:
         run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" "${{ matrix.artifact }}" "${{ matrix.ext }}" "$RUNNER_OS"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: runner.os != 'macOS'
         with:
           name: zeroclaw-${{ matrix.target }}
           path: zeroclaw-${{ matrix.target }}.${{ matrix.ext }}
@@ -805,9 +752,48 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  sign-macos-cli:
+    name: Sign and notarize ${{ matrix.target }} CLI
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: macos-input-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release
+      - name: Sign and notarize CLI binaries
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: python3 scripts/release/sign_macos_cli.py "target/${{ matrix.target }}/release"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: web-dist
+          path: web/dist/
+      - name: Package signed CLI
+        run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" zeroclaw tar.gz "$RUNNER_OS"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-${{ matrix.target }}
+          path: zeroclaw-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   plugin-smoke:
     name: Plugin Smoke ${{ matrix.target }}
-    needs: [build, plugin-smoke-packages]
+    needs: [build, sign-macos-cli, plugin-smoke-packages]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -882,13 +868,15 @@ jobs:
 
   publish:
     name: Publish Stable Release
+    outputs:
+      body_digest: ${{ steps.seal.outputs.digest }}
     # The Linux/Windows desktop jobs are continue-on-error: listing them in
     # needs only sequences the download; their failure cannot block publish.
     # crates-preflight is a hard gate: a release whose crates cannot publish
     # must fail before the GitHub Release makes the version public.
     # plugin-smoke is a hard gate too: an archive that cannot execute a plugin
     # on its own platform must not become the release.
-    needs: [validate, release-notes, build, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]
+    needs: [validate, release-notes, build, sign-macos-cli, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -901,6 +889,12 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore and verify notes from the same checkout
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          NOTES_DIGEST: ${{ needs.release-notes.outputs.digest }}
+        run: python3 -I scripts/github/stable_release_notes.py prepare "$TAG" "$NOTES_DIGEST"
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -1102,11 +1096,6 @@ jobs:
         with:
           subject-path: release-assets/zeroclaw-${{ needs.validate.outputs.tag }}-verification.tar.gz
 
-      - name: Write release notes
-        env:
-          NOTES: ${{ needs.release-notes.outputs.notes }}
-        run: printf '%s\n' "$NOTES" > release-notes.md
-
       - name: Append verification instructions to release notes
         env:
           PAYLOAD_ATTEST_OUTCOME: ${{ steps.attest_payloads.outcome }}
@@ -1188,6 +1177,13 @@ jobs:
           VERIFY_EOF
           fi
 
+      - name: Check the complete release body before publication
+        id: seal
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          NOTES_DIGEST: ${{ needs.release-notes.outputs.digest }}
+        run: python3 -I scripts/github/stable_release_notes.py seal "$TAG" "$NOTES_DIGEST" >> "$GITHUB_OUTPUT"
+
       - name: Create tag and release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1214,6 +1210,26 @@ jobs:
               --notes-file release-notes.md \
               --latest
           fi
+
+  verify-public-notes:
+    name: Verify published release notes
+    needs: [validate, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Compare the published body before making announcements
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          EXPECTED: ${{ needs.publish.outputs.body_digest }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
+            python3 -I scripts/github/stable_release_notes.py readback "$TAG" "$EXPECTED"
 
   redeploy-website:
     name: Trigger Website Redeploy
@@ -1422,29 +1438,32 @@ jobs:
   # Docker push can be slow; don't let it block announcements.
   tweet:
     name: Tweet Release
-    needs: [validate, publish, redeploy-website]
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    needs: [validate, publish, redeploy-website, verify-public-notes]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.verify-public-notes.result == 'success' }}
     uses: ./.github/workflows/tweet-release.yml
     with:
+      reviewed_changelog: true
       release_tag: ${{ needs.validate.outputs.tag }}
       release_url: https://github.com/zeroclaw-labs/zeroclaw/releases/tag/${{ needs.validate.outputs.tag }}
     secrets: inherit
 
   discord:
     name: Discord Announcement
-    needs: [validate, publish, redeploy-website]
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    needs: [validate, publish, redeploy-website, verify-public-notes]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.verify-public-notes.result == 'success' }}
     uses: ./.github/workflows/discord-release.yml
     with:
+      reviewed_changelog: true
       release_tag: ${{ needs.validate.outputs.tag }}
       release_url: https://github.com/zeroclaw-labs/zeroclaw/releases/tag/${{ needs.validate.outputs.tag }}
     secrets: inherit
 
   reddit:
     name: Reddit Release
-    needs: [validate, publish, redeploy-website]
+    needs: [validate, publish, redeploy-website, verify-public-notes]
     if: >-
       !cancelled() && needs.publish.result == 'success' &&
+      needs.verify-public-notes.result == 'success' &&
       github.repository == 'zeroclaw-labs/zeroclaw' &&
       (vars.REDDIT_ZEROCLAW_ENABLED == 'true' || vars.REDDIT_ZEROCLAWLABS_ENABLED == 'true')
     strategy:

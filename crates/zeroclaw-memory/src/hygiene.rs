@@ -393,7 +393,8 @@ fn prune_category_rows(
         "updated_at"
     };
     let sql = format!(
-        "DELETE FROM memories WHERE category = ?1 AND {timestamp_col} < ?2 AND pinned = 0",
+        "DELETE FROM memories
+         WHERE category = ?1 AND julianday({timestamp_col}) < julianday(?2) AND pinned = 0",
     );
     let affected = conn.execute(&sql, params![category, cutoff])?;
 

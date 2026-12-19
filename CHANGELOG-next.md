@@ -142,6 +142,8 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
   - Write-only workspace grants no longer allow uploads and edits (#12151, closes #12144).
   - `glob_search` applies the allowed-root check to `~/` and drive-letter patterns (#13120, closes #13116).
   - Unix credential files and macOS user-state directories are forbidden by default (#13076, closes #12139).
+  - Agent-spawned zsh and bash commands skip user startup files (#12937, closes #12138).
+    Native shell commands also remove inherited `BASH_ENV` and `ENV` startup hooks. Fresh default path policies forbid shell startup files. Existing serialized `forbidden_paths` lists are unchanged; add those entries manually if desired.
   - MCP tool arguments go through `forbidden_paths` and `workspace_only` (#12800, closes #12799).
   - The Windows private-directory check accepts the token owner as well as the user (#13097).
 - **Network and untrusted input**
@@ -204,6 +206,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 |---|---|
 | Source builds | The version stamp refreshes after a commit on a branch with packed refs (#12471) |
 | Release builds | Repeat packaging runs use separate staging directories (#12468). The web bundle hash handles filenames that need escaping (#12470) |
+| Observability | Remove `zeroclaw.turn_id` and `duration_s` from OTel LLM metric attributes to prevent cardinality overflow. Both remain available on tracing spans; affected metric queries need updating (#13320). |
 | Installation | The generated Windows guide reads the current prebuilt installer (#12571) |
 | macOS | The release workflow retries notarization and stapling of the desktop installer (#12575) |
 | Providers | Gemini honours `timeout_secs` (#13229) and `max_tokens` (#12851) |

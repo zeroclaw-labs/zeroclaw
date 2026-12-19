@@ -108,13 +108,11 @@ pub(crate) fn localized_lifecycle_progress(event: ProgressEvent) -> String {
 
 /// Truncate a string to `max_chars` Unicode characters, appending "..." if truncated.
 pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => {
-            let truncated = &s[..idx];
-            format!("{}...", truncated.trim_end())
-        }
-        None => s.to_string(),
+    if s.chars().nth(max_chars).is_none() {
+        return s.to_string();
     }
+    let truncated: String = s.chars().take(max_chars).collect();
+    format!("{}...", truncated.trim_end())
 }
 
 /// Returns the largest UTF-8 character boundary at or before `max_bytes`.
@@ -125,6 +123,85 @@ pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
 pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     // Keep downstream callers source-compatible without retaining duplicate boundary logic.
     s.floor_char_boundary(max_bytes)
+}
+
+/// Check a marker path before resolving it on disk. Returns the candidate and
+/// its lexically normalized path relative to the workspace. Callers resolving
+/// the candidate must also check canonical containment for symlinks.
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-lark",
+    feature = "channel-matrix",
+    feature = "channel-qq",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram",
+    feature = "whatsapp-web"
+))]
+pub(crate) fn check_workspace_attachment_path(
+    target: &std::path::Path,
+    workspace: &std::path::Path,
+    workspace_canon: &std::path::Path,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::path::{Component, Path, Prefix};
+    use zeroclaw_config::paths::normalize_lexical;
+
+    // Reject Windows network and device spellings even where Path treats
+    // backslashes as filename characters. Allow verbatim disk paths.
+    let raw = target.as_os_str().as_encoded_bytes();
+    let has_namespace_prefix = matches!(raw, [b'\\' | b'/', b'\\' | b'/', ..]);
+    let is_verbatim_disk = matches!(
+        raw,
+        [b'\\', b'\\', b'?', b'\\', drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()
+    );
+    if has_namespace_prefix && !is_verbatim_disk {
+        return None;
+    }
+
+    let has_local_prefix = |path: &Path| {
+        !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    };
+    if !has_local_prefix(target) {
+        return None;
+    }
+    let candidate = workspace_canon.join(target);
+    if !has_local_prefix(&candidate) {
+        return None;
+    }
+
+    let normalized = normalize_lexical(&candidate);
+    let workspace_norm = normalize_lexical(workspace);
+    let relative = [workspace_canon, &workspace_norm]
+        .into_iter()
+        .filter(|root| root.is_absolute())
+        .find_map(|root| {
+            if let Ok(relative) = normalized.strip_prefix(root) {
+                return Some(relative);
+            }
+            #[cfg(windows)]
+            {
+                // Canonical paths use a verbatim drive prefix. Compare the
+                // drive and remaining components to accept either spelling.
+                let drive = |component| match component {
+                    Some(Component::Prefix(prefix)) => match prefix.kind() {
+                        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut target = normalized.components();
+                let mut root = root.components();
+                if drive(target.next())? == drive(root.next())?
+                    && root.all(|component| target.next() == Some(component))
+                {
+                    return Some(target.as_path());
+                }
+            }
+            None
+        })?;
+    Some((candidate, relative.to_path_buf()))
 }
 
 #[cfg(any(test, feature = "channel-qq", feature = "channel-telegram"))]
@@ -148,95 +225,29 @@ pub(crate) fn read_workspace_attachment_limited(
     use cap_std::ambient_authority;
     use cap_std::fs::Dir;
     use std::io::Read;
-    use std::path::{Component, Path, PathBuf};
-
-    fn normalize_lexical(path: &Path) -> PathBuf {
-        let mut normalized = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    normalized.pop();
-                }
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-        normalized
-    }
+    use std::path::Path;
 
     let workspace_dir = workspace_dir.ok_or_else(|| {
         anyhow::Error::msg(
             "workspace directory is not configured; cannot send local attachment path",
         )
     })?;
-    let workspace_norm = normalize_lexical(workspace_dir);
     let workspace_canon = std::fs::canonicalize(workspace_dir).with_context(|| {
         format!(
             "workspace_dir {} could not be canonicalized",
             workspace_dir.display()
         )
     })?;
-    let root_dir =
-        Dir::open_ambient_dir(&workspace_canon, ambient_authority()).with_context(|| {
+    let target = raw_target.trim();
+    let target = target.strip_prefix("file://").unwrap_or(target);
+    let target = Path::new(target.strip_prefix("/workspace/").unwrap_or(target));
+    let (_, rel_path) = check_workspace_attachment_path(target, workspace_dir, &workspace_canon)
+        .with_context(|| {
             format!(
-                "workspace_dir {} could not be opened",
+                "attachment path {raw_target} resolves outside workspace {}",
                 workspace_canon.display()
             )
         })?;
-
-    let target = raw_target.trim();
-    let target = target.strip_prefix("file://").unwrap_or(target);
-
-    let rel_path: PathBuf = if let Some(rel) = target.strip_prefix("/workspace/") {
-        let candidate = normalize_lexical(&workspace_canon.join(rel));
-        candidate
-            .strip_prefix(&workspace_canon)
-            .map(Path::to_path_buf)
-            .map_err(|_| {
-                anyhow::Error::msg(format!(
-                    "attachment path {raw_target} resolves outside workspace {}",
-                    workspace_canon.display()
-                ))
-            })?
-    } else {
-        let raw_path = Path::new(target);
-        if raw_path.is_absolute() {
-            // Try matching against both the canonical workspace prefix and the
-            // lexically normalized configured workspace prefix so symlinked
-            // workspaces (e.g. macOS `/var` -> `/private/var`, bind mounts) and
-            // Windows `\\?\C:\...` vs `C:\...` paths resolve cleanly before
-            // `cap-std` enforces strict handle confinement.
-            let norm_abs = normalize_lexical(raw_path);
-            norm_abs
-                .strip_prefix(&workspace_canon)
-                .or_else(|_| norm_abs.strip_prefix(&workspace_norm))
-                .map(Path::to_path_buf)
-                .or_else(|_| {
-                    let canon = std::fs::canonicalize(&norm_abs)?;
-                    canon
-                        .strip_prefix(&workspace_canon)
-                        .map(Path::to_path_buf)
-                        .map_err(anyhow::Error::from)
-                })
-                .map_err(|_| {
-                    anyhow::Error::msg(format!(
-                        "attachment path {raw_target} resolves outside workspace {}",
-                        workspace_canon.display()
-                    ))
-                })?
-        } else {
-            let candidate = normalize_lexical(&workspace_canon.join(raw_path));
-            candidate
-                .strip_prefix(&workspace_canon)
-                .map(Path::to_path_buf)
-                .map_err(|_| {
-                    anyhow::Error::msg(format!(
-                        "attachment path {raw_target} resolves outside workspace {}",
-                        workspace_canon.display()
-                    ))
-                })?
-        }
-    };
 
     if rel_path.as_os_str().is_empty() {
         anyhow::bail!("attachment path is not a regular file: {raw_target}");
@@ -247,6 +258,13 @@ pub(crate) fn read_workspace_attachment_limited(
     // a pre-existing or concurrently swapped FIFO/special file always returns
     // promptly without blocking a worker thread, then verify `is_file()` and
     // read bounded bytes directly from that exact file handle.
+    let root_dir =
+        Dir::open_ambient_dir(&workspace_canon, ambient_authority()).with_context(|| {
+            format!(
+                "workspace_dir {} could not be opened",
+                workspace_canon.display()
+            )
+        })?;
     let mut open_opts = cap_std::fs::OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
@@ -396,19 +414,17 @@ pub(crate) fn parse_attachment_markers_of_kinds(
 ) -> (String, Vec<(String, String)>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_start) = message[cursor..].find('[') {
-        let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
 
-        let Some(rel_end) = message[start..].find(']') else {
-            cleaned.push_str(&message[start..]);
-            cursor = message.len();
+        let Some((marker_text, after_close)) = after_open.split_once(']') else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = start + rel_end;
-        let marker_text = &message[start + 1..end];
 
         let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
             let kind_upper = kind.trim().to_ascii_uppercase();
@@ -422,15 +438,15 @@ pub(crate) fn parse_attachment_markers_of_kinds(
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[start..=end]);
+            cleaned.push('[');
+            cleaned.push_str(marker_text);
+            cleaned.push(']');
         }
 
-        cursor = end + 1;
+        rest = after_close;
     }
 
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -462,11 +478,9 @@ fn leading_bracket_skip_reason(content: &str) -> Option<&'static str> {
     }
 
     // No closing bracket at all, so nothing identifies this as a tag.
-    let Some(close) = after_open.find(']') else {
+    let Some((inner, tail)) = after_open.split_once(']') else {
         return Some("unclosed_bracket");
     };
-    let inner = &after_open[..close];
-    let tail = &after_open[close + 1..];
 
     // Attachment markers always carry `:` (`[IMAGE:/path]`), because both
     // parsers key on `split_once(':')`. Audio tags never do, so the colon is
@@ -540,10 +554,9 @@ impl WhatsAppLocation {
         fn next_field(s: &str) -> (&str, &str) {
             let s = s.trim();
             if let Some(inner) = s.strip_prefix('"') {
-                if let Some(end) = inner.find('"') {
+                if let Some((field, after_quote)) = inner.split_once('"') {
                     // Quoted field: grab everything up to the closing quote.
-                    let field = &inner[..end];
-                    let rest = inner[end + 1..].trim();
+                    let rest = after_quote.trim();
                     let rest = match rest.strip_prefix(',') {
                         Some(s) => s.trim(),
                         None => "",
@@ -554,8 +567,8 @@ impl WhatsAppLocation {
                 return (inner, "");
             }
             // Plain field: split on the first comma.
-            match s.find(',') {
-                Some(pos) => (s[..pos].trim(), s[pos + 1..].trim()),
+            match s.split_once(',') {
+                Some((field, rest)) => (field.trim(), rest.trim()),
                 None => (s, ""),
             }
         }
@@ -781,6 +794,10 @@ pub(crate) struct PendingApproval {
     pub(crate) sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
     pub(crate) destination: String,
     pub(crate) tool_name: String,
+    /// Actions this card actually presented; `None` means the channel does not
+    /// enforce the offered-set check yet. When `Some`, a callback whose action
+    /// is absent from the list is rejected as though it was never offered.
+    pub(crate) offered_actions: Option<Vec<zeroclaw_api::channel::ChannelApprovalResponse>>,
 }
 
 #[cfg(any(
@@ -857,6 +874,12 @@ pub(crate) async fn resolve_pending_approval_with_tool(
         return (PendingApprovalResolution::NotFound, None);
     };
     if !responder_allowed || destination.is_empty() || pending.destination != destination {
+        return (PendingApprovalResolution::Rejected, None);
+    }
+
+    if let Some(offered) = &pending.offered_actions
+        && !offered.contains(&response)
+    {
         return (PendingApprovalResolution::Rejected, None);
     }
 
@@ -1474,6 +1497,90 @@ mod tests {
         );
     }
 
+    // Multi-byte text around every split point of the helpers below, pinned
+    // against the byte-indexed implementations they replaced.
+
+    #[test]
+    fn truncate_with_ellipsis_counts_characters_in_multibyte_text() {
+        assert_eq!(truncate_with_ellipsis("日本語テキスト", 3), "日本語...");
+        assert_eq!(truncate_with_ellipsis("日本語", 3), "日本語");
+        assert_eq!(truncate_with_ellipsis("ab 日本", 3), "ab...");
+        assert_eq!(truncate_with_ellipsis("🌍🌍🌍", 2), "🌍🌍...");
+        assert_eq!(truncate_with_ellipsis("日", 0), "...");
+        assert_eq!(truncate_with_ellipsis("", 0), "");
+    }
+
+    #[test]
+    fn parse_attachment_markers_handles_multibyte_text_around_markers() {
+        assert_eq!(
+            parse_attachment_markers("前[IMAGE:/tmp/写真.png]後[注意]終"),
+            (
+                "前後[注意]終".to_string(),
+                vec![("IMAGE".to_string(), "/tmp/写真.png".to_string())]
+            )
+        );
+        assert_eq!(
+            parse_attachment_markers("前[IMAGE:写真"),
+            ("前[IMAGE:写真".to_string(), Vec::new())
+        );
+        assert_eq!(
+            parse_attachment_markers("[[IMAGE:写]真]"),
+            ("[[IMAGE:写]真]".to_string(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn leading_bracket_classifier_handles_multibyte_tags() {
+        assert_eq!(leading_bracket_skip_reason("[ささやき]こんにちは"), None);
+        assert_eq!(
+            leading_bracket_skip_reason("[長い長い長い長い長い長]本文"),
+            Some("bracketed_prefix")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[画像:/tmp/写真]"),
+            Some("attachment_marker")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[リンク](https://example.com)"),
+            Some("markdown_link")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[未完"),
+            Some("unclosed_bracket")
+        );
+    }
+
+    #[test]
+    fn location_marker_parses_multibyte_name_and_address() {
+        assert_eq!(
+            WhatsAppLocation::parse("35.6, 139.7, \"東京, タワー\", 住所 日本"),
+            Some(WhatsAppLocation {
+                lat: 35.6,
+                lng: 139.7,
+                name: Some("東京, タワー".to_string()),
+                address: Some("住所 日本".to_string()),
+            })
+        );
+        assert_eq!(
+            WhatsAppLocation::parse("1,2,名前,住所, 二"),
+            Some(WhatsAppLocation {
+                lat: 1.0,
+                lng: 2.0,
+                name: Some("名前".to_string()),
+                address: Some("住所, 二".to_string()),
+            })
+        );
+        assert_eq!(
+            WhatsAppLocation::parse("1,2,\"未完の名前"),
+            Some(WhatsAppLocation {
+                lat: 1.0,
+                lng: 2.0,
+                name: Some("未完の名前".to_string()),
+                address: None,
+            })
+        );
+    }
+
     #[test]
     fn new_approval_token_is_6_char_alphanumeric() {
         let token = super::new_approval_token();
@@ -1781,6 +1888,7 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -1855,6 +1963,7 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -1872,6 +1981,155 @@ mod tests {
             "a consumed approval must not fall through after its receiver closes"
         );
         assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_resolution_rejects_unoffered_action() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending.lock().await.insert(
+            "approval-id".to_string(),
+            PendingApproval {
+                sender: tx,
+                destination: "room-a".to_string(),
+                tool_name: "tool".to_string(),
+                offered_actions: Some(vec![
+                    ChannelApprovalResponse::Approve,
+                    ChannelApprovalResponse::Deny,
+                ]),
+            },
+        );
+
+        // A callback action that the card never offered must not consume the
+        // pending approval or reach the receiver.
+        let forged = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::AlwaysApprove,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(forged, PendingApprovalResolution::Rejected);
+        assert!(pending.lock().await.contains_key("approval-id"));
+
+        // An action the card did offer still resolves normally.
+        let offered = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::Approve,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(offered, PendingApprovalResolution::Resolved);
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert!(pending.lock().await.is_empty());
+    }
+
+    #[test]
+    fn check_workspace_attachment_path_refuses_network_and_device_prefixes() {
+        use std::path::Path;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_canon = workspace.path().canonicalize().unwrap();
+        for target in [
+            r"\\server.invalid\share\image.png",
+            r"\\server.invalid@80\share\image.png",
+            r"\\?\UNC\server.invalid\share\image.png",
+            r"\\.\pipe\example",
+            "//server.invalid/share/image.png",
+        ] {
+            assert!(
+                check_workspace_attachment_path(
+                    Path::new(target),
+                    workspace.path(),
+                    &workspace_canon
+                )
+                .is_none(),
+                "accepted {target}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_workspace_attachment_path_accepts_both_windows_disk_prefixes() {
+        use std::path::Path;
+
+        let workspace = Path::new(r"C:\workspace-alias");
+        let workspace_canon = Path::new(r"\\?\C:\workspace");
+        for target in [
+            r"C:\workspace-alias\file.txt",
+            r"\\?\C:\workspace-alias\file.txt",
+            r"C:\workspace\file.txt",
+            r"\\?\C:\workspace\file.txt",
+            r"file.txt",
+        ] {
+            let (_, relative) =
+                check_workspace_attachment_path(Path::new(target), workspace, workspace_canon)
+                    .unwrap_or_else(|| panic!("refused {target}"));
+            assert_eq!(relative, Path::new("file.txt"), "{target}");
+        }
+
+        for target in [r"D:\workspace\file.txt", r"C:workspace\file.txt"] {
+            assert!(
+                check_workspace_attachment_path(Path::new(target), workspace, workspace_canon)
+                    .is_none(),
+                "accepted {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_workspace_attachment_limited_rejects_paths_before_opening() {
+        use std::io::{Error, ErrorKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let outside = workspace.join("..").join("missing.txt");
+        for target in [
+            outside.to_str().unwrap(),
+            r"file://\\server.invalid\share\image.png",
+            r"/workspace/\\server.invalid@80\share\image.png",
+        ] {
+            let result = read_workspace_attachment_limited(Some(&workspace), target, 64);
+            let err = result.err().expect("target must be refused");
+            assert!(
+                err.to_string().contains("resolves outside workspace"),
+                "{err}"
+            );
+        }
+
+        let result = read_workspace_attachment_limited(Some(&workspace), "missing.txt", 64);
+        let err = result.err().expect("file should be missing");
+        assert_eq!(
+            err.downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_workspace_attachment_limited_refuses_an_alias_outside_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("file.txt"), b"inside").unwrap();
+        let alias = root.path().join("outside-alias");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        let target = alias.join("file.txt");
+
+        let result =
+            read_workspace_attachment_limited(Some(&workspace), target.to_str().unwrap(), 64);
+        let err = result.err().expect("external alias must be refused");
+        assert!(
+            err.to_string().contains("resolves outside workspace"),
+            "{err}"
+        );
     }
 
     #[test]
