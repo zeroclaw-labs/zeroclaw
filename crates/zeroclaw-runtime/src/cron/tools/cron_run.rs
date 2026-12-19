@@ -297,7 +297,7 @@ impl Tool for CronRunTool {
                 "status": result.status,
                 "duration_ms": result.duration_ms,
                 "output": result.output,
-                "delivery": result.delivery.map(|delivery| delivery.as_str()),
+                "delivery": result.delivery.map(cron::scheduler::DeliveryDisposition::as_str),
                 "output_delivered": result.delivery == Some(cron::scheduler::DeliveryDisposition::Delivered),
                 "delivery_configured": has_configured_delivery(&job.delivery)
             }))?
