@@ -4,7 +4,7 @@ use super::call_prep::StreamToolCall;
 use super::context::TurnCtx;
 use super::events::{ProgressEvent, StreamDelta, send_progress};
 use super::redact::scrub_credentials;
-use crate::agent::tool_execution::ToolExecutionOutcome;
+use crate::agent::tool_execution::{CompletedToolExecution, ToolExecutionOutcome};
 use zeroclaw_tool_call_parser::ParsedToolCall;
 
 type OrderedOutcome = Option<(String, Option<String>, ToolExecutionOutcome)>;
@@ -13,12 +13,28 @@ type OrderedOutcome = Option<(String, Option<String>, ToolExecutionOutcome)>;
 pub(crate) fn store_executed_outcomes(
     indices: &[usize],
     calls: &[ParsedToolCall],
-    outcomes: impl IntoIterator<Item = ToolExecutionOutcome>,
+    outcomes: impl IntoIterator<Item = CompletedToolExecution>,
     ordered_results: &mut [OrderedOutcome],
-) {
-    for ((idx, call), outcome) in indices.iter().zip(calls).zip(outcomes) {
-        ordered_results[*idx] = Some((call.name.clone(), call.tool_call_id.clone(), outcome));
-    }
+) -> Vec<(bool, bool)> {
+    // Transient notification metadata comes from the executor's provenance.
+    // Move the outcomes into history storage without cloning result payloads.
+    indices
+        .iter()
+        .zip(calls)
+        .zip(outcomes)
+        .map(|((idx, call), completed)| {
+            let metadata = (
+                completed.executed_tool_name.is_some(),
+                completed.loop_refused,
+            );
+            ordered_results[*idx] = Some((
+                call.name.clone(),
+                call.tool_call_id.clone(),
+                completed.outcome,
+            ));
+            metadata
+        })
+        .collect()
 }
 
 pub(crate) async fn record_executed_outcomes(
@@ -26,13 +42,15 @@ pub(crate) async fn record_executed_outcomes(
     executable_indices: &[usize],
     executable_calls: &[ParsedToolCall],
     stream_calls: &[Option<StreamToolCall>],
+    completed_metadata: &[(bool, bool)],
     ordered_results: &[OrderedOutcome],
     iteration: usize,
 ) {
-    for ((idx, call), stream_call) in executable_indices
+    for (((idx, call), stream_call), &(was_executed, loop_refused)) in executable_indices
         .iter()
         .zip(executable_calls)
         .zip(stream_calls)
+        .zip(completed_metadata)
     {
         let Some((_, _, outcome)) = &ordered_results[*idx] else {
             continue;
@@ -44,45 +62,58 @@ pub(crate) async fn record_executed_outcomes(
 
         ::zeroclaw_log::record!(
             INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
-                .with_category(::zeroclaw_log::EventCategory::Tool)
-                .with_outcome(if outcome.success {
-                    ::zeroclaw_log::EventOutcome::Success
+            ::zeroclaw_log::Event::new(
+                module_path!(),
+                if was_executed {
+                    ::zeroclaw_log::Action::Complete
                 } else {
-                    ::zeroclaw_log::EventOutcome::Failure
-                })
-                .with_duration(u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX))
-                .with_attrs(::serde_json::json!({
-                    "model": ctx.model,
-                    "iteration": iteration + 1,
-                    "tool": call.name.clone(),
-                    "error_reason": outcome.error_reason.as_deref().map(scrub_credentials),
-                    "output": scrub_credentials(&outcome.output),
-                    "trace_id": ctx.turn_id,
-                })),
+                    ::zeroclaw_log::Action::Note
+                }
+            )
+            .with_category(::zeroclaw_log::EventCategory::Tool)
+            .with_outcome(if outcome.success {
+                ::zeroclaw_log::EventOutcome::Success
+            } else {
+                ::zeroclaw_log::EventOutcome::Failure
+            })
+            .with_duration(u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX))
+            .with_attrs(::serde_json::json!({
+                "model": ctx.model,
+                "iteration": iteration + 1,
+                "tool": call.name.clone(),
+                "error_reason": outcome.error_reason.as_deref().map(scrub_credentials),
+                "output": scrub_credentials(&outcome.output),
+                "trace_id": ctx.turn_id,
+            })),
             "tool_call_result"
         );
 
         // ── Hook: after_tool_call (void) ─────────────────
         if let Some(hooks) = ctx.hooks {
             let hook_context = crate::hooks::tool_call_hook_context(ctx.turn_id, iteration, *idx);
-            let tool_result_obj = crate::tools::ToolResult {
-                success: outcome.success,
-                output: outcome.output.clone().into(),
-                error: None,
-            };
-            // The prepared arguments travel with the completion call so
-            // argument-auditing hooks export what was actually dispatched and
-            // never need to retain arguments between the hook phases.
-            hooks
-                .fire_after_tool_call_with_context_and_args(
-                    &hook_context,
-                    &call.name,
-                    &call.arguments,
-                    &tool_result_obj,
-                    outcome.duration,
-                )
-                .await;
+            if loop_refused {
+                hooks
+                    .fire_tool_call_abandoned(&hook_context, &call.name)
+                    .await;
+            } else {
+                let tool_result_obj = crate::tools::ToolResult {
+                    success: outcome.success,
+                    output: outcome.output.clone().into(),
+                    error: None,
+                };
+                // The prepared arguments travel with the completion call so
+                // argument-auditing hooks export what was actually dispatched and
+                // never need to retain arguments between the hook phases.
+                hooks
+                    .fire_after_tool_call_with_context_and_args(
+                        &hook_context,
+                        &call.name,
+                        &call.arguments,
+                        &tool_result_obj,
+                        outcome.duration,
+                    )
+                    .await;
+            }
         }
 
         // ── Progress: tool completion ───────────────────────
@@ -108,7 +139,9 @@ pub(crate) async fn record_executed_outcomes(
                 .await;
         }
 
-        // Capture into the innermost live SOP step scope (no-op otherwise).
+        // The SOP ledger retains attempted calls too, including denied or
+        // unknown calls with their failed outcomes. This is separate from
+        // repetition tracking, which requires actual dispatch provenance.
         if crate::ports::sop::step_capture_active() {
             crate::ports::sop::record_step_tool_call(
                 &call.name,
