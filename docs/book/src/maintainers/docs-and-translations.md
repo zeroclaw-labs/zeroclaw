@@ -41,7 +41,7 @@ Routine English docs PRs may defer broad `.po` churn to a focused follow-up. Inc
 
 ## Filling app strings (Fluent)
 
-App strings live in `crates/zeroclaw-runtime/locales/`. English is the source of truth and is embedded at compile time.
+App strings live in `crates/zeroclaw-i18n/locales/`. English is the source of truth and is embedded at compile time.
 
 > **Runtime loading boundary.**
 >
