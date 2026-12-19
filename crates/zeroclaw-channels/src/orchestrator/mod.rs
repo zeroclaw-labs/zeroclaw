@@ -14184,7 +14184,8 @@ fn build_channel_by_id(
                     alias,
                     peer_resolver,
                 )
-                .with_proxy_url(dt.proxy_url.clone()),
+                .with_proxy_url(dt.proxy_url.clone())
+                .with_ack_reactions(config.channels.ack_reactions),
             ))
         }
         #[cfg(not(feature = "channel-dingtalk"))]
@@ -16272,7 +16273,8 @@ fn collect_configured_channels_with_authority(
                     alias.clone(),
                     peer_resolver,
                 )
-                .with_proxy_url(dt.proxy_url.clone()),
+                .with_proxy_url(dt.proxy_url.clone())
+                .with_ack_reactions(config.channels.ack_reactions),
             ),
         });
     }

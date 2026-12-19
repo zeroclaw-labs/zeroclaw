@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use tokio::time::{self, Instant as TokioInstant};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -21,6 +21,66 @@ const EMOTION_DONE: &str = "🥳Done";
 
 type TokenCache = Arc<Mutex<Option<(String, std::time::Instant)>>>;
 
+/// Log an access-token failure with a safe category/status only — never
+/// credentials or response bodies.
+fn log_token_failure(category: &str, status: Option<u16>) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({
+                "category": category,
+                "status": status,
+            })),
+        "dingtalk access token fetch failed"
+    );
+}
+
+/// Reaction target bound to one inbound message, keyed in the channel map
+/// by the `ChannelMessage.id` that the final reply carries in
+/// `SendMessage.in_reply_to`. The watch channels coordinate the Thinking
+/// retry task with completion: Done cancels pending retries and waits for
+/// any in-flight attempt to settle before swapping reactions.
+#[derive(Clone)]
+struct ReactionTarget {
+    msg_id: String,
+    conversation_id: String,
+    cancel_tx: Arc<watch::Sender<bool>>,
+    settled_rx: watch::Receiver<bool>,
+    created: std::time::Instant,
+}
+
+/// Thinking retry loop: attempts at 0/400/1200 ms until one succeeds or
+/// completion cancels it. Always signals `settled` on exit so the Done
+/// swap can wait for an in-flight attempt instead of racing it.
+async fn thinking_retry_loop<F, Fut>(
+    mut cancel_rx: watch::Receiver<bool>,
+    settled_tx: watch::Sender<bool>,
+    mut attempt: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for delay_ms in [0u64, 400, 1200] {
+        if *cancel_rx.borrow() {
+            break;
+        }
+        if delay_ms > 0 {
+            tokio::select! {
+                () = time::sleep(Duration::from_millis(delay_ms)) => {}
+                _ = cancel_rx.changed() => break,
+            }
+        }
+        if *cancel_rx.borrow() {
+            break;
+        }
+        if attempt().await {
+            break;
+        }
+    }
+    let _ = settled_tx.send(true);
+}
+
 /// Fetch (and cache) a DingTalk access token. Best-effort: None on failure.
 async fn dingtalk_access_token(
     client: &reqwest::Client,
@@ -33,15 +93,35 @@ async fn dingtalk_access_token(
     {
         return Some(token);
     }
-    let resp = client
+    let resp = match client
         .post("https://api.dingtalk.com/v1.0/oauth2/accessToken")
         .json(&serde_json::json!({"appKey": client_id, "appSecret": client_secret}))
         .timeout(Duration::from_secs(5))
         .send()
         .await
-        .ok()?;
-    let data: serde_json::Value = resp.json().await.ok()?;
-    let token = data.get("accessToken")?.as_str()?.to_string();
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            log_token_failure("request_error", e.status().map(|s| s.as_u16()));
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        log_token_failure("http_status", Some(resp.status().as_u16()));
+        return None;
+    }
+    let data: serde_json::Value = match resp.json().await {
+        Ok(data) => data,
+        Err(_) => {
+            log_token_failure("parse_error", None);
+            return None;
+        }
+    };
+    let Some(token) = data.get("accessToken").and_then(|v| v.as_str()) else {
+        log_token_failure("missing_token", None);
+        return None;
+    };
+    let token = token.to_string();
     let expire_in = data
         .get("expireIn")
         .and_then(|v| v.as_u64())
@@ -176,9 +256,13 @@ pub struct DingTalkChannel {
     /// Per-chat session webhooks for sending replies (chatID -> webhook URL).
     /// DingTalk provides a unique webhook URL with each incoming message.
     session_webhooks: Arc<RwLock<HashMap<String, String>>>,
-    /// Last inbound (msgId, conversationId) per chat/sender key, for
-    /// emotion feedback on the original message.
-    last_inbound: Arc<RwLock<HashMap<String, (String, String)>>>,
+    /// Emotion-feedback targets keyed by inbound `ChannelMessage.id`, so
+    /// Done lands on the exact message being answered even when messages
+    /// overlap in the same chat.
+    reaction_targets: Arc<RwLock<HashMap<String, ReactionTarget>>>,
+    /// Honor `[channels].ack_reactions`: when false, no Thinking/Done
+    /// tasks are started at all.
+    ack_reactions: bool,
     /// Cached DingTalk access token for emotion API calls.
     token_cache: TokenCache,
     /// Per-channel proxy URL override.
@@ -209,7 +293,8 @@ impl DingTalkChannel {
             alias: alias.into(),
             peer_resolver,
             session_webhooks: Arc::new(RwLock::new(HashMap::new())),
-            last_inbound: Arc::new(RwLock::new(HashMap::new())),
+            reaction_targets: Arc::new(RwLock::new(HashMap::new())),
+            ack_reactions: true,
             token_cache: Arc::new(Mutex::new(None)),
             proxy_url: None,
             stream_liveness: Mutex::new(StreamLiveness::Pending),
@@ -230,6 +315,13 @@ impl DingTalkChannel {
         self
     }
 
+    /// Set whether receipt/completion emotion reactions are enabled
+    /// (global `[channels].ack_reactions`).
+    pub fn with_ack_reactions(mut self, ack_reactions: bool) -> Self {
+        self.ack_reactions = ack_reactions;
+        self
+    }
+
     fn http_client(&self) -> reqwest::Client {
         zeroclaw_config::schema::build_channel_proxy_client(
             "channel.dingtalk",
@@ -242,43 +334,92 @@ impl DingTalkChannel {
         crate::allowlist::is_user_allowed(&peers, user_id, crate::allowlist::Match::Sensitive)
     }
 
-    /// Spawn best-effort 🤔Thinking on the inbound message. Fresh messages
-    /// occasionally race the emotion API, so retry briefly.
-    fn spawn_mark_thinking(&self, msg_id: String, conversation_id: String) {
+    /// Register the reaction target for one inbound message and spawn
+    /// best-effort 🤔Thinking. No-op when ack reactions are disabled.
+    async fn register_reaction_target(
+        &self,
+        inbound_id: &str,
+        msg_id: String,
+        conversation_id: String,
+    ) {
+        if !self.ack_reactions {
+            return;
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (settled_tx, settled_rx) = watch::channel(false);
+        {
+            let mut targets = self.reaction_targets.write().await;
+            // Prune targets whose turn never produced a final reply
+            // (error paths) so the map cannot grow without bound.
+            targets.retain(|_, t| t.created.elapsed() < Duration::from_secs(3600));
+            targets.insert(
+                inbound_id.to_string(),
+                ReactionTarget {
+                    msg_id: msg_id.clone(),
+                    conversation_id: conversation_id.clone(),
+                    cancel_tx: Arc::new(cancel_tx),
+                    settled_rx,
+                    created: std::time::Instant::now(),
+                },
+            );
+        }
         let client = self.http_client();
         let client_id = self.client_id.clone();
         let client_secret = self.client_secret.clone();
         let cache = self.token_cache.clone();
         ::zeroclaw_spawn::spawn!(async move {
-            for delay_ms in [0u64, 400, 1200] {
-                if delay_ms > 0 {
-                    time::sleep(Duration::from_millis(delay_ms)).await;
+            thinking_retry_loop(cancel_rx, settled_tx, move || {
+                let client = client.clone();
+                let client_id = client_id.clone();
+                let client_secret = client_secret.clone();
+                let cache = cache.clone();
+                let msg_id = msg_id.clone();
+                let conversation_id = conversation_id.clone();
+                async move {
+                    dingtalk_emotion_call(
+                        client,
+                        client_id,
+                        client_secret,
+                        cache,
+                        "reply",
+                        EMOTION_THINKING,
+                        &msg_id,
+                        &conversation_id,
+                    )
+                    .await
                 }
-                if dingtalk_emotion_call(
-                    client.clone(),
-                    client_id.clone(),
-                    client_secret.clone(),
-                    cache.clone(),
-                    "reply",
-                    EMOTION_THINKING,
-                    &msg_id,
-                    &conversation_id,
-                )
-                .await
-                {
-                    return;
-                }
-            }
+            })
+            .await;
         });
     }
 
-    /// Spawn best-effort swap: recall 🤔Thinking, then reply 🥳Done.
-    fn spawn_mark_done(&self, msg_id: String, conversation_id: String) {
+    /// After a successful final reply: take the reaction target bound to
+    /// `in_reply_to` (skip when there is no match) and spawn the swap —
+    /// cancel pending Thinking retries, wait for any in-flight attempt to
+    /// settle, recall 🤔Thinking, then reply 🥳Done. Off the reply path.
+    /// Take the reaction target bound to `in_reply_to`, honoring the
+    /// ack-reactions setting. `None` when disabled, unbound, or already
+    /// consumed by an earlier final reply.
+    async fn take_reaction_target(&self, in_reply_to: Option<&str>) -> Option<ReactionTarget> {
+        if !self.ack_reactions {
+            return None;
+        }
+        let inbound_id = in_reply_to?;
+        self.reaction_targets.write().await.remove(inbound_id)
+    }
+
+    async fn spawn_mark_done_for_reply(&self, in_reply_to: Option<&str>) {
+        let Some(target) = self.take_reaction_target(in_reply_to).await else {
+            return;
+        };
         let client = self.http_client();
         let client_id = self.client_id.clone();
         let client_secret = self.client_secret.clone();
         let cache = self.token_cache.clone();
         ::zeroclaw_spawn::spawn!(async move {
+            let _ = target.cancel_tx.send(true);
+            let mut settled_rx = target.settled_rx.clone();
+            let _ = settled_rx.wait_for(|settled| *settled).await;
             dingtalk_emotion_call(
                 client.clone(),
                 client_id.clone(),
@@ -286,8 +427,8 @@ impl DingTalkChannel {
                 cache.clone(),
                 "recall",
                 EMOTION_THINKING,
-                &msg_id,
-                &conversation_id,
+                &target.msg_id,
+                &target.conversation_id,
             )
             .await;
             dingtalk_emotion_call(
@@ -297,8 +438,8 @@ impl DingTalkChannel {
                 cache,
                 "reply",
                 EMOTION_DONE,
-                &msg_id,
-                &conversation_id,
+                &target.msg_id,
+                &target.conversation_id,
             )
             .await;
         });
@@ -423,18 +564,17 @@ impl Channel for DingTalkChannel {
 
         crate::util::ensure_success(resp, "webhook reply").await?;
 
-        // Reply delivered: swap 🤔Thinking for 🥳Done on the original
-        // message (best-effort, spawned).
-        if let Some((msg_id, conversation_id)) = self
-            .last_inbound
-            .read()
-            .await
-            .get(&message.recipient)
-            .cloned()
-        {
-            self.spawn_mark_done(msg_id, conversation_id);
-        }
+        Ok(())
+    }
 
+    /// Final reply delivery: only a successful final reply swaps
+    /// 🤔Thinking for 🥳Done, on the exact inbound message named by
+    /// `in_reply_to`. Plain `send` (error notices, runtime commands)
+    /// never marks Done.
+    async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
+        self.send(message).await?;
+        self.spawn_mark_done_for_reply(message.in_reply_to.as_deref())
+            .await;
         Ok(())
     }
 
@@ -628,19 +768,20 @@ impl Channel for DingTalkChannel {
                         webhooks.insert(sender_id.to_string(), webhook);
                     }
 
-                    // Emotion feedback: remember the raw msgId/conversationId
-                    // and mark 🤔Thinking (best-effort, spawned).
+                    // Emotion feedback: bind the raw msgId/conversationId
+                    // to this inbound message's id (the final reply
+                    // carries it in `in_reply_to`) and mark 🤔Thinking.
+                    let inbound_id = Uuid::new_v4().to_string();
                     if let (Some(msg_id), Some(conversation_id)) = (
                         data.get("msgId").and_then(|m| m.as_str()),
                         data.get("conversationId").and_then(|c| c.as_str()),
                     ) {
-                        let pair = (msg_id.to_string(), conversation_id.to_string());
-                        {
-                            let mut inbound = self.last_inbound.write().await;
-                            inbound.insert(chat_id.clone(), pair.clone());
-                            inbound.insert(sender_id.to_string(), pair.clone());
-                        }
-                        self.spawn_mark_thinking(pair.0, pair.1);
+                        self.register_reaction_target(
+                            &inbound_id,
+                            msg_id.to_string(),
+                            conversation_id.to_string(),
+                        )
+                        .await;
                     }
 
                     // Secure dispatch capacity before acknowledging delivery to DingTalk.
@@ -669,7 +810,7 @@ impl Channel for DingTalkChannel {
                     send_stream_frame(&mut ws_stream, ack, stall_deadline).await?;
 
                     let channel_msg = ChannelMessage {
-                        id: Uuid::new_v4().to_string(),
+                        id: inbound_id,
                         sender: sender_id.to_string(),
                         reply_target: chat_id,
                         content: content.to_string(),
@@ -818,6 +959,78 @@ mod tests {
         })
         .await
         .expect("listener health transitions timed out");
+    }
+
+    fn fake_reaction_target(msg_id: &str) -> ReactionTarget {
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (_settled_tx, settled_rx) = watch::channel(true);
+        ReactionTarget {
+            msg_id: msg_id.to_string(),
+            conversation_id: "cid".to_string(),
+            cancel_tx: Arc::new(cancel_tx),
+            settled_rx,
+            created: std::time::Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reaction_target_binds_to_inbound_message_not_recipient() {
+        // Overlapping messages in one chat: each final reply must take
+        // its own inbound message's target, never the newest one.
+        let ch = DingTalkChannel::new("id".into(), "secret".into(), "test", Arc::new(Vec::new));
+        {
+            let mut targets = ch.reaction_targets.write().await;
+            targets.insert("inbound-1".into(), fake_reaction_target("msg-1"));
+            targets.insert("inbound-2".into(), fake_reaction_target("msg-2"));
+        }
+        let first = ch.take_reaction_target(Some("inbound-1")).await.unwrap();
+        assert_eq!(first.msg_id, "msg-1");
+        // Already consumed / unknown / unbound sends skip the reaction.
+        assert!(ch.take_reaction_target(Some("inbound-1")).await.is_none());
+        assert!(ch.take_reaction_target(Some("unknown")).await.is_none());
+        assert!(ch.take_reaction_target(None).await.is_none());
+        let second = ch.take_reaction_target(Some("inbound-2")).await.unwrap();
+        assert_eq!(second.msg_id, "msg-2");
+    }
+
+    #[tokio::test]
+    async fn ack_reactions_disabled_registers_and_takes_nothing() {
+        let ch = DingTalkChannel::new("id".into(), "secret".into(), "test", Arc::new(Vec::new))
+            .with_ack_reactions(false);
+        ch.register_reaction_target("inbound-1", "msg-1".into(), "cid".into())
+            .await;
+        assert!(ch.reaction_targets.read().await.is_empty());
+        ch.reaction_targets
+            .write()
+            .await
+            .insert("inbound-1".into(), fake_reaction_target("msg-1"));
+        assert!(ch.take_reaction_target(Some("inbound-1")).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn thinking_retries_stop_on_completion_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (settled_tx, mut settled_rx) = watch::channel(false);
+        let counter = attempts.clone();
+        let task =
+            ::zeroclaw_spawn::spawn!(thinking_retry_loop(cancel_rx, settled_tx, move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    false
+                }
+            }));
+        // First attempt runs immediately and fails; cancel during the
+        // 400 ms retry delay (reply finished) and let time run out.
+        time::advance(Duration::from_millis(100)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        cancel_tx.send(true).unwrap();
+        time::advance(Duration::from_secs(5)).await;
+        task.await.unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(*settled_rx.borrow_and_update());
     }
 
     #[test]
