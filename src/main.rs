@@ -2410,23 +2410,7 @@ async fn run_quickstart_cli(
                 }
             }
             QuickstartChecklistAction::Memory => {
-                let kinds: [MemoryChoice; 6] = [
-                    MemoryChoice::Sqlite,
-                    MemoryChoice::Markdown,
-                    MemoryChoice::Postgres,
-                    MemoryChoice::Qdrant,
-                    MemoryChoice::Lucid,
-                    MemoryChoice::None,
-                ];
-                #[allow(clippy::no_effect_underscore_binding)]
-                let _exhaustive = |k: MemoryChoice| match k {
-                    MemoryChoice::Sqlite
-                    | MemoryChoice::Markdown
-                    | MemoryChoice::Postgres
-                    | MemoryChoice::Qdrant
-                    | MemoryChoice::Lucid
-                    | MemoryChoice::None => (),
-                };
+                let kinds = zeroclaw_runtime::quickstart::MEMORY_CHOICES;
                 let labels: Vec<String> = kinds
                     .iter()
                     .map(|k| {
@@ -9228,8 +9212,27 @@ enum DoctorCommands {
 
 #[derive(Subcommand, Debug)]
 enum MemoryCommands {
+    /// Show backend availability and durable delivery diagnostics.
+    Status,
+    /// Check the configured memory service.
+    Health,
+    /// Write the protected Hindsight daemon profile after explicit provisioning.
+    Setup,
+    /// Retry and reconcile unfinished Hindsight deliveries.
+    RetryPending,
+    /// Open a temporary Hindsight processing window outside the normal schedule.
+    Drain {
+        #[arg(long, default_value_t=60, value_parser=clap::value_parser!(i64).range(1..=1440))]
+        minutes: i64,
+    },
+    /// Stop admitting new Hindsight work until resumed or drained.
+    Pause,
+    /// Restore the configured Hindsight processing schedule.
+    Resume,
     /// List memory entries with optional filters
     List {
+        #[arg(long)]
+        agent: Option<String>,
         #[arg(long)]
         category: Option<String>,
         #[arg(long)]
@@ -9241,12 +9244,16 @@ enum MemoryCommands {
     },
     /// Get a specific memory entry by key
     Get {
+        #[arg(long)]
+        agent: Option<String>,
         key: String,
     },
     /// Show memory backend statistics and health
     Stats,
     /// Clear memories by category, by key, or clear all
     Clear {
+        #[arg(long)]
+        agent: Option<String>,
         /// Delete a single entry by key (supports prefix match)
         #[arg(long)]
         key: Option<String>,

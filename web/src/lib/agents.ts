@@ -71,6 +71,7 @@ export type MemoryBackendDisplay =
     };
 
 const MEMORY_BACKEND_KINDS = new Set([
+  'hindsight',
   'sqlite',
   'postgres',
   'qdrant',

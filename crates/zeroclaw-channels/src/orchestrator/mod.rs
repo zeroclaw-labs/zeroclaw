@@ -127,9 +127,10 @@ use zeroclaw_runtime::agent::loop_::{
     LoopKnobs, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs,
     ToolLoop, append_pinned_mcp_section, apply_text_tool_prompt_policy,
     build_tool_instructions_from_specs, is_model_switch_requested, run_tool_call_loop,
-    scope_session_key, scope_thread_id, scrub_credentials,
+    run_tool_call_loop_with_evidence, scope_session_key, scope_thread_id, scrub_credentials,
 };
 use zeroclaw_runtime::agent::system_prompt::build_skills_prompt_with_effective_tools;
+use zeroclaw_runtime::agent::{TurnEvidence, TurnEvidenceCapture};
 use zeroclaw_runtime::approval::ApprovalManager;
 use zeroclaw_runtime::observability::traits::{ObserverEvent, ObserverMetric};
 use zeroclaw_runtime::observability::{self, Observer};
@@ -8594,6 +8595,58 @@ pub(super) fn channel_ingress_context(
     ingress
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct HindsightCompletedTurn {
+    user: String,
+    corrections: Vec<String>,
+    assistant: String,
+}
+
+/// Admit Hindsight content only from runtime evidence for this logical turn
+/// and its original private-memory principal, after the normal outbound
+/// sanitizer. A sending hook that changed the delivered text makes the whole
+/// turn ineligible.
+fn accepted_hindsight_turn(
+    scope: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
+    turn_id: &str,
+    user: &str,
+    evidence: Option<TurnEvidence>,
+    outbound_hook_modified: bool,
+    sanitize_model_final: impl FnOnce(&str) -> String,
+) -> Option<HindsightCompletedTurn> {
+    let scope = scope?;
+    let evidence = evidence?;
+    if outbound_hook_modified
+        || evidence.turn_id != turn_id
+        || evidence.principal.as_str() != scope.principal_id.as_str()
+    {
+        return None;
+    }
+    let assistant = sanitize_model_final(&evidence.model_final);
+    if assistant.trim().is_empty() {
+        return None;
+    }
+    Some(HindsightCompletedTurn {
+        user: user.to_owned(),
+        corrections: evidence
+            .steering
+            .into_iter()
+            .map(|step| step.text)
+            .collect(),
+        assistant,
+    })
+}
+
+async fn run_channel_tool_loop<'a>(
+    tool_loop: ToolLoop<'a>,
+    evidence: Option<&'a TurnEvidenceCapture>,
+) -> Result<String> {
+    match evidence {
+        Some(evidence) => run_tool_call_loop_with_evidence(tool_loop, evidence).await,
+        None => run_tool_call_loop(tool_loop).await,
+    }
+}
+
 #[cfg(test)]
 async fn process_channel_message(
     ctx: Arc<ChannelRuntimeContext>,
@@ -9981,6 +10034,12 @@ async fn process_channel_message_body(
     // collapse_inline_image_payloads downstream.
     let autosave_content = strip_inline_data_image_markers(&history_user_content);
     if ctx.auto_save_memory
+        && !matches!(
+            ctx.memory.role(),
+            zeroclaw_api::attribution::Role::Memory(
+                zeroclaw_api::attribution::MemoryKind::Hindsight
+            )
+        )
         && autosave_content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
         && !zeroclaw_memory::should_skip_autosave_content(&autosave_content)
     {
@@ -10788,6 +10847,31 @@ async fn process_channel_message_body(
         ctx.prompt_config
             .effective_max_execution_tree_iterations(&ctx.agent_alias),
     );
+    // Mutable shared-room metadata cannot authorize a participant's private bank.
+    let hindsight_scope = if ctx.live_config.read().memory.backend == "hindsight"
+        && msg.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
+    {
+        zeroclaw_config::hindsight::channel_principal(
+            &ctx.live_config.read(),
+            &ctx.agent_alias,
+            &msg.channel,
+            msg.channel_alias.as_deref().unwrap_or(""),
+            &msg.sender,
+            ctx.memory.principal_scope().as_ref(),
+        )
+        .ok()
+        .map(|principal| {
+            zeroclaw_api::memory_traits::PrincipalScope::new(principal)
+                .with_agent(Some(ctx.agent_alias.to_string()))
+        })
+    } else {
+        None
+    };
+    let turn_evidence = hindsight_scope.as_ref().map(|scope| {
+        TurnEvidenceCapture::new(zeroclaw_api::principal::PrincipalId::from(
+            scope.principal_id.clone(),
+        ))
+    });
     let scoped_turn = scope_provider_fallback(Box::pin(async {
         let llm_result = zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
         loop {
@@ -10805,7 +10889,7 @@ async fn process_channel_message_body(
             loop_knobs.provider_attempt_allowlist = attempt_allowlist.clone();
             // Cancel only this attempt's work; the received token may be the channel generation.
             let tool_loop_cancel = cancellation_token.child_token();
-            let tool_loop = Box::pin(run_tool_call_loop(ToolLoop {
+            let tool_loop = Box::pin(run_channel_tool_loop(ToolLoop {
                 exec: ResolvedAgentExecution::resolve(
                     ResolvedModelAccess {
                         model_provider: active_model_provider.as_ref(),
@@ -10905,7 +10989,7 @@ async fn process_channel_message_body(
                     live_config: Some(ctx.live_config.clone()),
                     memory_owner: ctx.memory.principal_scope(),
                 }),
-            }));
+            }, turn_evidence.as_ref()));
             // Scope this turn's routing handle so concurrent same-agent turns,
             // which share one SendViaTool, never read each other's routes.
             let tool_loop =
@@ -11066,7 +11150,12 @@ async fn process_channel_message_body(
         let safeguard = take_last_safeguard_fallback();
         (llm_result, fb, safeguard)
     }));
-    let (llm_result, fallback_info, safeguard_notice) = scope_safeguard_fallback(scoped_turn).await;
+    let (llm_result, fallback_info, safeguard_notice) =
+        zeroclaw_memory::hindsight::queue::scope_principal(
+            hindsight_scope.clone(),
+            scope_safeguard_fallback(scoped_turn),
+        )
+        .await;
 
     if matches!(llm_result, LlmExecutionResult::Completed(Ok(Ok(_))))
         && let Some(tx) = delta_tx.as_ref()
@@ -11269,6 +11358,7 @@ async fn process_channel_message_body(
         LlmExecutionResult::Completed(Ok(Ok(response))) => {
             // ── Hook: on_message_sending (modifying) ─────────
             let mut outbound_response = response;
+            let mut outbound_hook_modified = false;
             if let Some(hooks) = &ctx.hooks {
                 match hooks
                     .run_on_message_sending(
@@ -11314,6 +11404,7 @@ async fn process_channel_message_body(
                         }
 
                         if modified_content != outbound_response {
+                            outbound_hook_modified = true;
                             ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"sender": msg.sender, "before_len": outbound_response.chars().count(), "after_len": modified_content.chars().count()})), "outgoing message content modified by hook");
                         }
 
@@ -11411,6 +11502,60 @@ async fn process_channel_message_body(
                     ctx.as_ref(),
                     &history_key,
                     ChatMessage::assistant(&history_response),
+                );
+            }
+            let capture_enabled = {
+                let cfg = ctx.live_config.read();
+                cfg.memory.backend == "hindsight"
+                    && cfg.memory.hindsight.auto_retain
+                    && cfg.agent(&ctx.agent_alias).is_some_and(|a| {
+                        a.memory.backend
+                            == zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight
+                    })
+            };
+            let hindsight_turn = if capture_enabled {
+                accepted_hindsight_turn(
+                    hindsight_scope.as_ref(),
+                    &turn_id,
+                    &inbound_content,
+                    turn_evidence
+                        .as_ref()
+                        .and_then(TurnEvidenceCapture::snapshot),
+                    outbound_hook_modified,
+                    |model_final| {
+                        sanitize_channel_response_for_format_with_leak_detection(
+                            model_final,
+                            ctx.tools_registry.as_ref(),
+                            &ctx.prompt_config.security.leak_detection,
+                            outbound_content_format_for_channel(
+                                ctx.prompt_config.as_ref(),
+                                &msg.channel,
+                            ),
+                        )
+                    },
+                )
+            } else {
+                None
+            };
+            if let (Some(scope), Some(hindsight_turn)) = (hindsight_scope.as_ref(), hindsight_turn)
+                && zeroclaw_memory::hindsight::queue::enqueue(
+                    &ctx.live_config,
+                    scope,
+                    &history_key,
+                    zeroclaw_memory::hindsight::queue::CompletedTurn {
+                        turn: &turn_id,
+                        user: &hindsight_turn.user,
+                        corrections: &hindsight_turn.corrections,
+                        assistant: &hindsight_turn.assistant,
+                    },
+                )
+                .await
+                .is_err()
+            {
+                zeroclaw_log::record!(
+                    WARN,
+                    zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                    "hindsight_turn_enqueue_failed"
                 );
             }
 
@@ -17715,8 +17860,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         }
 
         let security = Arc::new(SecurityPolicy::for_agent(&config, agent_alias)?);
-        let mem: Arc<dyn Memory> = zeroclaw_memory::create_memory_for_agent(
-            &config,
+        let mem: Arc<dyn Memory> = zeroclaw_memory::create_memory_for_agent_live(
+            &config_arc,
             agent_alias,
             provider_api_key.as_deref(),
         )
@@ -21076,6 +21221,167 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hindsight_capture_sanitizes_reasoning_and_leaks_without_delivery_fallback() {
+        let scope = zeroclaw_api::memory_traits::PrincipalScope::new("channel-peer:\"alice\"");
+        let evidence = TurnEvidence {
+            turn_id: "turn-1".into(),
+            principal: zeroclaw_api::principal::PrincipalId::from(scope.principal_id.clone()),
+            model_final:
+                "<think>private reasoning</think>Access key AKIAABCDEFGHIJKLMNOP Visible answer"
+                    .into(),
+            steering: Vec::new(),
+        };
+        let tools: Vec<Box<dyn Tool>> = Vec::new();
+
+        let captured = accepted_hindsight_turn(
+            Some(&scope),
+            "turn-1",
+            "original prompt",
+            Some(evidence),
+            false,
+            |model_final| sanitize_channel_response(model_final, &tools),
+        )
+        .expect("a sanitized main-model reply is retainable");
+
+        assert_eq!(captured.user, "original prompt");
+        assert!(!captured.assistant.contains("private reasoning"));
+        assert!(!captured.assistant.contains("AKIAABCDEFGHIJKLMNOP"));
+        assert!(captured.assistant.contains("[REDACTED"));
+        assert!(captured.assistant.contains("Visible answer"));
+        assert_ne!(captured.assistant, EMPTY_CHANNEL_REPLY_FALLBACK);
+    }
+
+    #[test]
+    fn hindsight_capture_skips_hook_changes_and_empty_sanitized_evidence() {
+        let scope = zeroclaw_api::memory_traits::PrincipalScope::new("channel-peer:\"alice\"");
+        let evidence = |model_final: &str| TurnEvidence {
+            turn_id: "turn-1".into(),
+            principal: zeroclaw_api::principal::PrincipalId::from(scope.principal_id.clone()),
+            model_final: model_final.into(),
+            steering: Vec::new(),
+        };
+        let tools: Vec<Box<dyn Tool>> = Vec::new();
+
+        assert!(
+            accepted_hindsight_turn(
+                Some(&scope),
+                "turn-1",
+                "original prompt",
+                None,
+                false,
+                |model_final| sanitize_channel_response(model_final, &tools),
+            )
+            .is_none(),
+            "missing runtime evidence must use the ordinary session append path"
+        );
+        assert!(
+            accepted_hindsight_turn(
+                Some(&scope),
+                "turn-1",
+                "original prompt",
+                Some(evidence("model-authored answer")),
+                true,
+                |model_final| sanitize_channel_response(model_final, &tools),
+            )
+            .is_none(),
+            "a hook-rewritten delivery must not be retained as model evidence"
+        );
+        assert!(
+            accepted_hindsight_turn(
+                Some(&scope),
+                "turn-1",
+                "original prompt",
+                Some(evidence("<think>reasoning only</think>")),
+                false,
+                |model_final| sanitize_channel_response(model_final, &tools),
+            )
+            .is_none(),
+            "an empty sanitized proof must be skipped instead of retaining the delivery fallback"
+        );
+    }
+
+    #[test]
+    fn hindsight_capture_preserves_applied_corrections_in_order() {
+        let scope = zeroclaw_api::memory_traits::PrincipalScope::new("channel-peer:\"alice\"");
+        let principal = zeroclaw_api::principal::PrincipalId::from(scope.principal_id.clone());
+        let ingress = channel_ingress_context(&ChannelMessage {
+            id: "steer-1".into(),
+            sender: scope.principal_id.clone(),
+            channel: "telegram".into(),
+            channel_alias: Some("alice".into()),
+            ..ChannelMessage::default()
+        });
+        let steering = ["focus on the second file", "keep the first result"]
+            .into_iter()
+            .map(|text| zeroclaw_runtime::agent::AppliedSteering {
+                text: text.into(),
+                principal: principal.clone(),
+                ingress: ingress.clone(),
+            })
+            .collect();
+        let evidence = TurnEvidence {
+            turn_id: "turn-1".into(),
+            principal,
+            model_final: "The second file is the one that changed.".into(),
+            steering,
+        };
+        let tools: Vec<Box<dyn Tool>> = Vec::new();
+
+        let captured = accepted_hindsight_turn(
+            Some(&scope),
+            "turn-1",
+            "original prompt",
+            Some(evidence),
+            false,
+            |model_final| sanitize_channel_response(model_final, &tools),
+        )
+        .expect("valid evidence with corrections is retainable");
+
+        assert_eq!(
+            captured.corrections,
+            vec![
+                "focus on the second file".to_string(),
+                "keep the first result".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn hindsight_capture_rejects_foreign_principal_or_stale_turn_evidence() {
+        let scope = zeroclaw_api::memory_traits::PrincipalScope::new("channel-peer:\"alice\"");
+        let evidence = |turn_id: &str, principal: &str| TurnEvidence {
+            turn_id: turn_id.into(),
+            principal: zeroclaw_api::principal::PrincipalId::from(principal),
+            model_final: "answer".into(),
+            steering: Vec::new(),
+        };
+        let tools: Vec<Box<dyn Tool>> = Vec::new();
+
+        assert!(
+            accepted_hindsight_turn(
+                Some(&scope),
+                "turn-1",
+                "original prompt",
+                Some(evidence("turn-1", "channel-peer:\"mallory\"")),
+                false,
+                |model_final| sanitize_channel_response(model_final, &tools),
+            )
+            .is_none()
+        );
+        assert!(
+            accepted_hindsight_turn(
+                Some(&scope),
+                "turn-1",
+                "original prompt",
+                Some(evidence("turn-2", &scope.principal_id)),
+                false,
+                |model_final| sanitize_channel_response(model_final, &tools),
+            )
+            .is_none()
+        );
     }
 
     /// Upper bound for "this must not deadlock" waits in the assembly tests.

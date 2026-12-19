@@ -891,12 +891,18 @@ async fn every_registered_builtin_is_inventoried() {
 #[tokio::test]
 async fn every_inventoried_tool_registers_under_a_maximal_config() {
     // Rows a unit test cannot construct, with the reason.
-    let unconstructible = std::collections::BTreeMap::from([(
-        "tool_search",
-        "assembly mints it only behind two gates: `mcp.deferred_loading`, which \
+    let unconstructible = std::collections::BTreeMap::from([
+        (
+            "hindsight_reflect",
+            "requires the exclusive Hindsight backend; covered by hindsight_assembly_keeps_standard_tools_and_adds_reflection",
+        ),
+        (
+            "tool_search",
+            "assembly mints it only behind two gates: `mcp.deferred_loading`, which \
          defaults to false and is on here, and an MCP registry that advertises at \
          least one tool, which only a connected MCP server does",
-    )]);
+        ),
+    ]);
     for name in unconstructible.keys() {
         assert!(
             zeroclaw_tools::inventory::is_builtin_tool_name(name),
