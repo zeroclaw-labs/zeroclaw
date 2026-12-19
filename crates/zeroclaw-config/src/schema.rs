@@ -17798,6 +17798,7 @@ impl ChannelsConfig {
             "webhook" => excluded!(webhook),
             "imessage" => excluded!(imessage),
             "matrix" => excluded!(matrix),
+            "xmpp" => excluded!(xmpp),
             "signal" => excluded!(signal),
             "whatsapp" => excluded!(whatsapp),
             "linq" => excluded!(linq),
@@ -20999,6 +21000,9 @@ pub struct XmppConfig {
     /// Supports the legacy OMEMO namespace used by Conversations/Gajim; not omemo:2.
     #[tab(Advanced)]
     pub omemo_trusted_devices: Vec<String>,
+    /// Tools excluded for turns received through this channel instance.
+    #[tab(Advanced)]
+    pub excluded_tools: Vec<String>,
 }
 
 impl Default for XmppConfig {
@@ -21015,6 +21019,7 @@ impl Default for XmppConfig {
             connect_timeout_secs: 30,
             omemo_enabled: false,
             omemo_trusted_devices: Vec::new(),
+            excluded_tools: Vec::new(),
         }
     }
 }
@@ -61062,6 +61067,43 @@ model_provider = \"ollama.default\"
             channels
                 .excluded_tools_for("no-such-channel", None)
                 .is_none()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn xmpp_excluded_tools_follow_current_instance_policy() {
+        let mut channels = ChannelsConfig::default();
+        channels.xmpp.insert(
+            "restricted".into(),
+            XmppConfig {
+                excluded_tools: vec!["shell".into()],
+                ..Default::default()
+            },
+        );
+        channels
+            .xmpp
+            .insert("ordinary".into(), XmppConfig::default());
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("restricted")),
+            Some(vec!["shell".into()])
+        );
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("ordinary")),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", None),
+            Some(vec!["shell".into()])
+        );
+        channels
+            .xmpp
+            .get_mut("restricted")
+            .unwrap()
+            .excluded_tools
+            .clear();
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("restricted")),
+            Some(Vec::new())
         );
     }
 
