@@ -1044,6 +1044,15 @@ async fn cli_reserved_names_match_the_names_refused_to_plugins() {
     minimal.web_fetch.enabled = false;
     minimal.web_search.enabled = false;
     minimal.backup.enabled = false;
+    // Configured but disabled: the Git gate reads `enabled`, not whether the
+    // map has an entry.
+    minimal.channels.git.insert(
+        "off".into(),
+        zeroclaw_config::schema::GitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
     minimal
         .providers
         .models
