@@ -1,4 +1,5 @@
 #![warn(clippy::all, clippy::pedantic)]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 #![allow(
     clippy::assigning_clones,
     clippy::bool_to_int_with_if,
@@ -43,6 +44,8 @@ pub mod agent;
 pub mod channels;
 #[cfg(feature = "agent-runtime")]
 pub mod cli_input;
+#[cfg(feature = "agent-runtime")]
+pub mod composition;
 pub mod config;
 #[cfg(feature = "agent-runtime")]
 pub mod cron;
@@ -596,6 +599,11 @@ pub enum MigrateCommands {
         /// Optional path to `OpenClaw` workspace (defaults to ~/.openclaw/workspace)
         #[arg(long)]
         source: Option<std::path::PathBuf>,
+
+        /// Agent whose memory receives the imported entries (defaults to the
+        /// only configured agent)
+        #[arg(long)]
+        agent: Option<String>,
 
         /// Validate and preview migration without writing any data
         #[arg(long)]
