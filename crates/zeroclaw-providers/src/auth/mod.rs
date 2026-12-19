@@ -222,13 +222,24 @@ impl AuthService {
         &self,
         profile_override: Option<&str>,
     ) -> Result<Option<String>> {
-        let data = self.store.load().await?;
+        Ok(self
+            .get_valid_openai_profile(profile_override)
+            .await?
+            .and_then(|profile| profile.token_set)
+            .map(|tokens| tokens.access_token))
+    }
+
+    pub(crate) async fn get_valid_openai_profile(
+        &self,
+        profile_override: Option<&str>,
+    ) -> Result<Option<AuthProfile>> {
+        let mut data = self.store.load().await?;
         let Some(profile_id) = select_profile_id(&data, OPENAI_CODEX_PROVIDER, profile_override)
         else {
             return Ok(None);
         };
 
-        let Some(profile) = data.profiles.get(&profile_id) else {
+        let Some(profile) = data.profiles.remove(&profile_id) else {
             return Ok(None);
         };
 
@@ -237,19 +248,19 @@ impl AuthService {
         };
 
         if !token_set.is_expiring_within(Duration::from_secs(OPENAI_REFRESH_SKEW_SECS)) {
-            return Ok(Some(token_set.access_token.clone()));
+            return Ok(Some(profile));
         }
 
         let Some(refresh_token) = token_set.refresh_token.clone() else {
-            return Ok(Some(token_set.access_token.clone()));
+            return Ok(Some(profile));
         };
 
         let refresh_lock = refresh_lock_for_profile(&profile_id);
         let _guard = refresh_lock.lock().await;
 
         // Re-load after waiting for lock to avoid duplicate refreshes.
-        let data = self.store.load().await?;
-        let Some(latest_profile) = data.profiles.get(&profile_id) else {
+        let mut data = self.store.load().await?;
+        let Some(latest_profile) = data.profiles.remove(&profile_id) else {
             return Ok(None);
         };
 
@@ -258,7 +269,7 @@ impl AuthService {
         };
 
         if !latest_tokens.is_expiring_within(Duration::from_secs(OPENAI_REFRESH_SKEW_SECS)) {
-            return Ok(Some(latest_tokens.access_token.clone()));
+            return Ok(Some(latest_profile));
         }
 
         let refresh_token = latest_tokens.refresh_token.clone().unwrap_or(refresh_token);
@@ -289,8 +300,14 @@ impl AuthService {
                 .clone_from(&latest_tokens.refresh_token);
         }
 
-        let account_id = openai_oauth::extract_account_id_from_jwt(&refreshed.access_token)
-            .or_else(|| latest_profile.account_id.clone());
+        let account_id = openai_oauth::account_id_for_tokens(
+            &refreshed.access_token,
+            refreshed
+                .id_token
+                .as_deref()
+                .or(latest_tokens.id_token.as_deref()),
+            latest_profile.account_id.as_deref(),
+        );
 
         let updated = self
             .store
@@ -302,7 +319,7 @@ impl AuthService {
             })
             .await?;
 
-        Ok(updated.token_set.map(|t| t.access_token))
+        Ok(Some(updated))
     }
 
     pub async fn get_valid_gemini_access_token(
@@ -1216,15 +1233,11 @@ impl AuthProviderFlow for OpenaiCodexFlow {
                     let token_set =
                         crate::auth::openai_oauth::poll_device_code_tokens(ctx.client, &device)
                             .await?;
-                    let account_id = crate::auth::openai_oauth::extract_account_id_from_jwt(
+                    let account_id = crate::auth::openai_oauth::account_id_for_tokens(
                         &token_set.access_token,
-                    )
-                    .or_else(|| {
-                        token_set
-                            .id_token
-                            .as_deref()
-                            .and_then(crate::auth::openai_oauth::extract_account_id_from_jwt)
-                    });
+                        token_set.id_token.as_deref(),
+                        None,
+                    );
                     ctx.auth_service
                         .store_openai_tokens(profile, token_set, account_id, true)
                         .await?;
@@ -1275,14 +1288,11 @@ impl AuthProviderFlow for OpenaiCodexFlow {
 
         let token_set =
             crate::auth::openai_oauth::exchange_code_for_tokens(ctx.client, &code, &pkce).await?;
-        let account_id =
-            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token)
-                .or_else(|| {
-                    token_set
-                        .id_token
-                        .as_deref()
-                        .and_then(crate::auth::openai_oauth::extract_account_id_from_jwt)
-                });
+        let account_id = crate::auth::openai_oauth::account_id_for_tokens(
+            &token_set.access_token,
+            token_set.id_token.as_deref(),
+            None,
+        );
         ctx.auth_service
             .store_openai_tokens(profile, token_set, account_id, true)
             .await?;
@@ -1338,14 +1348,11 @@ impl AuthProviderFlow for OpenaiCodexFlow {
         };
         let token_set =
             crate::auth::openai_oauth::exchange_code_for_tokens(ctx.client, &code, &pkce).await?;
-        let account_id =
-            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token)
-                .or_else(|| {
-                    token_set
-                        .id_token
-                        .as_deref()
-                        .and_then(crate::auth::openai_oauth::extract_account_id_from_jwt)
-                });
+        let account_id = crate::auth::openai_oauth::account_id_for_tokens(
+            &token_set.access_token,
+            token_set.id_token.as_deref(),
+            None,
+        );
         ctx.auth_service
             .store_openai_tokens(profile, token_set, account_id, true)
             .await?;
