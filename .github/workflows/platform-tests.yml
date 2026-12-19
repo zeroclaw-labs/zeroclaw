@@ -53,7 +53,9 @@ jobs:
           - name: macOS
             os: macos-15
             nextest-platform: mac
-            timeout-minutes: 45
+            # A cold workspace build alone exceeds 45 minutes on macos-15.
+            # Only master runs save the cache that shortens later runs.
+            timeout-minutes: 90
           - name: Windows
             os: windows-latest
             nextest-platform: windows-tar
@@ -75,7 +77,18 @@ jobs:
         run: mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Install cargo-nextest
         shell: bash
-        run: curl -LsSf "https://get.nexte.st/latest/${{ matrix.nextest-platform }}" | tar zxf - -C "$HOME/.cargo/bin"
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$archive" "https://get.nexte.st/latest/${{ matrix.nextest-platform }}"
+          if command -v cygpath >/dev/null 2>&1; then
+            archive="$(cygpath -u "$archive")"
+          fi
+          # The macOS image ships Rust without ~/.cargo/bin, and nothing puts it on PATH.
+          bin="$HOME/.cargo/bin"
+          mkdir -p "$bin"
+          tar zxf "$archive" -C "$bin"
+          case ":$PATH:" in *":$bin:"*) ;; *) echo "$bin" >> "$GITHUB_PATH" ;; esac
       - name: Run tests
         shell: bash
         run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast

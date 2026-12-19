@@ -16,12 +16,14 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  packages: write
-  # OIDC (`id-token: write`) is granted at the job level only — see
-  # `publish` and `docker` — so non-signing jobs cannot mint OIDC tokens.
-  # Workflow-level grants would also propagate to validate/build/redeploy/
-  # package-sync, which never need keyless signing.
+  contents: read
+  # Every write is granted at the job level only: `publish` (contents,
+  # id-token, attestations), `deploy-docs` (actions), `docker-matrix`
+  # (packages, id-token, security-events) and `docker` (packages, id-token).
+  # Jobs that compile or install third-party code (npm packages, crate build
+  # scripts, proc macros) therefore hold a read-only token: a compromised
+  # dependency running there cannot use it to push, retag, or replace release
+  # assets.
 
 env:
   CARGO_TERM_COLOR: always
@@ -85,6 +87,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
         with:
           toolchain: 1.98.0
@@ -100,7 +104,8 @@ jobs:
         # 2. runs `npx openapi-typescript` to produce
         #    `web/src/lib/api-generated.ts` (gitignored — never
         #    committed since #4f60f4405),
-        # 3. runs `npm ci` + `npm run build` (tsc + vite).
+        # 3. runs `npm ci --ignore-scripts` (when node_modules is
+        #    missing or stale) + `npm run build` (tsc + vite).
         # Plain `cd web && npm run build` skips step 1+2 and tsc
         # fails on the missing import.
         run: cargo web build
@@ -272,6 +277,8 @@ jobs:
     continue-on-error: ${{ matrix.experimental || false }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
         with:
           toolchain: 1.98.0
@@ -306,7 +313,7 @@ jobs:
       - name: Prepare bounded Linux ARM64 build memory
         id: dist_memory
         timeout-minutes: 5
-        if: runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl')
+        if: runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android')
         shell: bash
         run: bash scripts/ci/dist_runner_memory.sh prepare
 
@@ -318,7 +325,7 @@ jobs:
           linker: ${{ matrix.linker || '' }}
           use_cross: ${{ matrix.use_cross || 'false' }}
           emit_features: 'false'
-          cargo-jobs: ${{ (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl') && '2' || '' }}
+          cargo-jobs: ${{ (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android') && '2' || '' }}
 
       - name: Check binary size
         shell: bash
@@ -331,8 +338,22 @@ jobs:
           # (2026-10-15 source 88f69013, matched variants B/C).
           BINARY_SIZE_HARD_LIMIT: "83886080"
 
+      # Signing runs on a fresh runner. Only final archives may match the
+      # zeroclaw-* download pattern used by publish.
+      - name: Stage macOS CLI binaries for signing
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: macos-input-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/zeroclaw
+            target/${{ matrix.target }}/release/zerocode
+            target/${{ matrix.target }}/release/zerorelay
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Package (Unix)
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" "${{ matrix.artifact }}" "${{ matrix.ext }}" "$RUNNER_OS"
 
       - name: Package (Windows)
@@ -341,6 +362,7 @@ jobs:
         run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" "${{ matrix.artifact }}" "${{ matrix.ext }}" "$RUNNER_OS"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: runner.os != 'macOS'
         with:
           name: zeroclaw-${{ matrix.target }}
           path: zeroclaw-${{ matrix.target }}.${{ matrix.ext }}
@@ -348,7 +370,7 @@ jobs:
 
       - name: Report and release owned Linux ARM64 build memory
         timeout-minutes: 5
-        if: always() && runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl')
+        if: always() && runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android')
         shell: bash
         env:
           ZC_DIST_SWAP_FILE: ${{ steps.dist_memory.outputs.swap_file }}
@@ -367,6 +389,8 @@ jobs:
       MACOS_DMG_PATH: desktop-assets/ZeroClaw.dmg
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       # Validate before either architecture compiles. Absent credential groups
       # retain optional signing/notarization; partial or rejected groups fail.
@@ -549,13 +573,33 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Apple's notary and ticket services drop connections now and then, and
+          # this step runs after hours of build. Both calls are safe to repeat: a
+          # resubmitted .dmg is notarized again, and stapling fetches the same
+          # ticket. A rejected notarization still fails: it leaves no ticket, so
+          # stapling fails on every attempt.
+          retry() {
+            local label="$1" attempts="$2" attempt
+            shift 2
+            for ((attempt = 1; attempt <= attempts; attempt++)); do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -lt "$attempts" ]; then
+                echo "::warning::${label} failed (attempt ${attempt}/${attempts}); retrying in $((attempt * 30))s."
+                sleep "$((attempt * 30))"
+              fi
+            done
+            echo "::error::${label} failed after ${attempts} attempts."
+            return 1
+          }
           echo "Notarizing .dmg for offline validation: $MACOS_DMG_PATH"
-          xcrun notarytool submit "$MACOS_DMG_PATH" \
+          retry "Notarization" 3 xcrun notarytool submit "$MACOS_DMG_PATH" \
             --apple-id "$APPLE_ID" \
             --password "$APPLE_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" \
             --wait
-          xcrun stapler staple "$MACOS_DMG_PATH"
+          retry "Stapling" 5 xcrun stapler staple "$MACOS_DMG_PATH"
           xcrun stapler validate "$MACOS_DMG_PATH"
           echo "Stapled — the .dmg now validates offline."
 
@@ -574,12 +618,14 @@ jobs:
   # assets to the required list in `publish`.
   build-desktop-linux:
     name: Build Desktop App (Linux x86_64)
-    needs: [validate]
+    needs: [validate, web]
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     continue-on-error: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Install Linux desktop toolchain
         run: |
@@ -599,6 +645,11 @@ jobs:
         with:
           prefix-key: linux-tauri
 
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: web-dist
+          path: web/dist/
+
       - name: Install Tauri CLI
         run: bash scripts/ci/install_release_tool.sh tauri-cli
 
@@ -611,7 +662,11 @@ jobs:
           echo "Tauri version set to: $VERSION"
 
       - name: Stage bundled kernel sidecar
-        run: scripts/desktop/prepare-kernel.sh --target x86_64-unknown-linux-gnu
+        run: scripts/desktop/prepare-kernel.sh --target x86_64-unknown-linux-gnu --features embedded-web
+
+      # Guards the embedded desktop dashboard; see the bespoke gate registry in README.md.
+      - name: Smoke test embedded dashboard from an empty directory
+        run: scripts/desktop/smoke-dashboard.sh apps/tauri/binaries/zeroclaw-x86_64-unknown-linux-gnu
 
       - name: Build Tauri app (bundled kernel)
         working-directory: apps/tauri
@@ -633,12 +688,14 @@ jobs:
 
   build-desktop-windows:
     name: Build Desktop App (Windows x86_64)
-    needs: [validate]
+    needs: [validate, web]
     runs-on: windows-latest
     timeout-minutes: 150
     continue-on-error: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
         with:
@@ -647,6 +704,11 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           prefix-key: windows-tauri
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: web-dist
+          path: web/dist/
 
       - name: Install Tauri CLI
         shell: bash
@@ -662,7 +724,12 @@ jobs:
 
       - name: Stage bundled kernel sidecar
         shell: bash
-        run: scripts/desktop/prepare-kernel.sh --target x86_64-pc-windows-msvc
+        run: scripts/desktop/prepare-kernel.sh --target x86_64-pc-windows-msvc --features embedded-web
+
+      # Guards the embedded desktop dashboard; see the bespoke gate registry in README.md.
+      - name: Smoke test embedded dashboard from an empty directory
+        shell: bash
+        run: scripts/desktop/smoke-dashboard.sh apps/tauri/binaries/zeroclaw-x86_64-pc-windows-msvc.exe
 
       - name: Build Tauri app (bundled kernel)
         working-directory: apps/tauri
@@ -753,9 +820,48 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  sign-macos-cli:
+    name: Sign and notarize ${{ matrix.target }} CLI
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: macos-input-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release
+      - name: Sign and notarize CLI binaries
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: python3 scripts/release/sign_macos_cli.py "target/${{ matrix.target }}/release"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: web-dist
+          path: web/dist/
+      - name: Package signed CLI
+        run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" zeroclaw tar.gz "$RUNNER_OS"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-${{ matrix.target }}
+          path: zeroclaw-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   plugin-smoke:
     name: Plugin Smoke ${{ matrix.target }}
-    needs: [build, plugin-smoke-packages]
+    needs: [build, sign-macos-cli, plugin-smoke-packages]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -836,7 +942,7 @@ jobs:
     # must fail before the GitHub Release makes the version public.
     # plugin-smoke is a hard gate too: an archive that cannot execute a plugin
     # on its own platform must not become the release.
-    needs: [validate, release-notes, build, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]
+    needs: [validate, release-notes, build, sign-macos-cli, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1172,7 +1278,7 @@ jobs:
         env:
           PAT: ${{ secrets.WEBSITE_REPO_PAT }}
         run: |
-          curl -fsSL -X POST \
+          curl -fsSL --retry 3 --retry-max-time 60 -X POST \
             -H "Authorization: token $PAT" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/zeroclaw-labs/zeroclaw-website/dispatches \
@@ -1387,3 +1493,26 @@ jobs:
       release_tag: ${{ needs.validate.outputs.tag }}
       release_url: https://github.com/zeroclaw-labs/zeroclaw/releases/tag/${{ needs.validate.outputs.tag }}
     secrets: inherit
+
+  reddit:
+    name: Reddit Release
+    needs: [validate, publish, redeploy-website]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' &&
+      github.repository == 'zeroclaw-labs/zeroclaw' &&
+      (vars.REDDIT_ZEROCLAW_ENABLED == 'true' || vars.REDDIT_ZEROCLAWLABS_ENABLED == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        community: [zeroclaw, zeroclawlabs]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reddit-release.yml
+    with:
+      release_tag: ${{ needs.validate.outputs.tag }}
+      community: ${{ matrix.community }}
+      dry_run: false
+    secrets:
+      REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+      REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+      REDDIT_REFRESH_TOKEN: ${{ secrets.REDDIT_REFRESH_TOKEN }}

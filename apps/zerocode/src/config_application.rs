@@ -341,9 +341,8 @@ impl ApplicationFeedback {
         let inner = block.inner(area);
         self.viewport.set((inner.width, inner.height));
         let paragraph = Paragraph::new(self.detail_lines()).wrap(Wrap { trim: false });
-        let max_scroll = paragraph
-            .line_count(inner.width.max(1))
-            .saturating_sub(usize::from(inner.height));
+        let count = paragraph.line_count(inner.width.max(1));
+        let max_scroll = count.saturating_sub(usize::from(inner.height));
         let scroll = usize::from(self.scroll).min(max_scroll) as u16;
         frame.render_widget(
             paragraph
@@ -352,6 +351,7 @@ impl ApplicationFeedback {
                 .scroll((scroll, 0)),
             area,
         );
+        crate::widgets::render_scroll_track(frame, inner, count, scroll.into());
     }
 }
 

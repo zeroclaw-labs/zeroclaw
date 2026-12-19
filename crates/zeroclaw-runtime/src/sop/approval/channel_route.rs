@@ -1,4 +1,4 @@
-//! Real channel delivery for the approval route adapter (EPIC G follow-up).
+//! Real channel delivery for the approval route adapter.
 //!
 //! [`super::broker::NoopRouteAdapter`] only logs; this adapter actually delivers an
 //! approval notice to a configured channel (Discord, Slack, ...), so a SOP that
