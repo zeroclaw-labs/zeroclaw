@@ -1,4 +1,4 @@
-//! HTTP adapter over `zeroclaw_runtime::browse::list_directory`.
+//! HTTP adapter over `zeroclaw_config::browse::list_directory`.
 
 use axum::{
     Json,
@@ -8,7 +8,7 @@ use axum::{
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use zeroclaw_runtime::browse::{
+use zeroclaw_config::browse::{
     BrowseEntry, BrowseError, delete_agent_workspace_path, list_agent_workspace, list_directory,
     make_agent_workspace_directory, make_directory, move_agent_workspace_path,
     read_agent_workspace_file, remove_directory,
