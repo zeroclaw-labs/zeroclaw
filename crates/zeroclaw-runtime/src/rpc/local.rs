@@ -271,6 +271,24 @@ where
     }
 }
 
+// A config write replaces a directory entry. Resolve aliases for the parent
+// directory without treating different symlinks to the file as one entry.
+async fn same_config_file(selected: &std::path::Path, reported: &std::path::Path) -> bool {
+    if !reported.is_absolute() || reported.file_name() != selected.file_name() {
+        return false;
+    }
+    if selected == reported {
+        return true;
+    }
+    let (Some(left), Some(right)) = (selected.parent(), reported.parent()) else {
+        return false;
+    };
+    matches!(
+        (tokio::fs::canonicalize(left).await, tokio::fs::canonicalize(right).await),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
 /// Call one administrative method on the daemon owning `config`.
 pub async fn call_local(
     config: &Config,
@@ -306,6 +324,26 @@ pub async fn call_local(
             "daemon version {server_version} does not match CLI {}",
             env!("CARGO_PKG_VERSION")
         )));
+    }
+    if method == "config/set" {
+        // A socket override or a shared data directory can select another
+        // installation. Check the file on the same connection as the write.
+        let status =
+            request_response(&mut stream, "cli-status", "status", serde_json::json!({})).await?;
+        let selected = std::path::absolute(&config.config_path)
+            .map_err(|error| LocalRpcCallError::Protocol(error.to_string()))?;
+        let reported = status
+            .get("config_file")
+            .and_then(|v| v.as_str())
+            .map(std::path::Path::new)
+            .ok_or_else(|| {
+                LocalRpcCallError::Protocol("daemon status omitted config_file".to_string())
+            })?;
+        if !same_config_file(&selected, reported).await {
+            return Err(LocalRpcCallError::Protocol(
+                "daemon does not own the selected config file".to_string(),
+            ));
+        }
     }
     request_response(&mut stream, "cli-request", method, params).await
 }
@@ -1610,6 +1648,59 @@ mod tests {
                 .any(|agent| agent.alias == "local_client")
         );
 
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_local_requires_an_unambiguous_config_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let selected = tmp.path().join("config.toml");
+        assert!(!same_config_file(&selected, std::path::Path::new("config.toml")).await);
+        assert!(!same_config_file(&selected, &tmp.path().join("other.toml")).await);
+        let child = tmp.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert!(same_config_file(&selected, &child.join("../config.toml")).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn call_local_refuses_config_set_on_another_installation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(tmp.path());
+        let mut selected = ctx.config.snapshot();
+        let sock_path = socket_path(&selected);
+        selected.config_path = tmp.path().join("other").join("config.toml");
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let server_ctx = ctx.clone();
+        let handle = zeroclaw_spawn::spawn!(async move {
+            run_local_listener(server_ctx, server_cancel, test_client_count(), None).await
+        });
+        wait_for_socket(&sock_path).await;
+        let before = ctx.config.read().pacing.step_timeout_secs;
+        let error = call_local(
+            &selected,
+            "config/set",
+            serde_json::json!({"prop": "pacing.step_timeout_secs", "value": "123"}),
+        )
+        .await
+        .expect_err("misdirected write");
+        assert!(matches!(error, LocalRpcCallError::Protocol(ref message)
+            if message.contains("does not own the selected config file")));
+        assert_eq!(ctx.config.read().pacing.step_timeout_secs, before);
+        assert!(!tmp.path().join("config.toml").exists());
+        // Use the same listener with the correct installation, so an
+        // unconditional refusal cannot satisfy the test.
+        selected.config_path = tmp.path().join("config.toml");
+        call_local(
+            &selected,
+            "config/set",
+            serde_json::json!({"prop": "pacing.step_timeout_secs", "value": "123"}),
+        )
+        .await
+        .expect("the selected config belongs to this daemon");
+        assert_eq!(ctx.config.read().pacing.step_timeout_secs, Some(123));
         cancel.cancel();
         handle.await.unwrap().unwrap();
     }

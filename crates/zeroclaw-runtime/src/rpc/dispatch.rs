@@ -81,9 +81,12 @@ fn status_runtime_context(
     config: &Config,
     config_kind: RuntimeConfigKind,
 ) -> Result<StatusRuntimeContext, JsonRpcError> {
-    let config_file = config.config_path.display().to_string();
-    let config_dir = config
-        .config_path
+    // Resolve a relative selection in the daemon's working directory. A CLI
+    // connecting from another directory cannot interpret a relative answer.
+    let config_path =
+        std::path::absolute(&config.config_path).unwrap_or_else(|_| config.config_path.clone());
+    let config_file = config_path.display().to_string();
+    let config_dir = config_path
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
@@ -34404,6 +34407,15 @@ mod tests {
                 .as_ref()
                 .map(|profile| profile.name.clone()),
             Some(expected_default_shell_name())
+        );
+
+        config.config_path = std::path::PathBuf::from("./relative/config.toml");
+        let relative = status_runtime_context(&config, RuntimeConfigKind::Custom).unwrap();
+        let root = std::env::current_dir().unwrap().join("relative");
+        assert_eq!(std::path::Path::new(&relative.config_dir), root);
+        assert_eq!(
+            std::path::Path::new(&relative.config_file),
+            root.join("config.toml")
         );
 
         config.config_path = std::path::PathBuf::from("/opt/zeroclaw/config.toml");
