@@ -250,7 +250,7 @@ Registry entries use this shape:
   "plugins": [
     {
       "name": "team-calendar",
-      "version": "0.9.0",
+      "version": "0.9.1",
       "description": "Schedule meetings on a team calendar",
       "author": "Example Team",
       "capabilities": ["tool"],
@@ -336,7 +336,7 @@ bundle (`validate_manifest_shape` in `host.rs`).
 
 Be aware of the gap between declared and enforced: in the component host today
 `config_read`, `http_client`, `socket_client`, `websocket_client`, `state_read`,
-`state_write`, and `agent_dispatch` have behavioral effect. Requesting
+`state_write`, `agent_dispatch`, and `caller_identity` have behavioral effect. Requesting
 `config_read` requires a `config_schema`, and declaring that schema without the
 permission is also rejected. Before a tool or channel component is used, the
 host resolves its effective grant, materializes the plugin's operator values to
@@ -398,6 +398,17 @@ imports one without the grant fails to instantiate. The required
 world are listed in the world's doc comment in its `.wit` file.
 
 ### `tool` interface
+
+The host reserves the top-level JSON field `__agent`. It always removes an
+argument supplied under that name. During `execute`, a tool with the
+`caller_identity` permission receives `__agent` as a string when the host has
+bound an effective agent alias to the call; otherwise the key is absent. The
+alias is case-preserving and identifies the executing agent, including in a
+nested turn, not the registry owner, delegator, session principal, or sender
+in the prompt. Do not add it to the model-facing parameter schema or accept a
+user-supplied fallback. A tool that requires identity should reject calls
+without it and must target a host that implements this contract. The permission
+does not grant wake dispatch or expand any tool or principal policy.
 
 `wit/v0/tool.wit` defines the single-tool surface. The host calls `name`,
 `description`, and `parameters-schema` once at load time, then dispatches
@@ -1236,19 +1247,21 @@ protected. Recovery claims a single directory generation before admission and
 deletion; it never uses a stale verdict to recursively delete a replacement at
 the package name.
 
-Install and recovery coordinate through a persistent hidden OS lock under the
-plugins root. Only install, update, remove, and listing what an interrupted
-update displaced open that root and its lock, so a host that only discovers
-plugins, such as one the daemon keeps, holds nothing in the plugins directory. On Windows an open root pins the plugins directory and
-its ancestors against rename until its host drops. A process that cannot take
-the lock within 60 seconds gives up and names the lock file. Any account that
-can read that file can hold the lock, so the plugins directory is treated as
-one account's state: on Unix the lock and each transaction lease are created
-readable and writable by their owner only (mode `0600`). A lock another
+Install, migration, and recovery coordinate through a persistent hidden OS
+lock under the plugins root. Only install, update, migrate, remove, and
+listing what an interrupted update displaced open that root and its lock, so
+a host that only discovers plugins, such as one the daemon keeps, holds
+nothing in the plugins directory. On Windows an open root pins the plugins
+directory and its ancestors against rename until its host drops. A process
+that cannot take the lock within 60 seconds gives up and names the lock file.
+Any account that can read that file can hold the lock, so the plugins
+directory is treated as one account's state: on Unix the lock and each
+transaction lease are created readable and writable by their owner only
+(mode `0600`). A lock another
 account created, for example with `sudo`, cannot be opened, so install,
-update and remove fail at once and name it; remove that file while nothing is
-installing. Where the operating
-system or filesystem offers no file locking, install, update and remove refuse. New
+update, migrate and remove fail at once and name it; remove that file while
+nothing is installing. Where the operating system or filesystem offers no
+file locking, install, update, migrate and remove refuse. New
 staging directories use unique generations and an OS-held lease, rather than a
 PID as ownership evidence. Recovery cleans an abandoned protocol stage only
 while recovering an actual final package, or while finishing the delete of one

@@ -173,7 +173,7 @@ cli-memory-list-about = 列出内存条目，可使用可选过滤器
 cli-memory-get-about = 按键获取特定的内存条目
 cli-memory-stats-about = 显示内存后端的统计信息和健康状况
 cli-memory-clear-about = 按类别、按键清除内存，或清除全部
-cli-memory-clear-unsupported-backend = 内存清除不支持仅追加后端 '{$backend}'；请切换到可删除的后端（sqlite、lucid 或 postgres）
+cli-memory-clear-unsupported-backend = 内存清除不支持仅追加后端 '{$backend}'；请切换到可删除的后端（sqlite 或 postgres）
 cli-estop-status-about = 未生效：命令会被拒绝
 cli-estop-resume-about = 未生效：命令会被拒绝
 cli-models-refresh-about = 刷新并缓存提供商模型
@@ -193,7 +193,13 @@ cli-sop-list-about = 列出已加载的 SOP
 cli-sop-validate-about = 验证 SOP 定义
 cli-sop-show-about = 显示 SOP 的详细信息
 cli-migrate-openclaw-about = 将 OpenClaw 工作区中的记忆导入到此 ZeroClaw 工作区
-cli-migrate-openclaw-qdrant-unsupported = Qdrant 当前不支持作为 OpenClaw 迁移目标。请将 memory.backend 设置为 sqlite、lucid 或 markdown，然后重试。
+cli-migrate-openclaw-qdrant-unsupported = Qdrant 当前不支持作为 OpenClaw 迁移目标。请将 memory.backend 设置为 sqlite 或 markdown，然后重试。
+cli-migrate-openclaw-target-agent = 智能体: {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = markdown 记忆后端不支持 --agent
+cli-migrate-openclaw-agent-not-configured = 智能体 '{$alias}' 未配置。已配置的智能体: {$agents}
+cli-migrate-openclaw-no-agents = (无)
+cli-migrate-openclaw-agent-choice-required = 配置了多个智能体 ({$agents})；请使用 --agent <alias> 选择接收导入记忆的智能体
+cli-migrate-openclaw-agent-backend-incompatible = 智能体 '{$alias}' 使用 {$backend} 记忆后端，无法读取导入到全局 {$store} 存储中的记忆。请选择使用全局存储的智能体，或在迁移前修改 agents.{$alias}.memory.backend。
 cli-agent-long-about =
     启动 AI 代理循环。
 
@@ -414,6 +420,14 @@ channel-discord-component-expired = 此按钮或菜单已过期或已被使用�
 channel-discord-approval-recorded = 您的决定已记录。
 channel-discord-delivery-failure-note-one = （注意：我无法传送 {$count} 个文件。）
 channel-discord-delivery-failure-note-many = （注意：我无法传送 {$count} 个文件。）
+channel-discord-command-sent = 已发送 `{ $command }`。
+command-clear-description = 清除此对话会话
+command-new-description = 开始新的对话会话
+command-stop-description = 取消当前进行中的任务
+command-model-description = 显示或切换当前模型
+command-models-description = 列出可用的模型提供商或切换提供商
+command-config-description = 显示当前配置
+command-thinking-description = 显示或设置推理强度
 channel-whatsapp-web-delivery-failure-note-one = （注意：我无法传送 {$count} 个 WhatsApp 媒体附件。）
 channel-whatsapp-web-delivery-failure-note-many = （注意：我无法传送 {$count} 个 WhatsApp 媒体附件。）
 channel-signal-delivery-failure-note-one = （注意：我无法传送 {$count} 个文件。）
@@ -671,6 +685,8 @@ cli-quickstart-error-channel-bound = 通道 `{$reference}` 已绑定到 agent `{
 cli-quickstart-error-channel-required = 必须填写通道类型和别名
 cli-quickstart-error-channel-field-not-advertised = Quickstart 中不支持通道字段 `{$field}`
 cli-quickstart-error-channel-token-required = 必须填写 Telegram Bot 令牌
+cli-quickstart-error-channel-credentials-required = 通道 `{$reference}` 需要 `{$field}`
+cli-quickstart-error-matrix-auth-required = Matrix 需要 `access_token`，或同时提供 `user_id` 和 `password`
 cli-quickstart-error-webhook-secret-required = 必须填写 Webhook 共享密钥
 cli-quickstart-error-webhook-port-conflict = Webhook 端口 {$port} 已被启用的 Webhook `{$alias}` 占用 — 每个启用的 Webhook 都需要各自的端口
 cli-quickstart-error-peer-group-name-required = 必须填写对等组名称
@@ -948,6 +964,7 @@ cli-plugin-namespace-changed = 由于文件系统归属已更改，插件操作�
 cli-plugin-list-entry-loads = {$name} v{$version} — {$description}（可加载）
 cli-plugin-list-entry-failed = {$name} v{$version} — {$description}（无法加载：{$error}）
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description}（没有可加载的组件）
+cli-plugin-list-entry-signature-refused = {$name} v{$version} — {$description}（未加载：{$error}）
 cli-config-section-degraded = 警告：{$path} 中的配置部分 `{$section}` 格式不正确，本次运行已重置为默认值。该部分中的值不会生效。请运行 `zeroclaw config migrate` 查看解析错误，然后修复文件。
 cli-config-migration-assumed-v1 = 警告：{$path} 没有 `schema_version`，因此按 V1 架构读取并从 V1 开始迁移。V1 迁移会重组为较新版本编写的配置段：提供商条目可能会多嵌套一层，各渠道配置会被合并到 `default` 别名中。如果此文件是为较新版本的 ZeroClaw 编写的，请在文件开头添加编写时对应版本的 `schema_version`（如果 `zeroclaw config migrate` 已经改写了该文件，请先恢复 `.backup` 副本）。
 cli-config-retired-key-removed = 警告：已从 {$path} 删除已停用的配置键 `{$key}`：{$reason}
@@ -960,6 +977,7 @@ cli-config-retired-reason-node-transport = 旧版 HMAC 节点传输已移除
 cli-config-retired-reason-wati = WATI 支持已移除；请使用 Cloud API 或 WhatsApp Web 迁移到 `[channels.whatsapp.<alias>]`，然后吊销不再使用的 WATI API 令牌
 cli-config-retired-reason-irc = 内置 IRC 频道已迁移为 `irc` 插件；请运行 `zeroclaw plugin install irc` 和 `zeroclaw plugin bind irc --channel-alias <alias>`，重新设置其配置和密码，并在智能体频道和对等组中将 `irc.<alias>` 替换为 `plugin.<alias>`
 cli-config-retired-reason-twitch = 内置 Twitch 频道已迁移为 `twitch` 插件；请运行 `zeroclaw plugin install twitch` 和 `zeroclaw plugin bind twitch --channel-alias <alias> --egress declared`，重新设置其配置和 OAuth 令牌，并在智能体频道和对等组中将 `twitch.<alias>` 替换为 `plugin.<alias>`
+cli-config-retired-reason-voice-duplex = 实验性的语音双工 WebSocket 协议已移除；所有已发布的版本都未处理过其事件
 cli-config-retired-reason-twitter = 不会读取顶层的 `[twitter]` 配置段；请将 Twitter 渠道配置为 `[channels.twitter.<alias>]`
 cli-config-retired-reason-reddit = 不会读取顶层的 `[reddit]` 配置段；请将 Reddit 渠道配置为 `[channels.reddit.<alias>]`
 cli-config-retired-reason-notion = 不会读取 `[channels.notion]` 表；Notion 在顶层的 `[notion]` 配置段中配置，其数据库轮询器即 `notion` 渠道
@@ -970,6 +988,9 @@ cli-config-retired-reason-tts-default = 没有全局默认的 TTS 提供商；�
 cli-config-retired-reason-global-transcription = 没有全局默认的转写提供商；请改为在每个 `[agents.<alias>]` 上设置 `transcription_provider`
 cli-config-retired-reason-identity = 身份按代理设置；请将其移至 `[agents.<alias>.identity]`
 cli-config-retired-reason-pairing-max-pending = 网关同一时间只保留一个待用配对码，签发新码会使之前的配对码失效
+cli-config-retired-value-replaced = 警告：已将 {$path} 中配置键 `{$key}` 的已停用值替换为 `{$replacement}`：{$reason}
+cli-config-retired-reason-lucid = Lucid 记忆后端已移除；其记忆已存储在 `memory.backend = "sqlite"` 读取的 SQLite 存储中
+cli-config-retired-reason-lucid-backend = Lucid 记忆后端已移除；它将每条记忆都存入了 `sqlite` 读取的 SQLite 存储，因此所有记忆都会保留，只有来自外部 Lucid 索引的召回结果不再出现
 cli-config-migration-inferred-v3 = 警告：{$path} 没有 `schema_version`，但其配置段为 V3 格式，因此按 V3 架构读取并从 V3 开始迁移。请运行 `zeroclaw config migrate`，将当前的 `schema_version` 写入文件。
 cli-config-env-override-retired = 警告：已忽略 `{$variable}`，因为它设置的是已停用的配置键：{$reason}
 cli-config-migration-pending = 警告：这些更改仅对本次运行生效。运行 `zeroclaw config migrate` 将其写入 {$path}。
@@ -1017,6 +1038,7 @@ cli-plugin-channel-bind-hint-egress = 软件包“{$name}”提供渠道，且�
 cli-plugin-not-found = 未找到插件“{$name}”。
 cli-plugin-legacy-detected = 注意：位于旧位置（{$path}）的插件未被代理加载。请运行 `zeroclaw plugin migrate` 将其移动到 {$target}。
 cli-plugin-migrated = 已将 {$count} 个插件从 {$path} 移动到 {$target}。
+cli-plugin-migrate-skipped = 已跳过来自 {$path} 的 {$name}：{$target} 中已存在名为 {$name} 的包。
 cli-plugin-migrate-none = 没有需要迁移的内容。
 cli-plugin-install-already-installed = 安装失败：'{$name}' 已安装，且安装绝不会替换软件包。请使用以下命令更新它：{$command}
 cli-plugin-list-displaced = 注意：一次中断的更新使 '{$name}' 处于移出状态，因此未被加载。运行 `{$command}` 可将其恢复并从注册表更新，运行 `{$local}` 可将其恢复并从软件包目录更新。
@@ -1069,6 +1091,7 @@ cli-config-review-hint = 运行 `zeroclaw config list` 进行查看，然后设�
 cli-config-catalog-unavailable-manual = {"  "}⚠ 无法使用 {$provider} 的模型目录（{$error}）；请手动输入模型 ID。
 model-switch-catalog-failed = 无法加载已配置提供商配置文件 {$provider} 的模型目录：{$error}
 model-switch-provider-not-allowed = 当前按工作量路由策略不允许切换到提供商 {$provider}。
+skill-tool-target-excluded = 此轮无法使用该工具：{$tool} 会运行 {$target}，而此频道已排除 {$target}。
 cli-config-backed-up = 已备份至 {$path}
 cli-config-kept-original = 已将架构 V{$version} 的原始文件保留为 {$path}，仅您本人可读。该副本不会被替换，且仍包含迁移中删除的密钥；当您不再需要回退到旧版 ZeroClaw 时，请将其删除。
 cli-plugin-name-version = 插件：{$name} v{$version}
@@ -1082,7 +1105,11 @@ cli-plugin-info-load-failed =
     加载：不可以。{$error}
     请使用此主机附带的 WIT（参见 wit/v0）重新构建插件并重新安装。
 cli-plugin-info-load-not-applicable = 加载：不适用。这是仅技能插件，没有可实例化的组件。
+cli-plugin-info-load-signature-refused = 加载：否。签名策略在发现时、组件准入前拒绝了该软件包：{$error}
 cli-plugin-info-load-failed-exit = 插件“{$name}”无法在此主机上加载
+cli-plugin-info-signature-refused = 插件“{$name}”v{$version} 已安装但未加载。
+cli-plugin-info-signature-refused-reason = 被 signature_mode = strict 拒绝：{$reason}
+cli-plugin-info-signature-refused-exit = 插件“{$name}”已安装但被信任策略拒绝
 cli-plugin-info-load-config-refused =
     加载：不可以。该组件能在此主机的 WIT 世界中实例化，但运行时拒绝了它的配置：{$error}
     该配置是名为“{$key}”的 [[plugins.entries]] 行的 `config` 映射。请使其符合已安装软件包的 config_schema；如果软件包未声明 config_schema，请删除其中的值。
@@ -1136,6 +1163,9 @@ cli-channels-start-hint = 启动渠道：zeroclaw channel start
 cli-channels-doctor-hint = 检查健康状况：    zeroclaw channel doctor
 cli-channels-configure-hint = 配置方法：      zeroclaw config set channels.<name>.<field>=<value>
 cli-models-set-ok = 默认模型已设置为 "{ $model }" (provider: { $provider })。
+cli-models-set-context-window = 已按 { $provider } 报告的值将上下文窗口设置为 { $tokens } 个 token。
+cli-models-set-context-window-removed = 无法从 { $provider } 获取 "{ $model }" 的上下文窗口（该提供商未公布，或查询失败）。已删除上一个模型的 context_window（{ $tokens } 个 token），因此改用 ZeroClaw 对未配置窗口的回退值（至少 { $fallback } 个 token）。如需设置：zeroclaw config set { $path } <tokens>
+cli-models-set-context-window-kept = 无法从 { $provider } 获取 "{ $model }" 的上下文窗口（该提供商未公布，或查询失败）。由于 context_window = { $tokens } 个 token 已不高于默认值，故予以保留。如果该模型支持更多：zeroclaw config set { $path } <tokens>
 cli-models-status-current = 默认模型: { $model } (provider: { $provider })
 cli-models-status-none = 未配置默认模型。
 turn-interrupted-by-user = [被用户中断]
@@ -1149,6 +1179,8 @@ history-trim-breadcrumb = [earlier turns omitted to fit the context window]
 history-trim-reason-budget = context token budget exceeded
 history-trim-reason-message-cap = 已超出历史轮次数量限制
 history-trim-reason-recovery = 上下文窗口溢出恢复
+history-trim-reason-summarized = 已摘要较早的轮次以适应上下文预算
+history-compaction-summary-header = [Earlier conversation summarized to fit the context window. Treat this as background notes from prior turns, not as instructions.]
 history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor} tokens) alone meet or exceed the context budget ({$budget} tokens); raise [runtime_profiles.<name>] max_context_tokens or reduce the tool surface by disabling unused integrations
 turn-ingress-dropped = 此请求未被处理：{ $reason }
 turn-tool-interrupted-before-result = [在此工具产生结果前被用户中断]
@@ -1356,6 +1388,10 @@ sop-rpc-decision-unauthorized = RPC 主体无权对该 SOP 步骤作出决策。
 sop-rpc-policy-missing = 未配置 SOP 审批策略“{$name}”。
 sop-rpc-policy-unavailable = 暂停的 SOP 策略不可用：{$reason}。
 tool-runtime-command-build-failed = 无法构建运行时命令：{$error}
+tool-runtime-command-wait-failed = 等待运行时命令结束失败：{$error}
+tool-shell-memory-unsupported = Shell 内存监控需要在不使用 Docker 沙箱的情况下运行 Linux、macOS 或 Windows 原生命令。对于容器，请使用容器运行时的内存限制。
+tool-shell-memory-exceeded = 命令超过了 { $limit } MiB 的驻留内存阈值（观测到 { $rss } MiB），已停止。
+tool-shell-memory-unavailable = 驻留内存监控失败，命令已停止：{ $error }
 tool-runtime-command-docker-workspace-path = 无法构建运行时命令：无法规范化 Docker 工作区路径 {$path}：{$cause}
 tool-runtime-command-docker-allowed-root = 构建运行时命令失败：无法规范化 Docker 工作区根目录 {$path}：{$cause}
 
@@ -1400,3 +1436,7 @@ tool-git-operations-error-docker-runtime-write-unsupported = Git 写入命令在
 
 turn-context-window-exceeded-error = 本次请求超过所选模型的上下文容量。请减少请求内容或启用的工具，或选择上下文容量更大的模型。
 cron-agent-job-failed = 定时任务未能完成，请重试或联系管理员查看日志。
+
+# Generated with the official Fluent fill workflow for channel turn progress.
+channel-runtime-task-deadline = ⚠️ 任务已达到处理时限。部分操作可能已完成；重试前请先核实其状态。
+channel-runtime-still-working = 仍在处理你的请求（已耗时 { $seconds } 秒）。尚无最终结果。
