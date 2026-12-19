@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { Button, Select } from "@/components/ui";
-import { ApiError, HttpError, changeHttpCredential, listHttpCredentials, type HttpCredentialKind, type HttpCredentialRow, type HttpCredentialSource } from "@/lib/api";
+import { ApiError, ConfigApiCodes, HttpError, changeHttpCredential, listHttpCredentials, type HttpCredentialKind, type HttpCredentialRow, type HttpCredentialSource } from "@/lib/api";
 import { t } from "@/lib/i18n";
 
 type Catalog = Awaited<ReturnType<typeof listHttpCredentials>>;
@@ -71,7 +71,12 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
         setMessage(t("http_credentials.saved_refresh_failed"));
       }
     } catch (error) {
-      if ((error instanceof ApiError || error instanceof HttpError) && error.status === 423) {
+      if (error instanceof ApiError && error.envelope.code === ConfigApiCodes.configChangedExternally) {
+        setCatalog(undefined);
+        setEditing(null);
+        setRemoving(null);
+        setMessage(t("http_credentials.external_change"));
+      } else if ((error instanceof ApiError || error instanceof HttpError) && error.status === 423) {
         setEditing(null);
         setRemoving(null);
         setMessage(t("http_credentials.environment_controlled"));
