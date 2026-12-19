@@ -142,3 +142,42 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
     }
   }
 });
+
+test('usage permissions explain an environment-controlled revoke without reporting success', async () => {
+  const dom = new Window();
+  const keys = ['window', 'document', 'localStorage', 'FormData', 'IS_REACT_ACT_ENVIRONMENT', 'fetch'] as const;
+  const previous = keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  Object.assign(globalThis, { window: dom, document: dom.document, localStorage: dom.localStorage, FormData: dom.FormData, IS_REACT_ACT_ENVIRONMENT: true });
+  dom.localStorage.setItem('zeroclaw_lang', 'en');
+  const mutations: unknown[] = [];
+  globalThis.fetch = async (_input, init) => {
+    if (init?.method === 'POST') {
+      mutations.push(JSON.parse(String(init.body)));
+      return Response.json({ error: 'environment override' }, { status: 423 });
+    }
+    return Response.json({ encryption_enabled: true, credentials: [{ name: 'CONTROLLED', kind: 'api_key', origin: 'https://example.com', http_use_allowed: true, revision: 'revision-1' }] });
+  };
+  const { createRoot } = await import('react-dom/client');
+  const jiti = createJiti(import.meta.url, { jsx: { runtime: 'automatic' }, tsconfigPaths: true });
+  const { default: CredentialPermissions } = await jiti.import<typeof import('./CredentialPermissions.tsx')>('./CredentialPermissions.tsx');
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(createElement(CredentialPermissions)); });
+    const checkbox = container.querySelector<HTMLInputElement>('input[name="http"]')!;
+    assert.equal(checkbox.checked, true);
+    checkbox.checked = false;
+    await act(async () => { container.querySelector('form')!.dispatchEvent(new dom.Event('submit', { bubbles: true, cancelable: true }) as unknown as Event); });
+    assert.deepEqual(mutations, [{ name: 'CONTROLLED', operation: 'replace', permissions: { http_use_allowed: false, expected_revision: 'revision-1' } }]);
+    assert.match(container.querySelector('[role="status"]')?.textContent ?? '', /daemon environment.*ZEROCLAW_http_request__scoped_credentials__.*not saved/);
+    assert.equal(mutations.length, 1, 'a locked revoke must not be retried');
+  } finally {
+    await act(async () => { root.unmount(); });
+    await dom.happyDOM.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
