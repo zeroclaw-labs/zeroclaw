@@ -580,7 +580,7 @@ fn start_single_cross_agent_step(
     start_single_step_for(Some(step_agent), None, None)
 }
 
-fn start_single_step_with_capability(
+pub(super) fn start_single_step_with_capability(
     step_agent: Option<&str>,
     capability: Option<crate::live_config_authority::AgentExecutionCapability>,
 ) -> (
