@@ -5,7 +5,7 @@ use super::call_prep::StreamToolCall;
 use super::context::TurnCtx;
 use super::events::{ProgressEvent, StreamDelta, send_progress};
 use super::redact::scrub_credentials;
-use crate::agent::tool_execution::ToolExecutionOutcome;
+use crate::agent::tool_execution::{CompletedToolExecution, ToolExecutionOutcome};
 use zeroclaw_api::hook::ToolCallHookContext;
 use zeroclaw_tool_call_parser::ParsedToolCall;
 
@@ -19,7 +19,7 @@ pub(crate) async fn record_executed_outcomes(
     executable_calls: &[ParsedToolCall],
     hook_contexts: &[Option<ToolCallHookContext>],
     stream_calls: &[Option<StreamToolCall>],
-    executed_outcomes: Vec<ToolExecutionOutcome>,
+    executed_outcomes: Vec<CompletedToolExecution>,
     ordered_results: &mut [Option<(String, Option<String>, ToolExecutionOutcome)>],
     iteration: usize,
 ) {
@@ -32,6 +32,9 @@ pub(crate) async fn record_executed_outcomes(
     {
         let sensitive_session_prompt =
             crate::agent::tool_execution::is_sensitive_session_prompt_tool(&call.name);
+        let was_executed = outcome.executed_tool_name.is_some();
+        let loop_refused = outcome.loop_refused;
+        let outcome = outcome.outcome;
         // The pending ToolCall and terminal ToolResult are emitted by the
         // executor (execute_one_tool) at dispatch and completion time so serial
         // batches interleave call->result per tool. Post-exec only records the
@@ -40,63 +43,76 @@ pub(crate) async fn record_executed_outcomes(
         if !sensitive_session_prompt {
             ::zeroclaw_log::record!(
                 INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
-                    .with_category(::zeroclaw_log::EventCategory::Tool)
-                    .with_outcome(if outcome.success {
-                        ::zeroclaw_log::EventOutcome::Success
+                ::zeroclaw_log::Event::new(
+                    module_path!(),
+                    if was_executed {
+                        ::zeroclaw_log::Action::Complete
                     } else {
-                        ::zeroclaw_log::EventOutcome::Failure
-                    })
-                    .with_duration(u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX))
-                    .with_attrs(::serde_json::json!({
-                        "model": ctx.model,
-                        "iteration": iteration + 1,
-                        "tool": call.name.clone(),
-                        "error_reason": outcome.error_reason.as_deref().map(scrub_credentials),
-                        "output": scrub_credentials(&outcome.output),
-                        "trace_id": ctx.turn_id,
-                    })),
+                        ::zeroclaw_log::Action::Note
+                    }
+                )
+                .with_category(::zeroclaw_log::EventCategory::Tool)
+                .with_outcome(if outcome.success {
+                    ::zeroclaw_log::EventOutcome::Success
+                } else {
+                    ::zeroclaw_log::EventOutcome::Failure
+                })
+                .with_duration(u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX))
+                .with_attrs(::serde_json::json!({
+                    "model": ctx.model,
+                    "iteration": iteration + 1,
+                    "tool": call.name.clone(),
+                    "error_reason": outcome.error_reason.as_deref().map(scrub_credentials),
+                    "output": scrub_credentials(&outcome.output),
+                    "trace_id": ctx.turn_id,
+                })),
                 "tool_call_result"
             );
         }
 
         // ── Hook: after_tool_call (void) ─────────────────
         if let (Some(hook_context), Some(hooks)) = (hook_context, ctx.hooks) {
-            // A session-prompt call that began as such never has a hook
-            // context. If a before hook rewrote an ordinary call into one, its
-            // already-entered lifecycle must still terminate, but the attached
-            // body and result remain outside hook visibility. A richer prompt
-            // hook policy would be a separate architecture decision; this V1
-            // projection intentionally carries only the final tool identity
-            // and completion status.
-            let (hook_args, tool_result_obj) = if sensitive_session_prompt {
-                (
-                    serde_json::json!({"session_prompt_payload": "omitted"}),
-                    crate::tools::ToolResult {
-                        success: outcome.success,
-                        output: "[Session-prompt tool result omitted for hook privacy]".into(),
-                        error: None,
-                    },
-                )
+            if loop_refused {
+                hooks
+                    .fire_tool_call_abandoned(hook_context, &call.name)
+                    .await;
             } else {
-                (
-                    call.arguments.clone(),
-                    crate::tools::ToolResult {
-                        success: outcome.success,
-                        output: outcome.output.clone().into(),
-                        error: None,
-                    },
-                )
-            };
-            hooks
-                .fire_after_tool_call_with_context_and_args(
-                    hook_context,
-                    &call.name,
-                    &hook_args,
-                    &tool_result_obj,
-                    outcome.duration,
-                )
-                .await;
+                // A session-prompt call that began as such never has a hook
+                // context. If a before hook rewrote an ordinary call into one, its
+                // already-entered lifecycle must still terminate, but the attached
+                // body and result remain outside hook visibility. A richer prompt
+                // hook policy would be a separate architecture decision; this V1
+                // projection intentionally carries only the final tool identity
+                // and completion status.
+                let (hook_args, tool_result_obj) = if sensitive_session_prompt {
+                    (
+                        serde_json::json!({"session_prompt_payload": "omitted"}),
+                        crate::tools::ToolResult {
+                            success: outcome.success,
+                            output: "[Session-prompt tool result omitted for hook privacy]".into(),
+                            error: None,
+                        },
+                    )
+                } else {
+                    (
+                        call.arguments.clone(),
+                        crate::tools::ToolResult {
+                            success: outcome.success,
+                            output: outcome.output.clone().into(),
+                            error: None,
+                        },
+                    )
+                };
+                hooks
+                    .fire_after_tool_call_with_context_and_args(
+                        hook_context,
+                        &call.name,
+                        &hook_args,
+                        &tool_result_obj,
+                        outcome.duration,
+                    )
+                    .await;
+            }
         }
 
         // ── Progress: tool completion ───────────────────────

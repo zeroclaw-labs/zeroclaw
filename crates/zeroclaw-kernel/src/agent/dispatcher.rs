@@ -42,14 +42,12 @@ impl XmlToolDispatcher {
         let mut calls = Vec::new();
         let mut remaining = cleaned.as_str();
 
-        while let Some(start) = remaining.find("<tool_call>") {
-            let before = &remaining[..start];
+        while let Some((before, after_open)) = remaining.split_once("<tool_call>") {
             if !before.trim().is_empty() {
                 text_parts.push(before.trim().to_string());
             }
 
-            if let Some(end) = remaining[start..].find("</tool_call>") {
-                let inner = &remaining[start + 11..start + end];
+            if let Some((inner, after_close)) = after_open.split_once("</tool_call>") {
                 match serde_json::from_str::<Value>(inner.trim()) {
                     Ok(parsed) => {
                         let name = parsed
@@ -58,7 +56,7 @@ impl XmlToolDispatcher {
                             .unwrap_or("")
                             .to_string();
                         if name.is_empty() {
-                            remaining = &remaining[start + end + 12..];
+                            remaining = after_close;
                             continue;
                         }
                         let arguments = parsed
@@ -85,7 +83,7 @@ impl XmlToolDispatcher {
                         );
                     }
                 }
-                remaining = &remaining[start + end + 12..];
+                remaining = after_close;
             } else {
                 break;
             }

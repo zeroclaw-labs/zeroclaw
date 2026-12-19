@@ -123,13 +123,10 @@ pub(crate) fn redact_session_prompt_attachments_for_export(prompt: &str) -> Cow<
         "\n\n{}",
         zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX
     );
-    let Some(start) = prompt.find(&section_prefix) else {
+    let Some((host, _)) = prompt.split_once(&section_prefix) else {
         return Cow::Borrowed(prompt);
     };
-    Cow::Owned(format!(
-        "{}{SESSION_PROMPTS_EXPORT_MARKER}",
-        &prompt[..start]
-    ))
+    Cow::Owned(format!("{host}{SESSION_PROMPTS_EXPORT_MARKER}"))
 }
 
 /// Replace sensitive session-prompt tool exchanges at non-provider export
@@ -350,14 +347,17 @@ fn malformed_embedded_session_prompt_call(content: &str) -> bool {
     while let Some(start) =
         crate::agent::turn::protocol_detect::find_embedded_protocol_candidate_start(remaining)
     {
-        let candidate = &remaining[start..];
+        let Some(candidate) = remaining.get(start..) else {
+            return true;
+        };
         if looks_like_malformed_json_tool_invocation(candidate, session_prompt_tool_names()) {
             return true;
         }
-        let Some(character) = candidate.chars().next() else {
+        let mut chars = candidate.chars();
+        if chars.next().is_none() {
             break;
-        };
-        remaining = &candidate[character.len_utf8()..];
+        }
+        remaining = chars.as_str();
     }
     false
 }
