@@ -302,6 +302,52 @@ for (const control of ["Save", "Save all"]) {
     assert.deepEqual(f.patches[1], [{ op: "replace", path: token, value: 650 }]);
   });
 
+  test(`a later edit matching the saved value is reconciled after ${control}`, async (t) => {
+    const f = await fixture(t);
+    await f.show();
+    await f.enter(token, "600");
+    f.hold();
+    await f.click(control);
+    await f.enter(token, "500");
+    await f.enter(token, "600");
+    assert.equal(f.staged(token), 600);
+    await f.finish();
+    assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+    assert.equal(f.store().drafts[token], undefined);
+    assert.equal(f.input(token).props.value, "600");
+    assert.equal(f.button("Save all"), undefined);
+  });
+
+  test(`an edit matching ${control}'s pending readback is cleared only on refresh`, async (t) => {
+    const f = await fixture(t);
+    await f.show();
+    await f.enter(token, "600");
+    f.holdRefresh();
+    await f.click(control);
+    await f.enter(token, "650");
+    await f.enter(token, "600");
+    assert.equal(f.staged(token), 600);
+    await f.finishRefresh();
+    assert.equal(f.store().drafts[token], undefined);
+    assert.equal(f.input(token).props.value, "600");
+    assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+  });
+
+  test(`a rejected ${control} does not reconcile an edit to the former baseline`, async (t) => {
+    const f = await fixture(t);
+    await f.show();
+    await f.enter(token, "600");
+    f.hold();
+    f.reject();
+    await f.click(control);
+    await f.enter(token, "500");
+    const before = f.listRequests();
+    await f.finish();
+    assert.equal(f.staged(token), 500);
+    assert.equal(f.listRequests(), before);
+    assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+  });
+
   test(`a different-path correction remains visible and saveable after ${control} refreshes`, async (t) => {
     const f = await fixture(t);
     await f.show();
@@ -375,6 +421,60 @@ for (const control of ["Save", "Save all"]) {
     assert.equal(f.patches.length, 2);
   });
 }
+
+test("a different save and a remount cannot clear a path held by an in-flight save", async (t) => {
+  const f = await fixture(t);
+  await f.show();
+  await f.enter(token, "600");
+  f.hold();
+  await f.click("Save all");
+  await f.enter(token, "500");
+  await f.show("scoped");
+  assert.equal(f.staged(token), 500);
+  await f.enter(cost, "3");
+  await f.click("Save");
+  assert.deepEqual(f.patches[1], [{ op: "replace", path: cost, value: 3 }]);
+  assert.equal(f.staged(token), 500);
+  await f.finish();
+  assert.equal(f.staged(token), 500);
+  await f.show();
+  await f.click("Save all");
+  assert.deepEqual(f.patches[2], [{ op: "replace", path: token, value: 500 }]);
+});
+
+test("revisiting a section reconciles a same-value draft left by an unmounted save", async (t) => {
+  const f = await fixture(t);
+  await f.show();
+  await f.enter(token, "600");
+  f.hold();
+  await f.click("Save all");
+  await f.enter(token, "500");
+  await f.enter(token, "600");
+  await f.show("away");
+  await f.finish();
+  assert.equal(f.staged(token), 600);
+  await f.show();
+  assert.equal(f.store().drafts[token], undefined);
+  assert.equal(f.input(token).props.value, "600");
+  assert.equal(f.button("Save all"), undefined);
+  assert.equal(f.patches.length, 1);
+});
+
+test("reconciling the saved value keeps a comment staged during Save all", async (t) => {
+  const f = await fixture(t);
+  await f.show();
+  await f.enter(token, "600");
+  f.hold();
+  await f.click("Save all");
+  await f.enter(token, "500");
+  await f.enter(token, "600");
+  await f.edit((store) => store.setComment(token, "A newer comment."));
+  await f.finish();
+  assert.equal(f.store().drafts[token], undefined);
+  assert.equal(f.store().comments[token]?.text, "A newer comment.");
+  await f.click("Save all");
+  assert.deepEqual(f.patches[1], [{ op: "comment", path: token, comment: "A newer comment." }]);
+});
 
 test("a form remounted before Save all completes cannot refresh from the older coalesced list", async (t) => {
   const f = await fixture(t);
