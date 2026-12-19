@@ -2129,10 +2129,12 @@ type = "string"
             });
             let encrypted = store.encrypt(&record.to_string()).unwrap();
             for alias in ["controlled", "editable"] {
+                let mut persisted = record.clone();
+                persisted["http_use_allowed"] = serde_json::json!(alias != "controlled");
                 config
                     .http_request
                     .scoped_credentials
-                    .insert(alias.into(), encrypted.clone());
+                    .insert(alias.into(), store.encrypt(&persisted.to_string()).unwrap());
             }
             config.save().await.unwrap();
             let name = format!(
