@@ -2762,7 +2762,10 @@ fn all_tools_with_runtime_on_thread(
             ))
             .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
             .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
-            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config)),
+            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config))
+            .with_perplexity_api_key_override(WebSearchTool::perplexity_api_key_override(
+                root_config,
+            )),
                 security.clone(),
             ))
         );
