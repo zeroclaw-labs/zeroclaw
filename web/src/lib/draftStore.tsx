@@ -67,6 +67,11 @@ type ConfigDraftCtx = ConfigDraftState & {
   unstageTombstone: (path: string) => void;
   /** Drop everything. */
   discardAll: () => void;
+  /** Drop no-op value drafts proven by an applied saved list, except paths held by another save. */
+  reconcileSavedInputs: (
+    saved: Readonly<Record<string, string>>,
+    refreshedBy?: ReadonlySet<string>,
+  ) => void;
   /** Active submissions make the prior saved baseline inconclusive for edits to these paths. */
   isSavingPath: (path: string) => boolean;
   /** Refresh the saved baseline of mounted forms before acknowledging submitted drafts. */
@@ -149,6 +154,27 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
     setTombstones(new Map());
   }, []);
 
+  const reconcileSavedInputs = useCallback((
+    saved: Readonly<Record<string, string>>,
+    refreshedBy?: ReadonlySet<string>,
+  ) => {
+    const settled = Object.keys(saved).filter((path) =>
+      ![...submitting.current].some((paths) => paths !== refreshedBy && paths.has(path)),
+    );
+    if (settled.length === 0) return;
+    setDrafts((current) => {
+      let next = current;
+      for (const path of settled) {
+        const draft = current[path];
+        if (draft && !draft.invalidNumber && draft.input === saved[path]) {
+          if (next === current) next = { ...current };
+          delete next[path];
+        }
+      }
+      return next;
+    });
+  }, []);
+
   const isSavingPath = useCallback((path: string) => {
     for (const paths of submitting.current) {
       if (paths.has(path)) return true;
@@ -176,7 +202,8 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
 
       // The closure is the submitted snapshot. Identity (not input equality)
       // distinguishes a later edit, including a comment retyped verbatim or
-      // an unset staged again after Undo.
+      // an unset staged again after Undo. Forms separately reconcile value
+      // drafts against their applied readback of the saved values.
       setDrafts((current) => {
         const next = { ...current };
         for (const { op, path } of ops) {
@@ -256,6 +283,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       stageTombstone,
       unstageTombstone,
       discardAll,
+      reconcileSavedInputs,
       isSavingPath,
       subscribeToSave,
       saveOps,
@@ -273,6 +301,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       stageTombstone,
       unstageTombstone,
       discardAll,
+      reconcileSavedInputs,
       isSavingPath,
       subscribeToSave,
       saveOps,
