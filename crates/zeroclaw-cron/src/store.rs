@@ -2489,6 +2489,10 @@ pub fn sync_declarative_jobs(
             let allowed_tools_json = encode_allowed_tools(decl.allowed_tools.as_ref())?;
             let command = decl.command.as_deref().unwrap_or("");
             let delete_after_run = matches!(decl.schedule, CronScheduleDecl::At { .. });
+            let owner = config.agent_for_cron_job(id);
+            let digest = owner
+                .map(|owner| declaration_digest(decl, owner))
+                .transpose()?;
 
             // Check if job already exists.
             let exists: bool = tx
@@ -2499,7 +2503,7 @@ pub fn sync_declarative_jobs(
             if exists {
                 // Repoint the live row and its receipt together so scoped
                 // reads and writes agree with scheduler admission.
-                if let Some(owner) = config.agent_for_cron_job(id) {
+                if let Some(owner) = owner {
                     let previous: Option<String> = tx.query_row(
                         "SELECT agent_alias FROM cron_jobs WHERE id = ?1",
                         params![id],
@@ -2524,11 +2528,26 @@ pub fn sync_declarative_jobs(
                 // The one exception is `last_output` of a job that loses its
                 // conversation binding here: it may repeat that conversation,
                 // so it goes with the binding.
-                let current_schedule_raw: Option<String> = tx
-                    .prepare("SELECT schedule FROM cron_jobs WHERE id = ?1")?
-                    .query_row(params![id], |row| row.get(0))?;
-
+                let (current_schedule_raw, skipped_disabled, previous_digest): (
+                    Option<String>,
+                    bool,
+                    Option<String>,
+                ) = tx.query_row(
+                    "SELECT schedule,
+                            enabled IS 0 AND last_status IS 'skipped_precondition' AND source IS 'declarative',
+                            declaration_digest
+                     FROM cron_jobs WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
                 let schedule_changed = current_schedule_raw.as_deref() != Some(&schedule_json);
+                // A clean skip consumes this one-shot occurrence. Reconcile
+                // the same receipt without implicitly rearming it. A changed
+                // declaration or an explicit resume can arm it again.
+                let keep_disabled = delete_after_run
+                    && skipped_disabled
+                    && previous_digest.is_some()
+                    && previous_digest == digest;
 
                 if schedule_changed {
                     let next_run = next_run_for_schedule(&schedule, now)?;
@@ -2551,7 +2570,7 @@ pub fn sync_declarative_jobs(
                             decl.name,
                             session_target,
                             decl.model,
-                            i32::from(decl.enabled),
+                            i32::from(decl.enabled && !keep_disabled),
                             delivery_json,
                             i32::from(delete_after_run),
                             allowed_tools_json,
@@ -2581,7 +2600,7 @@ pub fn sync_declarative_jobs(
                             decl.name,
                             session_target,
                             decl.model,
-                            i32::from(decl.enabled),
+                            i32::from(decl.enabled && !keep_disabled),
                             delivery_json,
                             i32::from(delete_after_run),
                             allowed_tools_json,
@@ -2599,7 +2618,7 @@ pub fn sync_declarative_jobs(
                 // that no enabled agent claims, or that more than one claims,
                 // is skipped with a warning rather than bound to a magic or
                 // arbitrary alias that execution would then honor.
-                let Some(agent_alias) = config.agent_for_cron_job(id) else {
+                let Some(agent_alias) = owner else {
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -2657,10 +2676,6 @@ pub fn sync_declarative_jobs(
 
                 inserted_ids.push(id.clone());
             }
-            let digest = config
-                .agent_for_cron_job(id)
-                .map(|owner| declaration_digest(decl, owner))
-                .transpose()?;
             tx.execute(
                 "UPDATE cron_jobs SET declaration_digest = ?1 WHERE id = ?2 AND source = 'declarative'",
                 params![digest, id],
