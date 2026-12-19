@@ -324,7 +324,7 @@ pub fn build_spec() -> serde_json::Value {
                 "400": {"description": "Invalid credential or grant"},
                 "403": {"description": "Authenticated operator required"},
                 "404": {"description": "Credential not found for grant update"},
-                "409": {"description": "Credential state conflicts with the operation"},
+                "409": {"description": "Alias already exists on create, is absent on replace/delete, has a stale grant revision, or changed on disk. Reload daemon configuration before editing an externally changed alias"},
                 "412": {"description": "Initialized encryption required"},
                 "423": {"description": "Alias is controlled by a daemon environment override. Change or remove that override and restart the daemon; no mutation was saved"}
             }
