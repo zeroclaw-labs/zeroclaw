@@ -2117,24 +2117,30 @@ async fn process_chat_message(
         "model": turn_model,
     }));
 
-    // Set session state to running
-    let turn_id = uuid::Uuid::new_v4().to_string();
-    if let Some(ref backend) = state.session_backend {
-        let _ = backend.set_session_state(session_key, "running", Some(&turn_id));
-    }
-
     // ── Cancellation token lifecycle ─────────────────────────────
     // Create a token before the turn starts so the abort endpoint
     // can cancel it. Remove it after the turn completes regardless
     // of outcome (normal, error, or cancelled). Registration uses the
     // process-local cancellation key shared with the webhook SSE transport,
     // while persistence stays on the raw transcript key.
+    //
+    // Register before the `running` write: the abort route settles a stale row
+    // only while the session has no registered token, so publishing `running`
+    // first would let it close the turn it just admitted. With this order an
+    // abort either sees the token or finds nothing yet to settle, and the
+    // conditional settlement matches on this turn's id anyway.
     let cancel_token = Arc::new(tokio_util::sync::CancellationToken::new());
     register_cancel_token(
         &state.cancel_tokens,
         &gateway_cancel_key(session_id),
         Arc::clone(&cancel_token),
     );
+
+    // Set session state to running
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    if let Some(ref backend) = state.session_backend {
+        let _ = backend.record_session_state(session_key, "running", Some(&turn_id));
+    }
 
     // Channel for streaming turn events from the agent.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
@@ -2534,7 +2540,7 @@ async fn process_chat_message(
         if let Some(ref backend) = state.session_backend
             && backend.session_exists(session_key)
         {
-            let _ = backend.set_session_state(session_key, "idle", None);
+            let _ = backend.record_session_state(session_key, "idle", None);
         }
 
         // Broadcast agent_end event
@@ -2719,7 +2725,7 @@ async fn process_chat_message(
 
             // Set session state to idle
             if let Some(ref backend) = state.session_backend {
-                let _ = backend.set_session_state(session_key, "idle", None);
+                let _ = backend.record_session_state(session_key, "idle", None);
             }
 
             // Broadcast agent_end event
@@ -2760,7 +2766,7 @@ async fn process_chat_message(
 
             // Set session state to error
             if let Some(ref backend) = state.session_backend {
-                let _ = backend.set_session_state(session_key, "error", Some(&turn_id));
+                let _ = backend.record_session_state(session_key, "error", Some(&turn_id));
             }
 
             ::zeroclaw_log::record!(
