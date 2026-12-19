@@ -755,7 +755,8 @@ impl ToolProtocolPrompts {
     #[doc(hidden)]
     pub fn with_max_chars(native: String, text: String, max_chars: usize) -> Self {
         let text_tools_section = tool_section_bounds(&text)
-            .map(|bounds| text[bounds].to_string())
+            .and_then(|bounds| text.get(bounds))
+            .map(str::to_string)
             .unwrap_or_default();
         let native_request = (max_chars > 0).then(|| {
             let mut native = native;
@@ -886,7 +887,7 @@ fn refresh_goal_question_description(
 
 fn tool_section_bounds(prompt: &str) -> Option<std::ops::Range<usize>> {
     let start = prompt.find("## Tools\n")?;
-    let following = &prompt[start..];
+    let (_, following) = prompt.split_at_checked(start)?;
     // A capped prompt may have lost `## Safety`; never let the section run
     // into the trailing timestamp orientation that the cap preserves.
     let end = following
@@ -1006,21 +1007,29 @@ fn apply_builtin_prompt_scope(
                 continue;
             }
             let mut cursor = 0;
-            while let Some(offset) = message.content[cursor..].find(heading) {
+            while let Some(offset) = message
+                .content
+                .get(cursor..)
+                .and_then(|rest| rest.find(heading))
+            {
                 let start = cursor + offset;
                 let body = start + heading.len();
-                let section_end = message.content[body..]
-                    .find("\n## ")
-                    .map_or(message.content.len(), |offset| body + offset);
-                let section_end = message.content[body..section_end]
-                    .find(crate::agent::prompt::TIMESTAMP_ORIENTATION)
-                    .map_or(section_end, |offset| body + offset);
+                let Some(after_heading) = message.content.get(body..) else {
+                    break;
+                };
+                let section = after_heading
+                    .split_once("\n## ")
+                    .map_or(after_heading, |(section, _)| section);
+                let section = section
+                    .split_once(crate::agent::prompt::TIMESTAMP_ORIENTATION)
+                    .map_or(section, |(section, _)| section);
+                let section_end = body + section.len();
                 let (end, complete) = if heading == "## Deferred Built-in Tools\n" {
                     let close = "</available-deferred-builtin-tools>";
-                    message.content[body..section_end]
-                        .find(close)
-                        .map_or((section_end, false), |offset| {
-                            (body + offset + close.len(), true)
+                    section
+                        .split_once(close)
+                        .map_or((section_end, false), |(listed, _)| {
+                            (body + listed.len() + close.len(), true)
                         })
                 } else {
                     (section_end, true)
@@ -1030,7 +1039,10 @@ fn apply_builtin_prompt_scope(
                 let replacement = if heading == "## Deferred Built-in Tools\n"
                     && complete
                     && !catalogue_inserted
-                    && catalogue.chars().count() <= message.content[start..end].chars().count()
+                    && message
+                        .content
+                        .get(start..end)
+                        .is_some_and(|current| catalogue.chars().count() <= current.chars().count())
                 {
                     catalogue_inserted = true;
                     catalogue
@@ -2153,6 +2165,27 @@ fn direct_goal_child_loop_stop(
         .map(|stop| &stop.0)
 }
 
+/// The link provenance store to scope over a turn, or `None` when its config
+/// has `web_fetch.provenance` off, so that nothing is recorded. A turn without
+/// a config gets a store: its fetch tool may still enforce the rule.
+/// `conversation` names the conversation for an entry point that scopes no
+/// session key.
+pub(crate) fn link_provenance_for_turn(
+    config: Option<&zeroclaw_config::schema::Config>,
+    conversation: Option<&str>,
+) -> Option<Arc<zeroclaw_api::link_provenance::LinkProvenance>> {
+    let off = config.is_some_and(|config| {
+        config.web_fetch.provenance == zeroclaw_config::schema::WebFetchProvenanceMode::Off
+    });
+    (!off).then(|| zeroclaw_tools::helpers::link_provenance::store_for_turn(conversation))
+}
+
+/// Scope the conversation's link provenance store over the loop. A nested
+/// loop, or one round of an Agent turn, keeps the store already scoped. Each
+/// input is recorded where it is admitted: the opening message and loop-drained
+/// steering in the loop below, steering between rounds in `Agent`. The loop
+/// future is boxed so this wrapper does not add its full size to the caller's
+/// stack.
 fn run_tool_call_loop_impl<'a>(
     p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
@@ -2170,15 +2203,20 @@ fn run_tool_call_loop_impl<'a>(
                 .try_with(Option::is_some)
                 .unwrap_or(false);
         let mut phase = checked.then_some(GoalToolPhase::NoTools);
-        let result = run_tool_call_loop_body(
-            p,
-            initial_ingress,
-            seed_reported_usage,
-            repetition_guard,
-            &mut phase,
-            native_replies,
-        )
-        .await;
+        let store = link_provenance_for_turn(p.exec.config, None);
+        let result = zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(
+                store,
+                Box::pin(run_tool_call_loop_body(
+                    p,
+                    initial_ingress,
+                    seed_reported_usage,
+                    repetition_guard,
+                    &mut phase,
+                    native_replies,
+                )),
+            )
+            .await;
         finish_goal_tool_phase(result, participating, phase)
     })
 }
@@ -2454,9 +2492,9 @@ mod goal_settlement_phase_tests {
     }
 
     #[test]
-    fn real_collection_error_before_append_keeps_child_refusal_ineligible() {
+    fn loop_closeout_collection_is_not_proof_of_paired_append() {
         use zeroclaw_goal::accounting::GoalOrdinarySpendRefusal;
-        let calls: Vec<_> = (0..6).map(|_| call(None)).collect();
+        let calls: Vec<_> = (0..6).map(|_| Some(call(None))).collect();
         let results: Vec<_> = (0..6)
             .map(|_| {
                 let mut result = result(None);
@@ -2479,27 +2517,19 @@ mod goal_settlement_phase_tests {
             "test-model",
             0,
             "goal-collection",
-            false,
-        );
-        let collection = match collection {
-            Err(error) => error,
-            Ok(_) => panic!("real repeated-call collector must reject the batch"),
-        };
-        assert_eq!(
-            turn_stop(&collection).unwrap().code,
-            TurnStopCode::LoopDetector
-        );
+        )
+        .expect("repeat closeout retains executed results");
+        assert!(collection.loop_stop.is_some());
+        assert_eq!(collection.individual_results.len(), calls.len());
         let child: anyhow::Error = GoalOrdinarySpendRefusal::new(refusal(), true).into();
-        let combined = child.context(format!("{collection:#}"));
         let error =
-            finish_goal_tool_phase(Err(combined), true, Some(GoalToolPhase::Open)).unwrap_err();
+            finish_goal_tool_phase(Err(child), true, Some(GoalToolPhase::Open)).unwrap_err();
         let proofs: Vec<_> = error
             .chain()
             .filter_map(|source| source.downcast_ref::<GoalOrdinarySpendRefusal>())
             .map(GoalOrdinarySpendRefusal::clean_tool_phase)
             .collect();
         assert_eq!(proofs, vec![false, true]);
-        assert!(format!("{error:#}").contains("loop detector"));
         assert_eq!(
             turn_stop(&error).unwrap().code,
             TurnStopCode::BudgetExhausted
@@ -2702,6 +2732,19 @@ async fn run_tool_call_loop_body<'a>(
         }
     }
 
+    // The admitted input is the raw text the sender wrote. The history row is
+    // not used for it: by now it can carry recalled memory, a site-built
+    // preamble or a tool result, none of which names an address on the
+    // sender's authority. A loop without the raw text records nothing.
+    let admitted_text = match &initial_ingress {
+        Some(InitialIngressSubject::Original(text)) => Some(*text),
+        Some(InitialIngressSubject::AlreadyAdmitted) => None,
+        None => memory.as_ref().map(|memory| memory.query.as_str()),
+    };
+    if let Some(text) = admitted_text {
+        zeroclaw_tools::helpers::link_provenance::record_admitted_input(&ingress, text);
+    }
+
     // Pre-turn tool-elicitation hint. The DECISION was made at the
     // dispatch edge, once per logical turn, against the immutable inbound
     // text (`elicitation::prescan_inbound_for_elicitation`) — the engine
@@ -2875,6 +2918,7 @@ async fn run_tool_call_loop_body<'a>(
     // One `BudgetWarning` per turn at most (see `announce_budget_warning`).
     let mut budget_warning_sent = false;
 
+    let mut completion_limit = max_iter::CompletionLimit::LocalIterations(max_iterations);
     // The tools this loop can execute tell a call row apart from an ordinary
     // reply whose JSON merely contains a `tool_calls` array when a request is
     // collapsed: the registry, not an iteration's offered subset, since a
@@ -2910,6 +2954,22 @@ async fn run_tool_call_loop_body<'a>(
                 merged
             });
         let excluded_tools: &[String] = step_scoped_excluded.as_deref().unwrap_or(excluded_tools);
+        // The channel restriction travels the same way: a delegate, sub-agent
+        // or inline cron run started from a restricted channel turn builds its
+        // own tool set, and must not regain what that channel excludes.
+        // A skill wrapper of an excluded tool is dropped with it.
+        let channel_restricted_excluded =
+            crate::security::channel_restriction::merge_active_channel_restriction(excluded_tools)
+                .map(|mut merged| {
+                    crate::security::channel_restriction::exclude_wrappers_of_excluded(
+                        tools_registry,
+                        &mut merged,
+                    );
+                    merged
+                });
+        let excluded_tools: &[String] = channel_restricted_excluded
+            .as_deref()
+            .unwrap_or(excluded_tools);
 
         if knobs.yield_to_steering {
             // The caller judges steering; this loop only hands control back
@@ -2965,6 +3025,12 @@ async fn run_tool_call_loop_body<'a>(
                     // Not reachable under the default policy; drop the injection
                     // (do not append it) when it is.
                     IngressDecision::Drop { .. } => continue,
+                }
+                if let Some(ingress) = steering_input.ingress() {
+                    zeroclaw_tools::helpers::link_provenance::record_admitted_input(
+                        ingress,
+                        steering_input.text(),
+                    );
                 }
                 let msg = ChatMessage::user(steering_input.into_text());
                 has_new_user_input |= !msg.content.trim_start().starts_with("[Tool results]");
@@ -4501,6 +4567,7 @@ async fn run_tool_call_loop_body<'a>(
         // tool call paired with a result.
         let mut cancelled_in_preparation = false;
         let PreparedToolCalls {
+            preflight_loop_stopped,
             mut ordered_results,
             mut executable_indices,
             mut executable_calls,
@@ -4515,6 +4582,7 @@ async fn run_tool_call_loop_body<'a>(
             &mut prompt_approval_tool_signatures,
             iteration,
             knobs.dedup_enabled,
+            Some(&loop_detector),
         )
         .await
         {
@@ -4523,6 +4591,7 @@ async fn run_tool_call_loop_body<'a>(
                 cancelled_in_preparation = true;
                 PreparedToolCalls {
                     ordered_results: aborted.ordered_results,
+                    preflight_loop_stopped: false,
                     executable_indices: Vec::new(),
                     executable_calls: Vec::new(),
                     stream_calls: Vec::new(),
@@ -4743,6 +4812,11 @@ async fn run_tool_call_loop_body<'a>(
             }
         };
 
+        let mut sequential_loop_guard = crate::agent::tool_execution::SequentialLoopGuard {
+            detector: loop_detector.clone(),
+            ignore_tools: pacing.loop_ignore_tools.clone(),
+            refused: false,
+        };
         let live_sop_queue = crate::ports::sop::new_live_action_queue();
         let execution = crate::ports::sop::scope_live_action_queue(live_sop_queue.clone(), async {
             if allow_parallel_execution && executable_calls.len() > 1 {
@@ -4786,6 +4860,7 @@ async fn run_tool_call_loop_body<'a>(
                             crate::goal_accounting::GoalForegroundContext::is_participating()
                         })
                         .map(|tx| (tx, stream_calls.as_slice())),
+                    Some(&mut sequential_loop_guard),
                 )
                 .await
             }
@@ -4808,6 +4883,7 @@ async fn run_tool_call_loop_body<'a>(
                 None => execution.await,
             }
         };
+        let preflight_loop_stopped = preflight_loop_stopped || sequential_loop_guard.refused;
         let executed_slots = match execution_result {
             Ok(slots) => slots,
             Err(e) if is_tool_loop_cancelled(&e) => {
@@ -4912,15 +4988,27 @@ async fn run_tool_call_loop_body<'a>(
             repetition::RepetitionDisposition::default()
         };
 
+        // Executor provenance distinguishes actual dispatches from approval,
+        // deduplication and recovery skips. Keep the prepared arguments.
+        let mut detection_calls = vec![None; tool_calls.len()];
+        for ((index, call), completed) in executed_completed_indices
+            .iter()
+            .zip(&executed_completed_calls)
+            .zip(&executed_completed_outcomes)
+        {
+            if let Some(name) = &completed.executed_tool_name {
+                let mut actual = call.clone();
+                actual.name = name.clone();
+                detection_calls[*index] = Some(actual);
+            }
+        }
+
         record_executed_outcomes(
             &ctx,
             &executed_completed_indices,
             &executed_completed_calls,
             &executed_completed_stream_calls,
-            executed_completed_outcomes
-                .into_iter()
-                .map(|completed| completed.outcome)
-                .collect(),
+            executed_completed_outcomes,
             &mut ordered_results,
             iteration,
         )
@@ -5034,14 +5122,9 @@ async fn run_tool_call_loop_body<'a>(
             ));
         }
         let admitted_goal_batch = pending_goal_tool_batch.is_some();
-        let defer_loop_break = admitted_goal_batch
-            && goal_phase.is_some()
-            && !interrupted_batch
-            && child_terminal_error.is_none()
-            && !crate::ports::sop::step_capture_active();
         let collection = collect_tool_results(
             ordered_results,
-            &tool_calls,
+            &detection_calls,
             turn_state.history,
             &mut loop_detector,
             &loop_ignore_tools,
@@ -5050,7 +5133,6 @@ async fn run_tool_call_loop_body<'a>(
             active_model,
             iteration,
             turn_id,
-            defer_loop_break,
         );
         let CollectedResults {
             individual_results,
@@ -5101,10 +5183,19 @@ async fn run_tool_call_loop_body<'a>(
         }
 
         let mut local_repetition_stop = None;
+        let loop_stop = loop_stop.or_else(|| {
+            preflight_loop_stopped.then(|| {
+                zeroclaw_api::turn_stop::TurnStop::close_out(
+                    zeroclaw_api::turn_stop::TurnStopCode::LoopDetector,
+                    "Repeated tool call refused before dispatch",
+                )
+            })
+        });
+        let loop_stopped = loop_stop.is_some();
         if !interrupted_batch
             && requested_input.is_none()
+            && !loop_stopped
             && child_terminal_error.is_none()
-            && loop_stop.is_none()
             && repetition_guard.is_none()
             && let Err(error) = check_identical_output_abort(
                 &detection_relevant_output,
@@ -5158,37 +5249,6 @@ async fn run_tool_call_loop_body<'a>(
                 zeroclaw_goal::control::record_goal_parent_checkpoint_rows(rows);
             }
         }
-        if let Some(stop) = loop_stop {
-            let pending = std::collections::VecDeque::from(crate::ports::sop::drain_live_actions(
-                &live_sop_queue,
-            ));
-            if !pending.is_empty() {
-                return Err(stop_goal_live_sop_actions(None, &pending, stop.into()));
-            }
-            if root_goal_turn() {
-                return Err(zeroclaw_goal::control::GoalLocalStop::new(
-                    zeroclaw_goal::control::GoalLocalStopKind::ToolRepetition,
-                    stop.into(),
-                )
-                .into());
-            }
-            return Err(PairedGoalChildLoopStop(stop).into());
-        }
-
-        if let Some(error) = local_repetition_stop {
-            let pending = std::collections::VecDeque::from(crate::ports::sop::drain_live_actions(
-                &live_sop_queue,
-            ));
-            if !pending.is_empty() {
-                return Err(stop_goal_live_sop_actions(None, &pending, error));
-            }
-            return Err(zeroclaw_goal::control::GoalLocalStop::new(
-                zeroclaw_goal::control::GoalLocalStopKind::ToolRepetition,
-                error,
-            )
-            .into());
-        }
-
         let root_deadline_elapsed =
             crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed();
         // Return the owned child error after pairing the completed prefix.
@@ -5308,6 +5368,61 @@ async fn run_tool_call_loop_body<'a>(
             return Err(ToolLoopCancelled.into());
         }
 
+        if (loop_stopped || local_repetition_stop.is_some())
+            && crate::goal_accounting::GoalForegroundContext::is_participating()
+            && cancellation_token
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+        {
+            let pending = std::collections::VecDeque::from(crate::ports::sop::drain_live_actions(
+                &live_sop_queue,
+            ));
+            return Err(stop_goal_live_sop_actions(
+                None,
+                &pending,
+                ToolLoopCancelled.into(),
+            ));
+        }
+
+        if let Some(stop) =
+            loop_stop.filter(|_| crate::goal_accounting::GoalForegroundContext::is_participating())
+        {
+            let pending = std::collections::VecDeque::from(crate::ports::sop::drain_live_actions(
+                &live_sop_queue,
+            ));
+            if !pending.is_empty() {
+                return Err(stop_goal_live_sop_actions(None, &pending, stop.into()));
+            }
+            if !goal_phase.is_some_and(GoalToolPhase::clean)
+                || !(admitted_goal_batch || preflight_loop_stopped)
+                || crate::ports::sop::step_capture_active()
+            {
+                return Err(stop.into());
+            }
+            if root_goal_turn() {
+                return Err(zeroclaw_goal::control::GoalLocalStop::new(
+                    zeroclaw_goal::control::GoalLocalStopKind::ToolRepetition,
+                    stop.into(),
+                )
+                .into());
+            }
+            return Err(PairedGoalChildLoopStop(stop).into());
+        }
+
+        if let Some(error) = local_repetition_stop {
+            let pending = std::collections::VecDeque::from(crate::ports::sop::drain_live_actions(
+                &live_sop_queue,
+            ));
+            if !pending.is_empty() {
+                return Err(stop_goal_live_sop_actions(None, &pending, error));
+            }
+            return Err(zeroclaw_goal::control::GoalLocalStop::new(
+                zeroclaw_goal::control::GoalLocalStopKind::ToolRepetition,
+                error,
+            )
+            .into());
+        }
+
         if let Some(key) = repetition_disposition.message_key {
             if cancellation_token
                 .as_ref()
@@ -5398,12 +5513,19 @@ async fn run_tool_call_loop_body<'a>(
             turn_state.mark_all_synced();
         }
 
+        // A completed tool may have queued authorized SOP work in this batch.
+        // Settle that queue before closing, rather than orphaning a started run.
         pending_reported_usage = reported_input_tokens.map(|reported| ReportedRequestUsage {
             provider_name: served_provider.clone(),
             model: served_model_key.to_string(),
             reported_tokens: reported as usize,
             estimated_tokens: reported_population_estimated,
         });
+
+        if loop_stopped {
+            completion_limit = max_iter::CompletionLimit::LoopDetected;
+            break;
+        }
     }
 
     if let Some(budget) = shared_budget.as_ref() {
@@ -5424,7 +5546,7 @@ async fn run_tool_call_loop_body<'a>(
         temperature,
         pacing,
         base_ctx.dispatch_cancellation_token(),
-        max_iter::CompletionLimit::LocalIterations(max_iterations),
+        completion_limit,
         accumulated_display_text,
         turn_id,
         knobs,
@@ -11474,6 +11596,208 @@ mod tool_lifecycle_abandonment_tests {
             served_route_sink: None,
         })
         .await
+    }
+
+    async fn run_loop_review_scenario(
+        provider: &ScriptedProvider,
+        tools_registry: &crate::tools::scoped::ScopedToolRegistry,
+        hooks: Option<&crate::hooks::HookRunner>,
+        history: &mut Vec<ChatMessage>,
+        knobs: &LoopKnobs,
+    ) -> anyhow::Result<String> {
+        run_loop_review_scenario_with_context_budget(
+            provider,
+            tools_registry,
+            hooks,
+            history,
+            knobs,
+            0,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn loop_closeout_preserves_reported_usage_before_summary_dispatch() {
+        let provider = ScriptedProvider {
+            responses: Mutex::new(vec![ChatResponse {
+                text: None,
+                tool_calls: (0..4)
+                    .map(|i| {
+                        tool_call(&format!("repeat-{i}"), "repeat", serde_json::json!({"n":1}))
+                    })
+                    .collect(),
+                usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(100_000),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            }]),
+        };
+        let tools = registry_with(vec![Box::new(EchoTool {
+            name: "repeat".into(),
+        })]);
+        let mut history = vec![
+            ChatMessage::system("test"),
+            ChatMessage::user(format!("discard-at-summary {}", "old ".repeat(50))),
+            ChatMessage::assistant("earlier answer"),
+            ChatMessage::user("run"),
+        ];
+        let error = run_loop_review_scenario_with_context_budget(
+            &provider,
+            &tools,
+            None,
+            &mut history,
+            &LoopKnobs {
+                dedup_enabled: false,
+                ..Default::default()
+            },
+            2_000,
+        )
+        .await
+        .expect_err("Calibration must refuse a summary whose retained minimum cannot fit");
+        let exceeded = super::context_window_exceeded_from_error(&error)
+            .expect("Summary rejection must retain its typed context-capacity cause");
+        assert_eq!(exceeded.model_context_window, 2_000);
+        assert!(exceeded.estimated_tokens > 2_000);
+        assert!(
+            !history
+                .iter()
+                .any(|m| m.content.contains("discard-at-summary")),
+            "The tools-free summary must trim with the just-reported token calibration"
+        );
+    }
+
+    async fn run_loop_review_scenario_with_context_budget(
+        provider: &ScriptedProvider,
+        tools_registry: &crate::tools::scoped::ScopedToolRegistry,
+        hooks: Option<&crate::hooks::HookRunner>,
+        history: &mut Vec<ChatMessage>,
+        knobs: &LoopKnobs,
+        context_token_budget: usize,
+    ) -> anyhow::Result<String> {
+        let observer = &NoopObserver;
+        let pacing = &zeroclaw_config::schema::PacingConfig::default();
+        let turn_id = "loop-review";
+        let parallel_tools = false;
+        let cancellation_token = None;
+        let image_cache = None;
+        let mut crumb_present = false;
+        let mut injected_preamble = None;
+        let mut context_limits =
+            zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(context_token_budget);
+        if context_token_budget > 0 {
+            context_limits.model_context_window = context_token_budget;
+            context_limits.model_context_window_source =
+                zeroclaw_config::schema::ModelContextWindowSource::Configured;
+        }
+        run_tool_call_loop(ToolLoop {
+            capability_binding: None,
+            parent_agent_alias: None,
+            sop_reassembly: None,
+            exec: ResolvedAgentExecution {
+                model_access: ResolvedModelAccess {
+                    model_provider: provider,
+                    provider_name: "scripted",
+                    model: "scripted-model",
+                    dispatch_model: "scripted-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry,
+                observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 3,
+                hooks,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing,
+                strict_tool_parsing: false,
+                parallel_tools,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits,
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs,
+                security: None,
+            },
+            history,
+            history_has_trim_breadcrumb: &mut crumb_present,
+            injected_memory_preamble: &mut injected_preamble,
+            channel_name: "cli",
+            channel_reply_target: None,
+            cancellation_token,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id,
+            served_route_sink: None,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn preflight_refusal_survives_hook_cancelled_result_before_it() {
+        let repeated = |id: &str| tool_call(id, "repeat", serde_json::json!({"n":1}));
+        let response = |tool_calls| ChatResponse {
+            text: None,
+            tool_calls,
+            usage: None,
+            reasoning_content: None,
+        };
+        let provider = ScriptedProvider {
+            responses: Mutex::new(vec![
+                response(vec![repeated("a-0"), repeated("a-1"), repeated("a-2")]),
+                response(vec![
+                    tool_call("b", "cancelled", serde_json::json!({})),
+                    repeated("a-3"),
+                ]),
+            ]),
+        };
+        let tools = registry_with(vec![
+            Box::new(EchoTool {
+                name: "repeat".into(),
+            }),
+            Box::new(EchoTool {
+                name: "cancelled".into(),
+            }),
+        ]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let hooks = lifecycle_runner(events, vec!["cancelled".into()]);
+        let mut history = vec![ChatMessage::system("test"), ChatMessage::user("run")];
+        let output = run_loop_review_scenario(
+            &provider,
+            &tools,
+            Some(&hooks),
+            &mut history,
+            &LoopKnobs {
+                dedup_enabled: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("closeout");
+        assert!(
+            output.contains(&crate::i18n::get_required_cli_string("turn-loop-detected")),
+            "a refused dispatch stays terminal after an unrelated cancelled result: {output}"
+        );
+        assert!(
+            history
+                .iter()
+                .any(|m| m.content.contains("Refused repeated tool"))
+        );
     }
 
     fn registry_with(
