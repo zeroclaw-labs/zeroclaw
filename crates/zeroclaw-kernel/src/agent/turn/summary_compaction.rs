@@ -234,7 +234,8 @@ fn escape_boundary_tags(text: &str) -> Cow<'_, str> {
     }
     let mut escaped = text.to_string();
     for tag in TAGS {
-        escaped = escaped.replace(tag, &format!("&lt;{}", &tag[1..]));
+        let name = tag.strip_prefix('<').unwrap_or(tag);
+        escaped = escaped.replace(tag, &format!("&lt;{name}"));
     }
     Cow::Owned(escaped)
 }
@@ -244,12 +245,11 @@ fn char_boundary(text: &str, max_chars: usize) -> Option<usize> {
 }
 
 fn truncate_marked(text: &str, max_chars: usize) -> Cow<'_, str> {
-    match char_boundary(text, max_chars) {
+    match char_boundary(text, max_chars).and_then(|cut| text.split_at_checked(cut)) {
         None => Cow::Borrowed(text),
-        Some(cut) => Cow::Owned(format!(
-            "{}\n[... {} more characters truncated]",
-            &text[..cut],
-            text[cut..].chars().count()
+        Some((kept, rest)) => Cow::Owned(format!(
+            "{kept}\n[... {} more characters truncated]",
+            rest.chars().count()
         )),
     }
 }
@@ -263,12 +263,14 @@ fn keep_newest_chars(text: String, max_chars: usize) -> String {
     let cut = char_boundary(&text, omitted).unwrap_or(text.len());
     format!(
         "[... {omitted} earlier characters omitted]\n{}",
-        &text[cut..]
+        text.get(cut..).unwrap_or_default()
     )
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> &str {
-    char_boundary(text, max_chars).map_or(text, |cut| &text[..cut])
+    char_boundary(text, max_chars)
+        .and_then(|cut| text.get(..cut))
+        .unwrap_or(text)
 }
 
 fn summary_request_text(transcript: &str, previous: Option<&str>, max_chars: usize) -> String {

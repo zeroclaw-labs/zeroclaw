@@ -340,7 +340,7 @@ impl SkillCreator {
                 .take_while(|&i| i <= 64)
                 .last()
                 .unwrap_or(0);
-            let truncated = &trimmed[..safe_index];
+            let truncated = trimmed.get(..safe_index).unwrap_or_default();
             truncated.trim_end_matches('-').to_string()
         } else {
             trimmed.to_string()
@@ -598,8 +598,8 @@ fn extract_frontmatter_block(raw: &str) -> String {
     if text.starts_with("---\n") || text == "---" {
         return text.to_string();
     }
-    if let Some(idx) = text.find("\n---\n") {
-        return text[idx + 1..].to_string();
+    if let Some((_, after_delimiter)) = text.split_once("\n---\n") {
+        return format!("---\n{after_delimiter}");
     }
     text.to_string()
 }
@@ -678,46 +678,37 @@ pub fn extract_tool_calls_from_history(
 
         // Fallback: XML tool call format `<tool_name>...</tool_name>`.
         // Simple extraction for `<shell>{"command":"..."}</shell>` style tags.
-        let content = &msg.content;
-        let mut pos = 0;
-        while pos < content.len() {
-            if let Some(start) = content[pos..].find('<') {
-                let abs_start = pos + start;
-                if let Some(end) = content[abs_start..].find('>') {
-                    let tag = &content[abs_start + 1..abs_start + end];
-                    // Skip closing tags and meta tags.
-                    if tag.starts_with('/') || tag.starts_with('!') || tag.starts_with('?') {
-                        pos = abs_start + end + 1;
-                        continue;
-                    }
-                    let tag_name = tag.split_whitespace().next().unwrap_or(tag);
-                    let close_tag = format!("</{tag_name}>");
-                    if let Some(close_pos) = content[abs_start + end + 1..].find(&close_tag) {
-                        let inner = &content[abs_start + end + 1..abs_start + end + 1 + close_pos];
-                        let args: serde_json::Value =
-                            serde_json::from_str(inner.trim()).unwrap_or_default();
-                        // Only add if it looks like a tool call (not HTML/formatting tags).
-                        if tag_name != "tool_result"
-                            && tag_name != "tool_results"
-                            && !tag_name.contains(':')
-                            && known_tool_names.contains(&tag_name.to_ascii_lowercase())
-                            && args.is_object()
-                            && !args.as_object().is_none_or(|o| o.is_empty())
-                        {
-                            records.push(ToolCallRecord {
-                                name: tag_name.to_string(),
-                                args,
-                            });
-                        }
-                        pos = abs_start + end + 1 + close_pos + close_tag.len();
-                    } else {
-                        pos = abs_start + end + 1;
-                    }
-                } else {
-                    break;
-                }
-            } else {
+        let mut rest = msg.content.as_str();
+        while let Some((_, after_open)) = rest.split_once('<') {
+            let Some((tag, after_tag)) = after_open.split_once('>') else {
                 break;
+            };
+            // Skip closing tags and meta tags.
+            if tag.starts_with('/') || tag.starts_with('!') || tag.starts_with('?') {
+                rest = after_tag;
+                continue;
+            }
+            let tag_name = tag.split_whitespace().next().unwrap_or(tag);
+            let close_tag = format!("</{tag_name}>");
+            if let Some((inner, after_close)) = after_tag.split_once(close_tag.as_str()) {
+                let args: serde_json::Value =
+                    serde_json::from_str(inner.trim()).unwrap_or_default();
+                // Only add if it looks like a tool call (not HTML/formatting tags).
+                if tag_name != "tool_result"
+                    && tag_name != "tool_results"
+                    && !tag_name.contains(':')
+                    && known_tool_names.contains(&tag_name.to_ascii_lowercase())
+                    && args.is_object()
+                    && !args.as_object().is_none_or(|o| o.is_empty())
+                {
+                    records.push(ToolCallRecord {
+                        name: tag_name.to_string(),
+                        args,
+                    });
+                }
+                rest = after_close;
+            } else {
+                rest = after_tag;
             }
         }
     }
