@@ -4,6 +4,7 @@ import Layout from '../components/layout/Layout';
 import {
   AcpConsole,
   AgentChat,
+  AgentWorkspace,
   AgentWorkspaceExplorer,
   AgentsList,
   Canvas,
@@ -42,6 +43,7 @@ export const Router = () => (
       <Route element={<Layout />}>
         <Route path="/" element={<Dashboard />} />
         <Route path="/agent" element={<Navigate to="/agents" replace />} />
+        <Route path="/agent-workspace" element={<AgentWorkspace />} />
         <Route path="/agents" element={<AgentsList />} />
         <Route path="/agent/:alias" element={<AgentChat />} />
         <Route path="/agent/:alias/new" element={<AgentChat />} />

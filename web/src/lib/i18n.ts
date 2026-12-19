@@ -394,6 +394,14 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   en: {
+    'agentWorkspace.profile': 'Agent profile',
+    'agentWorkspace.edit': 'Edit agent',
+    'agentWorkspace.identity': 'Name and identity',
+    'agentWorkspace.soul': 'Personality',
+    'agentWorkspace.instructions': 'Instructions',
+    'agentWorkspace.conflict': 'This file changed on disk. Copy your edits and reopen the profile to review the latest version.',
+    'agentWorkspace.truncated': 'This file is too large to edit safely here.',
+    'agentWorkspace.partial': 'Saved files',
     'plugin_tls.title': "Plugin TLS credentials",
     'plugin_tls.operator': "Plugin TLS credentials are available to authenticated operators.",
     'plugin_tls.saved': "Credential saved.",
