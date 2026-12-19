@@ -866,6 +866,7 @@ async fn process_verified_message(
         &msg.content,
         Some(&session_id),
         agent_override,
+        Some(&history_key),
         prior_history,
     ))
     .await
