@@ -932,10 +932,10 @@ fn strip_runtime_user_timestamp_prefix(content: &str) -> &str {
     let Some(rest) = content.strip_prefix(LABEL) else {
         return content;
     };
-    let Some(bracket_end) = rest.find(']') else {
+    let Some((timestamp, after_label)) = rest.split_once(']') else {
         return content;
     };
-    let timestamp = rest[..bracket_end].trim();
+    let timestamp = timestamp.trim();
     let timestamp_regex = TIMESTAMP_PATTERN.get_or_init(|| {
         regex::Regex::new(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\S+$")
             .expect("the runtime timestamp pattern is a valid fixed regex")
@@ -943,7 +943,6 @@ fn strip_runtime_user_timestamp_prefix(content: &str) -> &str {
     if !timestamp_regex.is_match(timestamp) {
         return content;
     }
-    let after_label = &rest[bracket_end + 1..];
     after_label
         .strip_prefix("\r\n\r\n")
         .or_else(|| after_label.strip_prefix("\n\n"))
@@ -951,14 +950,14 @@ fn strip_runtime_user_timestamp_prefix(content: &str) -> &str {
 }
 
 fn strip_first_complete_block(content: &mut String, start_marker: &str, end_marker: &str) {
-    let Some(start) = content.find(start_marker) else {
+    let Some((before, after_start)) = content.split_once(start_marker) else {
         return;
     };
-    let end_search_start = start + start_marker.len();
-    let Some(relative_end) = content[end_search_start..].find(end_marker) else {
+    let Some(relative_end) = after_start.find(end_marker) else {
         return;
     };
-    let end = end_search_start + relative_end + end_marker.len();
+    let start = before.len();
+    let end = start + start_marker.len() + relative_end + end_marker.len();
     content.replace_range(start..end, "");
 }
 
