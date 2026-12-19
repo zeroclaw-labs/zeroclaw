@@ -7,7 +7,9 @@ ZeroClaw can run Python skills, but realistic Python work usually needs one of t
 
 The default configuration is intentionally conservative. It blocks many copy-paste Python patterns until you decide which trust boundary you want.
 
-This page covers Python scripts invoked through the built-in shell tool. If a `SKILL.toml` defines its own `[[tools]]` entry with `kind = "shell"` or `kind = "script"`, that skill tool currently executes as a host subprocess under shell policy, not through `runtime.kind = "docker"`. For containerized Python execution today, either have the skill instructions call Python scripts through the built-in shell tool, or make the skill tool command explicitly run the container boundary you want.
+This page covers Python scripts invoked through the built-in shell tool. If a `SKILL.toml` defines its own `[[tools]]` entry with `kind = "shell"` or `kind = "script"`, that skill tool is spawned the way the built-in shell tool spawns a command: through the configured `[runtime]`, under the sandbox the agent's risk profile selects, started in the agent's workspace, and with the shell tool's rebuilt environment (see [Sandboxing](../security/sandboxing.md#environment)). A skill tool that writes outside the workspace and temporary directories, or needs network access the sandbox denies, fails the same way a shell tool command would.
+
+The runtime and backend decide what the script finds, as they do for the shell tool. Under the Docker runtime, the workspace is at `/workspace` only when `[runtime.docker].mount_workspace` is on (the default); otherwise the image chooses the working directory. The Docker sandbox backend mounts the workspace read-only, so the script cannot write there, and Bubblewrap does not bind the workspace at all. With either Docker option, the rebuilt environment and `shell_env_passthrough` stay with the host's `docker` client: the script inside the container sees only the environment its image and Docker provide. See [Sandboxing → Shell binary](../security/sandboxing.md#shell-binary) for the details.
 
 ## The Three Layers
 

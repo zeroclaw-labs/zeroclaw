@@ -24,9 +24,48 @@ use crate::ports::skills::{
     PreparedElevatedTool, PreparedSkillEntry, Skill, SlotId, TargetRef, composed_tool_name,
     skill_port,
 };
+use crate::security::Sandbox;
 use crate::tools::{
     self, ActivatedToolSet, AllToolsResult, DelegateParentToolsHandle, PerToolChannelHandle, Tool,
 };
+
+/// The shell sandbox of a registry whose built-in tools this runtime's tool
+/// factory did not build ([`AllToolsResult::from_prebuilt_tools`]). The
+/// agent's shell sandbox is unknown there, so a skill shell tool assembled
+/// over it refuses every command instead of running it unsandboxed.
+struct UnknownShellSandbox;
+
+impl UnknownShellSandbox {
+    fn refusal() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the agent's shell sandbox is unknown to this tool registry; \
+             skill shell commands are blocked",
+        )
+    }
+}
+
+impl Sandbox for UnknownShellSandbox {
+    fn wrap_command(&self, _cmd: &mut std::process::Command) -> std::io::Result<()> {
+        Err(Self::refusal())
+    }
+
+    fn check_initialization(&self) -> std::io::Result<()> {
+        Err(Self::refusal())
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        "unknown"
+    }
+
+    fn description(&self) -> &str {
+        "The agent's shell sandbox is unknown; commands are blocked"
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryOrigin {
@@ -831,6 +870,7 @@ impl ScopedToolRegistry {
             // The Agent captures the concrete delegate before assembly, for owner
             // binding and to bind descendant registries to live RPC authority.
             delegate_tool: _,
+            shell_sandbox,
         } = built;
 
         // 1. Peripherals. Loading CONNECTS hardware (serial opens are exclusive for
@@ -1400,11 +1440,21 @@ impl ScopedToolRegistry {
             }
         };
         if !skills.is_empty() {
+            // Skill shell commands run under the sandbox the agent's shell tool
+            // runs under. A registry the factory did not build carries none, so
+            // its skill shell commands are refused rather than run bare. So are
+            // they when `runtime` is not of the kind the sandbox was chosen
+            // for: the sandbox would not confine what that runtime starts.
+            let skill_shell_sandbox: Arc<dyn Sandbox> = match shell_sandbox {
+                Some(choice) => choice.for_runtime(runtime.as_ref()),
+                None => Arc::new(UnknownShellSandbox),
+            };
             let port = skill_port();
             let skill_tools = port.prepare_skill_tools(
                 skills,
                 Arc::clone(security),
                 runtime,
+                skill_shell_sandbox,
                 nat64_prefixes.as_deref(),
                 &mut |skill_name, tool, kind_label| {
                     port.resolve_skill_elevation(skill_name, tool, kind_label, &mut |target_name| {
@@ -1756,6 +1806,7 @@ mod tests {
             unfiltered_tool_arcs: Vec::new(),
             capability_slots: Vec::new(),
             delegate_tool: None,
+            shell_sandbox: None,
         }
     }
 
@@ -1791,6 +1842,7 @@ mod tests {
             unfiltered_tool_arcs,
             capability_slots: Vec::new(),
             delegate_tool: None,
+            shell_sandbox: None,
         }
     }
 
