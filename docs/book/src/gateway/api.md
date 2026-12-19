@@ -283,8 +283,12 @@ Each consolidation logs one INFO event, `WS memory consolidation stored` (or
 wrote: `daily_key`, `core_keys`, `merged_keys` (existing rows an update was
 merged into) and `duplicates_skipped`. It carries keys only, never memory
 content. The turn's `done` frame carries the same id as `turn_id`, so a client
-can match the record to its own turn. The record arrives shortly after `done`,
-because consolidation runs after the turn ends.
+can match the record to its own turn. The record and `done` can arrive in
+either order: match them by id, not by arrival.
+
+A dashboard sign-in session that is not an administrator session chats through
+the daemon core instead. Its `done` frame has no `turn_id`, and this section's
+consolidation record does not apply to it.
 
 ## Event stream contract
 
