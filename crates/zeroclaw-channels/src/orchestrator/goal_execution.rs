@@ -13530,7 +13530,7 @@ mod tests {
                         response.clone()
                     }
                 })
-                .expect(if pause_delegate { 2 } else if delegate_identical { 5 } else { 1 })
+                .expect(if pause_delegate { 2 } else if delegate_identical { 4 } else { 1 })
                 .mount(&server)
                 .await;
         }
@@ -14160,7 +14160,11 @@ mod tests {
                 zeroclaw_goal::GoalExecutionOutcome::PausedForLocalStop
             );
             assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(server.received_requests().await.unwrap().len(), 5);
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                4,
+                "the fourth response proposes the repeat, which closes out without a fifth call"
+            );
             assert!(
                 verifier_server
                     .received_requests()
@@ -14183,10 +14187,10 @@ mod tests {
             );
             let summary = tracker.get_summary_for_task(&task.id).unwrap();
             assert_eq!(
-                summary.request_count, 6,
+                summary.request_count, 5,
                 "parent and child usage must settle once each"
             );
-            assert_eq!(summary.total_tokens, 67);
+            assert_eq!(summary.total_tokens, 56);
             let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
             let paired_rows = rows
                 .windows(2)
@@ -14230,8 +14234,8 @@ mod tests {
             let messages = channel.messages.lock().await;
             let diagnostic = messages
                 .iter()
-                .position(|text| text.contains("Circuit breaker"))
-                .expect("raw circuit-breaker diagnostic must be delivered");
+                .position(|text| text.contains("Repeated tool call refused before dispatch"))
+                .expect("the diagnostic must identify the pre-dispatch refusal");
             let notice = messages
                 .iter()
                 .position(|text| {
