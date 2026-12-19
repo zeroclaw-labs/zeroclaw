@@ -1913,6 +1913,27 @@ mod tests {
     }
 
     #[test]
+    fn skill_wrapper_refusal_formats_in_all_locales() {
+        let args = [("tool", "ops__fetch"), ("target", "http_request")];
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            let value = format_ftl_message(source, locale, "skill-tool-target-excluded", &args)
+                .unwrap_or_else(|| panic!("skill-tool-target-excluded should format in {locale}"));
+            for expected in ["ops__fetch", "http_request"] {
+                assert!(
+                    value.contains(expected),
+                    "skill-tool-target-excluded in {locale} should preserve {expected:?}; got: {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cli_approval_prompt_strings_format_in_all_locales() {
         let tool = "shell";
         let cases = [
@@ -2646,7 +2667,7 @@ mod tests {
         /// One parity case: the Fluent key, its arguments, and the substrings
         /// every locale's rendering must contain.
         type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
-        let cases: [ParityCase; 8] = [
+        let cases: [ParityCase; 13] = [
             (
                 "cli-plugin-list-entry-loads",
                 &row,
@@ -2656,6 +2677,26 @@ mod tests {
                 "cli-plugin-list-entry-failed",
                 &failed_row,
                 &[NAME, VERSION, DESCRIPTION, ERROR],
+            ),
+            (
+                "cli-plugin-list-entry-signature-refused",
+                &failed_row,
+                &[NAME, VERSION, DESCRIPTION, ERROR],
+            ),
+            (
+                "cli-plugin-info-signature-refused",
+                &[("name", NAME), ("version", VERSION)],
+                &[NAME, VERSION],
+            ),
+            (
+                "cli-plugin-info-signature-refused-reason",
+                &[("reason", ERROR)],
+                &["signature_mode = strict", ERROR],
+            ),
+            (
+                "cli-plugin-info-signature-refused-exit",
+                &[("name", NAME)],
+                &[NAME],
             ),
             (
                 "cli-plugin-list-entry-no-component",
@@ -2670,6 +2711,11 @@ mod tests {
                 &["WIT", CONFIG_ERROR, KEY, "config_schema"],
             ),
             ("cli-plugin-info-load-not-applicable", &[], &[]),
+            (
+                "cli-plugin-info-load-signature-refused",
+                &[("error", ERROR)],
+                &[ERROR],
+            ),
             (
                 "cli-plugin-info-load-failed-exit",
                 &[("name", NAME)],

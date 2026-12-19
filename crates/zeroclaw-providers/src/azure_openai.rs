@@ -6,11 +6,16 @@ use crate::traits::{
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 use zeroclaw_api::tool::ToolSpec;
 
 const DEFAULT_API_VERSION: &str = "2024-08-01-preview";
 // Azure added max_completion_tokens in the 2024-09-01-preview API.
 const COMPLETION_TOKEN_LIMIT_API_VERSION: &str = "2024-09-01";
+
+// Scope a loopback endpoint to one provider construction.
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
 
 pub struct AzureOpenAiModelProvider {
     /// `[providers.models.azure.<alias>]` config-key alias.
@@ -22,6 +27,7 @@ pub struct AzureOpenAiModelProvider {
     /// Sent only to models that accept it (GPT-5.x / o-series).
     reasoning_effort: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -267,6 +273,7 @@ pub struct AzureOpenAiBuilder {
     api_version: Option<String>,
     reasoning_effort: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: Option<u64>,
 }
 
 impl AzureOpenAiBuilder {
@@ -314,6 +321,14 @@ impl AzureOpenAiBuilder {
         self
     }
 
+    /// Override the HTTP request timeout with a positive number of seconds.
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
+        self
+    }
+
     /// # Panics
     /// Panics if [`Self::resource_name`] or [`Self::deployment_name`]
     /// was not called — Azure needs both to construct the deployment
@@ -332,6 +347,8 @@ impl AzureOpenAiBuilder {
             "https://{}.openai.azure.com/openai/deployments/{}",
             resource_name, deployment_name
         );
+        #[cfg(test)]
+        let base_url = TEST_BASE_URL.try_with(Clone::clone).unwrap_or(base_url);
         AzureOpenAiModelProvider {
             alias: self.alias,
             credential: self.credential,
@@ -339,6 +356,7 @@ impl AzureOpenAiBuilder {
             base_url,
             reasoning_effort: self.reasoning_effort,
             max_tokens: self.max_tokens,
+            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
         }
     }
 }
@@ -356,6 +374,7 @@ impl AzureOpenAiModelProvider {
             api_version: None,
             reasoning_effort: None,
             max_tokens: None,
+            timeout_secs: None,
         }
     }
     fn chat_completions_url(&self) -> String {
@@ -576,7 +595,7 @@ impl AzureOpenAiModelProvider {
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.azure_openai",
-            120,
+            self.timeout_secs,
             10,
         )
     }
@@ -1791,5 +1810,67 @@ mod tests {
         let native = AzureOpenAiModelProvider::convert_messages(&messages);
         let tool_calls = native[0].tool_calls.as_ref().unwrap();
         assert_eq!(tool_calls[0].function.arguments, r#"{"command":"pwd"}"#);
+    }
+
+    #[test]
+    fn builder_defaults_to_baseline_timeout_and_ignores_zero() {
+        let builder = || {
+            AzureOpenAiModelProvider::builder("test")
+                .resource_name("resource")
+                .deployment_name("deployment")
+        };
+        assert_eq!(builder().build().timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(
+            builder().timeout_secs(0).build().timeout_secs,
+            BASELINE_TIMEOUT_SECS
+        );
+        assert_eq!(builder().timeout_secs(300).build().timeout_secs, 300);
+        assert_eq!(
+            builder()
+                .timeout_secs(300)
+                .timeout_secs(0)
+                .build()
+                .timeout_secs,
+            300
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_obeys_configured_timeout() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = TEST_BASE_URL.sync_scope(server.uri(), || {
+            AzureOpenAiModelProvider::builder("test")
+                .resource_name("resource")
+                .deployment_name("deployment")
+                .credential(Some("test-key"))
+                .timeout_secs(1)
+                .build()
+        });
+        let error = provider
+            .simple_chat("hello", "test-model", None)
+            .await
+            .expect_err("one-second timeout should fire before the mock response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
     }
 }
