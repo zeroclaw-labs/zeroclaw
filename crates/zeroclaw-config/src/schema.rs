@@ -15277,7 +15277,12 @@ pub enum OidcValidation {
     /// Endpoint contract (the daemon fails closed on anything less): an
     /// `active: true` response authenticates only when it also reports
     /// `token_type: Bearer`, an `aud` containing `audience`, and a nonblank
-    /// `client_id`. The endpoint MUST NOT report refresh tokens, ID tokens,
+    /// `client_id`. RFC 7662 makes `token_type` optional; a response without
+    /// it is accepted only when `audience` is a client listed in
+    /// `interactive_clients`, the response's `client_id` is that client, its
+    /// `aud` holds only that client (and optionally `issuer`), and the token
+    /// itself is an `at+jwt` that verifies against the issuer JWKS.
+    /// The endpoint MUST NOT report refresh tokens, ID tokens,
     /// or any other non-access credential as an active `Bearer` token for
     /// this audience: RFC 7662 lets an endpoint introspect refresh tokens
     /// and treats the daemon's `token_type_hint=access_token` as advisory,
