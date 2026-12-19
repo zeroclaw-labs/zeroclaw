@@ -1843,6 +1843,17 @@ channel-telegram-approval-ack-denied = Denied
 channel-telegram-approval-ack-not-accepted = Approval not accepted
 channel-telegram-approval-ack-unknown = Unknown action
 channel-telegram-approval-ack-already-resolved = Approval already resolved
+channel-zulip-approval-approved = ✅ Approved.
+channel-zulip-approval-approved-session = ✅ Approved for this session.
+channel-zulip-approval-denied = ❌ Denied.
+channel-zulip-approval-expired = ⏱ Expired, denied.
+channel-zulip-approval-unreachable = ❌ Denied (no answer could be received).
+channel-zulip-approval-reminder = An approval is still waiting here ({ $tokens }). React with :{ $approve_emoji }: or :{ $deny_emoji }: on the prompt, or reply `{ $yes_command }` / `{ $no_command }`.
+channel-zulip-gate-choice-approve = approve
+channel-zulip-gate-choice-deny = deny
+channel-zulip-gate-details = Details
+channel-zulip-gate-reply-hint = Or reply `{ $approve_command }` / `{ $deny_command }`.
+channel-zulip-unknown-user = user { $id }
 channel-telegram-model-picker-provider-title = Current: { $provider } / { $model }
     Choose a provider:
 channel-telegram-model-picker-model-title = Choose a model from { $provider }:
