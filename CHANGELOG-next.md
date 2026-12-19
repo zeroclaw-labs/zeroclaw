@@ -204,6 +204,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 |---|---|
 | Source builds | The version stamp refreshes after a commit on a branch with packed refs (#12471) |
 | Release builds | Repeat packaging runs use separate staging directories (#12468). The web bundle hash handles filenames that need escaping (#12470) |
+| Observability | Remove `zeroclaw.turn_id` and `duration_s` from OTel LLM metric attributes to prevent cardinality overflow. Both remain available on tracing spans; affected metric queries need updating (#13320). |
 | Installation | The generated Windows guide reads the current prebuilt installer (#12571) |
 | macOS | The release workflow retries notarization and stapling of the desktop installer (#12575) |
 | Providers | Gemini honours `timeout_secs` (#13229) and `max_tokens` (#12851) |
