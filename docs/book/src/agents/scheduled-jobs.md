@@ -14,7 +14,7 @@ The `[scheduler]` section controls the loop itself:
 
 | Field | Default | Effect |
 |---|---:|---|
-| `enabled` | `true` | When `false`, the scheduler fires no jobs. A job can still be [run by hand](#running-a-job-by-hand). |
+| `enabled` | `true` | When `false`, the scheduler does not start, so no job fires on schedule. The daemon reads this when it starts or reloads: changing it on a running daemon, including from the dashboard's cron settings, takes effect at the next reload or restart. A job can still be [run by hand](#running-a-job-by-hand). |
 | `max_tasks` | `64` | Maximum stored jobs taken in one polling cycle. |
 | `max_concurrent` | `4` | Maximum jobs executed in parallel within one polling cycle. |
 | `catch_up_on_startup` | `true` | Jobs whose next run passed while the daemon was down fire once at startup. Set `false` to skip the missed run instead: a recurring job waits for its next scheduled occurrence, and a one-time job whose time has passed is disabled and marked skipped. |
@@ -42,7 +42,7 @@ cron_jobs = ["morning-digest"]
 | Field | Default | Effect |
 |---|---|---|
 | `job_type` | `"shell"` | `"shell"` runs `command`; `"agent"` runs `prompt`. |
-| `schedule` | (required) | `{ kind = "cron", expr = "...", tz = "..." }` for a five-field cron expression with an optional IANA timezone, `{ kind = "every", every_ms = 3600000 }` for a fixed interval, or `{ kind = "at", at = "2030-01-01T09:00:00Z" }` for one run at an RFC 3339 time. |
+| `schedule` | (required) | `{ kind = "cron", expr = "...", tz = "..." }` for a five-field cron expression with an optional IANA timezone, `{ kind = "every", every_ms = 3600000 }` for a fixed interval, or `{ kind = "at", at = "2030-01-01T09:00:00Z" }` for a run at an RFC 3339 time. A declarative `at` job can run again after a restart; see [One-time jobs in config](#one-time-jobs-in-config). |
 | `command` | | Shell command. Required for a shell job. |
 | `prompt` | | Agent prompt. Required for an agent job. |
 | `name` | | Human-readable name shown in listings and in the agent prompt prefix. |
@@ -70,6 +70,16 @@ second agent in config. The claims are read again only when the stored owner is
 disabled or no longer configured. The job then runs as the one enabled agent
 that claims it. With no such agent it is refused, and the scheduler logs that
 the job has no single owning agent.
+
+### One-time jobs in config
+
+A declarative `at` job is not remembered once it has run. Its stored copy is
+deleted after a successful run, and the next time the scheduler starts, the
+reconciliation creates it again from the config entry with the same time. That
+time is now in the past, so with `catch_up_on_startup` on, which is the default,
+the job runs again, once for every daemon start. Remove the entry from config
+after it has run, or create one-time jobs at runtime with `zeroclaw cron once`
+or `zeroclaw cron add-at`: those have no config entry to be created from again.
 
 ## Jobs created at runtime
 
@@ -119,14 +129,16 @@ conversation.
 ### Choosing the model
 
 By default, an agent job uses the owning agent's model provider and model. Set
-`model` to run the job on another model from that **same** provider: the
-override replaces the model name only, and the provider stays the agent's
-`model_provider`. Setting `model` also skips the agent's automatic effort
-routing for that run.
+`model` to run the job on another model. A plain model name replaces the model
+only, and the provider stays the agent's `model_provider`. A `hint:<name>` value
+is resolved through `[[model_routes]]` as it is anywhere else, and the route it
+matches can name a different provider; see
+[Hint-based model routes](../providers/routing.md#hint-based-model-routes).
+Setting `model` also skips the agent's automatic effort routing for that run.
 
-To run a job on a different provider, such as a free local model for a
-low-priority digest, configure a small agent whose `model_provider` points at
-that provider and make it the job's owner.
+To run a job on a different provider without a route, such as a free local
+model for a low-priority digest, configure a small agent whose `model_provider`
+points at that provider and make it the job's owner.
 
 ### Tools
 
@@ -137,6 +149,9 @@ listed tools. A scheduler tool is available only when `allowed_tools` names it
 and the owning agent's own tool policy allows it, so list one only when the job
 should manage jobs.
 
+An empty list passed to `cron_add` or `cron_update` is not a restriction. It
+clears the allowlist, and the job gets the agent's usual tools again.
+
 ### Memory and sessions
 
 With `uses_memory = true`, the run recalls memory context before it starts. With
@@ -144,8 +159,10 @@ With `uses_memory = true`, the run recalls memory context before it starts. With
 memory tools are removed. Use it for stateless digest and report jobs. Cron
 runs never auto-save their conversation to memory.
 
-`session_target = "isolated"` gives each run its own new session.
-`session_target = "main"` runs every execution in one shared `main` session.
+`session_target` picks the session key a run's memory is filed under.
+`"isolated"` gives each run a key of its own, and `"main"` makes every run use
+the shared key `main`. Neither continues a conversation: every run starts from
+the job's prompt with a new history.
 
 ## Shell jobs
 
@@ -180,10 +197,13 @@ One case announces without being asked. When an agent creates an agent job with
 DingTalk, Lark or Feishu and leaves `delivery` out, the job announces to that
 conversation. Pass `mode = "none"` to stop that announcement.
 
-`delivery` does not cover the dashboard. The daemon pushes each result to every
-connected dashboard, and a dashboard with a chat open shows the output in that
-conversation, whichever agent or job it came from. `mode = "none"` does not
+`delivery` does not cover the dashboard. The daemon pushes the result of every
+scheduled run, and of every run started from the dashboard or zerocode, to
+every connected dashboard, and a dashboard with a chat open shows the output in
+that conversation, whichever agent or job it came from. `mode = "none"` does not
 prevent this, so do not rely on it to keep a job's output out of the dashboard.
+A run started with the `cron_run` tool is the exception: its result is not
+pushed.
 
 A result that is only `NO_REPLY`, or that starts with `NO_REPLY:` or
 `NO_REPLY[INFO]:`, is treated as nothing to report: it is recorded in the run
@@ -200,7 +220,8 @@ scheduler or a job does not stop a manual run. Agents can do the same with the
 
 ## When a job does not run
 
-- Confirm `zeroclaw daemon` is running and `[scheduler] enabled` is not `false`.
+- Confirm `zeroclaw daemon` is running and `[scheduler] enabled` was not `false`
+  when it last started or reloaded.
 - For a declarative job, confirm its owning agent is enabled. A job that is new,
   or whose stored owner is disabled or no longer configured, needs exactly one
   **enabled** agent listing its id in `cron_jobs`. The daemon log names jobs
