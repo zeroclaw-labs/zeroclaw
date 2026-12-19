@@ -12243,7 +12243,7 @@ mod tests {
             messages
                 .iter()
                 .any(|message| message
-                    .contains("Command requires explicit approval (approved=true)")),
+                    .contains("Command requires explicit approval from an operator")),
             "caller command policy must receive approved=false: {messages:?}"
         );
     }
