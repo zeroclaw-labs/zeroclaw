@@ -17,6 +17,8 @@ from pathlib import Path
 GATE = "scripts/ci/orphan_rust_sources_gate.py"
 # Files and trees (trailing slash) the Linux workspace Clippy does not compile.
 ALLOWED = (
+    "crates/zeroclaw-tools/src/task_ssh_broker.rs",  # task-ssh-broker; explicit Test (opt-in tools) step
+    "crates/zeroclaw-tools/src/bin/zeroclaw-ssh-task.rs",  # required-features = task-ssh-broker
     "apps/tauri/",  # zeroclaw-desktop, excluded from the workspace Clippy
     "firmware/",  # embedded crates outside the workspace
     "vendor/",  # vendored dependency, other platforms' sources
