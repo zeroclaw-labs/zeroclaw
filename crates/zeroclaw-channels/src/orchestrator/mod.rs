@@ -12652,8 +12652,9 @@ fn text_gate_reply_matches_approval_route(
 }
 
 /// Text SOP-gate answers from Telegram must still come from a peer-authorized
-/// sender. `trusted_groups` admits group members to the agent, but it must not
-/// turn a group member into an approval authority for a parked SOP run.
+/// sender. `trusted_groups` and `trusted_dm_users` admit senders to the agent,
+/// but neither may turn a granted sender into an approval authority for a
+/// parked SOP run.
 fn telegram_sop_reply_is_peer_authorized(
     msg: &zeroclaw_api::channel::ChannelMessage,
     config: &zeroclaw_config::schema::Config,
@@ -14069,6 +14070,19 @@ fn build_channel_by_id(
                         .unwrap_or_default()
                 })
             };
+            let trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || {
+                    cfg_arc
+                        .read()
+                        .channels
+                        .telegram
+                        .get(&alias)
+                        .map(|tg| tg.trusted_dm_users.clone())
+                        .unwrap_or_default()
+                })
+            };
             Ok(Arc::new(
                 TelegramChannel::new(
                     tg.bot_token.clone(),
@@ -14078,6 +14092,7 @@ fn build_channel_by_id(
                 )
                 .with_voice_peer_resolver(voice_peer_resolver)
                 .with_trusted_group_resolver(trusted_group_resolver)
+                .with_trusted_dm_user_resolver(trusted_dm_user_resolver)
                 .with_persistence_authority(authority.clone())
                 .with_api_base(tg.api_base_url.clone())
                 .with_ack_reactions(ack)
@@ -15673,6 +15688,19 @@ fn collect_configured_channels_with_authority(
                     .unwrap_or_default()
             })
         };
+        let trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .telegram
+                    .get(&alias)
+                    .map(|tg| tg.trusted_dm_users.clone())
+                    .unwrap_or_default()
+            })
+        };
         channels.push(ConfiguredChannel {
             display_name: "Telegram",
             alias: Some(alias.clone()),
@@ -15686,6 +15714,7 @@ fn collect_configured_channels_with_authority(
                     )
                     .with_voice_peer_resolver(voice_peer_resolver)
                     .with_trusted_group_resolver(trusted_group_resolver)
+                    .with_trusted_dm_user_resolver(trusted_dm_user_resolver)
                     .with_persistence_authority(authority.clone())
                     .with_api_base(tg.api_base_url.clone())
                     .with_ack_reactions(ack)
@@ -57494,6 +57523,7 @@ This is an example JSON object for profile settings."#;
                 interrupt_on_new_message: false,
                 mention_only: false,
                 trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -57530,6 +57560,7 @@ This is an example JSON object for profile settings."#;
                 interrupt_on_new_message: false,
                 mention_only: false,
                 trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,

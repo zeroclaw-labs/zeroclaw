@@ -1028,7 +1028,7 @@ scanning and policy gates as shared writes, and private operations are
 audited with the full scope when memory auditing is enabled. The audit log
 and events record session and namespace purges as `purge` and single-key
 deletions as `forget`. On memory backends without principal support
-(markdown, lucid, postgres, qdrant today) private memory fails closed with a
+(markdown, postgres, qdrant today) private memory fails closed with a
 clear denial rather than silently un-scoping, which for a scoped session
 means its memory tools refuse.
 
