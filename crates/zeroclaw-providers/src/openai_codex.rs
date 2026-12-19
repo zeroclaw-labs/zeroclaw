@@ -47,6 +47,10 @@ pub struct OpenAiCodexModelProvider {
     /// reverting to defaults and re-trimming an accepted history.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
     nat64_prefixes: Vec<String>,
+    /// Configured `timeout_secs`. Codex requests always stream, so it only
+    /// raises the read-idle bound above the 300 s floor; see
+    /// [`crate::stream_idle_timeout`].
+    timeout_secs: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,13 +157,20 @@ impl OpenAiCodexModelProvider {
             reasoning_effort: options.reasoning_effort.clone(),
             multimodal: options.multimodal.clone(),
             nat64_prefixes: options.nat64_prefixes.clone(),
+            timeout_secs: options.provider_timeout_secs.unwrap_or(0),
         })
+    }
+
+    /// Read-idle bound for this provider's requests:
+    /// `max(STREAM_IDLE_TIMEOUT, timeout_secs)`.
+    fn stream_idle_bound(&self) -> crate::StreamIdleBound {
+        crate::stream_idle_timeout(self.timeout_secs)
     }
 
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
             "model_provider.openai",
-            300,
+            self.stream_idle_bound().duration().as_secs(),
             10,
         )
     }
@@ -1820,7 +1831,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 request_builder,
                 &tx,
                 count_tokens,
-                crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                provider.stream_idle_bound(),
             )
             .await;
         });
@@ -2773,6 +2784,9 @@ mod tests {
                     expires_at: None,
                     token_type: Some("Bearer".into()),
                     scope: None,
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                 },
                 Some("test-account".into()),
                 true,
@@ -3787,6 +3801,35 @@ data: [DONE]
         assert_eq!(json[0]["type"], "input_text");
         assert_eq!(json[1]["type"], "input_image");
         assert_eq!(json[2]["type"], "input_image");
+    }
+
+    #[test]
+    fn stream_idle_bound_follows_configured_timeout_secs() {
+        let bound_for = |provider_timeout_secs| {
+            let options = ModelProviderRuntimeOptions {
+                provider_timeout_secs,
+                secrets_encrypt: false,
+                ..ModelProviderRuntimeOptions::default()
+            };
+            OpenAiCodexModelProvider::new("test", &options, None)
+                .expect("provider should initialize")
+                .stream_idle_bound()
+        };
+        let secs = |s| std::time::Duration::from_secs(s);
+
+        assert_eq!(
+            bound_for(Some(3600)),
+            crate::StreamIdleBound::Configurable(secs(3600))
+        );
+        // Unset or below the floor keeps the 300 s default.
+        assert_eq!(
+            bound_for(None),
+            crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT)
+        );
+        assert_eq!(
+            bound_for(Some(120)),
+            crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT)
+        );
     }
 
     #[test]
