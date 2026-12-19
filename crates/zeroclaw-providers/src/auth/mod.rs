@@ -32,6 +32,47 @@ const OAUTH_REFRESH_MAX_ATTEMPTS: std::num::NonZeroUsize =
 const OAUTH_REFRESH_RETRY_BASE_DELAY_MS: u64 = 350;
 static REFRESH_BACKOFFS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
+/// A stored credential cannot satisfy an exact provider-local identity.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ExactProfileRejection {
+    #[error(
+        "Profile name must not have leading or trailing whitespace when resolved by exact name"
+    )]
+    PaddedSelector,
+    #[error("Profile {profile_id} belongs to model_provider {recorded}, not {requested}")]
+    ProviderMismatch {
+        profile_id: String,
+        recorded: String,
+        requested: String,
+    },
+    #[error(
+        "Profile {profile_id} records profile name {recorded:?}, not {requested:?}; store the token again using the exact alias as the profile name"
+    )]
+    NameMismatch {
+        profile_id: String,
+        recorded: String,
+        requested: String,
+    },
+}
+
+/// A configured provider could not refresh its credential during construction.
+///
+/// This is not evidence of missing configuration. Consumers may retain
+/// configured readiness, but must still propagate the failed request.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(transparent)]
+pub struct ProviderCredentialRefreshError {
+    source: Arc<dyn std::error::Error + Send + Sync>,
+}
+
+impl ProviderCredentialRefreshError {
+    pub(crate) fn new(error: anyhow::Error) -> Self {
+        Self {
+            source: Arc::from(error.into_boxed_dyn_error()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AuthService {
     store: AuthProfilesStore,
@@ -193,11 +234,44 @@ impl AuthService {
         profile_override: Option<&str>,
     ) -> Result<Option<AuthProfile>> {
         let model_provider = normalize_model_provider(model_provider)?;
-        let data = self.store.load().await?;
+        let mut data = self.store.load().await?;
         let Some(profile_id) = select_profile_id(&data, &model_provider, profile_override) else {
             return Ok(None);
         };
-        Ok(data.profiles.get(&profile_id).cloned())
+        take_profile_for_provider(&mut data, &profile_id, &model_provider)
+    }
+
+    /// Return the profile with this provider-local name exactly as written.
+    ///
+    /// Unlike [`Self::get_profile`], this does not accept a fully-qualified
+    /// profile ID. Alias-bound callers use it when the provider-local name
+    /// must remain literal rather than being treated as a user-supplied
+    /// fully-qualified profile override. The persisted local name must also
+    /// match exactly; a trimmed map key alone does not establish identity.
+    pub(crate) async fn get_profile_by_name(
+        &self,
+        model_provider: &str,
+        profile_name: &str,
+    ) -> Result<Option<AuthProfile>> {
+        let model_provider = normalize_model_provider(model_provider)?;
+        if profile_name != profile_name.trim() {
+            return Err(ExactProfileRejection::PaddedSelector.into());
+        }
+        let profile_id = profile_id(&model_provider, profile_name);
+        let mut data = self.store.load().await?;
+        let Some(profile) = take_profile_for_provider(&mut data, &profile_id, &model_provider)?
+        else {
+            return Ok(None);
+        };
+        if profile.profile_name != profile_name {
+            return Err(ExactProfileRejection::NameMismatch {
+                profile_id: crate::sanitize_api_error(&profile_id),
+                recorded: crate::sanitize_api_error(&profile.profile_name),
+                requested: crate::sanitize_api_error(profile_name),
+            }
+            .into());
+        }
+        Ok(Some(profile))
     }
 
     pub async fn get_provider_bearer_token(
@@ -691,6 +765,25 @@ fn resolve_requested_profile_id(model_provider: &str, requested: &str) -> String
     } else {
         profile_id(model_provider, requested)
     }
+}
+
+fn take_profile_for_provider(
+    data: &mut AuthProfilesData,
+    profile_id: &str,
+    model_provider: &str,
+) -> Result<Option<AuthProfile>> {
+    let Some(profile) = data.profiles.remove(profile_id) else {
+        return Ok(None);
+    };
+    if profile.model_provider != model_provider {
+        return Err(ExactProfileRejection::ProviderMismatch {
+            profile_id: crate::sanitize_api_error(profile_id),
+            recorded: crate::sanitize_api_error(&profile.model_provider),
+            requested: crate::sanitize_api_error(model_provider),
+        }
+        .into());
+    }
+    Ok(Some(profile))
 }
 
 pub fn select_profile_id(
@@ -1985,6 +2078,23 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn credential_refresh_error_preserves_chain_without_duplicate_message() {
+        let source = anyhow::Error::msg("token endpoint unavailable")
+            .context("OAuth refresh failed (HTTP 503)");
+        let expected = format!("{source:#}");
+        let error = anyhow::Error::new(ProviderCredentialRefreshError::new(source));
+        let marker = error
+            .downcast_ref::<ProviderCredentialRefreshError>()
+            .expect("refresh failure must remain typed");
+
+        assert_eq!(format!("{error:#}"), expected);
+        assert_eq!(
+            format!("{:#}", anyhow::Error::new(marker.clone())),
+            expected
+        );
+    }
+
+    #[test]
     fn normalize_provider_aliases() {
         assert_eq!(normalize_model_provider("codex").unwrap(), "openai-codex");
         assert_eq!(normalize_model_provider("claude").unwrap(), "anthropic");
@@ -2041,6 +2151,200 @@ mod tests {
             select_profile_id(&data, "openai-codex", None),
             Some(id_active)
         );
+    }
+
+    #[tokio::test]
+    async fn get_profile_rejects_an_explicit_profile_owned_by_another_provider() {
+        let temp = tempfile::tempdir().expect("temp auth dir");
+        let auth = AuthService::new(temp.path(), false);
+        auth.store_model_provider_token(
+            "openai-codex",
+            "default",
+            "token",
+            std::collections::HashMap::new(),
+            true,
+        )
+        .await
+        .expect("store profile");
+
+        let error = auth
+            .get_profile("anthropic", Some("openai-codex:default"))
+            .await
+            .expect_err("cross-provider profile lookup must fail closed");
+        assert!(error.to_string().contains("belongs to model_provider"));
+    }
+
+    #[tokio::test]
+    async fn get_profile_readers_preserve_owner_error_before_name_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let raw = serde_json::json!({"profiles":{"anthropic:subscription":{
+            "model_provider":"openai-codex", "profile_name":"other", "kind":"token", "token":"synthetic-private-token"
+        }}});
+        std::fs::write(
+            temp.path().join("auth-profiles.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+        let auth = AuthService::new(temp.path(), false);
+        let general = auth
+            .get_profile("anthropic", Some("subscription"))
+            .await
+            .unwrap_err();
+        let exact = auth
+            .get_profile_by_name("anthropic", "subscription")
+            .await
+            .unwrap_err();
+        let expected =
+            "Profile anthropic:subscription belongs to model_provider openai-codex, not anthropic";
+        assert_eq!(general.to_string(), expected);
+        assert_eq!(exact.to_string(), expected);
+        assert!(
+            auth.get_profile("anthropic", Some("absent"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            auth.get_profile_by_name("anthropic", "absent")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_profile_by_name_rejects_whitespace_that_would_change_the_profile_id() {
+        let temp = tempfile::tempdir().expect("temp auth dir");
+        let auth = AuthService::new(temp.path(), false);
+        auth.store_model_provider_token(
+            "anthropic",
+            "work",
+            "token",
+            std::collections::HashMap::new(),
+            true,
+        )
+        .await
+        .expect("store profile");
+
+        let error = auth
+            .get_profile_by_name("anthropic", " work")
+            .await
+            .expect_err("exact-name lookup must reject a selector that trims to another profile");
+        assert!(
+            error.to_string().contains("leading or trailing whitespace"),
+            "the failed lookup must describe the exact-name boundary: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_profile_by_name_refuses_unsafe_state_dir_before_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let auth = AuthService::new(temp.path(), true);
+        let error = auth
+            .get_profile_by_name("anthropic", "work")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("sticky"));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn get_profile_by_name_rejects_a_stored_name_padded_by_the_setup_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let auth = AuthService::new(temp.path(), false);
+        auth.store_model_provider_token(
+            "anthropic",
+            " subscription ",
+            "synthetic-private-token",
+            HashMap::new(),
+            true,
+        )
+        .await
+        .unwrap();
+        let error = auth
+            .get_profile_by_name("anthropic", "subscription")
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("\" subscription \""), "{message}");
+        assert!(message.contains("not \"subscription\""), "{message}");
+        assert!(!message.contains("synthetic-private-token"));
+    }
+
+    #[tokio::test]
+    async fn get_profile_by_name_rejects_a_contradictory_persisted_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let raw = serde_json::json!({"profiles":{"anthropic:subscription":{
+            "model_provider":"anthropic", "profile_name":"other", "kind":"token", "token":"synthetic-private-token"
+        }}});
+        std::fs::write(
+            temp.path().join("auth-profiles.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+        let auth = AuthService::new(temp.path(), false);
+        let message = auth
+            .get_profile_by_name("anthropic", "subscription")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("\"other\""), "{message}");
+        assert!(message.contains("not \"subscription\""), "{message}");
+        assert!(!message.contains("synthetic-private-token"));
+    }
+
+    #[tokio::test]
+    async fn get_profile_by_name_returns_an_exactly_named_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let auth = AuthService::new(temp.path(), true);
+        auth.store_model_provider_token(
+            "anthropic",
+            "subscription",
+            "synthetic-token",
+            HashMap::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        let profile = auth
+            .get_profile_by_name("anthropic", "subscription")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(profile.profile_name, "subscription");
+        assert_eq!(profile.token.as_deref(), Some("synthetic-token"));
+        assert!(
+            auth.load_profiles()
+                .await
+                .unwrap()
+                .active_profiles
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_profile_keeps_general_selection_for_padded_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let auth = AuthService::new(temp.path(), false);
+        auth.store_model_provider_token(
+            "anthropic",
+            " subscription ",
+            "synthetic-token",
+            HashMap::new(),
+            true,
+        )
+        .await
+        .unwrap();
+        let profile = auth
+            .get_profile("anthropic", Some("subscription"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(profile.profile_name, " subscription ");
+        assert_eq!(profile.token.as_deref(), Some("synthetic-token"));
     }
 
     #[tokio::test]
