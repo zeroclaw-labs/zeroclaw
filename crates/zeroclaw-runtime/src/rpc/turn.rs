@@ -144,6 +144,43 @@ where
     Prep: std::future::Future<Output = Result<tokio::sync::OwnedMutexGuard<Agent>, StreamedTurnError>>
         + Send,
 {
+    execute_turn_prepared_with_mail(
+        agent,
+        prompt,
+        cancel,
+        attribution,
+        cost_context,
+        connection_activity,
+        steering_rx,
+        admission,
+        #[cfg(feature = "session-messages")]
+        None,
+        callbacks,
+    )
+    .await
+}
+
+pub(crate) async fn execute_turn_prepared_with_mail<F, Fut, P, Prep>(
+    agent: Arc<Mutex<Agent>>,
+    prompt: String,
+    cancel: CancellationToken,
+    attribution: TurnAttribution,
+    cost_context: Option<ToolLoopCostTrackingContext>,
+    connection_activity: Option<crate::rpc::ConnectionActivity>,
+    steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
+    admission: Option<TurnAdmission>,
+    #[cfg(feature = "session-messages")] session_mail: Option<
+        zeroclaw_kernel::agent::session_mail::SessionMailContext,
+    >,
+    callbacks: (P, F),
+) -> Result<TurnOutcome, TurnError>
+where
+    F: Fn(TurnEvent) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+    P: FnOnce(tokio::sync::OwnedMutexGuard<Agent>) -> Prep + Send + 'static,
+    Prep: std::future::Future<Output = Result<tokio::sync::OwnedMutexGuard<Agent>, StreamedTurnError>>
+        + Send,
+{
     let (prepare, on_event) = callbacks;
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
     let cancel_clone = cancel.clone();
@@ -171,35 +208,48 @@ where
             });
         }
         let sk = attribution.session_key.clone();
-        crate::agent::loop_::scope_session_key(attribution.session_key, async move {
-            use ::zeroclaw_log::Instrument as _;
-            let span = ::zeroclaw_log::info_span!(
-                target: "zeroclaw_log_internal_scope",
-                "zeroclaw_scope",
-                session_key = %sk.as_deref().unwrap_or(""),
-                agent_alias = %attribution.agent_alias,
-                model_provider = %attribution.model_provider,
-                model = %attribution.model,
-                channel = %attribution.channel,
-            );
-            zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED
+        let execution =
+            crate::agent::loop_::scope_session_key(attribution.session_key, async move {
+                use ::zeroclaw_log::Instrument as _;
+                let span = ::zeroclaw_log::info_span!(
+                    target: "zeroclaw_log_internal_scope",
+                    "zeroclaw_scope",
+                    session_key = %sk.as_deref().unwrap_or(""),
+                    agent_alias = %attribution.agent_alias,
+                    model_provider = %attribution.model_provider,
+                    model = %attribution.model,
+                    channel = %attribution.channel,
+                );
+                zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED
+                    .scope(
+                        local_file_diffs,
+                        TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                            cost_context,
+                            guard
+                                .turn_streamed_with_steering_state(
+                                    &prompt,
+                                    event_tx,
+                                    Some(cancel_clone),
+                                    steering_rx.as_mut(),
+                                )
+                                .instrument(span),
+                        ),
+                    )
+                    .await
+            });
+        #[cfg(feature = "session-messages")]
+        {
+            let sender = session_mail.as_ref().map(|mail| mail.sender.clone());
+            zeroclaw_tools::sessions::SESSION_MESSAGE_SENDER
                 .scope(
-                    local_file_diffs,
-                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                        cost_context,
-                        guard
-                            .turn_streamed_with_steering_state(
-                                &prompt,
-                                event_tx,
-                                Some(cancel_clone),
-                                steering_rx.as_mut(),
-                            )
-                            .instrument(span),
-                    ),
+                    sender,
+                    zeroclaw_kernel::agent::session_mail::SESSION_MAIL
+                        .scope(session_mail, execution),
                 )
                 .await
-        })
-        .await
+        }
+        #[cfg(not(feature = "session-messages"))]
+        execution.await
     });
 
     let mut turn_handle_guard = TurnHandleGuard(Some(turn_handle));

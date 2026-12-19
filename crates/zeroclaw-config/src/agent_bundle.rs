@@ -726,6 +726,13 @@ fn sanitize_agent(
     );
     drop_key(
         &mut table,
+        "session_message_targets",
+        !agent.session_message_targets.is_empty(),
+        DropReason::DefaultClosed,
+        "session messaging grants must be configured on the target install",
+    );
+    drop_key(
+        &mut table,
         "cron_jobs",
         !agent.cron_jobs.is_empty(),
         DropReason::NotYetPortable,
@@ -2464,6 +2471,7 @@ mod tests {
             agent.skill_bundles = vec!["research_tools".to_string()];
             agent.knowledge_bundles = vec!["house_docs".to_string()];
             agent.delegates = vec![crate::schema::DelegateTargetConfig::bounded("assistant")];
+            agent.session_message_targets = vec!["researcher".into()];
             agent.identity.aieos_path = Some("/srv/identities/researcher.json".to_string());
         }
 
@@ -2487,6 +2495,7 @@ mod tests {
             let agent = &imported.agents["researcher"];
             assert!(agent.channels.is_empty(), "{text}");
             assert!(agent.delegates.is_empty(), "{text}");
+            assert!(agent.session_message_targets.is_empty(), "{text}");
 
             imported.validate().unwrap_or_else(|err| {
                 panic!("closure must validate on an empty install: {err}\n{text}")

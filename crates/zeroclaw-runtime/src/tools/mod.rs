@@ -21,3 +21,6 @@ mod r5_namespace_tests;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(feature = "session-messages")]
+pub use zeroclaw_tools::sessions::SessionsMessageTool;

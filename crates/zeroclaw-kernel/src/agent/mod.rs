@@ -18,6 +18,9 @@ pub mod personality;
 pub mod personality_templates;
 pub mod pricing_catalog;
 pub mod prompt;
+#[cfg(feature = "session-messages")]
+#[doc(hidden)]
+pub mod session_mail;
 pub mod system_prompt;
 pub mod thinking;
 pub(crate) mod tool_call_format;
