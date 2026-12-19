@@ -541,7 +541,10 @@ async fn execute_one_tool_with_provenance(
 
     let local_file_diff_capture = may_capture_local_file_diff(tool, dispatch, event_tx.is_some())
         .then(LocalFileDiffCapture::new);
-    let context = ToolExecutionContext::new(cancellation_token.cloned());
+    // The effective turn (including a bounded delegate) owns the identity.
+    // The registry may hold a tool object inherited from a different agent.
+    let context =
+        ToolExecutionContext::new(cancellation_token.cloned()).with_agent_alias(meta.agent_alias);
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
         tx: tx.clone(),
         parent_tool_call_id: event_call_id.clone(),
