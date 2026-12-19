@@ -778,6 +778,13 @@ struct LagReattach {
     steer_ended_early: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingPlanPersistenceNotice {
+    operation: PlanPersistenceOperation,
+    status: crate::client::PlanPersistenceStatus,
+    displayed: bool,
+}
+
 /// Which resync notice a reloaded transcript opens with. Decided in
 /// `apply_session_resync_result` from the resync mode; the in-flight map
 /// (`session_resync_in_flight`, keyed by session id) is the single source of
@@ -3186,7 +3193,9 @@ impl Chat {
                                     operation, status, ..
                                 } = update
                                 {
-                                    state.record_pending_plan_persistence_notice(operation, status);
+                                    state.record_pending_plan_persistence_notice(
+                                        operation, status, false,
+                                    );
                                 }
                             } else if state
                                 .lag_reattach
@@ -3598,11 +3607,11 @@ impl Chat {
                         }
                         // Surface any plan-persistence notices that arrived
                         // while gated immediately, while keeping them queued
-                        // for the wholesale `ReattachTerminal` reload that
+                        // (marked displayed so a second running-turn reattach
+                        // does not repeat them) for the wholesale
+                        // `ReattachTerminal` reload that
                         // `reattach_to_running_turn` just scheduled.
-                        for (operation, status) in state.pending_plan_persistence_notices.clone() {
-                            state.push_plan_persistence_notice(operation, status);
-                        }
+                        state.display_pending_plan_persistence_notices_for_reattach();
                     } else if snapshot.turn_running
                         && in_flight.is_some_and(|entry| entry.owned_turn.is_some())
                     {
@@ -11866,10 +11875,7 @@ pub struct ChatState {
     /// by an in-flight resync (or during a lag-reattached turn awaiting its
     /// wholesale `ReattachTerminal` reload). Flushed into `entries` once the
     /// resync completes so storage-failure notices survive the resync boundary.
-    pending_plan_persistence_notices: Vec<(
-        PlanPersistenceOperation,
-        crate::client::PlanPersistenceStatus,
-    )>,
+    pending_plan_persistence_notices: Vec<PendingPlanPersistenceNotice>,
     show_thoughts: bool,
     /// Browse mode cursor (most-recently moved position).
     browse_cursor: Option<usize>,
@@ -14247,7 +14253,7 @@ impl ChatState {
                 // durable `session/messages`. Retain the notice so that
                 // follow-up reload re-applies it.
                 if self.lag_reattach.is_some() {
-                    self.record_pending_plan_persistence_notice(operation, status);
+                    self.record_pending_plan_persistence_notice(operation, status, true);
                 }
             }
         }
@@ -14278,17 +14284,41 @@ impl ChatState {
         &mut self,
         operation: PlanPersistenceOperation,
         status: crate::client::PlanPersistenceStatus,
+        displayed: bool,
     ) {
-        let notice = (operation, status);
-        if !self.pending_plan_persistence_notices.contains(&notice) {
-            self.pending_plan_persistence_notices.push(notice);
+        if let Some(existing) = self
+            .pending_plan_persistence_notices
+            .iter_mut()
+            .find(|notice| notice.operation == operation && notice.status == status)
+        {
+            existing.displayed |= displayed;
+        } else {
+            self.pending_plan_persistence_notices
+                .push(PendingPlanPersistenceNotice {
+                    operation,
+                    status,
+                    displayed,
+                });
+        }
+    }
+
+    fn display_pending_plan_persistence_notices_for_reattach(&mut self) {
+        let mut to_display = Vec::new();
+        for notice in &mut self.pending_plan_persistence_notices {
+            if !notice.displayed {
+                notice.displayed = true;
+                to_display.push((notice.operation, notice.status));
+            }
+        }
+        for (operation, status) in to_display {
+            self.push_plan_persistence_notice(operation, status);
         }
     }
 
     fn flush_pending_plan_persistence_notices(&mut self) {
         let pending = std::mem::take(&mut self.pending_plan_persistence_notices);
-        for (operation, status) in pending {
-            self.push_plan_persistence_notice(operation, status);
+        for notice in pending {
+            self.push_plan_persistence_notice(notice.operation, notice.status);
         }
     }
 
@@ -15599,6 +15629,7 @@ impl ChatState {
         // Budget warnings shown are per-session too: a new session gets its
         // own first notice.
         self.budget_warnings_shown.clear();
+        self.pending_plan_persistence_notices.clear();
         // The TodoWrite plan is per-session; drop it (and its show/hide state)
         // so a switched-to session doesn't inherit the previous plan's tasks.
         // Rebuilding from freshly resolved settings also applies any Config-pane
@@ -33152,6 +33183,156 @@ mod tests {
             1,
             "write-failure notice received while gated must appear once after recovery: {:?}",
             state.entries()
+        );
+    }
+
+    #[test]
+    fn reset_for_session_clears_pending_plan_persistence_notices() {
+        let mut s = state();
+        s.record_pending_plan_persistence_notice(
+            PlanPersistenceOperation::Write,
+            crate::client::PlanPersistenceStatus::Unavailable,
+            false,
+        );
+        assert_eq!(s.pending_plan_persistence_notices.len(), 1);
+
+        s.reset_for_session(
+            "sess-2".to_string(),
+            None,
+            crate::todo_tracker::TodoTrackerSettings::default(),
+        );
+        assert!(
+            s.pending_plan_persistence_notices.is_empty(),
+            "session reset must not leak queued plan-persistence notices into a new session"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_notice_does_not_repeat_across_multiple_running_reattaches() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.turn_generation = 7;
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        // First running-turn reattach with a gated write-failure notice.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        chat.drain_notifications();
+
+        let state_req = next_rpc_request(&mut writer_rx, "first reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({ "session_id": "sess-1", "state": "running", "turn_id": "turn-1" }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "first reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first reattach must finish");
+        chat.tick_transport_events();
+
+        let count_write_notices = |chat: &mut Chat| {
+            active_state(chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        ChatEntry::SystemMessage(text)
+                            if text.contains("TodoWrite plan storage is unavailable")
+                                && text.contains("could not be saved")
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_write_notices(&mut chat), 1);
+
+        // Second notification overflow while the same turn is still running:
+        // must not append a duplicate warning onto the kept transcript.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        let state_req2 = next_rpc_request(&mut writer_rx, "second reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req2,
+            serde_json::json!({ "session_id": "sess-1", "state": "running", "turn_id": "turn-1" }),
+        );
+        let msgs_req2 = next_rpc_request(&mut writer_rx, "second reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req2,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "a second running-turn reattach must not repeat an already displayed notice"
+        );
+
+        // Terminal follow-up reloads the transcript wholesale and restores the
+        // notice exactly once.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::ReattachTerminal);
+        let state_req3 = next_rpc_request(&mut writer_rx, "terminal reload session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req3,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req3 = next_rpc_request(&mut writer_rx, "terminal reload session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req3,
+            serde_json::json!({
+                "messages": [{ "role": "assistant", "content": "done" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal reload must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "wholesale terminal reload must re-apply the retained notice once"
+        );
+        assert!(
+            active_state(&mut chat)
+                .pending_plan_persistence_notices
+                .is_empty()
         );
     }
 
