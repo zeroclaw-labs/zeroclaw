@@ -56,13 +56,13 @@ A global ceiling applies on top of `max_concurrent`: `max_concurrent_total` in t
 `[sop]` config section (default `4`) caps executing runs across **all** SOPs. A run
 starts only when both its SOP's `max_concurrent` and the global cap have a free
 slot, so raising a SOP's `max_concurrent` above `max_concurrent_total` admits no
-more runs. Parked runs release their slot under both limits and need a free slot
-under both again to resume. An approval that finds them full is refused and leaves
+more runs. Parked runs release their slot under both limits, unless their parked
+state could not be saved, and need a free slot under both again to resume. An approval that finds them full is refused and leaves
 the run parked, so approve it again once a slot frees. Under the default
 `approval_timeout_action`, nothing retries it for you.
 The refusal a trigger gets at capacity (`execution slots full`) names the SOP but not
 the limit, and `zeroclaw sop show` reports only the SOP's own `max_concurrent`. If
-fewer runs of that SOP are executing than its `max_concurrent`, the global cap is
+fewer runs of that SOP hold a slot than its `max_concurrent`, the global cap is
 the one in effect. See the [config reference](../reference/config.md) for the
 `[sop]` settings.
 

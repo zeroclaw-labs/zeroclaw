@@ -18,7 +18,7 @@ The `[scheduler]` section controls the loop itself:
 | `max_tasks` | `64` | Maximum stored jobs taken in one polling cycle. |
 | `max_concurrent` | `4` | Maximum jobs executed in parallel within one polling cycle. |
 | `catch_up_on_startup` | `true` | Jobs whose next run passed while the daemon was down fire once at startup. Set `false` to skip the missed run instead: a recurring job waits for its next scheduled occurrence, and a one-time job whose time has passed is disabled and marked skipped. |
-| `max_run_history` | `50` | Number of run records retained for each job. |
+| `max_run_history` | `50` | Number of run records retained for each job. At least one is kept, even at `0`. |
 
 ## Declarative jobs in config
 
@@ -74,10 +74,10 @@ the job has no single owning agent.
 
 ### One-time jobs in config
 
-A declarative `at` job is not remembered once it has run on schedule. Its stored
-copy is deleted after a successful scheduled run, and the next time the
-scheduler starts, the reconciliation creates it again from the config entry with
-the same time. That
+A declarative `at` job is not remembered once it has run successfully on
+schedule. Its stored copy is deleted after that run, though its run history is
+kept, and the next time the scheduler starts, the reconciliation creates it
+again from the config entry with the same time. That
 time is now in the past, so with `catch_up_on_startup` on, which is the default,
 the job runs again, once for every daemon start. Remove the entry from config
 after it has run, or create one-time jobs at runtime with `zeroclaw cron once`
@@ -144,14 +144,15 @@ points at that provider and make it the job's owner.
 
 ### Tools
 
-An agent job gets the agent's usual tools except the scheduler's own
-(`cron_add`, `cron_update`, `cron_remove`, `cron_run`, and `schedule`), so a
-job cannot reschedule itself. Setting `allowed_tools` restricts the agent's
+An agent job gets the agent's usual tools except the scheduler tools that
+change or start jobs (`cron_add`, `cron_update`, `cron_remove`, `cron_run`, and
+`schedule`), so a job cannot reschedule itself. The read-only `cron_list` and
+`cron_runs` stay available. Setting `allowed_tools` restricts the agent's
 built-in and MCP tools to the listed ones. Tools that the agent's skills
 contribute are added after that filter and stay available whatever the list
-says. A scheduler tool is available only when `allowed_tools` names it
-and the owning agent's own tool policy allows it, so list one only when the job
-should manage jobs.
+says. One of the five withheld scheduler tools is available only when
+`allowed_tools` names it and the owning agent's own tool policy allows it, so
+list one only when the job should manage jobs.
 
 An empty list passed to `cron_add` or `cron_update` is not a restriction. It
 clears the allowlist, and the job gets the agent's usual tools again.
@@ -160,9 +161,9 @@ clears the allowlist, and the job gets the agent's usual tools again.
 
 With `uses_memory = true`, the run recalls memory context before it starts. With
 `uses_memory = false`, nothing is recalled from the memory backend and the
-memory tools are removed. The workspace's `MEMORY.md`, when the agent has one,
-is still part of the system prompt. Use `false` for stateless digest and report
-jobs. Cron runs never auto-save their conversation to memory.
+memory tools are removed. It does not take the workspace's `MEMORY.md` out of
+the system prompt of an agent whose prompt includes that file. Use `false` for
+stateless digest and report jobs. Cron runs never auto-save their conversation to memory.
 
 `session_target` sets the session that a run's automatic memory recall is
 scoped to. `"isolated"` gives each run a session of its own, and `"main"` makes
@@ -195,14 +196,15 @@ longer. Without `delivery`, or with
 
 | Field | Effect |
 |---|---|
-| `channel` | Channel as `<type>.<alias>`, for example `"telegram.ops"`. A bare type such as `"telegram"` resolves only while exactly one instance of that type is configured, so prefer the aliased form. |
+| `channel` | Channel as `<type>.<alias>`, for example `"telegram.ops"`. A bare type such as `"telegram"` resolves only while exactly one instance of that type is running, so prefer the aliased form. |
 | `to` | Recipient on that channel, such as a Telegram chat id. |
 | `thread_id` | Optional thread or conversation id, for channels that route on one. |
 | `best_effort` | Default `true`: a failed delivery does not fail the job. Set `false` to mark the run failed when delivery fails. |
 
-One case announces without being asked. When an agent creates an agent job with
-`cron_add` from a conversation on Telegram, Discord, Slack, Mattermost, Matrix,
-DingTalk, Lark or Feishu, the delivery fields the call leaves out default to an
+One case announces without being asked. When an agent calls `cron_add` for an
+agent job, or with any non-empty `prompt`, from a conversation on Telegram,
+Discord, Slack, Mattermost, Matrix, DingTalk, Lark or Feishu, the delivery
+fields the call leaves out default to an
 announcement back to that chat or channel: `mode` becomes `"announce"`, and
 `channel` and `to` are filled in. `thread_id` is not, so a job created inside a
 thread can post outside it unless the call passes `delivery.thread_id`. Pass
@@ -223,8 +225,8 @@ history but neither announced nor pushed to the dashboard.
 ## Running a job by hand
 
 A job can be run once, immediately, outside its schedule. The web dashboard's
-run action does this through the gateway's authenticated
-`POST /api/cron/{id}/run` endpoint, and zerocode does it over RPC. Neither path
+run action does this through the gateway's `POST /api/cron/{id}/run` endpoint,
+and zerocode does it over RPC. Neither path
 reads `[scheduler] enabled` or the job's own `enabled`, so disabling the
 scheduler or a job does not stop a manual run. Agents can do the same with the
 `cron_run` tool, which is refused while `[scheduler] enabled = false`. A manual
