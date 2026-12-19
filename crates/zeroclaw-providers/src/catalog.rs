@@ -11,7 +11,6 @@ const NEARAI_CATALOG_URL: &str = "https://cloud-api.near.ai/v1/model/list";
 const ATLASCLOUD_CATALOG_URL: &str = "https://api.atlascloud.ai/v1/models";
 const OBSCURIFY_CATALOG_URL: &str = "https://obscurify.ai/v1/models";
 const INFERENCE_NET_CATALOG_URL: &str = "https://api.inference.net/v1/models";
-const MARTLLM_CATALOG_URL: &str = "https://api.martllm.com/v1/models";
 const FETCH_TIMEOUT_SECS: u64 = 10;
 
 /// `(models.dev key, openrouter.ai vendor prefix)` for a family name.
@@ -222,7 +221,11 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
         return list_public_openai_models(INFERENCE_NET_CATALOG_URL).await;
     }
     if family == "martllm" {
-        return list_public_openai_models(MARTLLM_CATALOG_URL).await;
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
     }
 
     if family == "lowrefusal" {
