@@ -413,6 +413,41 @@ mod tests {
     }
 
     #[test]
+    fn cron_delivery_guidance_preserves_machine_fields_in_every_locale() {
+        let catalogs = [
+            ("en", include_str!("../locales/en/tools.ftl")),
+            ("es", include_str!("../locales/es/tools.ftl")),
+            ("fr", include_str!("../locales/fr/tools.ftl")),
+            ("ja", include_str!("../locales/ja/tools.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/tools.ftl")),
+        ];
+        for (locale, source) in catalogs {
+            let map = format_ftl_messages(source, locale);
+            for (key, machine_field) in [
+                ("tool-cron-add", "delivery_configured=true"),
+                ("tool-cron-list", "delivery_configured=false"),
+                ("tool-cron-run", "output_delivered"),
+            ] {
+                let description = map.get(key).map(String::as_str).unwrap_or_default();
+                assert!(
+                    description.contains(machine_field),
+                    "{locale} {key} must preserve {machine_field}: {description}"
+                );
+            }
+        }
+
+        let english = format_ftl_messages(include_str!("../locales/en/tools.ftl"), "en");
+        assert!(
+            english["tool-cron-add"].contains("no channel delivery is attempted"),
+            "cron_add must say what mode 'none' does"
+        );
+        assert!(
+            english["tool-cron-run"].contains("not proof of delivery"),
+            "cron_run must separate execution output from delivery"
+        );
+    }
+
+    #[test]
     fn unknown_locale_falls_back_to_english() {
         let map = load_descriptions("xx-FAKE");
         assert!(map.contains_key("tool-shell"));
