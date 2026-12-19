@@ -35,6 +35,7 @@ async fn qwen_video_file_factory_to_real_provider() {
                 messages: &messages,
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             &model,
             Some(0.0),
