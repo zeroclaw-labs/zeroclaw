@@ -791,7 +791,7 @@ impl Tool for HttpRequestTool {
                 },
                 "credential": {
                     "type": "string",
-                    "description": "Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, and HTTP Basic. Pass only the alias."
+                    "description": crate::i18n::get_required_tool_string("tool-http-credential-param-description")
                 },
                 "auth_secret": {
                     "type": "string",
