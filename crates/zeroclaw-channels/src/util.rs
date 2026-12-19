@@ -2357,6 +2357,9 @@ mod tests {
             let ws_alias = root.path().join("ws-symlink");
             std::os::unix::fs::symlink(&ws, &ws_alias).unwrap();
             let aliased_abs = ws_alias.join("sub/report.txt");
+            // On macOS the temporary root may itself use /var -> /private/var.
+            // Exercise the promised canonical spelling, not a third alias.
+            let canonical_inside = std::fs::canonicalize(&inside).unwrap();
             assert_eq!(
                 read_workspace_attachment_limited(
                     Some(&ws_alias),
@@ -2368,9 +2371,13 @@ mod tests {
                 b"hello"
             );
             assert_eq!(
-                read_workspace_attachment_limited(Some(&ws_alias), inside.to_str().unwrap(), 64)
-                    .unwrap()
-                    .bytes,
+                read_workspace_attachment_limited(
+                    Some(&ws_alias),
+                    canonical_inside.to_str().unwrap(),
+                    64
+                )
+                .unwrap()
+                .bytes,
                 b"hello"
             );
 

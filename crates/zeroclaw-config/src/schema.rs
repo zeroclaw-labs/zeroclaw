@@ -5318,6 +5318,16 @@ impl Config {
         cfg.context_window
     }
 
+    /// Whether automatic memory recall is on for `agent_alias`
+    /// (`[agents.<alias>.memory] auto_recall`). An unknown alias keeps the
+    /// default, on.
+    #[must_use]
+    pub fn effective_memory_auto_recall(&self, agent_alias: &str) -> bool {
+        self.agents
+            .get(agent_alias)
+            .is_none_or(|agent| agent.memory.auto_recall)
+    }
+
     #[must_use]
     pub fn effective_memory_recall_limit(&self, agent_alias: &str) -> usize {
         let raw = self
@@ -5885,12 +5895,6 @@ impl Config {
                 .get(alias)
                 .map(ActiveStorage::Markdown)
                 .unwrap_or(ActiveStorage::None),
-            "lucid" => self
-                .storage
-                .lucid
-                .get(alias)
-                .map(ActiveStorage::Lucid)
-                .unwrap_or(ActiveStorage::None),
             _ => ActiveStorage::None,
         }
     }
@@ -5912,8 +5916,6 @@ pub enum ActiveStorage<'a> {
     Qdrant(&'a QdrantStorageConfig),
     /// Markdown directory storage instance.
     Markdown(&'a MarkdownStorageConfig),
-    /// Lucid CLI sync instance.
-    Lucid(&'a LucidStorageConfig),
 }
 
 impl ActiveStorage<'_> {
@@ -5926,7 +5928,6 @@ impl ActiveStorage<'_> {
             ActiveStorage::Postgres(_) => "postgres",
             ActiveStorage::Qdrant(_) => "qdrant",
             ActiveStorage::Markdown(_) => "markdown",
-            ActiveStorage::Lucid(_) => "lucid",
         }
     }
 }
@@ -6406,7 +6407,8 @@ pub struct McpServerConfig {
     /// Command arguments for stdio transport.
     #[serde(default)]
     pub args: Vec<String>,
-    /// Optional environment variables for stdio transport.
+    /// Add or override environment variables for this stdio server. The child
+    /// inherits only daemon variables on the shell tool's built-in allowlist.
     #[serde(default)]
     #[secret]
     #[credential_class = "encrypted_secret"]
@@ -12610,6 +12612,69 @@ pub(crate) fn validate_required_field(
     Ok(())
 }
 
+/// Required credential leaves for channel families whose credentials are not
+/// named `bot_token`. Single source of truth: `Config::validate` and
+/// Quickstart both read this list, so an advertised field and a validated
+/// field cannot drift apart.
+pub const CHANNEL_REQUIRED_CREDENTIALS: &[(&str, &[&str])] = &[
+    ("lark", &["app_id", "app_secret"]),
+    ("qq", &["app_id", "app_secret"]),
+    ("dingtalk", &["client_id", "client_secret"]),
+    ("wecom", &["webhook_key"]),
+    ("wecom_ws", &["bot_id", "secret"]),
+    ("matrix", &["homeserver"]),
+];
+
+/// Fields Quickstart may collect that are not individually required:
+/// regional selection and alternative authentication modes. Matrix requires
+/// at least one auth mode, which `apply_channels` enforces as a disjunction.
+pub const CHANNEL_OPTIONAL_CREDENTIALS: &[(&str, &[&str])] = &[
+    ("lark", &["use_feishu"]),
+    ("matrix", &["access_token", "user_id", "password"]),
+];
+
+/// Validate one alias's always-required credential leaves against the shared
+/// [`CHANNEL_REQUIRED_CREDENTIALS`] list. The config is serialized once so the
+/// field names come from the same list Quickstart advertises, instead of a
+/// second hand-written set that could drift.
+fn validate_serialized_required_credentials<T: serde::Serialize>(
+    channel: &str,
+    alias: &str,
+    enabled: bool,
+    config: &T,
+    fields: &[&str],
+) -> Result<()> {
+    let table = toml::Value::try_from(config)
+        .with_context(|| format!("cannot inspect channels.{channel}.{alias} credentials"))?;
+    let enabled_path = format!("channels.{channel}.{alias}.enabled");
+    for field in fields {
+        let value = table
+            .get(*field)
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        validate_required_field(
+            &format!("channels.{channel}.{alias}.{field}"),
+            &enabled_path,
+            enabled,
+            value,
+        )?;
+    }
+    Ok(())
+}
+
+/// Matrix accepts an access token or a user ID + password login. At least one
+/// mode must be present once the alias is enabled, unless the channel can
+/// restore a saved session. Config validation treats a missing mode as a
+/// warning rather than an error so an existing restored-session config keeps
+/// loading and saving; Quickstart still refuses to stage an alias without one.
+fn matrix_has_auth(config: &MatrixConfig) -> bool {
+    let present = |value: Option<&str>| {
+        value.is_some_and(|value| !crate::traits::is_unset_display_value(value))
+    };
+    present(config.access_token.as_deref())
+        || (present(config.user_id.as_deref()) && present(config.password.as_deref()))
+}
+
 unsafe fn set_proxy_env_pair(key: &str, value: Option<&str>) {
     let lowercase_key = key.to_ascii_lowercase();
     if let Some(value) = value.and_then(|candidate| normalize_proxy_url_option(Some(candidate))) {
@@ -13533,10 +13598,6 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub markdown: HashMap<String, MarkdownStorageConfig>,
-    /// Lucid CLI sync instances (`[storage.lucid.<alias>]`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[nested]
-    pub lucid: HashMap<String, LucidStorageConfig>,
 }
 
 /// SQLite storage backend (`[storage.sqlite.<alias>]`).
@@ -13636,32 +13697,6 @@ pub struct MarkdownStorageConfig {
     /// Optional override for the markdown root directory.
     /// When unset, defaults to `<workspace_dir>/memory/`.
     pub directory: Option<String>,
-}
-
-/// Lucid CLI sync backend (`[storage.lucid.<alias>]`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[prefix = "storage_lucid"]
-#[serde(default)]
-pub struct LucidStorageConfig {
-    /// Optional path to the lucid-memory binary. When unset, the bare `lucid`
-    /// executable is resolved on `PATH`. A blank or whitespace-only value is
-    /// rejected at config validation and remains invalid if startup continues,
-    /// so an invalid explicit selector never falls through to `PATH`.
-    pub binary_path: Option<String>,
-    /// Recall (context) timeout override, in milliseconds. Lucid CLI cold
-    /// starts (loading the local embedding model) can exceed 1.5s on ARM
-    /// hosts; raise this if recalls still time out on your hardware.
-    /// Unset falls back to the built-in default (3000ms). `0` is rejected
-    /// at config validation; because startup warns and continues after
-    /// validation errors, a `0` that reaches the runtime is treated as
-    /// unset and falls back to the default.
-    pub recall_timeout_ms: Option<u64>,
-    /// Store timeout override, in milliseconds. Same cold-start
-    /// consideration as `recall_timeout_ms`. Unset falls back to the
-    /// built-in default (3000ms); `0` is rejected at validation and, if
-    /// startup continues after the warning, is likewise treated as unset.
-    pub store_timeout_ms: Option<u64>,
 }
 
 fn default_storage_schema() -> String {
@@ -15303,7 +15338,12 @@ pub enum OidcValidation {
     /// Endpoint contract (the daemon fails closed on anything less): an
     /// `active: true` response authenticates only when it also reports
     /// `token_type: Bearer`, an `aud` containing `audience`, and a nonblank
-    /// `client_id`. The endpoint MUST NOT report refresh tokens, ID tokens,
+    /// `client_id`. RFC 7662 makes `token_type` optional; a response without
+    /// it is accepted only when `audience` is a client listed in
+    /// `interactive_clients`, the response's `client_id` is that client, its
+    /// `aud` holds only that client (and optionally `issuer`), and the token
+    /// itself is an `at+jwt` that verifies against the issuer JWKS.
+    /// The endpoint MUST NOT report refresh tokens, ID tokens,
     /// or any other non-access credential as an active `Bearer` token for
     /// this audience: RFC 7662 lets an endpoint introspect refresh tokens
     /// and treats the daemon's `token_type_hint=access_token` as advisory,
@@ -16784,19 +16824,19 @@ impl Default for SchedulerConfig {
 #[application = "model_provider_refresh"]
 pub struct ModelRouteConfig {
     /// Task hint name (e.g. "reasoning", "fast", "code", "summarize")
-    /// `#[serde(default)]` lets the `create_map_key` macro default-construct
-    /// from `{}` before the hint gets injected via `set_prop`. Empty strings
-    /// are rejected by `Config::validate()`.
+    // `#[serde(default)]` lets the `create_map_key` macro default-construct
+    // from `{}` before the hint gets injected via `set_prop`. Empty strings
+    // are rejected by `Config::validate()`.
     #[serde(default)]
     pub hint: String,
     /// Dotted provider profile ref to route to (must resolve to `providers.models.<type>.<alias>`)
-    /// `#[serde(default)]` is required for `Default` + `create_map_key` construction.
-    /// Empty strings are rejected by `Config::validate()`.
+    // `#[serde(default)]` is required for `Default` + `create_map_key` construction.
+    // Empty strings are rejected by `Config::validate()`.
     #[serde(default)]
     pub model_provider: String,
     /// Provider-local model identifier to use with that provider profile
-    /// `#[serde(default)]` is required for `Default` + `create_map_key` construction.
-    /// Empty strings are rejected by `Config::validate()`.
+    // `#[serde(default)]` is required for `Default` + `create_map_key` construction.
+    // Empty strings are rejected by `Config::validate()`.
     #[serde(default)]
     pub model: String,
     /// Optional API key override for this route's model provider
@@ -16842,19 +16882,19 @@ pub struct ModelCacheEntry {
 #[prefix = "embedding_routes"]
 pub struct EmbeddingRouteConfig {
     /// Route hint name (e.g. "semantic", "archive", "faq")
-    /// `#[serde(default)]` lets the `create_map_key` macro default-construct
-    /// from `{}` before the hint gets injected via `set_prop`. Empty strings
-    /// are rejected by `Config::validate()`.
+    // `#[serde(default)]` lets the `create_map_key` macro default-construct
+    // from `{}` before the hint gets injected via `set_prop`. Empty strings
+    // are rejected by `Config::validate()`.
     #[serde(default)]
     pub hint: String,
     /// Dotted embedding-capable provider profile ref
-    /// `#[serde(default)]` is required for `Default` + `create_map_key` construction.
-    /// Empty strings are rejected by `Config::validate()`.
+    // `#[serde(default)]` is required for `Default` + `create_map_key` construction.
+    // Empty strings are rejected by `Config::validate()`.
     #[serde(default)]
     pub model_provider: String,
     /// Provider-local embedding model identifier to use with that provider profile
-    /// `#[serde(default)]` is required for `Default` + `create_map_key` construction.
-    /// Empty strings are rejected by `Config::validate()`.
+    // `#[serde(default)]` is required for `Default` + `create_map_key` construction.
+    // Empty strings are rejected by `Config::validate()`.
     #[serde(default)]
     pub model: String,
     /// Optional embedding dimension override for this route
@@ -19497,7 +19537,13 @@ pub struct MatrixConfig {
     /// Matrix server name or homeserver URL (e.g. `"matrix.org"` or
     /// `"https://matrix.example.org"`). Server names use standard
     /// `/.well-known/matrix/client` discovery.
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub homeserver: String,
     /// Matrix access token for the bot account. When unset, the channel
     /// falls back to password login using `user_id` + `password`.
@@ -19649,12 +19695,12 @@ pub struct MatrixConfig {
 }
 
 impl Default for MatrixConfig {
-    /// Built by deserializing an object supplying only `homeserver`, the one
-    /// field with no serde default - a Matrix channel must always name a
-    /// homeserver, so it stays required rather than gaining one. Every other
-    /// field either declares a serde default or is an `Option`, so this is
-    /// the minimal object that makes the deserialize total; those defaults
-    /// stay the only source of truth for everything but `homeserver`.
+    /// Deserialized from an empty homeserver object rather than derived, for
+    /// the same reason as `LarkConfig::default`: the distinct serde defaults
+    /// must stay the only source of truth. `homeserver` defaults to an empty
+    /// string so a freshly created alias survives `prune_empty_leaves`; an
+    /// enabled alias still needs a real homeserver, which Quickstart requires
+    /// before staging it.
     fn default() -> Self {
         serde_json::from_str(r#"{"homeserver":""}"#)
             .expect("every other MatrixConfig field declares a serde default or is Option")
@@ -21152,11 +21198,21 @@ pub struct LarkConfig {
     #[serde(default)]
     pub enabled: bool,
     /// App ID from Lark/Feishu developer console
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` before the incremental write still
+    // deserializes, instead of failing with `missing field 'app_id'` and
+    // being dropped by the resilient salvage pass. An enabled alias must
+    // still carry a real value; see `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub app_id: String,
     /// App Secret from Lark/Feishu developer console
+    //
+    // Same `prune_empty_leaves` accommodation as `app_id`.
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub app_secret: String,
     /// Encrypt key for webhook message decryption and signed event-subscription
@@ -21244,13 +21300,14 @@ pub struct LarkConfig {
 }
 
 impl Default for LarkConfig {
-    /// Built by deserializing an object supplying only `app_id` and
-    /// `app_secret`, the two fields with no serde default - a Lark channel
-    /// must always name its app credentials, so they stay required rather
-    /// than gaining one. Every other field either declares a serde default
-    /// or is an `Option`, so this is the minimal object that makes the
-    /// deserialize total; those defaults stay the only source of truth for
-    /// everything but `app_id` and `app_secret`.
+    /// Deserialized from an empty credential object rather than derived:
+    /// a derived `Default` zeroes `approval_timeout_secs` too, which would
+    /// turn a Rust-constructed alias into one that denies every approval.
+    /// Every field declares a serde default or is an `Option`, so this is a
+    /// total deserialize and those defaults stay the only source of truth.
+    /// `app_id` / `app_secret` default to empty strings so a freshly created
+    /// alias survives `prune_empty_leaves`; an enabled alias still needs
+    /// real credentials, which Quickstart requires before staging it.
     fn default() -> Self {
         serde_json::from_str(r#"{"app_id":"","app_secret":""}"#)
             .expect("every other LarkConfig field declares a serde default or is Option")
@@ -21859,11 +21916,18 @@ pub struct DingTalkConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Client ID (AppKey) from DingTalk developer console
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub client_id: String,
     /// Client Secret (AppSecret) from DingTalk developer console
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub client_secret: String,
     /// Per-channel proxy URL (http, https, socks5, socks5h).
@@ -21901,8 +21965,14 @@ pub struct WeComConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Webhook key from WeCom Bot configuration
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_key: String,
 
@@ -21949,9 +22019,16 @@ pub struct WeComWsConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Bot ID for WeCom WebSocket subscription.
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
+    #[serde(default)]
     pub bot_id: String,
     /// Secret for WeCom WebSocket subscription authentication.
     #[secret]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub secret: String,
     /// Allowed WeCom user IDs. Empty = deny all, "*" = allow all users.
@@ -22090,11 +22167,18 @@ pub struct QQConfig {
     #[serde(default)]
     pub enabled: bool,
     /// App ID from QQ Bot developer console
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub app_id: String,
     /// App Secret from QQ Bot developer console
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub app_secret: String,
     /// Per-channel proxy URL (http, https, socks5, socks5h).
@@ -25661,6 +25745,19 @@ impl Config {
         for (alias, em) in &self.channels.email {
             warnings.extend(validate_email_smtp_semantics(alias, em));
         }
+        for (alias, mx) in &self.channels.matrix {
+            if mx.enabled && !matrix_has_auth(mx) {
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    "matrix_auth_missing",
+                    format!(
+                        "channels.matrix.{alias} is enabled without `access_token` or \
+                         `user_id` + `password`. It can only connect when a saved Matrix \
+                         session is restored; Quickstart requires one of those auth modes."
+                    ),
+                    format!("channels.matrix.{alias}.access_token"),
+                ));
+            }
+        }
         // `wire_api` is only honored by bring-your-own-endpoint families; on a
         // branded family with a fixed wire protocol it is silently ignored.
         // Surface that so an operator who sets it on, e.g., `mistral` learns it
@@ -26591,35 +26688,19 @@ impl Config {
             }
         }
 
-        let mut lucid_aliases: Vec<&String> = self.storage.lucid.keys().collect();
-        lucid_aliases.sort();
-        for alias in lucid_aliases {
-            let lucid = &self.storage.lucid[alias];
-            if lucid
-                .binary_path
-                .as_ref()
-                .is_some_and(|path| path.trim().is_empty())
-            {
-                validation_bail!(
-                    RequiredFieldEmpty,
-                    format!("storage.lucid.{alias}.binary_path"),
-                    "storage.lucid.{alias}.binary_path must not be empty"
-                );
-            }
-            if matches!(lucid.recall_timeout_ms, Some(0)) {
-                validation_bail!(
-                    InvalidNumericRange,
-                    format!("storage.lucid.{alias}.recall_timeout_ms"),
-                    "storage.lucid.{alias}.recall_timeout_ms must be greater than 0"
-                );
-            }
-            if matches!(lucid.store_timeout_ms, Some(0)) {
-                validation_bail!(
-                    InvalidNumericRange,
-                    format!("storage.lucid.{alias}.store_timeout_ms"),
-                    "storage.lucid.{alias}.store_timeout_ms must be greater than 0"
-                );
-            }
+        // Load replaces a removed backend in the file (`RETIRED_VALUES`), so
+        // one seen here arrived afterwards, from an environment override or a
+        // config edit. The memory factory would refuse it at startup; refuse
+        // it before it is saved or applied.
+        if crate::migration::is_retired_memory_backend(&self.memory.backend) {
+            validation_bail!(
+                InvalidEnumVariant,
+                "memory.backend",
+                "memory.backend = {:?} selects the Lucid memory backend, which was removed; set \
+                 memory.backend = \"sqlite\": the SQLite store Lucid wrote to already holds its \
+                 memories",
+                self.memory.backend
+            );
         }
 
         // Reply-pacing bounds — both `reply_min_interval_secs` and
@@ -26675,6 +26756,87 @@ impl Config {
 
         for (alias, dc) in &self.channels.discord {
             dc.validate_bot_token(alias)?;
+        }
+
+        // Channel families whose credentials are not named `bot_token` state
+        // their required leaves in one shared list, so Quickstart advertising
+        // and config validation cannot drift apart. Same crashloop rationale
+        // as Signal and Voice Call below: an enabled alias with an empty
+        // credential never connects, and its supervisor would restart it
+        // forever.
+        for (channel, fields) in CHANNEL_REQUIRED_CREDENTIALS {
+            match *channel {
+                "lark" => {
+                    for (alias, cfg) in &self.channels.lark {
+                        validate_serialized_required_credentials(
+                            "lark",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "qq" => {
+                    for (alias, cfg) in &self.channels.qq {
+                        validate_serialized_required_credentials(
+                            "qq",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "dingtalk" => {
+                    for (alias, cfg) in &self.channels.dingtalk {
+                        validate_serialized_required_credentials(
+                            "dingtalk",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "wecom" => {
+                    for (alias, cfg) in &self.channels.wecom {
+                        validate_serialized_required_credentials(
+                            "wecom",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "wecom_ws" => {
+                    for (alias, cfg) in &self.channels.wecom_ws {
+                        validate_serialized_required_credentials(
+                            "wecom_ws",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "matrix" => {
+                    for (alias, cfg) in &self.channels.matrix {
+                        validate_serialized_required_credentials(
+                            "matrix",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                other => debug_assert!(
+                    false,
+                    "unhandled required-credential channel family {other}"
+                ),
+            }
         }
 
         // Signal and Voice Call: like Telegram/Discord's bot_token, these
@@ -28933,8 +29095,12 @@ impl Config {
             // config loaded would leave without the notice it is owed.
             let mut retired = crate::migration::apply_retired_keys_to_doc(doc.as_table_mut());
             // Values above a `CAPPED_KEYS` maximum are lowered the same way,
-            // with the notice the load path gives.
+            // with the notice the load path gives, and values that select
+            // something retired (`RETIRED_VALUES`) are replaced.
             retired.extend(crate::migration::lower_capped_keys_in_doc(
+                doc.as_table_mut(),
+            ));
+            retired.extend(crate::migration::replace_retired_values_in_doc(
                 doc.as_table_mut(),
             ));
             // Then sync onto the spelling the snapshot is written in, keeping
@@ -29082,8 +29248,13 @@ impl Config {
         let mut retired = crate::migration::apply_retired_keys_to_doc(doc.as_table_mut());
         // A value above a `CAPPED_KEYS` maximum is lowered for the same
         // reason: the load path lowers it, so it is never dirty, and it would
-        // otherwise stay in the file through every incremental save.
+        // otherwise stay in the file through every incremental save. A value
+        // that selects something retired (`RETIRED_VALUES`) is replaced for
+        // that reason too.
         retired.extend(crate::migration::lower_capped_keys_in_doc(
+            doc.as_table_mut(),
+        ));
+        retired.extend(crate::migration::replace_retired_values_in_doc(
             doc.as_table_mut(),
         ));
         // A setting the file spells another way the schema accepts
@@ -29514,14 +29685,16 @@ fn log_migration_saved(notices: &[crate::migration::MigrationNotice]) {
     }
 }
 
-/// Log each retired key a save removed from `config.toml`, and each capped
-/// value it lowered. Called only once the file is durably replaced: a failed
-/// write leaves them on disk and must not claim otherwise.
+/// Log each retired key a save removed from `config.toml`, each capped value
+/// it lowered, and each retired value it replaced. Called only once the file
+/// is durably replaced: a failed write leaves them on disk and must not claim
+/// otherwise.
 fn log_retirements_saved(retired: &[crate::migration::MigrationNotice]) {
     for notice in retired {
         let path = match notice {
             crate::migration::MigrationNotice::Removed { path, .. }
-            | crate::migration::MigrationNotice::Lowered { path, .. } => path.as_str(),
+            | crate::migration::MigrationNotice::Lowered { path, .. }
+            | crate::migration::MigrationNotice::Replaced { path, .. } => path.as_str(),
             crate::migration::MigrationNotice::AssumedV1
             | crate::migration::MigrationNotice::InferredV3
             | crate::migration::MigrationNotice::IgnoredEnvOverride { .. } => continue,
@@ -37650,7 +37823,6 @@ auto_save = true
         assert!(storage.postgres.is_empty());
         assert!(storage.qdrant.is_empty());
         assert!(storage.markdown.is_empty());
-        assert!(storage.lucid.is_empty());
     }
 
     #[test]
@@ -38808,68 +38980,55 @@ connect_timeout_secs = 12
         assert_eq!(pg.connect_timeout_secs, Some(12));
     }
 
+    /// Load replaces a Lucid backend, so one that reaches validation was set
+    /// afterwards (an environment override, a config edit). It is refused at
+    /// `memory.backend`, naming `sqlite`, in every spelling of the kind; the
+    /// live backends still validate.
     #[test]
-    async fn storage_lucid_timeout_overrides_deserialize() {
-        let raw = r#"
-default_temperature = 0.7
-
-[storage.lucid.default]
-binary_path = "/opt/lucid/bin/lucid"
-recall_timeout_ms = 5000
-store_timeout_ms = 4000
-"#;
-
-        let parsed = parse_test_config(raw);
-        let lucid = parsed
-            .storage
-            .lucid
-            .get("default")
-            .expect("lucid.default present");
-        assert_eq!(lucid.binary_path.as_deref(), Some("/opt/lucid/bin/lucid"));
-        assert_eq!(lucid.recall_timeout_ms, Some(5000));
-        assert_eq!(lucid.store_timeout_ms, Some(4000));
-    }
-
-    #[test]
-    async fn validate_rejects_zero_lucid_timeouts_with_alias_qualified_paths() {
-        for field in ["recall_timeout_ms", "store_timeout_ms"] {
-            let raw = format!(
-                r#"
-default_temperature = 0.7
-
-[storage.lucid.edge_arm]
-{field} = 0
-"#
-            );
-            let parsed = parse_test_config(&raw);
-            let error = parsed
+    async fn validate_rejects_a_lucid_backend_set_after_load() {
+        for retired in ["lucid", "Lucid.x", " LUCID ", "lucid.selected"] {
+            let mut config = Config::default();
+            config.memory.backend = retired.to_string();
+            let error = config
                 .validate()
-                .expect_err("zero Lucid timeout must fail validation");
-            let expected_path = format!("storage.lucid.edge_arm.{field}");
-            assert!(
-                error.to_string().contains(&expected_path),
-                "validation error must name {expected_path}: {error:#}"
+                .expect_err("a removed memory backend must fail validation");
+            let structured = error
+                .downcast_ref::<crate::api_error::ConfigApiError>()
+                .unwrap_or_else(|| panic!("{retired:?}: not a structured error: {error:#}"));
+            assert_eq!(
+                structured.path.as_deref(),
+                Some("memory.backend"),
+                "{retired:?}"
             );
+            assert_eq!(
+                structured.code,
+                crate::api_error::ConfigApiCode::InvalidEnumVariant,
+                "{retired:?}"
+            );
+            assert!(
+                structured.message.contains("removed") && structured.message.contains("sqlite"),
+                "{retired:?}: {}",
+                structured.message
+            );
+        }
+        for live in ["sqlite", "sqlite.default", "markdown", "none"] {
+            let mut config = Config::default();
+            config.memory.backend = live.to_string();
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("{live:?} must validate: {err:#}"));
         }
     }
 
+    /// `[storage.lucid.<alias>]` is no longer a schema section: dashboards
+    /// and pickers that walk the schema stop offering it.
     #[test]
-    async fn validate_rejects_blank_lucid_binary_with_alias_qualified_path() {
-        let raw = r#"
-default_temperature = 0.7
-
-[storage.lucid.edge_arm]
-binary_path = "   "
-"#;
-        let parsed = parse_test_config(raw);
-        let error = parsed
-            .validate()
-            .expect_err("blank Lucid binary path must fail validation");
+    async fn lucid_is_no_longer_a_storage_section() {
         assert!(
-            error
-                .to_string()
-                .contains("storage.lucid.edge_arm.binary_path"),
-            "validation error must name the alias-qualified binary path: {error:#}"
+            !Config::map_key_sections()
+                .iter()
+                .any(|section| section.path.starts_with("storage.lucid")),
+            "storage.lucid must not be a keyed section"
         );
     }
 
@@ -52007,6 +52166,63 @@ channel = "notion"
         }
     }
 
+    /// Both saves carry the retired Lucid backend out of the file: the values
+    /// that selected it say `sqlite`, the Lucid table is gone, and a reload
+    /// has nothing left to change. The incremental save edits in place, so
+    /// the replaced values keep their comments and an unrelated commented
+    /// key keeps its bytes.
+    #[test]
+    async fn saves_replace_a_lucid_backend_in_the_file() {
+        let raw = format!(
+            "schema_version = {}\n\
+             locale = \"en\" # operator locale\n\n\
+             [memory]\nbackend = \"lucid\" # chosen at quickstart\n\n\
+             [storage.lucid.default]\nbinary_path = \"/opt/lucid/bin/lucid\"\n\n\
+             [agents.alpha.memory]\nbackend = \"lucid\" # alpha's store\n\n\
+             [observability]\nbackend = \"none\"\n\n\
+             [tools]\noptional = [\"*\"]\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        for full in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(&config_path, &raw).unwrap();
+            let mut config = crate::migration::migrate_to_current_salvaged(&raw).config;
+            config.config_path = config_path.clone();
+            config.loaded_from = Some(config_path.clone());
+            config.observability.backend = ObservabilityBackend::Otel;
+            config.mark_dirty("observability.backend");
+            if full {
+                config.save().await.unwrap();
+            } else {
+                config.save_dirty().await.unwrap();
+            }
+            let written = std::fs::read_to_string(&config_path).unwrap();
+            assert!(!written.contains("lucid"), "full={full}:\n{written}");
+            assert!(
+                written.contains("backend = \"otel\""),
+                "full={full}:\n{written}"
+            );
+            if !full {
+                for kept in [
+                    "locale = \"en\" # operator locale\n",
+                    "[memory]\nbackend = \"sqlite\" # chosen at quickstart\n",
+                    "[agents.alpha.memory]\nbackend = \"sqlite\" # alpha's store\n",
+                ] {
+                    assert!(written.contains(kept), "`{kept}` must survive:\n{written}");
+                }
+            }
+            let reloaded = crate::migration::migrate_to_current_salvaged(&written);
+            assert!(
+                reloaded.notices.is_empty(),
+                "full={full}: {:?}",
+                reloaded.notices
+            );
+            assert!(reloaded.dropped.is_empty(), "full={full}");
+            assert_eq!(reloaded.config.memory.backend, "sqlite", "full={full}");
+        }
+    }
+
     #[test]
     async fn save_dirty_removes_retired_dashboard_code_length() {
         // An unrelated incremental save must drop the retired dashboard
@@ -55438,6 +55654,306 @@ model = "gpt-4o"
         );
     }
 
+    /// Required-credential twins of the Telegram/Discord alias tests: a fresh
+    /// alias created with `create_map_key` + `mark_dirty` has every required
+    /// leaf emptied by `prune_empty_leaves`, so the family's credential
+    /// fields must carry `#[serde(default)]` or the alias is salvage-dropped
+    /// on reload.
+    #[test]
+    async fn required_credential_channel_aliases_survive_incremental_save() {
+        for section in [
+            "channels.lark",
+            "channels.qq",
+            "channels.dingtalk",
+            "channels.wecom",
+            "channels.wecom_ws",
+            "channels.matrix",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    "schema_version = {}\n\n[observability]\nbackend = \"none\"\n",
+                    crate::migration::CURRENT_SCHEMA_VERSION
+                ),
+            )
+            .unwrap();
+
+            let mut config = Config {
+                config_path: config_path.clone(),
+                ..Default::default()
+            };
+            assert!(
+                config
+                    .create_map_key(section, "myalias")
+                    .expect("map-keyed section accepts a new alias")
+            );
+            config.mark_dirty(&format!("{section}.myalias"));
+            config.save_dirty().await.unwrap();
+
+            let written = std::fs::read_to_string(&config_path).unwrap();
+            let reloaded: Config = toml::from_str(&written).unwrap_or_else(|e| {
+                panic!("rewritten {section} config must reparse: {e}\n---\n{written}")
+            });
+            let survived = match section {
+                "channels.lark" => reloaded.channels.lark.contains_key("myalias"),
+                "channels.qq" => reloaded.channels.qq.contains_key("myalias"),
+                "channels.dingtalk" => reloaded.channels.dingtalk.contains_key("myalias"),
+                "channels.wecom" => reloaded.channels.wecom.contains_key("myalias"),
+                "channels.wecom_ws" => reloaded.channels.wecom_ws.contains_key("myalias"),
+                "channels.matrix" => reloaded.channels.matrix.contains_key("myalias"),
+                other => panic!("unexpected section {other}"),
+            };
+            assert!(
+                survived,
+                "created alias under {section} must survive save_dirty + reload; got:\n{written}"
+            );
+        }
+    }
+
+    #[test]
+    async fn enabled_app_credential_channels_require_their_credentials() {
+        for channel in ["lark", "qq", "dingtalk", "wecom", "wecom_ws", "matrix"] {
+            let mut config = Config::default();
+            match channel {
+                "lark" => {
+                    config.channels.lark.insert(
+                        "probe".into(),
+                        LarkConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "qq" => {
+                    config.channels.qq.insert(
+                        "probe".into(),
+                        QQConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "dingtalk" => {
+                    config.channels.dingtalk.insert(
+                        "probe".into(),
+                        DingTalkConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "wecom" => {
+                    config.channels.wecom.insert(
+                        "probe".into(),
+                        WeComConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "wecom_ws" => {
+                    config.channels.wecom_ws.insert(
+                        "probe".into(),
+                        WeComWsConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "matrix" => {
+                    config.channels.matrix.insert(
+                        "probe".into(),
+                        MatrixConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                other => panic!("unexpected channel {other}"),
+            }
+
+            let error = config
+                .validate()
+                .expect_err(&format!(
+                    "enabled {channel} alias without credentials must fail"
+                ))
+                .to_string();
+            assert!(
+                error.contains(&format!("channels.{channel}.probe.")),
+                "{channel} validation must name the missing credential; got {error}"
+            );
+        }
+
+        let mut filled = Config::default();
+        filled.channels.lark.insert(
+            "probe".into(),
+            LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "lark-secret".into(),
+                ..Default::default()
+            },
+        );
+        filled
+            .validate()
+            .expect("filled Lark credentials must validate");
+
+        let mut qq = Config::default();
+        qq.channels.qq.insert(
+            "probe".into(),
+            QQConfig {
+                enabled: true,
+                app_id: "qq-id".into(),
+                app_secret: "qq-secret".into(),
+                ..Default::default()
+            },
+        );
+        qq.validate().expect("filled QQ credentials must validate");
+
+        let mut dingtalk = Config::default();
+        dingtalk.channels.dingtalk.insert(
+            "probe".into(),
+            DingTalkConfig {
+                enabled: true,
+                client_id: "ding-id".into(),
+                client_secret: "ding-secret".into(),
+                ..Default::default()
+            },
+        );
+        dingtalk
+            .validate()
+            .expect("filled DingTalk credentials must validate");
+
+        let mut wecom = Config::default();
+        wecom.channels.wecom.insert(
+            "probe".into(),
+            WeComConfig {
+                enabled: true,
+                webhook_key: "hook-key".into(),
+                ..Default::default()
+            },
+        );
+        wecom
+            .validate()
+            .expect("filled WeCom credentials must validate");
+
+        let mut wecom_ws = Config::default();
+        wecom_ws.channels.wecom_ws.insert(
+            "probe".into(),
+            WeComWsConfig {
+                enabled: true,
+                bot_id: "bot-id".into(),
+                secret: "bot-secret".into(),
+                ..Default::default()
+            },
+        );
+        wecom_ws
+            .validate()
+            .expect("filled WeCom WS credentials must validate");
+
+        let mut matrix = Config::default();
+        matrix.channels.matrix.insert(
+            "probe".into(),
+            MatrixConfig {
+                enabled: true,
+                homeserver: "matrix.example.org".into(),
+                ..Default::default()
+            },
+        );
+        matrix
+            .validate()
+            .expect("Matrix homeserver is its only always-required leaf");
+
+        let has_matrix_auth_warning = |config: &Config| {
+            config
+                .collect_warnings()
+                .iter()
+                .any(|warning| warning.code == "matrix_auth_missing")
+        };
+        assert!(
+            has_matrix_auth_warning(&matrix),
+            "an enabled Matrix alias without auth must warn"
+        );
+        let warning = matrix
+            .collect_warnings()
+            .into_iter()
+            .find(|warning| warning.code == "matrix_auth_missing")
+            .expect("Matrix auth warning");
+        assert!(
+            !warning.message.contains("  "),
+            "Matrix auth warning must not carry collapsed indentation: {}",
+            warning.message
+        );
+
+        for blank in ["", "   ", crate::traits::UNSET_DISPLAY] {
+            matrix
+                .channels
+                .matrix
+                .get_mut("probe")
+                .unwrap()
+                .access_token = Some(blank.into());
+            assert!(
+                has_matrix_auth_warning(&matrix),
+                "Matrix token {blank:?} must count as missing"
+            );
+        }
+
+        matrix
+            .channels
+            .matrix
+            .get_mut("probe")
+            .unwrap()
+            .access_token = Some("matrix-token".into());
+        matrix
+            .validate()
+            .expect("Matrix access token must validate");
+        assert!(
+            !has_matrix_auth_warning(&matrix),
+            "an access token must clear the Matrix auth warning"
+        );
+
+        {
+            let probe = matrix.channels.matrix.get_mut("probe").unwrap();
+            probe.access_token = None;
+            probe.user_id = Some("@bot:matrix.org".into());
+            probe.password = Some("matrix-password".into());
+        }
+        matrix
+            .validate()
+            .expect("Matrix user ID and password must validate");
+        assert!(
+            !has_matrix_auth_warning(&matrix),
+            "user ID + password must clear the Matrix auth warning"
+        );
+    }
+
+    #[test]
+    async fn shared_channel_credential_lists_name_existing_fields() {
+        for (family, fields) in CHANNEL_REQUIRED_CREDENTIALS
+            .iter()
+            .chain(CHANNEL_OPTIONAL_CREDENTIALS)
+        {
+            let mut config = Config::default();
+            config
+                .create_map_key(&format!("channels.{family}"), "probe")
+                .expect("map-keyed section accepts a new alias");
+            let names: Vec<String> = config
+                .prop_fields()
+                .into_iter()
+                .map(|field| field.name)
+                .collect();
+            for field in *fields {
+                let path = format!("channels.{family}.probe.{field}");
+                assert!(
+                    names.contains(&path),
+                    "{family} credential list names `{field}`, which is not a schema field ({path})"
+                );
+            }
+        }
+    }
+
     #[test]
     async fn init_defaults_instantiates_none_sections() {
         let mut config = Config::default();
@@ -58033,6 +58549,7 @@ allowed_users = []
             risk_profile: "default".into(),
             memory: crate::multi_agent::AgentMemoryConfig {
                 backend: crate::multi_agent::MemoryBackendKind::Postgres,
+                ..Default::default()
             },
             ..AliasedAgentConfig::default()
         };
@@ -58097,6 +58614,7 @@ allowed_users = []
             risk_profile: "default".into(),
             memory: crate::multi_agent::AgentMemoryConfig {
                 backend: crate::multi_agent::MemoryBackendKind::Markdown,
+                ..Default::default()
             },
             ..AliasedAgentConfig::default()
         };
@@ -58182,6 +58700,7 @@ allowed_users = []
             risk_profile: "default".into(),
             memory: crate::multi_agent::AgentMemoryConfig {
                 backend: crate::multi_agent::MemoryBackendKind::Markdown,
+                ..Default::default()
             },
             ..AliasedAgentConfig::default()
         };

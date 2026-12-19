@@ -2946,6 +2946,9 @@ async fn run_tool_call_loop_scoped<'a>(
             .take_while(|m| m.is_system())
             .count()
             + usize::from(crumb_before);
+        let crumb_row = original_body_start.checked_sub(1).filter(|_| crumb_before);
+        let crumb_content_before =
+            crumb_row.and_then(|row| turn_state.history.get(row).map(|m| m.content.clone()));
         // The gate attempts a whole-turn trim of the durable history but does
         // not itself decide Trimmed vs. Floor for the client-visible event:
         // a dropped turn can carry a disproportionate share of the measured
@@ -2990,6 +2993,12 @@ async fn run_tool_call_loop_scoped<'a>(
             let mut dropped_turns = usize::from(trim_result.dropped_messages > 0);
             let mut tokens_after_dispatch = tokens_before_dispatch;
             let max_iterations = crate::agent::history_trim::count_turns(turn_state.history) + 1;
+            // A trim inside a breadcrumb-context scope rewrites an existing
+            // breadcrumb; the post-hook request carries the durable one.
+            let refreshed_crumb = crumb_row
+                .and_then(|row| turn_state.history.get(row))
+                .filter(|crumb| crumb_content_before.as_deref() != Some(crumb.content.as_str()))
+                .cloned();
             for _ in 0..max_iterations {
                 // Wire roles cannot identify turns: prompt-mode results are
                 // plain user messages. Remove precisely the durable source
@@ -3000,7 +3009,10 @@ async fn run_tool_call_loop_scoped<'a>(
                     .iter()
                     .zip(&prepared_source_rows)
                     .filter(|(_, source_row)| !removed_rows.contains(source_row))
-                    .map(|(message, _)| message.clone())
+                    .map(|(message, source_row)| match &refreshed_crumb {
+                        Some(crumb) if Some(*source_row) == crumb_row => crumb.clone(),
+                        _ => message.clone(),
+                    })
                     .collect();
                 // If the durable trim inserted a fresh breadcrumb, mirror it
                 // in the post-hook request so the dispatched population
@@ -5387,11 +5399,20 @@ pub async fn drive_live_sop_actions(
                             // awaited after it, so a temporary would be dropped
                             // while the future still borrows it.
                             let mut nested_memory_preamble: Option<MemoryPreamble> = None;
+                            // The client's breadcrumb context belongs to the
+                            // parent transcript: a step on that transcript
+                            // keeps it, a step on its own never sees it.
+                            let step_breadcrumb_context = match owned {
+                                Some(_) => None,
+                                None => crate::agent::history_trim::scoped_breadcrumb_context(),
+                            };
                             let nested_step = ::zeroclaw_log::scope!(
                                 sop_run_id: run_id.as_str(),
                                 =>
                                 crate::ports::sop::scope_step_call_sink(
                                     step_call_sink.clone(),
+                                    crate::agent::history_trim::scope_breadcrumb_context(
+                                    step_breadcrumb_context,
                                     Box::pin(run_tool_call_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
                                         ResolvedModelAccess {
@@ -5520,6 +5541,7 @@ pub async fn drive_live_sop_actions(
                                     // binding, same-agent or cross-agent.
                                     capability_binding,
                                     })),
+                                    ),
                                 )
                             );
                             let nested_step = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
@@ -8228,6 +8250,7 @@ mod sop_step_reassembly_tests {
                     risk_profile: profile.into(),
                     memory: AgentMemoryConfig {
                         backend: MemoryBackendKind::Markdown,
+                        ..Default::default()
                     },
                     ..AliasedAgentConfig::default()
                 },
@@ -8301,6 +8324,7 @@ mod sop_step_reassembly_tests {
                 risk_profile: "stepper".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Sqlite,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -8486,6 +8510,7 @@ mod sop_step_reassembly_tests {
                 risk_profile: "stepper".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -8578,6 +8603,7 @@ mod sop_step_reassembly_tests {
                 risk_profile: "restricted".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },

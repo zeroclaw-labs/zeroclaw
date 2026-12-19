@@ -1564,6 +1564,19 @@ impl Agent {
             .and_then(|cfg| cfg.config.as_deref())
     }
 
+    /// Whether this agent's turns carry the recalled `[Memory context]` block
+    /// (`[agents.<alias>.memory] auto_recall`). Read from the config generation
+    /// that `sync_config_generation` republishes at each turn boundary, so a
+    /// mid-session change applies from the next turn; agents built without a
+    /// full config, or whose alias it does not list, keep their own copy.
+    fn memory_auto_recall(&self) -> bool {
+        self.full_config()
+            .and_then(|config| config.agents.get(self.agent_alias.as_str()))
+            .map_or(self.config.memory.auto_recall, |agent| {
+                agent.memory.auto_recall
+            })
+    }
+
     fn turn_pacing(&self) -> zeroclaw_config::schema::PacingConfig {
         self.provider_switch_config
             .as_ref()
@@ -3936,7 +3949,10 @@ impl Agent {
             return None;
         }
 
-        crate::agent::history_trim::insert_conversation_breadcrumb(&mut self.history);
+        crate::agent::history_trim::insert_conversation_breadcrumb(
+            &mut self.history,
+            self.history_has_trim_breadcrumb,
+        );
         self.history_has_trim_breadcrumb = true;
         self.history_trim_generation = self.history_trim_generation.wrapping_add(1);
         let reason = crate::i18n::get_required_cli_string("history-trim-reason-message-cap");
@@ -4945,6 +4961,7 @@ impl Agent {
         let sop_memory_owner = self.sop_step_memory_owner();
         let execution_tree_budget =
             ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
+        let memory_auto_recall = self.memory_auto_recall();
         let turn_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
             Some(cost_context.clone()),
             crate::agent::tool_receipts::scope_receipts(
@@ -5023,7 +5040,7 @@ impl Agent {
                             handle: self.memory.as_ref(),
                             query: user_message.to_string(),
                             sessions: vec![self.memory_session_id.clone()],
-                            suppress: false,
+                            suppress: !memory_auto_recall,
                             cfg: self.memory_inject_cfg,
                         }),
                         ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
@@ -5670,6 +5687,7 @@ impl Agent {
                 crate::agent::turn::InitialIngressSubject::AlreadyAdmitted
             };
             let sop_memory_owner = self.sop_step_memory_owner();
+            let memory_auto_recall = self.memory_auto_recall();
             let round_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 Some(cost_context.clone()),
                 crate::agent::tool_receipts::scope_receipts(
@@ -5763,7 +5781,7 @@ impl Agent {
                                 handle: self.memory.as_ref(),
                                 query: user_message.to_string(),
                                 sessions: vec![self.memory_session_id.clone()],
-                                suppress: false,
+                                suppress: !memory_auto_recall,
                                 cfg: self.memory_inject_cfg,
                             }),
                             ingress: ingress.clone(),
@@ -16095,6 +16113,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trim_history_keeps_the_client_context_of_an_earlier_trim() {
+        let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+        let mut agent = trim_history_test_agent(1, observer);
+        seed_old_trim_test_turn(&mut agent);
+        let next_turn = |agent: &mut Agent| {
+            agent
+                .history
+                .push(ConversationMessage::Chat(ChatMessage::user("new user")));
+            agent
+                .history
+                .push(ConversationMessage::Chat(ChatMessage::assistant("new")));
+            assert!(agent.trim_history(None).is_some());
+            match &agent.history[1] {
+                ConversationMessage::Chat(message) => message.content.clone(),
+                other => panic!("expected the breadcrumb, got {other:?}"),
+            }
+        };
+
+        let written = crate::agent::history_trim::scope_breadcrumb_context(
+            Some(Arc::from("sources: a, b")),
+            async { next_turn(&mut agent) },
+        )
+        .await;
+        assert!(written.ends_with("sources: a, b"), "{written}");
+
+        assert_eq!(next_turn(&mut agent), written);
+        assert_eq!(agent.history.len(), 4);
+    }
+
+    #[tokio::test]
     async fn trim_history_runs_after_direct_tool_loop_provider_error() {
         let memory_cfg = zeroclaw_config::schema::MemoryConfig {
             backend: "none".into(),
@@ -22436,6 +22484,58 @@ model_provider = "custom.only"
             ),
             (8_000, 4_000)
         );
+    }
+
+    /// `auto_recall` follows the live config from the next turn boundary, like
+    /// the rest of the agent's per-turn settings, instead of the copy taken
+    /// when the agent was built.
+    #[test]
+    fn memory_auto_recall_follows_live_config_at_turn_boundary() {
+        fn config_with_recall(auto_recall: bool) -> zeroclaw_config::schema::Config {
+            let mut cfg = zeroclaw_config::schema::Config::default();
+            cfg.agents.insert(
+                "recaller".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
+                        auto_recall,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            cfg
+        }
+
+        let live = zeroclaw_config::live::LiveConfig::new(config_with_recall(true));
+        let mut agent = build_test_agent(
+            "custom.large",
+            "large-v1",
+            Some(ProviderSwitchConfig {
+                config: Some(Arc::new(live.snapshot())),
+                live_config: None,
+                live: Some(live.handle()),
+            }),
+        );
+        agent.agent_alias = "recaller".into();
+        assert!(agent.memory_auto_recall());
+
+        live.publish(live.next_revision().unwrap(), config_with_recall(false))
+            .unwrap();
+        assert!(
+            agent.memory_auto_recall(),
+            "a turn already in flight keeps its generation"
+        );
+
+        agent.sync_config_generation();
+        assert!(
+            !agent.memory_auto_recall(),
+            "the next turn must see auto_recall = false from the live config"
+        );
+
+        // Without a full config the agent's own copy still applies.
+        let mut configless = build_test_agent("custom.large", "large-v1", None);
+        configless.config.memory.auto_recall = false;
+        assert!(!configless.memory_auto_recall());
     }
 
     /// A mid-session `config/set` must be observed by provider rebuilding and by
