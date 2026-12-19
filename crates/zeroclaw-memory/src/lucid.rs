@@ -846,7 +846,7 @@ exit 1
     }
 
     #[tokio::test]
-    async fn quota_update_lucid_uses_local_upserts_without_scope_counts() -> anyhow::Result<()> {
+    async fn quota_update_lucid_checks_limits_in_local_sqlite_transaction() -> anyhow::Result<()> {
         let tmp = TempDir::new()?;
         let memory = crate::ScannedMemory::new(
             test_memory(tmp.path(), "nonexistent-lucid-binary".into()),
@@ -865,10 +865,12 @@ exit 1
         assert_eq!(memory.count().await?, 1);
         assert_eq!(memory.get("plan").await?.unwrap().content, "second");
         assert_eq!(memory.count_in_scope(Some("default"), None).await?, 0);
-        memory
+        let err = memory
             .store("new", "other", MemoryCategory::Core, None)
-            .await?;
-        assert_eq!(memory.count().await?, 2);
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("namespace quota exceeded"));
+        assert_eq!(memory.count().await?, 1);
         Ok(())
     }
 

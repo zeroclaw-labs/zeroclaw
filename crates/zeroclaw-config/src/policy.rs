@@ -531,6 +531,14 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         "~/.gem".into(),
         "~/.terraform.d".into(),
         "~/.azure".into(),
+        "~/.zshenv".into(),
+        "~/.zprofile".into(),
+        "~/.zshrc".into(),
+        "~/.zlogin".into(),
+        "~/.bash_profile".into(),
+        "~/.bashrc".into(),
+        "~/.bash_login".into(),
+        "~/.profile".into(),
         "~/.zsh_history".into(),
         "~/.bash_history".into(),
     ]
@@ -549,6 +557,14 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         "~/.gnupg".into(),
         "~/.aws".into(),
         "~/.config".into(),
+        "~/.zshenv".into(),
+        "~/.zprofile".into(),
+        "~/.zshrc".into(),
+        "~/.zlogin".into(),
+        "~/.bash_profile".into(),
+        "~/.bashrc".into(),
+        "~/.bash_login".into(),
+        "~/.profile".into(),
     ]
 }
 
@@ -4737,7 +4753,7 @@ impl SecurityPolicy {
             }
             if self.autonomy == AutonomyLevel::Supervised && !approved {
                 return Err(
-                    "Command requires explicit approval (approved=true): high-risk operation"
+                    "Command requires explicit approval from an operator (high-risk operation)"
                         .into(),
                 );
             }
@@ -4749,7 +4765,8 @@ impl SecurityPolicy {
             && !approved
         {
             return Err(
-                "Command requires explicit approval (approved=true): medium-risk operation".into(),
+                "Command requires explicit approval from an operator (medium-risk operation)"
+                    .into(),
             );
         }
 
@@ -7605,7 +7622,10 @@ mod tests {
 
         let denied = p.validate_command_execution("touch test.txt", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"),);
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (medium-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("touch test.txt", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::Medium);
@@ -8450,7 +8470,10 @@ mod tests {
 
         let denied = p.validate_command_execution("curl https://api.example.com", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"));
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (high-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("curl https://api.example.com", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::High);
@@ -12369,6 +12392,56 @@ mod tests {
             assert!(
                 p.forbidden_paths.iter().any(|f| f == dot),
                 "Default forbidden_paths must include {dot}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_forbidden_paths_include_shell_startup_files() {
+        let paths = default_forbidden_paths();
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                paths.iter().any(|path| path == startup_file),
+                "default forbidden_paths must include {startup_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_startup_files_stay_forbidden_when_home_is_allowed() {
+        let Some(home) = home_dir() else {
+            eprintln!("skipped: no home directory in the test environment");
+            return;
+        };
+        let policy = SecurityPolicy {
+            workspace_only: false,
+            workspace_dir: home,
+            ..SecurityPolicy::default()
+        };
+
+        assert!(policy.is_path_allowed("~/ordinary-file"));
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                !policy.is_path_allowed(startup_file),
+                "{startup_file} must remain forbidden inside an allowed home workspace"
             );
         }
     }

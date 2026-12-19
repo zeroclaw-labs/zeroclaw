@@ -231,14 +231,14 @@ impl<M: Memory> ScannedMemory<M> {
         namespace: Option<&str>,
         category: &MemoryCategory,
         owner: WriteOwner<'_>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PolicyEnforcer> {
         let namespace = namespace.unwrap_or("default");
         let enforcer = PolicyEnforcer::new(&self.policy);
         // SQLite, Postgres and Lucid's local SQLite store upsert by owner and key.
         // An unscoped lookup could credit another agent's row. Only SQLite
-        // currently implements scope counts for enforcing the limits.
-        let existing = if (self.policy.max_entries_per_namespace > 0
-            || self.policy.max_entries_per_category > 0)
+        // reports scope counts at preflight. Its transaction also checks the
+        // final counts for writes through Lucid. Postgres has neither check.
+        let existing = if (enforcer.limits_namespaces() || enforcer.limits_categories())
             && !enforcer.is_read_only(namespace)
             && self.inner.upserts_by_owner_and_key()
         {
@@ -253,7 +253,7 @@ impl<M: Memory> ScannedMemory<M> {
         } else {
             None
         };
-        if let Err(error) = crate::policy_gate::validate_upsert(
+        crate::policy_gate::validate_upsert(
             &self.inner,
             &enforcer,
             namespace,
@@ -261,21 +261,8 @@ impl<M: Memory> ScannedMemory<M> {
             existing.as_ref(),
         )
         .await
-        {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "key": key,
-                        "namespace": namespace,
-                        "error": error.to_string(),
-                    })),
-                "memory write denied by policy"
-            );
-            anyhow::bail!("memory write denied by policy: {error}");
-        }
-        Ok(())
+        .map_err(|e| e.store_error(key, namespace))?;
+        Ok(enforcer)
     }
 
     /// Re-scan one recalled entry; `true` means the entry passes.
@@ -356,8 +343,9 @@ impl<M: Memory> Memory for ScannedMemory<M> {
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, None)?;
         self.enforce_policy(key, None, &category, WriteOwner::Agent(None))
-            .await?;
-        self.inner.store(key, &content, category, session_id).await
+            .await?
+            .run_store(self.inner.store(key, &content, category, session_id))
+            .await
     }
 
     async fn recall(
@@ -391,16 +379,14 @@ impl<M: Memory> Memory for ScannedMemory<M> {
     ) -> anyhow::Result<()> {
         // Private writes go through the same content scan and policy gate
         // as shared writes.
-        let content = self.process_content(key, content, None)?;
-        self.enforce_policy(
-            key,
-            scope.namespace.as_deref(),
-            &category,
-            WriteOwner::Principal(scope),
-        )
-        .await?;
-        self.inner
-            .store_for_principal(scope, key, &content, category, session_id)
+        let namespace = scope.namespace.as_deref();
+        let content = self.process_content(key, content, namespace)?;
+        self.enforce_policy(key, namespace, &category, WriteOwner::Principal(scope))
+            .await?
+            .run_store(
+                self.inner
+                    .store_for_principal(scope, key, &content, category, session_id),
+            )
             .await
     }
 
@@ -653,9 +639,12 @@ impl<M: Memory> Memory for ScannedMemory<M> {
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, namespace)?;
         self.enforce_policy(key, namespace, &category, WriteOwner::Agent(None))
-            .await?;
-        self.inner
-            .store_with_metadata(key, &content, category, session_id, namespace, importance)
+            .await?
+            .run_store(
+                self.inner.store_with_metadata(
+                    key, &content, category, session_id, namespace, importance,
+                ),
+            )
             .await
     }
 
@@ -674,10 +663,12 @@ impl<M: Memory> Memory for ScannedMemory<M> {
             &category,
             WriteOwner::Agent(None),
         )
-        .await?;
-        self.inner
-            .store_with_options(key, &content, category, session_id, options)
-            .await
+        .await?
+        .run_store(
+            self.inner
+                .store_with_options(key, &content, category, session_id, options),
+        )
+        .await
     }
 
     async fn store_with_options_and_agent(
@@ -696,10 +687,13 @@ impl<M: Memory> Memory for ScannedMemory<M> {
             &category,
             WriteOwner::Agent(agent_id),
         )
-        .await?;
-        self.inner
-            .store_with_options_and_agent(key, &content, category, session_id, options, agent_id)
-            .await
+        .await?
+        .run_store(
+            self.inner.store_with_options_and_agent(
+                key, &content, category, session_id, options, agent_id,
+            ),
+        )
+        .await
     }
 
     async fn store_with_agent(
@@ -714,11 +708,10 @@ impl<M: Memory> Memory for ScannedMemory<M> {
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, namespace)?;
         self.enforce_policy(key, namespace, &category, WriteOwner::Agent(agent_id))
-            .await?;
-        self.inner
-            .store_with_agent(
+            .await?
+            .run_store(self.inner.store_with_agent(
                 key, &content, category, session_id, namespace, importance, agent_id,
-            )
+            ))
             .await
     }
 
@@ -1371,7 +1364,8 @@ mod tests {
     async fn quota_update_requires_opt_in_and_a_limit() -> anyhow::Result<()> {
         async fn check(mem: &ScannedMemory<OrderedMemory>) -> anyhow::Result<()> {
             mem.enforce_policy("plan", None, &MemoryCategory::Core, WriteOwner::Agent(None))
-                .await
+                .await?;
+            Ok(())
         }
 
         assert!(!crate::NoneMemory::default().upserts_by_owner_and_key());
