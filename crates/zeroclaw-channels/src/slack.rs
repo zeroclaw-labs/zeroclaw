@@ -374,19 +374,17 @@ fn parse_outbound_attachment_markers(
 ) -> (String, Vec<SlackOutboundAttachmentMarker>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_start) = message[cursor..].find('[') {
-        let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
 
-        let Some(rel_end) = message[start..].find(']') else {
-            cleaned.push_str(&message[start..]);
-            cursor = message.len();
+        let Some((marker_text, after_close)) = after_open.split_once(']') else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = start + rel_end;
-        let marker_text = &message[start + 1..end];
 
         let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
             let kind = SlackOutboundAttachmentKind::from_marker(kind.trim())?;
@@ -403,15 +401,14 @@ fn parse_outbound_attachment_markers(
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[start..=end]);
+            cleaned.push('[');
+            cleaned.push_str(marker_text);
+            cleaned.push(']');
         }
 
-        cursor = end + 1;
+        rest = after_close;
     }
-
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -420,10 +417,12 @@ fn extract_slack_ts(message_id: &str) -> &str {
     message_id
         .strip_prefix("slack_")
         .and_then(|rest| {
-            rest.find('.').map(|dot_pos| {
-                let underscore = rest[..dot_pos].rfind('_').unwrap_or(0);
-                &rest[underscore + 1..]
-            })
+            let (before_dot, _) = rest.split_once('.')?;
+            // With no `_` before the dot one byte is skipped. The reaction
+            // tool passes model-written ids, so that byte can be part of a
+            // character; such an id is passed through unparsed.
+            let skip = before_dot.rfind('_').map_or(1, |underscore| underscore + 1);
+            rest.get(skip..)
         })
         .unwrap_or(message_id)
 }
@@ -1104,7 +1103,12 @@ impl SlackChannel {
                 workspace.display()
             )
         })?;
-        let canonical_path = tokio::fs::canonicalize(path)
+        let (candidate, _) =
+            crate::util::check_workspace_attachment_path(path, workspace, &canonical_workspace)
+                .with_context(|| {
+                    format!("Slack outbound attachment path escapes workspace: {target}")
+                })?;
+        let canonical_path = tokio::fs::canonicalize(&candidate)
             .await
             .with_context(|| format!("Slack outbound attachment path not found: {target}"))?;
 
@@ -5308,12 +5312,7 @@ fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Ve
                 let avail = remaining.floor_char_boundary(
                     max_chars.saturating_sub(SLACK_TRUNCATION_INDICATOR.len()),
                 );
-                let break_at = remaining[..avail]
-                    .rfind('\n')
-                    .map(|i| i + 1)
-                    .or_else(|| remaining[..avail].rfind(' ').map(|i| i + 1))
-                    .unwrap_or(avail);
-                let mut chunk = remaining[..break_at].to_string();
+                let mut chunk = slack_chunk_head(remaining, avail).0.to_string();
                 chunk.push_str(SLACK_TRUNCATION_INDICATOR);
                 chunks.push(chunk);
             }
@@ -5322,17 +5321,25 @@ fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Ve
 
         // Normal chunk: find a good break point.
         let limit = remaining.floor_char_boundary(max_chars);
-        let break_at = remaining[..limit]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .or_else(|| remaining[..limit].rfind(' ').map(|i| i + 1))
-            .unwrap_or(limit);
-
-        chunks.push(remaining[..break_at].to_string());
-        remaining = &remaining[break_at..];
+        let (chunk, rest) = slack_chunk_head(remaining, limit);
+        chunks.push(chunk.to_string());
+        remaining = rest;
     }
 
     chunks
+}
+
+/// Split `text` after the last newline (else space) within its first `limit`
+/// bytes, or at `limit` when there is neither. `limit` must come from
+/// `floor_char_boundary`; were it not, the whole text would be the head.
+fn slack_chunk_head(text: &str, limit: usize) -> (&str, &str) {
+    let window = text.get(..limit).unwrap_or(text);
+    let break_at = window
+        .rfind('\n')
+        .map(|i| i + 1)
+        .or_else(|| window.rfind(' ').map(|i| i + 1))
+        .unwrap_or(limit);
+    text.split_at_checked(break_at).unwrap_or((text, ""))
 }
 
 impl ::zeroclaw_api::attribution::Attributable for SlackChannel {
@@ -5564,12 +5571,10 @@ impl Channel for SlackChannel {
         // Fire-and-forget: spawn the HTTP call so we don't block the
         // draft updater task (which would back-pressure the tool loop).
         let display_text = if text.len() > SLACK_MESSAGE_MAX_CHARS {
-            text[..text
-                .char_indices()
+            text.char_indices()
                 .take_while(|(idx, _)| *idx < SLACK_MESSAGE_MAX_CHARS)
-                .last()
-                .map_or(0, |(idx, ch)| idx + ch.len_utf8())]
-                .to_string()
+                .map(|(_, ch)| ch)
+                .collect::<String>()
         } else {
             text.to_string()
         };
@@ -6342,6 +6347,7 @@ impl Channel for SlackChannel {
                 sender: tx,
                 destination: recipient.to_string(),
                 tool_name: request.tool_name.clone(),
+                offered_actions: None,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -7037,6 +7043,7 @@ mod tests {
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -7096,6 +7103,7 @@ mod tests {
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -7570,6 +7578,39 @@ mod tests {
             .to_string();
 
         assert!(err.contains("escapes workspace"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_outbound_attachment_marker_distinguishes_missing_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir(&workspace).await.unwrap();
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_workspace_dir(workspace.clone());
+
+        for (path, reason) in [
+            (workspace.join("missing.png"), "path not found"),
+            (
+                workspace.join("..").join("missing.png"),
+                "escapes workspace",
+            ),
+        ] {
+            let marker = SlackOutboundAttachmentMarker {
+                kind: SlackOutboundAttachmentKind::Image,
+                target: path.to_str().unwrap().to_string(),
+            };
+            let err = channel
+                .resolve_outbound_attachment_marker(&marker)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
     }
 
     async fn mock_slack_upload_flow(
@@ -8398,6 +8439,15 @@ mod tests {
     #[test]
     fn extract_slack_ts_from_unprefixed_id() {
         assert_eq!(extract_slack_ts("unknown_format"), "unknown_format");
+    }
+
+    #[test]
+    fn extract_slack_ts_passes_through_an_id_with_a_multibyte_first_char() {
+        // The reaction tool forwards model-written ids. With no `_` before the
+        // dot the parser skips one byte, which here would split a character.
+        assert_eq!(extract_slack_ts("slack_é.1"), "slack_é.1");
+        assert_eq!(extract_slack_ts("slack_日本.123"), "slack_日本.123");
+        assert_eq!(extract_slack_ts("slack_C1_é.1"), "é.1");
     }
 
     #[test]
@@ -9699,6 +9749,7 @@ mod tests {
                 sender: tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -9753,6 +9804,7 @@ mod tests {
                 sender: approve_tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         assert_eq!(
@@ -9816,6 +9868,7 @@ mod tests {
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
             approvals.insert(
@@ -9824,6 +9877,7 @@ mod tests {
                     sender: wrong_tx,
                     destination: "C_OTHER".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
             approvals.insert(
@@ -9832,6 +9886,7 @@ mod tests {
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
         }
@@ -10232,6 +10287,7 @@ mod tests {
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
             approvals.insert(
@@ -10240,6 +10296,7 @@ mod tests {
                     sender: wrong_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
             approvals.insert(
@@ -10248,6 +10305,7 @@ mod tests {
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
         }
