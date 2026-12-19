@@ -1818,12 +1818,10 @@ pub async fn mutate_http_credential(
                     Vec::new(),
                     Some(audit),
                 )
-                .await
-                .is_ok();
-                return if saved {
-                    StatusCode::NO_CONTENT.into_response()
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                .await;
+                return match saved {
+                    Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                    Err(error) => error,
                 };
             }
             let verb = match (mutation.operation, &mutation.credential, present) {
@@ -2072,14 +2070,12 @@ pub async fn mutate_http_credential(
                 Vec::new(),
                 Some(audit),
             )
-            .await
-            .is_ok();
-            if saved {
-                StatusCode::NO_CONTENT.into_response()
-            } else if has_external_write {
-                StatusCode::FAILED_DEPENDENCY.into_response()
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            .await;
+            match saved {
+                Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                // A completed provider write cannot be represented as rolled back.
+                Err(_) if has_external_write => StatusCode::FAILED_DEPENDENCY.into_response(),
+                Err(error) => error,
             }
         }
         .await,
