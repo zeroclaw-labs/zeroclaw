@@ -1616,8 +1616,11 @@ pub fn run(
 /// `capabilities`; `principal` reaches the provider source with each provider
 /// request. An `overrides.memory` handle still takes precedence over the
 /// memory source, as it does for [`run`].
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub async fn run_with_capabilities(
+///
+/// Like [`run`], return the turn future directly to keep the supplied-tools
+/// CLI path within the normal thread stack budget.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_capabilities(
     config: Config,
     capabilities: RuntimeCapabilities,
     principal: Option<PrincipalId>,
@@ -1632,7 +1635,7 @@ pub async fn run_with_capabilities(
     allowed_tools: Option<Vec<String>>,
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
-) -> Result<String> {
+) -> impl std::future::Future<Output = Result<String>> + '_ {
     run_with_capability_source(
         config,
         AgentCapabilitySource::Supplied(capabilities),
@@ -1649,7 +1652,30 @@ pub async fn run_with_capabilities(
         origin,
         overrides,
     )
-    .await
+}
+
+fn config_for_run(
+    mut config: Config,
+    agent_alias: &str,
+    admission: Option<&AgentExecutionAdmission>,
+    overrides: &AgentRunOverrides,
+) -> Result<Config> {
+    if let Some(admission) = admission {
+        admission.revalidate()?;
+        anyhow::ensure!(
+            admission.alias() == agent_alias,
+            "agent execution admission alias changed during construction"
+        );
+        config = admission.config().as_ref().clone();
+    }
+    // Admission selects the authoritative snapshot; narrow it before building child tools.
+    if overrides.is_subagent {
+        config = crate::tools::config_for_delegated_agent(&config);
+    }
+    if overrides.suppress_memory_auto_save {
+        config.memory.auto_save = false;
+    }
+    Ok(config)
 }
 
 /// How to obtain capabilities for one agent run.
@@ -1665,7 +1691,7 @@ pub enum AgentCapabilitySource {
 /// checks and per-run restrictions, so it sees the same settings as the turn.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub async fn run_with_capability_source(
-    mut config: Config,
+    config: Config,
     source: AgentCapabilitySource,
     principal: Option<PrincipalId>,
     agent_alias: &str,
@@ -1692,17 +1718,12 @@ pub async fn run_with_capability_source(
         .as_ref()
         .map(AgentExecutionAdmission::capability)
         .or_else(|| overrides.execution_capability.clone());
-    if let Some(admission) = execution_admission.as_ref() {
-        admission.revalidate()?;
-        anyhow::ensure!(
-            admission.alias() == agent_alias,
-            "agent execution admission alias changed during construction"
-        );
-        config = admission.config().as_ref().clone();
-    }
-    if overrides.suppress_memory_auto_save {
-        config.memory.auto_save = false;
-    }
+    let config = config_for_run(
+        config,
+        agent_alias,
+        execution_admission.as_ref(),
+        &overrides,
+    )?;
     let capabilities = match source {
         AgentCapabilitySource::Supplied(capabilities) => capabilities,
         AgentCapabilitySource::FromConfig(build) => build(&config),
@@ -1901,7 +1922,9 @@ pub async fn run_with_capability_source(
         // (peripherals -> built-in filter -> MCP scope+gate -> skills), identical
         // to the behavior this path hand-rolled. `caller_allowed` carries the
         // run() per-run allowlist; connect_peripherals is true (execution path).
-        let assembled = scoped::ScopedToolRegistry::assemble_prepared(
+        // The assembly future owns the full MCP/skill construction pipeline.
+        // Keep it out of this already-deep turn future's stack state.
+        let assembled = Box::pin(scoped::ScopedToolRegistry::assemble_prepared(
             scoped::ScopedAssembly {
                 config: &config,
                 agent_alias,
@@ -1928,7 +1951,7 @@ pub async fn run_with_capability_source(
             },
             construction,
             supplied_tail,
-        )
+        ))
         .await;
         // run injects one combined MCP prompt block: deferred tool-search listing +
         // pinned resources, composed by the harness.
@@ -4500,6 +4523,49 @@ async fn process_message_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admitted_subagent_uses_only_inheritable_mcp_servers() {
+        use zeroclaw_config::schema::McpServerConfig;
+
+        let mut authoritative = Config::default();
+        authoritative
+            .agents
+            .insert("alpha".into(), Default::default());
+        for (name, withheld) in [("ordinary", false), ("private", true)] {
+            authoritative.mcp.servers.push(McpServerConfig {
+                name: name.into(),
+                deny_delegate_inheritance: withheld,
+                ..Default::default()
+            });
+        }
+        let authority = crate::LiveConfigAuthority::new(authoritative);
+        let admission = authority.execution_capability().admit("alpha").unwrap();
+        for (is_subagent, expected) in [
+            (true, vec!["ordinary"]),
+            (false, vec!["ordinary", "private"]),
+        ] {
+            let effective = super::config_for_run(
+                Config::default(),
+                "alpha",
+                Some(&admission),
+                &super::AgentRunOverrides {
+                    is_subagent,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                effective
+                    .mcp
+                    .servers
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
     /// A run over an owner's plane re-assembles its SOP steps under that
     /// owner; a run over shared memory carries none.
     #[test]
