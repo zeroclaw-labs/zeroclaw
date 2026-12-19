@@ -981,9 +981,9 @@ impl EmailChannel {
         let default_subject = self.config.default_subject.as_str();
         let (subject, body) = if let Some(ref subj) = message.subject {
             (subj.as_str(), message.content.as_str())
-        } else if message.content.starts_with("Subject: ") {
-            if let Some(pos) = message.content.find('\n') {
-                (&message.content[9..pos], message.content[pos + 1..].trim())
+        } else if let Some(headed) = message.content.strip_prefix("Subject: ") {
+            if let Some((subject, body)) = headed.split_once('\n') {
+                (subject, body.trim())
             } else {
                 (default_subject, message.content.as_str())
             }
@@ -1115,7 +1115,7 @@ fn unify_line_breaks(text: &str) -> String {
 
 fn truncate_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
-        Some((cut, _)) => format!("{}\n[…]", &text[..cut]),
+        Some(_) => format!("{}\n[…]", text.chars().take(max).collect::<String>()),
         None => text.to_string(),
     }
 }

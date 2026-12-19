@@ -295,33 +295,36 @@ pub fn delete_with_cascade(
     policy: CascadePolicy,
 ) -> Result<CascadeReport, CascadeError> {
     match kind {
-        AliasKind::Provider {
-            category: ProviderCategory::Models,
-            family,
-        } => delete_model_provider(cfg, family, alias, policy),
-        AliasKind::Provider { .. } => Err(CascadeError::NotImplemented(
-            "TTS/transcription provider delete-with-cascade is not yet implemented".to_string(),
-        )),
+        AliasKind::Provider { category, family } => {
+            delete_provider(cfg, *category, family, alias, policy)
+        }
         AliasKind::Agent => delete_agent(cfg, alias, policy),
         AliasKind::Channel { channel_type } => delete_channel(cfg, channel_type, alias, policy),
     }
 }
 
-fn delete_model_provider(
+fn delete_provider(
     cfg: &mut Config,
+    category: ProviderCategory,
     family: &str,
     alias: &str,
     policy: CascadePolicy,
 ) -> Result<CascadeReport, CascadeError> {
-    let entry_path = format!("providers.models.{family}.{alias}");
-    if cfg.providers.models.find(family, alias).is_none() {
-        return Err(CascadeError::NotFound(entry_path));
-    }
-
     let kind = AliasKind::Provider {
-        category: ProviderCategory::Models,
+        category,
         family: family.to_string(),
     };
+    let section = section_path(&kind);
+    let entry_path = format!("{section}.{alias}");
+    let exists = match category {
+        ProviderCategory::Models => cfg.providers.models.find(family, alias).is_some(),
+        ProviderCategory::Tts | ProviderCategory::Transcription => cfg
+            .get_map_keys(&section)
+            .is_some_and(|keys| keys.iter().any(|k| k == alias)),
+    };
+    if !exists {
+        return Err(CascadeError::NotFound(entry_path));
+    }
     let report = plan_delete(cfg, &kind, alias);
 
     if policy == CascadePolicy::DryRun {
@@ -337,9 +340,32 @@ fn delete_model_provider(
 
     let applied = report.scrubs.clone();
     let target = format!("{family}.{alias}");
-    scrub_model_provider_refs(cfg, &target);
-    let removed = cfg.providers.models.remove_alias(family, alias);
-    debug_assert!(removed, "existence was checked above");
+    match category {
+        ProviderCategory::Models => {
+            scrub_model_provider_refs(cfg, &target);
+            let removed = cfg.providers.models.remove_alias(family, alias);
+            debug_assert!(removed, "existence was checked above");
+        }
+        ProviderCategory::Tts | ProviderCategory::Transcription => {
+            if !cfg
+                .delete_map_key(&section, alias)
+                .map_err(CascadeError::PostCondition)?
+            {
+                return Err(CascadeError::NotFound(entry_path));
+            }
+            // Speech selections are optional. Clear only the selected category,
+            // even when both use the same family and alias.
+            for agent in cfg.agents.values_mut() {
+                if category == ProviderCategory::Tts && agent.tts_provider.trim() == target {
+                    agent.tts_provider = Default::default();
+                } else if category == ProviderCategory::Transcription
+                    && agent.transcription_provider.trim() == target
+                {
+                    agent.transcription_provider = Default::default();
+                }
+            }
+        }
+    }
 
     let remaining = find_all_references(cfg, &kind, alias);
     if !remaining.is_empty() {
@@ -2078,19 +2104,29 @@ mod tests {
     }
 
     #[test]
-    fn cascade_not_implemented_for_other_kinds() {
-        // Only TTS/transcription providers remain unimplemented now (model
-        // providers, agents, and channels are all wired).
-        let mut cfg = empty_config();
-        for category in [ProviderCategory::Tts, ProviderCategory::Transcription] {
-            let kind = AliasKind::Provider {
-                category,
-                family: "x".to_string(),
-            };
+    fn cascade_speech_provider_dry_run_and_missing_alias_leave_config_unchanged() {
+        for section in ["providers.tts.openai", "providers.transcription.openai"] {
+            let mut cfg = empty_config();
+            cfg.create_map_key(section, "default").unwrap();
+            cfg.agents.insert(
+                "voice".into(),
+                AliasedAgentConfig {
+                    tts_provider: " openai.default ".into(),
+                    transcription_provider: " openai.default ".into(),
+                    ..Default::default()
+                },
+            );
+            let kind = alias_kind_for_map_path(section).unwrap();
+            let before = serde_json::to_value(&cfg).unwrap();
+            let report =
+                delete_with_cascade(&mut cfg, &kind, "default", CascadePolicy::DryRun).unwrap();
+            assert_eq!(report.plan.scrubs.len(), 1);
+            assert!(report.dirty_paths().is_empty());
             assert!(matches!(
-                delete_with_cascade(&mut cfg, &kind, "x", CascadePolicy::RefuseOnHard),
-                Err(CascadeError::NotImplemented(_))
+                delete_with_cascade(&mut cfg, &kind, "missing", CascadePolicy::RefuseOnHard),
+                Err(CascadeError::NotFound(_))
             ));
+            assert_eq!(serde_json::to_value(&cfg).unwrap(), before);
         }
     }
 
