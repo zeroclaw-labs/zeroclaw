@@ -95,7 +95,7 @@ Without `--prompt`, the job argument is a shell command:
 
 ```sh
 zeroclaw cron add '0 9 * * 1-5' 'Summarize open issues' --agent digest --prompt --tz America/New_York
-zeroclaw cron add-every 3600000 'df -h /' --agent ops
+zeroclaw cron add-every 3600000 'df -h .' --agent ops
 zeroclaw cron once 30m 'Check the deploy finished' --agent ops --prompt
 zeroclaw cron add-at 2030-01-01T09:00:00Z 'Send the monthly report' --agent digest --prompt
 zeroclaw cron list
@@ -147,7 +147,8 @@ points at that provider and make it the job's owner.
 An agent job gets the agent's usual tools except the scheduler tools that
 change or start jobs (`cron_add`, `cron_update`, `cron_remove`, `cron_run`, and
 `schedule`), so a job cannot reschedule itself. The read-only `cron_list` and
-`cron_runs` stay available. Setting `allowed_tools` restricts the agent's
+`cron_runs` are not withheld, but the agent's approval rules apply to them as
+to any other tool. Setting `allowed_tools` restricts the agent's
 built-in and MCP tools to the listed ones. Tools that the agent's skills
 contribute are added after that filter and stay available whatever the list
 says. One of the five withheld scheduler tools is available only when
@@ -176,6 +177,11 @@ job's prompt with a new history.
 
 A shell job runs `command` under the owning agent's risk profile, so a command
 that profile does not allow is refused.
+
+A shell job that fails is attempted again, up to `[reliability] scheduler_retries`
+more times (default `2`), unless the security policy refused the command. A
+command that has a side effect before it fails can therefore repeat it. Agent
+jobs are retried the same way.
 
 `shell_output_format` controls what the job returns:
 
@@ -207,8 +213,8 @@ Discord, Slack, Mattermost, Matrix, DingTalk, Lark or Feishu, the delivery
 fields the call leaves out default to an
 announcement back to that chat or channel: `mode` becomes `"announce"`, and
 `channel` and `to` are filled in. `thread_id` is not, so a job created inside a
-thread can post outside it unless the call passes `delivery.thread_id`. Pass
-`mode = "none"` to stop the announcement.
+thread or topic can post outside it. Pass `mode = "none"` to stop the
+announcement.
 
 `delivery` does not cover the dashboard. The daemon pushes the result of every
 scheduled run, and of every run started from the dashboard or zerocode, to
