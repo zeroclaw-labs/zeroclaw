@@ -200,6 +200,7 @@ tool-model-routing-config-error-shared-runtime-profile = runtime profile `{$prof
 tool-model-routing-config-error-runtime-profile-collision = runtime profile `{$profile}` already exists; refusing to overwrite it while isolating agent `{$agent}`
 
 tool-notion = Interact with Notion: query databases, read/create/update pages, and search the workspace.
+tool-notion-error-response-too-large = Notion { $operation } response exceeded the { $limit } byte limit
 
 
 tool-project-intel = Project delivery intelligence: generate status reports, detect risks, draft client updates, summarize sprints, and estimate effort. Read-only analysis tool.
