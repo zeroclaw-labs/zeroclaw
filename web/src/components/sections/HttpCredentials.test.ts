@@ -76,7 +76,15 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
       assert.equal(mutations.length, before + 1, 'a conflict must not retry the mutation automatically');
       assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: staleRevision, http_use_allowed: targetAllowed } });
       assert.notEqual(revision, staleRevision, 'both grant and revoke must observe a changed revision');
-      assert.match(container.textContent ?? '', /configuration changed.*review the current permissions/i);
+      if (response === 'structured') {
+        assert.match(container.textContent ?? '', /alias changed in the saved configuration.*Reload the daemon.*No credential change was saved/);
+        assert.doesNotMatch(container.textContent ?? '', /HEALTHY/);
+        await act(async () => { root.unmount(); });
+        root = createRoot(container);
+        await act(async () => { root.render(createElement(HttpCredentials, { kind: 'api_key' })); });
+      } else {
+        assert.match(container.textContent ?? '', /configuration changed.*review the current permissions/i);
+      }
       await act(async () => { toggle().click(); });
       assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: revision, http_use_allowed: targetAllowed } });
     }

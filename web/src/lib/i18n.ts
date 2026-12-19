@@ -406,6 +406,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'http_credentials.add': "Add credential",
     'http_credentials.load_failed': 'Could not load HTTP credentials. Refresh and check operator access.',
     'http_credentials.saved_refresh_failed': 'The change was saved, but the list could not be refreshed. Refresh before making another change.',
+    'http_credentials.external_change': 'This alias changed in the saved configuration. Reload the daemon configuration before editing it again. No credential change was saved.',
     'http_credentials.environment_controlled': 'This alias is controlled by the daemon environment. Change or remove its ZEROCLAW_http_request__scoped_credentials__ override and restart the daemon before editing it here. The requested change was not saved.',
   'http_credentials.conflict': 'The configuration changed. The list was refreshed; review the current permissions and try again.',
     'http_credentials.hint': "Grant HTTP Request access before using an alias. Credentials are sent only to the configured HTTPS origin.",
