@@ -2,7 +2,16 @@
 
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
+
 pub use zeroclaw_api::model_provider::strip_think_tags;
+
+pub mod protocol_detect;
+pub mod stream_guard;
+
+pub use stream_guard::{
+    ProtocolSuppressionDiagnostic, StreamTerminalMarkerStripper, StreamTextGuard,
+    StreamThinkTagStripper,
+};
 
 /// A single parsed tool call extracted from LLM output.
 #[derive(Debug, Clone)]
@@ -37,8 +46,8 @@ fn parse_arguments_value(raw: Option<&serde_json::Value>) -> serde_json::Value {
 /// stripped from final response text. This is the single source of truth for
 /// the marker vocabulary, shared by the non-streaming
 /// [`strip_trailing_terminal_markers`] helper and the streaming state machine
-/// (`zeroclaw-runtime`'s `StreamTerminalMarkerStripper`) so a vocabulary or
-/// matching-rule change cannot drift one path.
+/// (`StreamTerminalMarkerStripper`) so a vocabulary or matching-rule change
+/// cannot drift one path.
 ///
 /// Order matters: longer spellings must precede shorter ones so a suffix check
 /// matches the most specific marker first.
@@ -202,6 +211,46 @@ fn parse_tool_calls_from_json_value(value: &serde_json::Value) -> Vec<ParsedTool
     }
 
     calls
+}
+
+/// Gemini sometimes puts arguments beside `name`. Only recover them from a
+/// complete, explicitly tagged invocation. In bare JSON, `content` can be
+/// assistant text, and fragments recovered from prose are not a whole call.
+fn parse_tagged_json_calls(open_tag: &str, inner: &str) -> Vec<ParsedToolCall> {
+    if open_tag == "<tool_call>"
+        && let Ok(value) = serde_json::from_str(inner.trim())
+    {
+        let mut calls = parse_tool_calls_from_json_value(&value);
+        // Never mix sibling fields into explicit arguments, a declaration,
+        // a tool result, or a call selected from a nested envelope.
+        if has_arguments_signal(&value) || classify_tool_protocol_json_value(&value).is_some() {
+            return calls;
+        }
+        if let ([call], serde_json::Value::Object(mut fields)) = (calls.as_mut_slice(), value) {
+            for key in [
+                "function",
+                "function_call",
+                "tool_calls",
+                "toolcalls",
+                "description",
+                "role",
+            ] {
+                if fields.contains_key(key) {
+                    return calls;
+                }
+            }
+            for key in ["name", "id", "call_id", "tool_call_id", "type"] {
+                fields.remove(key);
+            }
+            call.arguments = serde_json::Value::Object(fields);
+        }
+        return calls;
+    }
+
+    extract_json_values(inner)
+        .iter()
+        .flat_map(parse_tool_calls_from_json_value)
+        .collect()
 }
 
 fn has_non_empty_string(value: &serde_json::Value, key: &str) -> bool {
@@ -2320,8 +2369,12 @@ pub fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
     // these tags can interfere with `<tool_call>` extraction and must be
     // removed first.
     let cleaned = strip_think_tags(response);
-    let response = cleaned.as_str();
+    parse_tool_calls_from_text(&cleaned)
+}
 
+/// Parse tool-call envelopes without removing textual reasoning. Callers that
+/// own model-specific reasoning policy sanitize the text before this boundary.
+pub fn parse_tool_calls_from_text(response: &str) -> (String, Vec<ParsedToolCall>) {
     let mut text_parts = Vec::new();
     let mut calls = Vec::new();
     let mut remaining = response;
@@ -2423,16 +2476,9 @@ pub fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
         let after_open = &remaining[start + open_tag.len()..];
         if let Some(close_idx) = find_close_tag_json_aware(after_open, close_tag) {
             let inner = &after_open[..close_idx];
-            let mut parsed_any = false;
-
-            let json_values = extract_json_values(inner);
-            for value in json_values {
-                let parsed_calls = parse_tool_calls_from_json_value(&value);
-                if !parsed_calls.is_empty() {
-                    parsed_any = true;
-                    calls.extend(parsed_calls);
-                }
-            }
+            let parsed = parse_tagged_json_calls(open_tag, inner);
+            let mut parsed_any = !parsed.is_empty();
+            calls.extend(parsed);
 
             if !parsed_any && let Some(call) = parse_malformed_file_write_call(inner) {
                 calls.push(call);
@@ -3816,6 +3862,51 @@ mod tests {
     }
 
     #[test]
+    fn flat_arguments_belong_to_the_explicit_tool_call() {
+        let response = r#"<tool_call>
+{"name":"default_api.file_write","call_id":"a","content":"[1,2]\n</tool_call>","path":"tasks.md"}
+</tool_call>
+<tool_call>{"name":"custom","type":"function","tool_call_id":"b","options":{"limit":2},"enabled":false}</tool_call>"#;
+        let (text, calls) = parse_tool_calls(response);
+        assert!(text.is_empty());
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "file_write");
+        assert_eq!(calls[0].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"path": "tasks.md", "content": "[1,2]\n</tool_call>"})
+        );
+        assert_eq!(calls[1].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(
+            calls[1].arguments,
+            serde_json::json!({"options": {"limit": 2}, "enabled": false})
+        );
+    }
+
+    #[test]
+    fn flat_arguments_do_not_override_explicit_arguments_or_promote_unmarked_json() {
+        for response in [
+            r#"<tool_call>{"name":"file_read","arguments":{},"path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","parameters":{},"path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","id":"a"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","function":{"name":"file_read"},"path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"tool_calls":[{"name":"file_read"}],"path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","description":"example","path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","tool_call_id":"a","content":"result","path":"ignored"}</tool_call>"#,
+            r#"{"name":"file_read","path":"ignored"}"#,
+            r#"<tool_call>{"name":"file_read","path":"ignored"}"#,
+            r#"<tool_call>example: {"name":"file_read","path":"ignored"}</tool_call>"#,
+        ] {
+            let (_, calls) = parse_tool_calls(response);
+            assert_eq!(calls.len(), 1, "{response}");
+            assert_eq!(calls[0].arguments, serde_json::json!({}), "{response}");
+        }
+        let (_, calls) =
+            parse_tool_calls(r#"<tools>{"name":"file_read","path":"ignored"}</tools>"#);
+        assert!(calls.is_empty());
+    }
+
+    #[test]
     fn parse_tool_calls_extracts_multiple_calls() {
         let response = r#"<tool_call>
 {"name": "file_read", "arguments": {"path": "a.txt"}}
@@ -3836,6 +3927,16 @@ mod tests {
         let (text, calls) = parse_tool_calls(response);
         assert_eq!(text, "Just a normal response with no tools.");
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn parse_tool_calls_from_text_preserves_reasoning_when_caller_keeps_it() {
+        let response = "<think>reasoning</think>Answer\n<tool_call>{\"name\":\"shell\",\"arguments\":{}}</tool_call>";
+        let (text, calls) = parse_tool_calls_from_text(response);
+        assert!(text.contains("<think>reasoning</think>Answer"));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert!(!parse_tool_calls(response).0.contains("<think>"));
     }
 
     #[test]

@@ -20,6 +20,15 @@ fn fixture(tmp: &TempDir) -> Config {
     };
     config.memory.backend = "none".into();
     config.plugins.enabled = false;
+    // `git_forge` is registered only when a git channel is enabled, and this
+    // fixture pins the full builtin surface, so give it one.
+    config.channels.git.insert(
+        "boundary".into(),
+        zeroclaw_config::schema::GitConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    );
     config
         .agents
         .insert("boundary".into(), AliasedAgentConfig::default());
@@ -56,6 +65,7 @@ async fn assemble_context(
     exclude_memory: bool,
     acp_delivery: bool,
 ) -> ScopedAssembled {
+    zeroclaw_runtime::install_default_ports();
     let workspace = tmp.path().join("workspace");
     let security = Arc::new(SecurityPolicy {
         workspace_dir: workspace.clone(),
@@ -213,8 +223,11 @@ async fn selected_knowledge_still_requires_its_canonical_enabled_setting() {
 }
 
 // Exact historical Chat fixture from accepted 080b/d6074ef1 (no configured
-// optional integrations); the five native adapters omitted there are restored
-// only when tools-external is compiled. This is a fixture, not a universal count.
+// optional integrations), less `read_skill`: in the default `full` prompt mode
+// it is registered only for a skill that loads on demand, and the built-in
+// skills are off unless a runtime profile turns them on. The five native
+// adapters omitted there are restored only when tools-external is compiled.
+// This is a fixture, not a universal count.
 fn full_chat_fixture_names() -> BTreeSet<String> {
     let mut names: BTreeSet<_> = [
         "TodoWrite",
@@ -240,6 +253,7 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "glob_search",
         "http_request",
         "image_info",
+        "read_image",
         "llm_task",
         "memory_export",
         "memory_forget",
@@ -251,7 +265,6 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "poll",
         "proxy_config",
         "reaction",
-        "read_skill",
         "schedule",
         "send_message_to_peer",
         "send_via",

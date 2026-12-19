@@ -17,6 +17,7 @@ zeroclaw-macros.workspace = true
 # give a security-relevant rule two definitions that can drift apart.
 zeroclaw-infra.workspace = true
 anyhow = "1.0"
+cap-std = "4"
 clap = { version = "4.5", optional = true, default-features = false, features = ["std", "derive"] }
 # OnboardUi needs dyn-compat; native AFIT isn't dyn-safe. Already built for api/channels/runtime.
 async-trait = "0.1"
@@ -37,6 +38,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 schemars = { version = "1.2", optional = true }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
+serde_path_to_error = "0.1"
 sha2 = "0.10"
 shellexpand = "3.1"
 thiserror = "2.0"
@@ -59,6 +61,7 @@ libc = "0.2"
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 tempfile = "3.26"
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 zeroclaw-spawn.workspace = true
@@ -98,3 +101,7 @@ tool-opencode-cli = []
 # Test-only fault-injection hooks (post-replace sync failure). Enabled by
 # downstream dev-dependencies only; never by a production dependency.
 test-helpers = []
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

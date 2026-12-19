@@ -51,6 +51,9 @@ pub const DEAD_DELEGATE_GRANTS: &str = "dead_delegate_grants";
 /// stays inbound-only even though the operator configured sending.
 pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configured";
 
+/// Stable code for configured knowledge bundles with no runtime consumer.
+pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
+
 /// One non-fatal validation issue surfaced after a successful save.
 ///
 /// Stable codes (extend as new warnings are added):
@@ -99,10 +102,17 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 ///   config-load tracing) that need the diagnostic even when a config that
 ///   failed `validate()` is still allowed to boot.
 /// - `context_compression_unsupported`: a `runtime_profiles.<alias>.context_compression`
-///   knob (`enabled = true`, or any other field set to a non-default value)
-///   has no runtime consumer — the context compressor was removed —
-///   so it currently has no effect. One warning per non-default field (see
+///   knob that summary compaction does not read (`protect_first_n`,
+///   `protect_last_n`, `max_passes`, `summary_provider`, `identifier_policy`,
+///   `tool_result_trim_exempt`) is set to a non-default value, so it has no
+///   effect. One warning per non-default field (see
 ///   `collect_context_compression_ignored_warnings` in `schema.rs`).
+/// - `context_compression_invalid_threshold`: `context_compression.enabled`
+///   is set but `threshold_ratio` is outside `(0, 1]`, so summary compaction
+///   never runs.
+/// - `knowledge_bundles_unsupported`: one warning per named knowledge bundle
+///   and per agent with a non-empty `knowledge_bundles` list. The runtime
+///   ignores knowledge bundles, so their configured sources have no effect.
 /// - `proxy_conflicts_with_dns_pinned_tools`: the configured proxy scope
 ///   selects `http_request` and/or `web_fetch`, whose validated DNS answers
 ///   require direct transport and therefore make the selected tool fail.
