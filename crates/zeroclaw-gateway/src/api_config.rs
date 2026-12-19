@@ -1576,14 +1576,13 @@ fn ensure_scoped_credential_disk_unchanged(
         .map(toml::from_str::<toml::Value>)
         .transpose()
         .map_err(|_| conflict())?;
-    if let Some(http) = disk.as_ref().and_then(|value| value.get("http_request")) {
-        if !http.is_table()
+    if let Some(http) = disk.as_ref().and_then(|value| value.get("http_request"))
+        && (!http.is_table()
             || http
                 .get("scoped_credentials")
-                .is_some_and(|credentials| !credentials.is_table())
-        {
-            return Err(conflict());
-        }
+                .is_some_and(|credentials| !credentials.is_table()))
+    {
+        return Err(conflict());
     }
     for name in dirty_paths
         .iter()
