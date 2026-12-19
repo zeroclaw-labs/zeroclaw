@@ -32,7 +32,7 @@ struct MetricCounters {
     steps_skipped: u64,
     human_approvals: u64,
     timeout_auto_approvals: u64,
-    /// EPIC G: deterministic `kind = capability` steps executed via the registry.
+    /// Deterministic `kind = capability` steps executed via the registry.
     capability_executed: u64,
 }
 
@@ -178,7 +178,7 @@ impl SopMetricsCollector {
         entry.1 += 1;
     }
 
-    /// EPIC G: record a deterministic capability step execution (global + per-SOP).
+    /// Record a deterministic capability step execution (global + per-SOP).
     pub fn record_capability_executed(&self, sop_name: &str) {
         let Ok(mut state) = self.inner.write() else {
             ::zeroclaw_log::record!(
@@ -704,6 +704,7 @@ mod tests {
             run_id: run_id.into(),
             sop_name: sop_name.into(),
             initiating_agent: None,
+            memory_owner: None,
             trigger_event: make_event(),
             frame_marker_id: format!("marker-{run_id}"),
             status,
@@ -1282,6 +1283,7 @@ mod tests {
             run_id: "r1".into(),
             sop_name: "test-sop".into(),
             initiating_agent: None,
+            memory_owner: None,
             trigger_event: make_event(),
             frame_marker_id: "marker-r1".into(),
             status: SopRunStatus::Running,
@@ -1400,6 +1402,7 @@ mod tests {
             run_id: "r1".into(),
             sop_name: "test-sop".into(),
             initiating_agent: None,
+            memory_owner: None,
             trigger_event: make_event(),
             frame_marker_id: "marker-r1".into(),
             status: SopRunStatus::Running,
