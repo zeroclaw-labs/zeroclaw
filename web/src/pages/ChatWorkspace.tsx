@@ -7,12 +7,14 @@ import {
   applySessionChange,
   loadPersisted,
   makeTab,
+  missionSelection,
   reservationsByKey,
   STORAGE_KEY,
   tabForOpenRequest,
   type ChatTab,
   type PersistedState,
 } from '@/pages/chatWorkspace.state';
+import { MissionPicker, MissionHeader, missionGrid, missionPane } from '@/components/MissionControl';
 import { readChatUrl } from '@/pages/chatUrlPrompt.logic';
 
 interface PaneStatus {
@@ -30,6 +32,7 @@ type SplitKeys = PersistedState['splitKeys'];
 type SplitSlot = 0 | 1;
 
 type WorkspaceState = Omit<PersistedState, 'version'> & {
+  expanded?: boolean;
   /** The focused split slot when we left Split, while Tabs can select any chat. */
   lastSplitSlot: SplitSlot;
   /** The pane assigned to the current router navigation. */
@@ -69,6 +72,17 @@ function activateChat(state: WorkspaceState, key: string): WorkspaceState {
   const splitKeys = state.layout === 'split'
     ? showInSplit(state.splitKeys, key, state.activeKey === state.splitKeys[1] ? 1 : 0)
     : state.splitKeys;
+  if (state.layout === 'mission') {
+    const selected = missionSelection(state.tabs, state.missionKeys);
+    const target = state.tabs.find((tab) => tab.key === key);
+    if (target && !selected.includes(target)) {
+      const duplicate = selected.findIndex((tab) => tab.alias === target.alias);
+      if (duplicate >= 0) selected[duplicate] = target;
+      else if (selected.length < 4) selected.push(target);
+      else return { ...state, layout: 'tabs', activeKey: key, expanded: false };
+    }
+    return { ...state, activeKey: key, missionKeys: selected.map((tab) => tab.key) };
+  }
   return { ...state, activeKey: key, splitKeys };
 }
 
@@ -90,9 +104,11 @@ function restoreWorkspace(
   const activeKey = activeTab?.key ?? '';
   const layout = persisted.layout ?? 'tabs';
   const pair = restoreSplitKeys(tabs, persisted.splitKeys ?? ['', null], activeKey, layout);
-  const lastSplitSlot = pair[1] === persisted.activeKey ? 1 : 0;
+  const lastSplitSlot: SplitSlot = pair[1] === persisted.activeKey ? 1 : 0;
   const splitKeys = layout === 'split' ? showInSplit(pair, activeKey, lastSplitSlot) : pair;
-  return { tabs, activeKey, layout, splitKeys, lastSplitSlot, routePane: { locationKey, paneKey: activeKey } };
+  const missionKeys = missionSelection(tabs, persisted.missionKeys).map((tab) => tab.key);
+  const restoredState = { tabs, activeKey, layout, splitKeys, lastSplitSlot, missionKeys, routePane: { locationKey, paneKey: activeKey } };
+  return layout === 'mission' ? activateChat({ ...restoredState, activeKey: '' }, activeKey) : restoredState;
 }
 
 export interface ChatWorkspaceProps {
@@ -103,6 +119,7 @@ export interface ChatWorkspaceProps {
   /** When set, only these agents may be open: tabs restored from storage for
    * any other agent are dropped (an account limited to some agents). */
   allowedAliases?: ReadonlySet<string>;
+  onActiveAgentChange?: (alias: string) => void;
 }
 
 /**
@@ -114,7 +131,7 @@ export interface ChatWorkspaceProps {
  * so background chats stay connected and keep streaming. A pane only unmounts —
  * and its socket only closes — when its tab is explicitly closed.
  */
-export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWorkspaceProps) {
+export default function ChatWorkspace({ initialAlias, allowedAliases, onActiveAgentChange }: ChatWorkspaceProps) {
   const location = useLocation();
   const navigate = useNavigate();
   const [workspace, setWorkspace] = useState(() => restoreWorkspace(initialAlias, location.key, allowedAliases));
@@ -140,6 +157,12 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
     () => tabs.find((tb) => tb.key === activeKey) ?? tabs[0],
     [tabs, activeKey],
   );
+  useEffect(() => {
+    if (activeTab) onActiveAgentChange?.(activeTab.alias);
+  }, [activeTab?.alias, onActiveAgentChange]);
+  const mission = layout === 'mission';
+  const selected = useMemo(() => missionSelection(tabs, workspace.missionKeys), [tabs, workspace.missionKeys]);
+  const grid = mission && !workspace.expanded;
   const promptPaneKey = routePaneIsCurrent && activeTab?.alias === initialAlias ? routePane.paneKey : undefined;
 
   // Per-alias streaming / unread bookkeeping. Kept in a ref (source of truth,
@@ -153,21 +176,23 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
 
   // Keys of the panes currently visible (so background panes can be `hidden`).
   const visibleKeys = useMemo<Set<string>>(() => {
+    if (grid) return new Set(selected.map((tab) => tab.key));
     if (effectiveLayout === 'split') {
       return new Set(splitKeys.filter((key): key is string => !!key));
     }
     return new Set(activeTab ? [activeTab.key] : []);
-  }, [effectiveLayout, splitKeys, activeTab]);
+  }, [effectiveLayout, splitKeys, activeTab, grid, selected]);
 
   // Tab bar order is independent of split slots. Keep the visible panes in
   // their on-screen and keyboard order, with stable keys for every provider.
   const paneTabs = useMemo(() => {
+    if (mission) return [...selected, ...tabs.filter((tab) => !selected.includes(tab))];
     if (effectiveLayout !== 'split') return tabs;
     const pair = splitKeys
       .map((key) => tabs.find((tab) => tab.key === key))
       .filter((tab) => tab !== undefined);
     return [...pair, ...tabs.filter((tab) => !visibleKeys.has(tab.key))];
-  }, [effectiveLayout, splitKeys, tabs, visibleKeys]);
+  }, [effectiveLayout, splitKeys, tabs, visibleKeys, mission, selected]);
 
   // Recompute the rendered indicator map from the status ref. An alias that is
   // currently visible is never shown as unread.
@@ -255,6 +280,7 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
     if (!activeTab) return;
     const snapshot: PersistedState = {
       version: 2,
+      missionKeys: workspace.missionKeys,
       tabs,
       activeKey: activeTab.key,
       layout,
@@ -264,7 +290,7 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
       const value = JSON.stringify(snapshot);
       if (localStorage.getItem(STORAGE_KEY) !== value) localStorage.setItem(STORAGE_KEY, value);
     } catch { /* noop */ }
-  }, [tabs, activeTab, layout, splitKeys]);
+  }, [tabs, activeTab, layout, splitKeys, workspace.missionKeys]);
 
   /** Record the conversation a pane moved to, so a reload restores it there. */
   const handleSessionChange = useCallback((key: string, sessionId: string) => {
@@ -301,18 +327,24 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
     setWorkspace((prev) => activateChat(prev, key));
   }, []);
 
-  /**
-   * Open another pane for `alias`, even when one is already open — that is the
-   * point of the picker now. The extra pane starts on a brand-new conversation
-   * rather than the alias's last one, so two panes of one agent never open onto
-   * the same transcript and fight over it.
-   */
+  // Mission Control reuses an open conversation for the requested agent.
+  // The standard layouts let the same agent open in a fresh tab.
   // Mint the tab outside the updater: React double-invokes updaters in
   // StrictMode, which would generate two keys and activate the discarded one.
   const openChat = useCallback((alias: string) => {
-    const tab = tabForOpenRequest(workspaceRef.current.tabs, alias);
+    const current = workspaceRef.current;
+    if (current.layout === 'mission') {
+      const selected = missionSelection(current.tabs, current.missionKeys);
+      if (selected.length >= 4) return;
+      const existing = [...selected, ...current.tabs].find((tab) => tab.alias === alias);
+      if (existing) {
+        selectTab(existing.key);
+        return;
+      }
+    }
+    const tab = tabForOpenRequest(current.tabs, alias);
     setWorkspace((prev) => activateChat({ ...prev, tabs: [...prev.tabs, tab] }, tab.key));
-  }, []);
+  }, [selectTab]);
 
   const closeChat = useCallback((key: string) => {
     if (workspaceRef.current.tabs.length <= 1) return;
@@ -325,7 +357,13 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
         ? tabs[Math.min(idx, tabs.length - 1)]?.key ?? prev.activeKey
         : prev.activeKey;
       const splitKeys = restoreSplitKeys(tabs, prev.splitKeys, activeKey, prev.layout);
-      return { ...prev, tabs, activeKey, splitKeys };
+      const remaining = missionSelection(tabs, prev.missionKeys).map((tab) => tab.key);
+      if (prev.layout === 'mission') {
+        if (!remaining.length) remaining.push(activeKey);
+        return { ...prev, tabs, activeKey: remaining.includes(activeKey) ? activeKey : remaining[0] ?? activeKey,
+          splitKeys, missionKeys: remaining, expanded: false };
+      }
+      return { ...prev, tabs, activeKey, splitKeys, missionKeys: remaining };
     });
 
     delete statusRef.current[key];
@@ -345,6 +383,16 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
       return { ...prev, layout: 'split', splitKeys };
     });
   }, []);
+
+  const toggleMission = () => {
+    setWorkspace((prev) => {
+      if (prev.layout === 'mission') return { ...prev, layout: 'tabs', expanded: false };
+      const saved = missionSelection(prev.tabs, prev.missionKeys);
+      const keys = saved.length ? saved.map((tab) => tab.key) : [prev.activeKey];
+      const activeKey = keys.includes(prev.activeKey) ? prev.activeKey : keys[0] ?? prev.activeKey;
+      return { ...prev, layout: 'mission', missionKeys: keys, activeKey, expanded: false };
+    });
+  };
 
   // Split is only offered when there are >= 2 panes.
   const splitDisabled = tabs.length < 2;
@@ -377,13 +425,27 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
         onClose={closeChat}
         onOpen={openChat}
         onToggleLayout={toggleLayout}
+        missionFull={mission && selected.length === 4}
+        onMission={toggleMission}
       />
+      {mission && (
+        <MissionPicker
+          agents={[...new Set(tabs.map((tab) => tab.alias))]}
+          selected={selected.map((tab) => tab.alias)}
+          onChange={(aliases) => {
+            const keys = aliases.map((alias) => [...selected, ...tabs].find((tab) => tab.alias === alias)?.key)
+              .filter((key): key is string => key !== undefined);
+            const next = keys.includes(activeKey) ? activeKey : keys[0] ?? activeKey;
+            setWorkspace((prev) => ({ ...prev, missionKeys: keys, activeKey: next, expanded: false }));
+          }}
+        />
+      )}
 
       {/* Content area. Every open chat is mounted here at all times; only CSS
           visibility changes between tab/layout switches, so background sockets
           stay alive. In split layout the two visible panes share the width. */}
-      <div className={effectiveLayout === 'split' ? 'flex flex-col md:flex-row flex-1 min-h-0' : 'flex-1 min-h-0'}>
-        {paneTabs.map((tab) => {
+      <div className={mission ? missionGrid(visibleKeys.size) : effectiveLayout === 'split' ? 'flex flex-col md:flex-row flex-1 min-h-0' : 'flex-1 min-h-0'}>
+        {paneTabs.map((tab, index) => {
           const visible = visibleKeys.has(tab.key);
           // In split, each visible pane takes an equal share of the row.
           const paneClass = visible
@@ -398,8 +460,17 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
               id={`chat-panel-${tab.key}`}
               aria-labelledby={`chat-tab-${tab.key}`}
               aria-hidden={!visible}
-              className={paneClass}
+              className={mission && visible ? missionPane(index, visibleKeys.size, tab.key === activeKey) : paneClass}
+              onFocusCapture={mission ? () => selectTab(tab.key) : undefined}
+              onPointerDownCapture={mission ? () => selectTab(tab.key) : undefined}
             >
+              {mission && (
+                <MissionHeader
+                  alias={tab.alias}
+                  expanded={!!workspace.expanded}
+                  toggle={() => setWorkspace((prev) => ({ ...prev, activeKey: tab.key, expanded: !prev.expanded }))}
+                />
+              )}
               {/* Keyed by the tab, not the alias, so one agent can be mounted
                   twice — and so a conversation switch inside a pane does not
                   remount the provider and drop its socket. */}
@@ -411,6 +482,7 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
                 onSessionChange={onSessionChangeFor(tab.key)}
               >
                 <AgentChatInner
+                  simplified={grid}
                   agentAlias={tab.alias}
                   onStatus={onStatusFor(tab.key)}
                   urlRequest={tab.key === promptPaneKey ? urlRequest : undefined}
