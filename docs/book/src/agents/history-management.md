@@ -125,6 +125,46 @@ logs only, without the breadcrumb or `HistoryTrimmed` event. This path serves
 interactive use as well as one-shot and non-interactive daemon, cron, subagent,
 and SOP callers.
 
+## Summary compaction
+
+With `context_compression.enabled = true` in the runtime profile, the oldest
+turns are summarized instead of dropped. After a turn's final answer, if the
+provider-reported input tokens (or the estimate, whichever is larger; the
+estimate alone when the response carries no usage) reach `threshold_ratio` of
+the token budget, the runtime:
+
+1. Keeps the newest turns that fit within 80% of that threshold, after reserving
+   room for the system prompt, tool schemas and the summary. The newest turn is
+   always kept. When the provider reports more tokens than the estimate, the
+   kept tail shrinks in proportion.
+2. Sends the older whole turns to the turn's own model as a plain-text
+   transcript, with no tool definitions, so every provider accepts it. Tool
+   results are cut to `tool_result_retrim_chars`, and the transcript is limited
+   to its newest `source_max_chars`. The summarizer is told to treat the
+   transcript as data, not instructions.
+3. Replaces those turns with one summary row in the breadcrumb slot. A later
+   compaction passes the existing summary back as `<previous-summary>` so the
+   model updates it rather than starting over; there is never more than one
+   summary row. The summary is capped at `summary_max_chars`.
+4. Emits `HistoryTrimmed` with the summarized reason.
+
+The summary call is metered and budget-gated like any other model call, honors
+turn cancellation, and gives up after `timeout_secs` (`0` disables the
+deadline). If it fails, times out, is cancelled or returns nothing, history is
+left unchanged and the regular token-budget trim runs as before. That trim
+always runs after compaction and remains the hard bound.
+
+When the token budget is `0`, the threshold applies to the model's configured
+context window; with an unknown window compaction does not run.
+
+Compaction applies to structured agent sessions and the interactive CLI, which
+both keep the rewritten history for the next turn. Channel conversations,
+one-shot runs and other callers rebuild history from their own stores, so they
+keep whole-turn trimming only. `protect_first_n`, `protect_last_n`,
+`max_passes`, `summary_provider`, `identifier_policy` and
+`tool_result_trim_exempt` are not read; setting them produces a
+`context_compression_unsupported` warning.
+
 ## Tool context retention
 
 `keep_tool_context_turns` (runtime profile, default `2`) is the number of
@@ -181,3 +221,30 @@ Tool-result length limits are separate. `max_tool_result_chars` bounds an
 individual result when it is recorded; it does not trim conversation history.
 Provider-side context enforcement is also separate, though a provider overflow
 can trigger the runtime's reactive token-budget trim.
+
+## Settings with no effect
+
+These runtime profile settings are accepted for compatibility but nothing in
+the runtime reads them, so changing them does not change what is sent to the
+model:
+
+| Setting | Status |
+|---|---|
+| `history_pruning.keep_recent` | No effect. No runtime path reads it. |
+| `history_pruning.collapse_tool_results` | No effect. No runtime path reads it. Use `keep_tool_context_turns` to control how much tool output older turns carry. |
+| `context_compression.protect_first_n`, `protect_last_n`, `max_passes`, `identifier_policy`, `tool_result_trim_exempt` | No effect. [Summary compaction](#summary-compaction) does not read them. |
+
+`history_pruning.enabled` and `history_pruning.max_tokens` are not in this list:
+together they can lower the token budget, as described in
+[Token budget](#token-budget). To bound context, use `max_context_tokens`,
+`context_compact_ratio`, `max_history_messages`, and `keep_tool_context_turns`.
+
+`context_compression.summary_provider` is not in this list. Summary compaction
+does not read it either, but it selects the provider that writes dashboard
+conversation titles for an agent that sets no `summary_provider` of its own.
+
+Config validation reports a `context_compression_unsupported` warning for each
+of those five `context_compression` fields, and for `summary_provider`, that a
+profile sets to a non-default value. Enabling summary compaction does not
+produce it. The warning is logged when the config loads and returned to
+dashboard callers. The two `history_pruning` settings above produce no warning.

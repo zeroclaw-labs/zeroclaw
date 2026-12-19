@@ -209,6 +209,16 @@ expect_pass "shell multiline single-quoted text" b.sh
 printf 'text="first line\n# tracking #8519 is multiline shell text\nlast line"\n' > b.sh
 expect_pass "shell multiline double-quoted text" b.sh
 
+cat > b.sh <<'SH'
+printf '%s\n' \' 'Example ticket #8519'
+SH
+expect_pass "escaped apostrophe before a single-quoted argument" b.sh
+
+cat > b.sh <<'SH'
+printf '%s\n' \" "Example ticket #8519"
+SH
+expect_pass "escaped quote before a double-quoted argument" b.sh
+
 printf 'let text = "first line\n// tracking #8519 is multiline Rust text\nlast line";\n' > b.rs
 expect_pass "rust multiline string issue-like text" b.rs
 
@@ -379,6 +389,109 @@ expect_pass "gitignored and symlinked paths" b.rs
 
 printf '// Runs scripts/ci/run.sh from the crate root.\n' > crates/demo/src/b.rs
 expect_pass "path relative to an ancestor of the citing file" crates/demo/src/b.rs
+
+# ── TypeScript and TSX comments ─────────────────────────────────────────
+
+cat > a.ts <<'TS'
+const x = 1; // tracking #8519
+TS
+expect_fail "typescript line comment" a.ts "issue/PR refs"
+
+cat > a.ts <<'TS'
+/*
+ * tracking #8519 in a block comment
+ */
+export {};
+TS
+expect_fail "typescript block comment" a.ts "issue/PR refs"
+
+cat > a.tsx <<'TS'
+const el = <div>{/* tracking #8519 */}</div>;
+TS
+expect_fail "jsx comment" a.tsx "issue/PR refs"
+
+cat > a.tsx <<'TS'
+const el = <p>Don't</p>;
+// tracking #8519 after an apostrophe in JSX text
+TS
+expect_fail "quote string ends at its line break" a.tsx "issue/PR refs"
+
+cat > a.tsx <<'TS'
+const el = <b>bold</b>; // tracking #8519
+TS
+expect_fail "comment after a jsx closing tag" a.tsx "issue/PR refs"
+
+cat > a.tsx <<'TS'
+const el = <Pane alias={alias} />; // tracking #8519
+TS
+expect_fail "comment after a self-closing tag with an expression prop" a.tsx "issue/PR refs"
+
+cat > a.ts <<'TS'
+const r = /\/'/; // tracking #8519
+TS
+expect_fail "comment after a regex with an escaped slash" a.ts "issue/PR refs"
+
+cat > a.ts <<'TS'
+const r = /[/]'/; // tracking #8519
+TS
+expect_fail "comment after a regex with a slash in a class" a.ts "issue/PR refs"
+
+cat > a.ts <<'TS'
+const r = a / b; // tracking #8519
+TS
+expect_fail "comment after a division" a.ts "issue/PR refs"
+
+cat > a.ts <<'TS'
+const s = `${f({ a: 1 } /* tracking #8519 */)}`;
+TS
+expect_fail "comment inside a template interpolation" a.ts "issue/PR refs"
+
+cat > b.ts <<'TS'
+const a = "see // tracking #1234 inside a string";
+const b = 'it\'s // tracking #8519';
+const d = 'first line \
+// tracking #8519 continues the string';
+const c = 'x/* tracking #8519 */';
+const color = '#000'; // fill: #000
+it('keeps the scroll position (issue #6702)', () => {});
+TS
+expect_pass "typescript strings and color literals" b.ts
+
+cat > b.ts <<'TS'
+const t = `${x} // tracking #8519 ${f({ a: 1 })} // closes #4321`;
+const u = `${/[//]tracking #1234/.source}`;
+TS
+expect_pass "typescript template literal text" b.ts
+
+cat > b.ts <<'TS'
+// Docs: https://example.com/guide#1234
+const u = 'https://github.com/o/r/issues/1234';
+const r = /[//]tracking #1234/;
+TS
+expect_pass "typescript urls and regex literals" b.ts
+
+# A tree scan reports web TypeScript and nothing else: not dependencies, build
+# output, generated API files, TypeScript outside web/, or other languages
+# under web/.
+mkdir -p web/dist web/node_modules/pkg web/src/lib other
+for f in web/src/lib/app.ts web/src/lib/app.tsx web/dist/x.ts web/node_modules/pkg/x.ts \
+    web/src/lib/api-generated.ts web/src/lib/api-descriptions.ts web/src/lib/api-enums.ts \
+    other/x.ts web/tool.py; do
+    printf '# tracking #8519\n' > "$f"
+    case "$f" in *.ts | *.tsx) printf '// tracking #8519\n' > "$f" ;; esac
+done
+set +e
+out="$(bash "$gate" 2>&1)"
+status=$?
+set -e
+found="$({ grep -oE '^\./[^:]+' <<<"$out" || true; } | sort -u | tr '\n' ' ')"
+if [ "$status" -eq 1 ] && [ "$found" = "./web/src/lib/app.ts ./web/src/lib/app.tsx " ]; then
+    pass_count=$((pass_count + 1))
+else
+    echo "WRONG FILES: tree scan (status ${status}, reported: ${found})"
+    fail_count=$((fail_count + 1))
+fi
+rm -rf web other
 
 set +e
 scanner_out="$(bash "$gate" '/nonexistent/dir/xyz' 2>&1)"

@@ -303,7 +303,6 @@ impl Tool for SessionsListTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
-        #[allow(clippy::cast_possible_truncation)]
         let limit = args
             .get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -461,7 +460,6 @@ impl Tool for SessionsHistoryTool {
             return Ok(error.into_tool_result());
         }
 
-        #[allow(clippy::cast_possible_truncation)]
         let limit = args
             .get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -1211,6 +1209,7 @@ mod tests {
         SessionMetadata {
             key: key.to_string(),
             name: None,
+            title: None,
             created_at: Utc::now(),
             last_activity: Utc::now(),
             message_count,
@@ -2232,6 +2231,7 @@ mod tests {
         let old_chat = SessionMetadata {
             key: "telegram__old".into(),
             name: None,
+            title: None,
             created_at: Utc::now() - chrono::Duration::days(2),
             last_activity: Utc::now() - chrono::Duration::days(1),
             message_count: 1,

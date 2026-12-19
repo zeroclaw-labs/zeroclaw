@@ -345,7 +345,6 @@ pub(crate) async fn open_route_on(
 /// send window per DATA frame, and acknowledges what it has drained. A client
 /// that ignored this would be torn down by the daemon bridge after one window
 /// (the browser frontdoor's predecessor did exactly that).
-#[allow(clippy::too_many_arguments)]
 async fn pump_route(
     conn_id: u64,
     mut relay_io: DuplexStream,

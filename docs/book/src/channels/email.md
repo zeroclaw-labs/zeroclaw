@@ -101,12 +101,23 @@ Real-time delivery via Google Cloud Pub/Sub, no polling.
 
 {{#secret-config channels.gmail_push.<alias>.oauth_token}}
 
+A `webhook_secret` that begins with `enc2:` or `enc:` is read as stored
+ciphertext, not as the secret itself, and normally stops the config from
+loading. Choose a secret without either
+prefix, or store an existing one in 1Password and set `webhook_secret` to its
+`op://vault/item/field` reference.
+
 ### Setup
 
 1. Create a Google Cloud project, enable Gmail API and Pub/Sub API
 2. Create a Pub/Sub topic the Gmail service can publish to, set it as `topic`
-3. Authorize the agent's Gmail access and store the resulting token via the secret path above
-4. The agent watches for new-mail notifications and routes them to the bound agent
+3. Configure a non-empty `webhook_secret` and point your Pub/Sub push subscription
+   endpoint at `https://<your-gateway-host>/webhook/gmail?token=<webhook_secret>`
+   (or send `Authorization: Bearer <webhook_secret>` from an authenticating proxy).
+   Requests to `/webhook/gmail` fail closed with HTTP `401` when `webhook_secret`
+   is empty.
+4. Authorize the agent's Gmail access and store the resulting token via the secret path above
+5. The agent watches for new-mail notifications and routes them to the bound agent
 
 Gmail Push sends through the Gmail API using its own `oauth_token`, independently
 of SMTP. Omitting `smtp_host` and `from_address` disables sending only for an

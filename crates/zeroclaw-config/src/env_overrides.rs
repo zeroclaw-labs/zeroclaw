@@ -232,7 +232,7 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
                     .with_attrs(::serde_json::json!({
                         "section": section.path,
                         "alias": alias,
-                        "error": format!("{}", e),
+                        "error": e,
                     })),
                 "env override alias rejected by validator"
             );
@@ -392,6 +392,29 @@ mod tests {
                 .and_then(|c| c.base.api_key.as_deref()),
             Some("sk-ant-fixture"),
         );
+    }
+
+    #[tokio::test]
+    async fn walker_resolves_web_search_perplexity_api_key() {
+        let _guard = super::env_test_lock().await;
+        const NAME: &str = "ZEROCLAW_web_search__perplexity_api_key";
+        let env = EnvSnapshot::clear(&[NAME]);
+        env.set(NAME, "env-key");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.perplexity_api_key"));
+        assert_eq!(
+            config.web_search.perplexity_api_key.as_deref(),
+            Some("env-key")
+        );
+
+        // A blank value stays a recorded override with no key.
+        env.set(NAME, "");
+        let mut config = Config::default();
+        config.web_search.perplexity_api_key = Some("stored-key".to_string());
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.perplexity_api_key"));
+        assert_eq!(config.web_search.perplexity_api_key, None);
     }
 
     #[tokio::test]
@@ -751,6 +774,20 @@ mod tests {
                 .all(|notice| !notice.changes_file()),
             "an ignored variable is not a change to write"
         );
+    }
+
+    #[tokio::test]
+    async fn an_env_override_for_a_retired_voice_duplex_channel_is_ignored() {
+        let _lock = env_test_lock().await;
+        let _var = EnvVarGuard::set("ZEROCLAW_channels__voice_duplex__default__enabled", "true");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("a retired key does not fail");
+        assert!(applied.paths.is_empty());
+        assert!(config.migration_notices.iter().any(|notice| matches!(
+            notice,
+            crate::migration::MigrationNotice::IgnoredEnvOverride { variable, .. }
+                if variable == "ZEROCLAW_channels__voice_duplex__default__enabled"
+        )));
     }
 
     #[tokio::test]

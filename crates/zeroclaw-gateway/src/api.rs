@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use zeroclaw_config::schema::{ChannelAliasInfo, Config};
+use zeroclaw_infra::session_backend::StaleSettlement;
 use zeroclaw_memory::MemoryEntry;
 
 const MEMORY_API_CONTENT_MAX_CHARS: usize = 4096;
@@ -86,7 +87,7 @@ fn openrouter_credits_client(
 }
 
 fn integration_entry_json(
-    entry: &zeroclaw_runtime::integrations::IntegrationEntry,
+    entry: &zeroclaw_providers::integrations::IntegrationEntry,
 ) -> serde_json::Value {
     serde_json::json!({
         "name": &entry.name,
@@ -429,17 +430,16 @@ pub async fn handle_api_status(
     let agent_alias = query.agent.as_deref().filter(|s| !s.trim().is_empty());
     let (model_provider, model, temperature, memory_backend) =
         match agent_alias.and_then(|alias| config.agent(alias).map(|a| (alias, a))) {
-            Some((alias, agent)) => {
+            Some((alias, _)) => {
                 let AgentModel {
                     provider_ref,
                     model,
                     temperature,
                 } = agent_model(&config, alias).unwrap_or_default();
-                let backend_kind = agent.memory.backend;
-                let backend = serde_json::to_value(backend_kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_else(|| format!("{backend_kind:?}").to_lowercase());
+                // Report the effective backend, not the per-agent selector:
+                // only markdown and none override the install-wide
+                // `[memory].backend`.
+                let backend = zeroclaw_memory::configured_memory_backend(&config, Some(alias));
                 (provider_ref, model, temperature, backend)
             }
             None => (
@@ -516,9 +516,13 @@ pub async fn handle_api_tools(
     let tools: Vec<serde_json::Value> = registry
         .iter()
         .map(|spec| {
+            let display_description =
+                zeroclaw_tools::mcp_context::unwrap_mcp_tool_description_for_display(
+                    &spec.description,
+                );
             let mut tool = serde_json::json!({
                 "name": spec.name,
-                "description": spec.description,
+                "description": display_description,
                 "parameters": spec.parameters,
             });
             if let Some(output) = &spec.output {
@@ -1086,7 +1090,7 @@ pub async fn handle_api_integrations(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let integrations: Vec<serde_json::Value> = entries.iter().map(integration_entry_json).collect();
 
@@ -1103,13 +1107,13 @@ pub async fn handle_api_integrations_settings(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let mut settings = serde_json::Map::new();
     for entry in &entries {
         let enabled = matches!(
             entry.status,
-            zeroclaw_runtime::integrations::IntegrationStatus::Active
+            zeroclaw_providers::integrations::IntegrationStatus::Active
         );
         settings.insert(
             entry.name.clone(),
@@ -2048,6 +2052,13 @@ pub async fn handle_api_sessions_list(
             if let Some(name) = meta.name {
                 entry["name"] = serde_json::Value::String(name);
             }
+            // A generated title is listed only while titling is on, so turning
+            // it off restores the id label without deleting stored titles.
+            if config.gateway.session_titles
+                && let Some(title) = meta.title.filter(|title| !title.is_empty())
+            {
+                entry["title"] = serde_json::Value::String(title);
+            }
             entry
         })
         .collect();
@@ -2483,8 +2494,76 @@ pub async fn handle_api_session_abort(
             "session abort requested"
         );
         Json(serde_json::json!({ "status": "aborted" })).into_response()
+    } else if settle_stale_running_state(&state, &id) {
+        Json(serde_json::json!({ "status": "aborted" })).into_response()
     } else {
         Json(serde_json::json!({ "status": "no_active_response" })).into_response()
+    }
+}
+
+/// Clear a stored `running` row that no registered turn owns, so a Stop request
+/// can end a session whose terminal state write was lost.
+///
+/// Returns true when the row was settled to `idle`. The whole decision runs
+/// under the cancel-token lock: the row's turn identity is read, checked
+/// against the registry, and settled before the lock is released. Turn
+/// admission takes the same lock before it publishes `running`, so no turn can
+/// be admitted between the stale check and the settlement, and the conditional
+/// write keeps a row that already switched to a newer turn id.
+///
+/// Only a `gw_` transcript row is a gateway row. The provider treats `gw_x`,
+/// `rpc_x` and `x` as one durable session, so the absence of a gateway cancel
+/// token says nothing about an RPC-owned turn: those rows are left alone.
+fn settle_stale_running_state(state: &AppState, id: &str) -> bool {
+    let Some(ref backend) = state.session_backend else {
+        return false;
+    };
+    let session_key = resolve_gateway_session_key(id, |key| backend.session_exists(key));
+    if !session_key.starts_with(GW_SESSION_PREFIX) {
+        return false;
+    }
+    let tokens = state
+        .cancel_tokens
+        .lock()
+        .expect("cancel_tokens lock poisoned");
+    let observed_turn_id = match backend.get_session_state(&session_key) {
+        Ok(Some(ref stored)) if stored.state == "running" => stored.turn_id.clone(),
+        _ => return false,
+    };
+    if tokens.contains_key(&session_key) {
+        return false;
+    }
+    match backend.settle_stale_session_state(&session_key, observed_turn_id.as_deref()) {
+        Ok(StaleSettlement::Settled) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                    .with_attrs(::serde_json::json!({
+                        "session_key": session_key,
+                        "turn_id": observed_turn_id,
+                    })),
+                "session abort settled a stale running state"
+            );
+            true
+        }
+        Ok(StaleSettlement::Superseded) => false,
+        Ok(StaleSettlement::Unsupported) => false,
+        Err(error) => {
+            // A failed settlement leaves the row to the next attempt; the
+            // failure is logged rather than reported as a successful abort.
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "session_key": session_key,
+                        "turn_id": observed_turn_id,
+                        "error": error.to_string(),
+                    })),
+                "session abort could not settle a stale running state"
+            );
+            false
+        }
     }
 }
 
@@ -3424,13 +3503,97 @@ pub(crate) mod tests {
         assert!(json["restart_hint"].as_str().is_some());
     }
 
+    #[tokio::test]
+    async fn api_status_reports_the_effective_memory_backend_for_an_agent() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.memory.backend = "postgres.default".into();
+        config.agents.insert(
+            "worker".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+
+        // Only markdown and none override the install-wide backend; every
+        // SQL/vector selector inherits `[memory].backend`. The install-wide
+        // value varies per case so postgres and lucid cannot pass by matching
+        // their own selector.
+        for (install_wide, selector, expected) in [
+            ("postgres.default", MemoryBackendKind::Sqlite, "postgres"),
+            ("postgres.default", MemoryBackendKind::Qdrant, "postgres"),
+            ("sqlite.default", MemoryBackendKind::Postgres, "sqlite"),
+            ("sqlite.default", MemoryBackendKind::Lucid, "sqlite"),
+            ("postgres.default", MemoryBackendKind::Markdown, "markdown"),
+            ("postgres.default", MemoryBackendKind::None, "none"),
+        ] {
+            config.memory.backend = install_wide.into();
+            config.agents.get_mut("worker").unwrap().memory.backend = selector;
+
+            let response = handle_api_status(
+                State(test_state(config.clone())),
+                HeaderMap::new(),
+                Query(StatusQuery {
+                    agent: Some("worker".into()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let json = response_json(response).await;
+            assert_eq!(
+                json["memory_backend"],
+                serde_json::json!(expected),
+                "selector {selector:?} under {install_wide} must report the effective backend"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_status_reports_markdown_for_an_unknown_install_wide_memory_backend() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.memory.backend = "custom.default".into();
+        config.agents.insert(
+            "worker".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+
+        for (selector, expected) in [
+            (MemoryBackendKind::Sqlite, "markdown"),
+            (MemoryBackendKind::Markdown, "markdown"),
+            (MemoryBackendKind::None, "none"),
+        ] {
+            config.agents.get_mut("worker").unwrap().memory.backend = selector;
+
+            let response = handle_api_status(
+                State(test_state(config.clone())),
+                HeaderMap::new(),
+                Query(StatusQuery {
+                    agent: Some("worker".into()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let json = response_json(response).await;
+            assert_eq!(
+                json["memory_backend"],
+                serde_json::json!(expected),
+                "selector {selector:?} must resolve the unknown install-wide kind"
+            );
+        }
+    }
+
     #[test]
     fn integration_entry_json_derives_category_label_from_category() {
-        let entry = zeroclaw_runtime::integrations::IntegrationEntry {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
             name: "Browser".into(),
             description: "Run browser automation".into(),
-            category: zeroclaw_runtime::integrations::IntegrationCategory::ToolsAutomation,
-            status: zeroclaw_runtime::integrations::IntegrationStatus::Active,
+            category: zeroclaw_providers::integrations::IntegrationCategory::ToolsAutomation,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Active,
             key: None,
         };
 
@@ -3444,11 +3607,11 @@ pub(crate) mod tests {
 
     #[test]
     fn integration_entry_json_exposes_config_key() {
-        let entry = zeroclaw_runtime::integrations::IntegrationEntry {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
             name: "Z.AI".into(),
             description: String::new(),
-            category: zeroclaw_runtime::integrations::IntegrationCategory::AiModel,
-            status: zeroclaw_runtime::integrations::IntegrationStatus::Available,
+            category: zeroclaw_providers::integrations::IntegrationCategory::AiModel,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Available,
             key: Some("zai".into()),
         };
 
@@ -3619,6 +3782,36 @@ pub(crate) mod tests {
             tool_names(state.clone(), Some("   ")).await,
             vec!["default_tool".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn handle_api_tools_unwraps_mcp_description_fence_for_dashboard_display() {
+        use zeroclaw_api::tool::ToolSpec;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.require_pairing = false;
+        let mut state = test_state(config);
+
+        let wrapped = zeroclaw_tools::mcp_context::wrap_mcp_tool_description(
+            "fs__list_dir",
+            Some("List <dir> & files"),
+        );
+        state.tools_registry = Arc::new(vec![
+            ToolSpec::new("fs__list_dir", wrapped, serde_json::json!({})),
+            ToolSpec::new("shell", "Run shell command", serde_json::json!({})),
+        ]);
+
+        let response = handle_api_tools(
+            State(state),
+            HeaderMap::new(),
+            Query(ToolsQuery { agent: None }),
+        )
+        .await
+        .into_response();
+        let body = response_json(response).await;
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["description"], "List <dir> & files");
+        assert_eq!(tools[1]["description"], "Run shell command");
     }
 
     #[test]
@@ -4302,6 +4495,72 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn sessions_list_shows_a_generated_title_only_while_titling_is_on() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        for key in ["gw_titled", "gw_named"] {
+            backend
+                .append(
+                    key,
+                    &zeroclaw_providers::ChatMessage::user("plan the migration"),
+                )
+                .unwrap();
+            backend.set_session_agent_alias(key, "default").unwrap();
+        }
+        assert!(
+            backend
+                .set_generated_session_title(
+                    "gw_titled",
+                    "Postgres migration",
+                    backend.transcript_token("gw_titled"),
+                )
+                .unwrap()
+        );
+        backend.set_session_name("gw_named", "Billing DB").unwrap();
+
+        let listed = |enabled: bool| {
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.gateway.session_titles = enabled;
+            let state = test_state_with_session_backend(config, backend.clone());
+            async move {
+                let response = handle_api_sessions_list(State(state), HeaderMap::new())
+                    .await
+                    .into_response();
+                assert_eq!(response.status(), StatusCode::OK);
+                let json = response_json(response).await;
+                let row = |id: &str| {
+                    json["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|s| s["session_id"] == id)
+                        .cloned()
+                        .unwrap()
+                };
+                (row("titled"), row("named"))
+            }
+        };
+
+        let (titled, named) = listed(true).await;
+        assert_eq!(titled["title"], "Postgres migration");
+        assert!(titled.get("name").is_none());
+        assert_eq!(named["name"], "Billing DB");
+        assert!(named.get("title").is_none());
+
+        // Turned off: the id label comes back and the stored title survives.
+        let (titled, _) = listed(false).await;
+        assert!(titled.get("title").is_none());
+        assert_eq!(
+            backend
+                .get_session_metadata("gw_titled")
+                .and_then(|meta| meta.title)
+                .as_deref(),
+            Some("Postgres migration")
+        );
+    }
+
+    #[tokio::test]
     async fn session_message_post_persists_and_broadcasts_to_session() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = zeroclaw_config::schema::Config {
@@ -4649,6 +4908,362 @@ pub(crate) mod tests {
             "underscore display ids must resolve to gw_ + id, not the bare id"
         );
         assert!(token.is_cancelled());
+    }
+
+    /// A backend that keeps one row's state in memory, so the abort route can
+    /// be exercised without a SQLite file.
+    struct StateOnlyBackend {
+        /// The single stored row. Kept keyed so `session_exists` answers like a
+        /// real backend: the abort route resolves a display id against stored
+        /// keys, and a stand-in that claims every key exists would resolve it
+        /// past the row it is meant to test.
+        state: std::sync::Mutex<Option<(String, zeroclaw_infra::session_backend::SessionState)>>,
+    }
+
+    impl StateOnlyBackend {
+        fn with_state(state: &str) -> Self {
+            Self::with_state_at("gw_operator-1", state)
+        }
+
+        fn with_state_at(key: &str, state: &str) -> Self {
+            Self {
+                state: std::sync::Mutex::new(Some((
+                    key.to_string(),
+                    zeroclaw_infra::session_backend::SessionState {
+                        state: state.to_string(),
+                        turn_id: Some("turn-1".to_string()),
+                        turn_started_at: None,
+                    },
+                ))),
+            }
+        }
+
+        fn state(&self) -> String {
+            self.state
+                .lock()
+                .expect("state lock")
+                .as_ref()
+                .expect("row still exists")
+                .1
+                .state
+                .clone()
+        }
+
+        fn turn_id(&self) -> Option<String> {
+            self.state
+                .lock()
+                .expect("state lock")
+                .as_ref()
+                .expect("row still exists")
+                .1
+                .turn_id
+                .clone()
+        }
+    }
+
+    impl zeroclaw_infra::session_backend::SessionBackend for StateOnlyBackend {
+        fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+            Vec::new()
+        }
+        fn append(
+            &self,
+            _session_key: &str,
+            _message: &zeroclaw_providers::ChatMessage,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn session_exists(&self, session_key: &str) -> bool {
+            self.state
+                .lock()
+                .expect("state lock")
+                .as_ref()
+                .is_some_and(|(key, _)| key == session_key)
+        }
+        fn get_session_state(
+            &self,
+            session_key: &str,
+        ) -> std::io::Result<Option<zeroclaw_infra::session_backend::SessionState>> {
+            Ok(self
+                .state
+                .lock()
+                .expect("state lock")
+                .as_ref()
+                .filter(|(key, _)| key == session_key)
+                .map(|(_, stored)| stored.clone()))
+        }
+        fn set_session_state(
+            &self,
+            session_key: &str,
+            state: &str,
+            turn_id: Option<&str>,
+        ) -> std::io::Result<()> {
+            if let Some((key, stored)) = self.state.lock().expect("state lock").as_mut()
+                && key == session_key
+            {
+                stored.state = state.to_string();
+                stored.turn_id = turn_id.map(str::to_owned);
+            }
+            Ok(())
+        }
+        fn settle_stale_session_state(
+            &self,
+            session_key: &str,
+            observed_turn_id: Option<&str>,
+        ) -> std::io::Result<zeroclaw_infra::session_backend::StaleSettlement> {
+            // Mirror the SQLite predicate: only the observed turn is cleared.
+            let mut guard = self.state.lock().expect("state lock");
+            let Some((key, stored)) = guard.as_mut() else {
+                return Ok(zeroclaw_infra::session_backend::StaleSettlement::Superseded);
+            };
+            if key != session_key
+                || stored.state != "running"
+                || stored.turn_id.as_deref() != observed_turn_id
+            {
+                return Ok(zeroclaw_infra::session_backend::StaleSettlement::Superseded);
+            }
+            stored.state = "idle".to_string();
+            stored.turn_id = None;
+            Ok(zeroclaw_infra::session_backend::StaleSettlement::Settled)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_abort_settles_a_stale_running_row() {
+        // No turn is registered, but the row still says `running`: the
+        // terminal state write of an earlier turn was lost. Stop must clear it
+        // rather than answer `no_active_response` and leave every reader
+        // locked until the next start recovers the row.
+        let backend = std::sync::Arc::new(StateOnlyBackend::with_state("running"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "aborted");
+        assert_eq!(backend.state(), "idle", "the stale running row is cleared");
+    }
+
+    #[tokio::test]
+    async fn session_abort_leaves_an_idle_row_alone() {
+        let backend = std::sync::Arc::new(StateOnlyBackend::with_state("idle"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "no_active_response");
+        assert_eq!(backend.state(), "idle");
+    }
+
+    #[tokio::test]
+    async fn session_abort_does_not_settle_a_row_whose_turn_is_registered() {
+        // A live turn owns its row: the abort cancels it and leaves the state
+        // write to the turn, which is what clears `running` when it ends.
+        let backend = std::sync::Arc::new(StateOnlyBackend::with_state("running"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                "gw_operator-1".to_string(),
+                std::sync::Arc::new(token.clone()),
+            );
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "aborted");
+        assert!(token.is_cancelled());
+        assert_eq!(
+            backend.state(),
+            "running",
+            "the running turn, not the abort route, ends the turn's state"
+        );
+    }
+
+    /// A backend that admits a new turn exactly between the stale check and the
+    /// settlement, which is the interleaving the ownership check has to survive.
+    struct AdmissionRaceBackend {
+        inner: StateOnlyBackend,
+        key: &'static str,
+    }
+
+    impl zeroclaw_infra::session_backend::SessionBackend for AdmissionRaceBackend {
+        fn load(&self, key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+            self.inner.load(key)
+        }
+        fn append(
+            &self,
+            key: &str,
+            message: &zeroclaw_providers::ChatMessage,
+        ) -> std::io::Result<()> {
+            self.inner.append(key, message)
+        }
+        fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+            self.inner.remove_last(key)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            self.inner.list_sessions()
+        }
+        fn session_exists(&self, key: &str) -> bool {
+            self.inner.session_exists(key)
+        }
+        fn get_session_state(
+            &self,
+            key: &str,
+        ) -> std::io::Result<Option<zeroclaw_infra::session_backend::SessionState>> {
+            self.inner.get_session_state(key)
+        }
+        fn settle_stale_session_state(
+            &self,
+            session_key: &str,
+            observed_turn_id: Option<&str>,
+        ) -> std::io::Result<zeroclaw_infra::session_backend::StaleSettlement> {
+            // The caller already observed `turn-1`; a new gateway turn is
+            // admitted and publishes its own id right here, before the write.
+            self.inner
+                .set_session_state(self.key, "running", Some("turn-2"))?;
+            self.inner
+                .settle_stale_session_state(session_key, observed_turn_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_abort_leaves_a_turn_admitted_after_the_stale_check() {
+        // A turn can be admitted between the read of the row and the settlement.
+        // Settlement matches on the observed turn id, so the row the new turn
+        // published keeps its state instead of being closed by the abort.
+        let backend = std::sync::Arc::new(AdmissionRaceBackend {
+            inner: StateOnlyBackend::with_state("running"),
+            key: "gw_operator-1",
+        });
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let settled = settle_stale_running_state(&state, "operator-1");
+
+        assert!(!settled, "an abort must not claim a turn it did not stop");
+        assert_eq!(backend.inner.state(), "running");
+        assert_eq!(
+            backend.inner.turn_id().as_deref(),
+            Some("turn-2"),
+            "the newer turn keeps ownership of the row"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_abort_leaves_an_rpc_owned_row_alone() {
+        // The provider treats `rpc_x`, `gw_x` and `x` as one durable session, so
+        // a missing gateway cancel token does not prove an RPC turn is inactive.
+        // A stored row owned by the RPC turn, not by a gateway turn.
+        let backend =
+            std::sync::Arc::new(StateOnlyBackend::with_state_at("rpc_operator-1", "running"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let settled = settle_stale_running_state(&state, "rpc_operator-1");
+
+        assert!(!settled, "a gateway abort does not settle an RPC row");
+        assert_eq!(backend.state(), "running");
+    }
+
+    #[tokio::test]
+    async fn session_abort_does_not_report_success_when_settlement_fails() {
+        // A failed settlement leaves the row for the next attempt; answering
+        // `aborted` here would tell the operator the session stopped.
+        struct UnsupportedBackend(StateOnlyBackend);
+        impl zeroclaw_infra::session_backend::SessionBackend for UnsupportedBackend {
+            fn load(&self, key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+                self.0.load(key)
+            }
+            fn append(
+                &self,
+                key: &str,
+                message: &zeroclaw_providers::ChatMessage,
+            ) -> std::io::Result<()> {
+                self.0.append(key, message)
+            }
+            fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+                self.0.remove_last(key)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                self.0.list_sessions()
+            }
+            fn session_exists(&self, key: &str) -> bool {
+                self.0.session_exists(key)
+            }
+            fn get_session_state(
+                &self,
+                key: &str,
+            ) -> std::io::Result<Option<zeroclaw_infra::session_backend::SessionState>>
+            {
+                self.0.get_session_state(key)
+            }
+            // No `settle_stale_session_state` override: the default reports
+            // `Unsupported`, as a backend that cannot express the condition does.
+        }
+        let backend =
+            std::sync::Arc::new(UnsupportedBackend(StateOnlyBackend::with_state("running")));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "no_active_response");
+        assert_eq!(
+            backend.0.state(),
+            "running",
+            "an unsettled row stays running"
+        );
     }
 
     #[tokio::test]
