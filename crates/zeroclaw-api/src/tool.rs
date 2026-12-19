@@ -25,13 +25,16 @@ pub trait CredentialApprover: std::fmt::Debug + Send + Sync {
 
 /// Per-call execution inputs supplied by the turn owner.
 ///
-/// The token is a handle to the owner's cancellation state. Spawned tasks do
-/// not inherit the task-local scope; capture the context or a child token
-/// before spawning work that should stop with the call.
+/// The token is a handle to the owner's cancellation state. The optional
+/// agent alias identifies the agent executing this call, not the agent that
+/// constructed the tool or the principal that initiated the turn. Spawned
+/// tasks do not inherit the task-local scope; pass the context explicitly
+/// when continuing the same call.
 #[derive(Debug, Clone, Default)]
 pub struct ToolExecutionContext {
     cancellation_token: Option<CancellationToken>,
     credential_approver: Option<Arc<dyn CredentialApprover>>,
+    agent_alias: Option<std::sync::Arc<str>>,
 }
 
 /// The execution future was dropped because its owner cancelled the call.
@@ -44,6 +47,7 @@ impl ToolExecutionContext {
         Self {
             cancellation_token,
             credential_approver: None,
+            agent_alias: None,
         }
     }
 
@@ -70,6 +74,20 @@ impl ToolExecutionContext {
         }
     }
 
+    /// Bind the effective agent selected by the host for this call. An
+    /// unscoped turn supplies `None`; never derive this from tool arguments.
+    #[must_use]
+    pub fn with_agent_alias(mut self, alias: Option<&str>) -> Self {
+        self.agent_alias = alias
+            .filter(|alias| !alias.trim().is_empty())
+            .map(Into::into);
+        self
+    }
+
+    pub fn agent_alias(&self) -> Option<&str> {
+        self.agent_alias.as_deref()
+    }
+
     pub fn cancellation_token(&self) -> Option<&CancellationToken> {
         self.cancellation_token.as_ref()
     }
@@ -81,8 +99,9 @@ impl ToolExecutionContext {
 
     /// Scope the future and drop it when the token is cancelled.
     ///
-    /// An empty context masks any outer token. Cancellation wins when both
-    /// branches are ready, and a pre-cancelled token never polls the future.
+    /// An empty context masks any outer token and agent. Cancellation wins
+    /// when both branches are ready, and a pre-cancelled token never polls
+    /// the future.
     /// Dropping a future does not undo side effects or await child cleanup.
     pub async fn run<T>(
         &self,
@@ -771,8 +790,26 @@ mod tests {
 
         ToolExecutionContext::default()
             .with_credential_approver(Arc::new(ApproveRead))
+            .with_agent_alias(Some("Parent"))
             .run(async {
                 assert!(ToolExecutionContext::request_credential_approval(&request).await);
+                ToolExecutionContext::new(None)
+                    .with_agent_alias(Some("Worker"))
+                    .inherit_credential_approver()
+                    .run(async {
+                        assert_eq!(
+                            ToolExecutionContext::current().unwrap().agent_alias(),
+                            Some("Worker")
+                        );
+                        assert!(ToolExecutionContext::request_credential_approval(&request).await);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    ToolExecutionContext::current().unwrap().agent_alias(),
+                    Some("Parent")
+                );
                 request.operation = "delete_file".into();
                 assert!(!ToolExecutionContext::request_credential_approval(&request).await);
                 Ok(())
@@ -786,7 +823,8 @@ mod tests {
     async fn tool_context_masks_and_restores_nested_scopes() {
         assert!(ToolExecutionContext::current().is_none());
         let token = CancellationToken::new();
-        let context = ToolExecutionContext::new(Some(token.clone()));
+        let context =
+            ToolExecutionContext::new(Some(token.clone())).with_agent_alias(Some("Parent"));
         let observed = context
             .run(async {
                 assert!(
@@ -795,8 +833,13 @@ mod tests {
                         .cancellation_token()
                         .is_some()
                 );
+                assert_eq!(
+                    ToolExecutionContext::current().unwrap().agent_alias(),
+                    Some("Parent")
+                );
                 let error = ToolExecutionContext::default()
                     .run::<()>(async {
+                        assert_eq!(ToolExecutionContext::current().unwrap().agent_alias(), None);
                         assert!(
                             ToolExecutionContext::current()
                                 .unwrap()
@@ -811,6 +854,10 @@ mod tests {
                     .await
                     .unwrap_err();
                 assert_eq!(error.to_string(), "inner failure");
+                assert_eq!(
+                    ToolExecutionContext::current().unwrap().agent_alias(),
+                    Some("Parent")
+                );
                 Ok(ToolExecutionContext::current()
                     .unwrap()
                     .cancellation_token()
