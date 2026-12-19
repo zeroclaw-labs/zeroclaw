@@ -46,7 +46,7 @@ const CONFIG_PATHS = ['/config', '/setup'];
 
 /** Chat: the agent list and an agent's chat, not its workspace files. */
 function isChatPath(pathname: string): boolean {
-  if (pathname === '/agents' || pathname === '/agent') return true;
+  if (pathname === '/agent-workspace' || pathname === '/agents' || pathname === '/agent') return true;
   return /^\/agent\/[^/]+(?:\/new)?$/.test(pathname);
 }
 

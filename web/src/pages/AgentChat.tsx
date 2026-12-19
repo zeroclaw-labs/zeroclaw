@@ -202,10 +202,12 @@ interface ChatUrlRequest {
 export function AgentChatInner({
   agentAlias,
   onStatus,
+  simplified = false,
   urlRequest,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
+  simplified?: boolean;
   urlRequest?: ChatUrlRequest;
 }) {
   const {
@@ -889,7 +891,7 @@ export function AgentChatInner({
           paint over the `z-50` menus. While a picker is open the header rises
           to `z-20`, so in a stacked split view its menu stays above the next
           pane's header. */}
-      <div className="@container/chat-header relative z-10 has-[[aria-expanded=true]]:z-20 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
+      {!simplified && <div className="@container/chat-header relative z-10 has-[[aria-expanded=true]]:z-20 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
         <div className="flex items-center gap-2 min-w-0">
           <Bot className="h-4 w-4 shrink-0 text-pc-accent" />
           <span className="text-sm font-medium text-pc-text truncate">{agentAlias}</span>
@@ -960,7 +962,7 @@ export function AgentChatInner({
             </span>
           )}
         </div>
-      </div>
+      </div>}
 
       {error && (
         <div className="px-4 py-2 border-b border-status-error/20 bg-status-error/10 text-status-error flex items-center gap-2 text-sm animate-fade-in">
@@ -981,7 +983,7 @@ export function AgentChatInner({
         </div>
       )}
 
-      {messages.length > 0 && (
+      {!simplified && messages.length > 0 && (
         <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
           <Button
             variant="ghost"
