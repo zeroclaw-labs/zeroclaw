@@ -193,6 +193,12 @@ cli-sop-validate-about = SOP 定義を検証
 cli-sop-show-about = SOP の詳細を表示
 cli-migrate-openclaw-about = OpenClaw ワークスペースからこの ZeroClaw ワークスペースにメモリをインポート
 cli-migrate-openclaw-qdrant-unsupported = Qdrant は現在、OpenClaw の移行先としてサポートされていません。memory.backend を sqlite、lucid、または markdown に設定して再試行してください。
+cli-migrate-openclaw-target-agent = エージェント: {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = markdown メモリバックエンドでは --agent はサポートされていません
+cli-migrate-openclaw-agent-not-configured = エージェント '{$alias}' は設定されていません。設定済みのエージェント: {$agents}
+cli-migrate-openclaw-no-agents = (なし)
+cli-migrate-openclaw-agent-choice-required = 複数のエージェントが設定されています ({$agents})。--agent <alias> でインポートしたメモリを受け取るエージェントを指定してください
+cli-migrate-openclaw-agent-backend-incompatible = エージェント '{$alias}' は {$backend} メモリバックエンドを使用しているため、インストール全体の {$store} ストアにインポートされたメモリを読み取れません。インストール全体のストアを使うエージェントを選ぶか、移行前に agents.{$alias}.memory.backend を変更してください。
 cli-agent-long-about =
     AI エージェントループを起動します。
 

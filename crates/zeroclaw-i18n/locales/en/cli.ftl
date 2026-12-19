@@ -224,6 +224,12 @@ cli-sop-show-about = Show details of an SOP
 
 cli-migrate-openclaw-about = Import memory from an OpenClaw workspace into this ZeroClaw workspace
 cli-migrate-openclaw-qdrant-unsupported = Qdrant is not currently supported as an OpenClaw migration target. Set memory.backend to sqlite, lucid, or markdown and retry.
+cli-migrate-openclaw-target-agent = Agent:  {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = --agent is not supported with the markdown memory backend
+cli-migrate-openclaw-agent-not-configured = Agent '{$alias}' is not configured. Configured agents: {$agents}
+cli-migrate-openclaw-no-agents = (none)
+cli-migrate-openclaw-agent-choice-required = Several agents are configured ({$agents}); pass --agent <alias> to choose which one receives the imported memory
+cli-migrate-openclaw-agent-backend-incompatible = Agent '{$alias}' uses the {$backend} memory backend and cannot read memory imported into the install-wide {$store} store. Choose an agent that uses the install-wide store, or change agents.{$alias}.memory.backend before migrating.
 
 cli-agent-long-about =
     Start the AI agent loop.
