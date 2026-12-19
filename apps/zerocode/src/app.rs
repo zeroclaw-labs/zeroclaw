@@ -1595,6 +1595,9 @@ async fn switch_mode(
     if *mode == Mode::Chat && next != Mode::Chat {
         chat_pane.on_pane_blur();
     }
+    if *mode == Mode::Acp && next != Mode::Acp {
+        acp_pane.on_pane_blur();
+    }
     if dispatch_state.rpc_allowed() {
         match next {
             Mode::Acp => acp_pane.refresh_if_inactive().await,

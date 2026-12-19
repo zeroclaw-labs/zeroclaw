@@ -127,6 +127,10 @@ impl Acp {
         self.inner.close_session(session_id).await
     }
 
+    pub(crate) fn on_pane_blur(&mut self) {
+        self.inner.on_pane_blur();
+    }
+
     pub(crate) async fn refresh_if_inactive(&mut self) {
         self.inner.refresh_if_inactive().await;
     }

@@ -584,6 +584,31 @@ zc-model-catalog-failed = Could not load models for the active model_provider: {
 zc-model-catalog-loading = Loading models…
 zc-model-provider-catalog-failed = Could not load model_providers: { $error }
 
+# Chat provider picker and agent defaults
+zc-chat-provider-title = Choose provider
+zc-chat-provider-session = { $key }  This session
+zc-chat-provider-default = { $key }  Save as agent default…
+zc-chat-provider-confirm = Save agent default?
+zc-chat-provider-agent = Agent  { $agent }
+zc-chat-provider-profile = Profile  { $profile }
+zc-chat-provider-warning = Saves to config. Session overrides stay active.
+zc-chat-provider-cancel = { $key }  Cancel
+zc-chat-provider-save = { $key }  Save
+zc-chat-provider-resize = Enlarge to save
+zc-chat-provider-space = Space
+zc-chat-provider-saving = Saving default…
+zc-chat-provider-pending = Pending · { $profile }
+zc-chat-provider-applied = Applied live · { $profile }
+zc-chat-provider-saved = Default saved · { $profile }
+zc-chat-provider-reload = Saved · Reload required
+zc-chat-provider-rejected = Saved · Session rejected change
+zc-chat-provider-stale = Settings changed. Reopen the picker to try again.
+zc-chat-provider-unavailable = Cannot verify the current settings. No change saved.
+zc-chat-provider-failed = Could not confirm the save. Check Config before retrying.
+zc-chat-provider-last = Last reply
+zc-chat-provider-overridden = Default saved · Session override active
+zc-chat-provider-in-flight = A default change is already pending.
+
 zc-chat-label-you = You:
 zc-chat-label-agent = Agent:
 zc-chat-time-today = Today { $time }
