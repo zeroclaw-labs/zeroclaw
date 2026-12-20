@@ -12,6 +12,10 @@ use zeroclaw_api::platform::is_android;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::ShellTarget;
 
+// Standalone MIT-licensed parser, copied from
+// https://github.com/Mattbusel/throng/blob/9714afbaeda2af2664eabe7be4f477238c3b626e/integrations/rust/throng_counts.rs
+mod throng_counts;
+
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
@@ -385,8 +389,13 @@ impl Tool for ShellTool {
             cmd.env("PATH", android_child_path(tui_path, &ambient));
         }
 
-        let mut result =
-            run_shell_command(cmd, self.timeout_secs, self.security.shell_max_memory_mb).await;
+        let mut result = capture_shell_command(
+            cmd,
+            self.timeout_secs,
+            self.security.shell_max_memory_mb,
+            Some(command),
+        )
+        .await;
 
         // The command ran inside an ephemeral workspace: any files it wrote are
         // invisible on the host and discarded at session end
@@ -407,9 +416,37 @@ impl Tool for ShellTool {
 /// bounded independently of the child's resident-memory threshold.
 #[doc(hidden)]
 pub async fn run_shell_command(
+    cmd: tokio::process::Command,
+    timeout_secs: u64,
+    memory_mb: u64,
+) -> ToolResult {
+    capture_shell_command(cmd, timeout_secs, memory_mb, None).await
+}
+
+/// Runner counts for SOP bindings. Never infer command success from output.
+fn test_summary(command: &str, stdout: &str, stderr: &str) -> Option<serde_json::Value> {
+    if command.contains([';', '|', '&', '\n', '`', '$']) {
+        return None;
+    }
+    let mut words = command.split_whitespace();
+    let runner = match words.next()? {
+        "cargo" if words.next()? == "test" => "cargo test",
+        "python" | "python3" if words.next()? == "-m" => words.next()?,
+        "npx" | "pnpm" | "yarn" | "bunx" => words.next()?,
+        name => name,
+    };
+    let counts = throng_counts::parse_counts(runner, stdout, stderr)?;
+    Some(json!({"test_summary": {
+        "runner": runner, "passed": counts.passed, "failed": counts.failed,
+        "ignored": counts.ignored, "filtered": counts.filtered,
+    }}))
+}
+
+async fn capture_shell_command(
     mut cmd: tokio::process::Command,
     timeout_secs: u64,
     memory_mb: u64,
+    command: Option<&str>,
 ) -> ToolResult {
     // A process group alone still inherits the daemon's controlling terminal.
     // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
@@ -473,13 +510,24 @@ pub async fn run_shell_command(
             // copy into the model-visible text.
             let used_stdout_as_error =
                 !success && stderr.trim_end().is_empty() && !stdout.trim_end().is_empty();
+            let mut output = if used_stdout_as_error {
+                ToolOutput::default()
+            } else {
+                ToolOutput::text(stdout.clone())
+            };
+            if stdout_capture.complete
+                && stderr_capture.complete
+                && !stdout_capture.truncated
+                && !stderr_capture.truncated
+                && stdout.len() <= MAX_OUTPUT_BYTES
+                && stderr.len() <= MAX_OUTPUT_BYTES
+                && let Some(data) = command.and_then(|cmd| test_summary(cmd, &stdout, &stderr))
+            {
+                output = ToolOutput::json_with_text(data, output.into_string());
+            }
             return ToolResult {
                 success,
-                output: if used_stdout_as_error {
-                    ToolOutput::default()
-                } else {
-                    stdout.clone().into()
-                },
+                output,
                 error: if success {
                     if stderr.is_empty() {
                         None
@@ -808,6 +856,95 @@ mod tests {
                 Poll::Ready(Err(std::io::Error::other("injected read failure")))
             }
         }
+    }
+
+    #[test]
+    fn test_summary_aggregates_cargo_targets_without_wrapping() {
+        let one = "test result: ok. 2 passed; 0 failed; 1 ignored; 0 filtered out";
+        let two = "test result: FAILED. 1 passed; 1 failed; 0 ignored; 1 filtered out";
+        let log = format!("{one}\n{two}");
+        let data = test_summary("cargo test --workspace", &log, "").unwrap();
+        assert_eq!(
+            data["test_summary"],
+            json!({
+                "runner": "cargo test", "passed": 3, "failed": 1, "ignored": 1, "filtered": 1
+            })
+        );
+        assert!(
+            test_summary(
+                "cargo test",
+                &log.replace("2 passed", "4294967295 passed"),
+                ""
+            )
+            .is_none()
+        );
+        assert!(test_summary("cargo build", &log, "").is_none());
+        let overflow = log.replace("2 passed", "4294967296 passed");
+        assert!(test_summary("cargo test", &overflow, "").is_none());
+        assert!(test_summary("cargo test", &overflow, one).is_none());
+    }
+
+    #[test]
+    fn test_summary_accepts_colored_js_runners_on_either_stream() {
+        let jest = test_summary("npx jest", "", "Tests: 1 failed, 4 passed, 5 total").unwrap();
+        assert_eq!(jest["test_summary"]["failed"], 1);
+        let vitest = test_summary(
+            "pnpm vitest run",
+            "Tests  \x1b[32m4 passed\x1b[0m | 2 skipped (6)",
+            "",
+        )
+        .unwrap();
+        assert_eq!(vitest["test_summary"]["passed"], 4);
+        assert_eq!(vitest["test_summary"]["ignored"], 2);
+    }
+
+    #[test]
+    fn test_summary_rejects_ambiguous_output_and_unrelated_commands() {
+        let summary = "1 failed in 1s";
+        assert!(test_summary("echo pytest", summary, "").is_none());
+        assert!(test_summary("pytest && pytest", summary, "").is_none());
+        assert!(test_summary("pytest", summary, summary).is_none());
+        assert!(test_summary("pytest", "no tests collected", "").is_none());
+        assert!(test_summary("pytest", "4294967295 passed, 1 passed in 1s", "").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_summary_preserves_display_and_ordinary_command_wire_shape() {
+        for command in ["pytest", "echo test"] {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "echo '2 passed in 0.12s'"]);
+            let result = capture_shell_command(cmd, 10, 0, Some(command)).await;
+            assert!(result.success);
+            assert_eq!(result.output.as_str(), "2 passed in 0.12s\n");
+            let wire = serde_json::to_value(&result.output).unwrap();
+            if command == "pytest" {
+                assert_eq!(wire["data"]["test_summary"]["passed"], 2);
+                assert_eq!(wire["text"], result.output.as_str());
+            } else {
+                assert!(wire.is_string());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_summary_survives_stdout_becoming_failure_detail() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo '1 failed, 2 passed, 3 deselected in 0.12s'; exit 1",
+        ]);
+        let result = capture_shell_command(cmd, 10, 0, Some("python -m pytest")).await;
+        assert!(!result.success);
+        assert!(result.output.is_empty());
+        assert!(result.error.unwrap().contains("1 failed, 2 passed"));
+        assert_eq!(
+            result.output.data().unwrap()["test_summary"],
+            json!({
+                "runner": "pytest", "failed": 1, "passed": 2, "ignored": 0, "filtered": 3
+            })
+        );
     }
 
     #[tokio::test]
@@ -2349,6 +2486,34 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).trim(),
             format!("{appdata}|{local_app_data}"),
             "both profile roots must reach the child after env_clear"
+        );
+    }
+
+    #[test]
+    fn shell_child_receives_only_allowed_install_environment() {
+        let security = test_security_with_env_cmd();
+        let names = collect_allowed_shell_env_vars(&security);
+        let mut cmd = test_runtime()
+            .build_shell_command(env_print_command(), &security.workspace_dir)
+            .expect("environment print command should build");
+        let config_dir = "/dummy/custom install";
+        cmd.env_clear();
+        super::apply_shell_env_vars(&mut cmd, &names, |key| match key {
+            "ZEROCLAW_CONFIG_DIR" => Some(config_dir.to_string()),
+            "ZEROCLAW_TEST_PRIVATE_ENV" => Some("not forwarded".to_string()),
+            _ => None,
+        });
+
+        let output = cmd.as_std_mut().output().expect("child should run");
+        assert!(output.status.success());
+        let output = String::from_utf8_lossy(&output.stdout);
+        assert!(!env_output_contains_key(
+            &output,
+            "ZEROCLAW_TEST_PRIVATE_ENV"
+        ));
+        assert!(
+            env_output_contains_assignment(&output, "ZEROCLAW_CONFIG_DIR", config_dir),
+            "child should receive the custom installation directory"
         );
     }
 

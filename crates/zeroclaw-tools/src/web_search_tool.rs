@@ -2,6 +2,7 @@ mod autom;
 mod parallel;
 mod perplexity;
 mod sofya;
+mod specstream;
 
 use super::web_search_provider_routing::{
     SearchStatus, WebSearchProviderRoute, resolve_web_search_provider,
@@ -18,12 +19,63 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::tool::{Tool, ToolResult};
+use zeroclaw_config::schema::Config;
+use zeroclaw_config::secrets::SecretStore;
 
 // AnySearch skill protocol identifier. Keep this synchronized with the
 // upstream anysearch-ai/anysearch-skill CLIENT_HEADER value.
 const ANYSEARCH_CLIENT_HEADER: &str = "skill/3.1.1";
 const ANYSEARCH_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
 const ANYSEARCH_CONFIG_PARSE_ERROR: &str = "anysearch_config_parse_failed";
+const DEEPSEEK_SEARCH_ORIGIN: &str = "https://api.deepseek.com";
+const DEEPSEEK_QUERY_LIMIT: usize = 128;
+const DEEPSEEK_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct DeepSeekSearchResponse {
+    results: Vec<DeepSeekSearchResult>,
+}
+
+#[derive(serde::Deserialize)]
+struct DeepSeekSearchResult {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+fn read_deepseek_api_key(
+    config_path: &Path,
+    secrets_encrypt: bool,
+) -> anyhow::Result<Option<String>> {
+    let contents = std::fs::read_to_string(config_path).map_err(|_| {
+        anyhow::Error::msg(get_required_tool_string(
+            "tool-web-search-tool-error-deepseek-config-read",
+        ))
+    })?;
+    // The parser can quote credential values. Report the failure without its source chain.
+    let parse_error = |_| {
+        anyhow::Error::msg(get_required_tool_string(
+            "tool-web-search-tool-error-deepseek-config-parse",
+        ))
+    };
+    let config = config_file::parse_for_section(&contents, "web_search").map_err(parse_error)?;
+    let Some(key) = config.web_search.deepseek_api_key else {
+        return Ok(None);
+    };
+    if !SecretStore::is_encrypted(&key) {
+        return Ok(Some(key));
+    }
+
+    let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+    SecretStore::new(config_dir, secrets_encrypt)
+        .decrypt(&key)
+        .map(Some)
+        .map_err(|_| {
+            anyhow::Error::msg(get_required_tool_string(
+                "tool-web-search-tool-error-deepseek-key-resolve",
+            ))
+        })
+}
 
 fn anysearch_config_parse_line(contents: &str, error: &toml::de::Error) -> Option<usize> {
     // The span is a byte offset from the parser; counting newline bytes needs
@@ -205,27 +257,27 @@ impl SerplyConfigParseFailure {
 /// AnySearch (optional API key; anonymous access has a lower quota),
 /// Serply (Google web results, requires API key), Parallel (keyless), Keenable
 /// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
-/// (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
-/// or Yahoo results, requires API key), Sofya (requires API key), and Perplexity
+/// (requires API key), SpecStream (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
+/// or Yahoo results, requires API key), Sofya (requires API key), Perplexity, and DeepSeek
 /// (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, Autom, Sofya and Perplexity keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, Perplexity and DeepSeek keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
 /// override (`ZEROCLAW_web_search__anysearch_api_key`,
 /// `ZEROCLAW_web_search__serply_api_key`, `ZEROCLAW_web_search__keenable_api_key`,
 /// `ZEROCLAW_web_search__firecrawl_api_key`,
+/// `ZEROCLAW_web_search__specstream_api_key`,
 /// `ZEROCLAW_web_search__autom_api_key`, `ZEROCLAW_web_search__sofya_api_key`,
-/// `ZEROCLAW_web_search__perplexity_api_key`):
+/// `ZEROCLAW_web_search__perplexity_api_key`, `ZEROCLAW_web_search__deepseek_api_key`):
 /// the loader applies it to the
-/// in-memory `Config` only, so the runtime hands the effective value to the
-/// tool and the resolver uses it instead of the on-disk field for the lifetime
-/// of the process.
+/// in-memory `Config` only, so the tool uses the effective override instead of
+/// the on-disk field for the lifetime of the process.
 pub struct WebSearchTool {
     /// ModelProvider selector as configured by user. Routed via model_provider aliases at runtime.
     model_provider: String,
@@ -267,6 +319,12 @@ pub struct WebSearchTool {
     /// `Some(None)` for a blank override, `None` when no override is active
     /// and the key is resolved from `config.toml` at use time.
     firecrawl_api_key_override: Option<Option<String>>,
+    /// An explicit blank override suppresses the on-disk value.
+    deepseek_api_key_override: Option<String>,
+    /// Effective SpecStream credential when
+    /// `ZEROCLAW_web_search__specstream_api_key` is applied by the config
+    /// loader, with the same shape as `firecrawl_api_key_override`.
+    specstream_api_key_override: Option<Option<String>>,
     /// Effective Autom credential when `ZEROCLAW_web_search__autom_api_key`
     /// is applied by the config loader, with the same states as
     /// `firecrawl_api_key_override`.
@@ -287,6 +345,44 @@ pub struct WebSearchTool {
 }
 
 impl WebSearchTool {
+    /// Build the web search tool from loaded config and its applied overrides.
+    pub fn from_config(config: &Config) -> Self {
+        let search = &config.web_search;
+        let mut tool = Self::new_with_config_and_anysearch_override(
+            search.search_provider.clone(),
+            search.brave_api_key.clone(),
+            search.tavily_api_key.clone(),
+            search.jina_api_key.clone(),
+            config
+                .pre_override_snapshots
+                .contains_key("web_search.anysearch_api_key")
+                .then(|| search.anysearch_api_key.clone()),
+            search.searxng_instance_url.clone(),
+            search.max_results,
+            search.timeout_secs,
+            config.config_path.clone(),
+            config.secrets.encrypt,
+        )
+        .with_serply_api_key_override(
+            config
+                .prop_is_env_overridden("web_search.serply_api_key")
+                .then(|| search.serply_api_key.clone()),
+        )
+        .with_keenable_api_key_override(Self::keenable_api_key_override(config))
+        .with_firecrawl_api_key_override(Self::firecrawl_api_key_override(config))
+        .with_searxng_tls_ca_cert_path(search.searxng_tls_ca_cert_path.clone())
+        .with_specstream_api_key_override(Self::specstream_api_key_override(config))
+        .with_autom_api_key_override(Self::autom_api_key_override(config))
+        .with_autom_engine_override(Self::autom_engine_override(config))
+        .with_sofya_api_key_override(Self::sofya_api_key_override(config))
+        .with_perplexity_api_key_override(Self::perplexity_api_key_override(config));
+
+        tool.deepseek_api_key_override = config
+            .prop_is_env_overridden("web_search.deepseek_api_key")
+            .then(|| search.deepseek_api_key.clone().unwrap_or_default());
+        tool
+    }
+
     pub fn new(
         model_provider: String,
         brave_api_key: Option<String>,
@@ -309,10 +405,12 @@ impl WebSearchTool {
             secrets_encrypt: false,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            specstream_api_key_override: None,
             autom_api_key_override: None,
             autom_engine_override: None,
             sofya_api_key_override: None,
             perplexity_api_key_override: None,
+            deepseek_api_key_override: None,
         }
     }
 
@@ -402,10 +500,12 @@ impl WebSearchTool {
             secrets_encrypt,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            specstream_api_key_override: None,
             autom_api_key_override: None,
             autom_engine_override: None,
             sofya_api_key_override: None,
             perplexity_api_key_override: None,
+            deepseek_api_key_override: None,
         }
     }
 
@@ -1702,6 +1802,100 @@ impl WebSearchTool {
             .await
     }
 
+    async fn resolve_deepseek_api_key(&self) -> anyhow::Result<String> {
+        let key = if let Some(key) = &self.deepseek_api_key_override {
+            Some(key.clone())
+        } else if self.config_path.as_os_str().is_empty() {
+            None
+        } else {
+            let config_path = self.config_path.clone();
+            let secrets_encrypt = self.secrets_encrypt;
+            // SecretStore may resolve an external secret via the 1Password CLI.
+            tokio::task::spawn_blocking(move || {
+                read_deepseek_api_key(&config_path, secrets_encrypt)
+            })
+            .await
+            .map_err(|_| {
+                anyhow::Error::msg(get_required_tool_string(
+                    "tool-web-search-tool-error-deepseek-key-resolve",
+                ))
+            })??
+        };
+        key.as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                anyhow::Error::msg(get_required_tool_string(
+                    "tool-web-search-tool-error-deepseek-key-missing",
+                ))
+            })
+    }
+
+    async fn search_deepseek(&self, query: &str, origin: &str) -> anyhow::Result<String> {
+        let query = query.trim();
+        if query.chars().nth(DEEPSEEK_QUERY_LIMIT).is_some() {
+            anyhow::bail!(get_required_tool_string_with_args(
+                "tool-web-search-tool-error-deepseek-query-length",
+                &[("limit", &DEEPSEEK_QUERY_LIMIT.to_string())],
+            ));
+        }
+
+        let api_key = self.resolve_deepseek_api_key().await?;
+        let builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(self.timeout_secs))
+            .redirect(reqwest::redirect::Policy::none());
+        let client =
+            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search")
+                .build()
+                .map_err(|err| transport_search_failure("deepseek", "client", &err))?;
+        let response = client
+            .post(format!("{origin}/v1/tools/search"))
+            .bearer_auth(api_key)
+            .json(&json!({"query": query, "count": self.max_results}))
+            .send()
+            .await
+            .map_err(|err| transport_search_failure("deepseek", "request", &err))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(http_search_failure("deepseek", status));
+        }
+
+        let body = response_body::read_bounded(response, Some(DEEPSEEK_RESPONSE_LIMIT_BYTES))
+            .await
+            .map_err(|err| match err.downcast_ref::<reqwest::Error>() {
+                Some(err) => transport_search_failure("deepseek", "response", err),
+                None => bounded_body_search_failure("deepseek", "body"),
+            })?;
+        if body.overflowed {
+            return Err(bounded_body_search_failure("deepseek", "oversized"));
+        }
+        let response: DeepSeekSearchResponse = serde_json::from_slice(&body.bytes)
+            .map_err(|_| bounded_body_search_failure("deepseek", "decode"))?;
+        if response.results.is_empty() {
+            return Ok(no_results_message(query));
+        }
+
+        let mut blocks = Vec::new();
+        for (i, result) in response
+            .results
+            .into_iter()
+            .take(self.max_results)
+            .enumerate()
+        {
+            let mut block = vec![
+                format!("{}. {}", i + 1, result.title),
+                format!("   {}", result.url),
+            ];
+            if !result.snippet.is_empty() {
+                block.push(format!("   {}", cap_result_content(&result.snippet)));
+            }
+            blocks.push(block);
+        }
+        Ok(render_results(results_header(query, "DeepSeek"), blocks))
+    }
+
     /// Inner Keenable request, parameterized on the HTTP client and API base
     /// URL so request-shape tests can target a local mock server. The endpoint
     /// path is chosen here, not by the caller: a configured key selects
@@ -2879,6 +3073,17 @@ impl Tool for WebSearchTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        self.execute_with_deepseek_origin(args, DEEPSEEK_SEARCH_ORIGIN)
+            .await
+    }
+}
+
+impl WebSearchTool {
+    async fn execute_with_deepseek_origin(
+        &self,
+        args: serde_json::Value,
+        deepseek_origin: &str,
+    ) -> anyhow::Result<ToolResult> {
         let query = args.get("query").and_then(|q| q.as_str()).ok_or_else(|| {
             ::zeroclaw_log::record!(
                 WARN,
@@ -2932,10 +3137,14 @@ impl Tool for WebSearchTool {
             WebSearchProviderRoute::Parallel => self.search_parallel(parallel::URL, query).await?,
             WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
+            WebSearchProviderRoute::SpecStream => self.search_specstream(query).await?,
             WebSearchProviderRoute::Autom => self.search_autom(query).await?,
             WebSearchProviderRoute::Sofya => self.search_sofya(query).await?,
             WebSearchProviderRoute::Perplexity => {
                 self.search_perplexity(perplexity::URL, query).await?
+            }
+            WebSearchProviderRoute::DeepSeek => {
+                self.search_deepseek(query, deepseek_origin).await?
             }
         };
 
@@ -3046,6 +3255,239 @@ fn read_searxng_ca_pem(path: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_search_from_config_preserves_serply_override_state() {
+        let mut config = Config::default();
+        let path = "web_search.serply_api_key";
+        config.set_prop(path, "stored-key").unwrap();
+        assert_eq!(
+            WebSearchTool::from_config(&config).serply_api_key_override,
+            None
+        );
+
+        config.set_prop(path, "env-key").unwrap();
+        config.env_overridden_paths.insert(path.into());
+        assert_eq!(
+            WebSearchTool::from_config(&config).serply_api_key_override,
+            Some(Some("env-key".into()))
+        );
+
+        config.set_prop(path, "").unwrap();
+        assert_eq!(
+            WebSearchTool::from_config(&config).serply_api_key_override,
+            Some(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn deepseek_sends_configured_search_and_renders_ranked_results() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(
+            "[web_search]\nsearch_provider = \"deepseek\"\ndeepseek_api_key = \"fixture-key\"\nmax_results = 2\n",
+        )
+        .unwrap();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.secrets.encrypt = true;
+        config.save().await.unwrap();
+        let saved: Config =
+            toml::from_str(&std::fs::read_to_string(&config.config_path).unwrap()).unwrap();
+        assert!(SecretStore::is_encrypted(
+            saved.web_search.deepseek_api_key.as_deref().unwrap()
+        ));
+
+        let tool = WebSearchTool::from_config(&config);
+        let server = MockServer::start().await;
+        let query = "\"async Rust\" site:example.com";
+        Mock::given(method("POST"))
+            .and(path("/v1/tools/search"))
+            .and(header("authorization", "Bearer fixture-key"))
+            .and(header("content-type", "application/json"))
+            .and(body_json(json!({"query": query, "count": 2})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+                {"title": "First", "url": "https://example.com/one", "snippet": "First description", "summary": "Unused long summary"},
+                {"title": "Second", "url": "https://example.com/two", "snippet": "Second description"},
+                {"title": "Third", "url": "https://example.com/three", "snippet": "Outside the result limit"}
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = tool
+            .execute_with_deepseek_origin(json!({"query": query}), &server.uri())
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert_eq!(
+            result.output.as_str(),
+            format!(
+                "Search results for: {query} (via DeepSeek)\n1. First\n   https://example.com/one\n   First description\n2. Second\n   https://example.com/two\n   Second description"
+            )
+        );
+
+        std::fs::write(
+            &config.config_path,
+            "[web_search]\ndeepseek_api_key = \"rotated-key\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tool.resolve_deepseek_api_key().await.unwrap(),
+            "rotated-key"
+        );
+        std::fs::write(&config.config_path, "[web_search]\n").unwrap();
+        assert!(tool.resolve_deepseek_api_key().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn deepseek_checks_unicode_query_bounds_and_uses_tool_count_limits() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let mut config = Config::default();
+        config.web_search.search_provider = "  DeepSeek  ".into();
+        config.web_search.deepseek_api_key = Some("override-key".into());
+        config
+            .env_overridden_paths
+            .insert("web_search.deepseek_api_key".into());
+        let server = MockServer::start().await;
+        let query = "界".repeat(128);
+        for (configured_count, expected_count) in [(0, 1), (50, 10)] {
+            config.web_search.max_results = configured_count;
+            let tool = WebSearchTool::from_config(&config);
+            Mock::given(method("POST"))
+                .and(path("/v1/tools/search"))
+                .and(header("authorization", "Bearer override-key"))
+                .and(body_json(json!({"query": query, "count": expected_count})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = tool
+                .execute_with_deepseek_origin(json!({"query": format!(" {query} ")}), &server.uri())
+                .await
+                .unwrap();
+            assert_eq!(result.output.as_str(), no_results_message(&query));
+        }
+
+        let tool = WebSearchTool::from_config(&config);
+        let too_long = tool
+            .execute_with_deepseek_origin(json!({"query": format!("{query}界")}), &server.uri())
+            .await
+            .unwrap_err();
+        assert!(too_long.to_string().contains("128"));
+        assert!(
+            tool.execute_with_deepseek_origin(json!({"query": " \u{3000}\t"}), &server.uri())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be empty")
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn deepseek_rejects_blank_override_and_redacts_malformed_credentials() {
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = wiremock::MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.web_search.search_provider = "deepseek".into();
+        config.config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config.config_path,
+            "[web_search]\ndeepseek_api_key = \"stored-key\"\n",
+        )
+        .unwrap();
+        config
+            .env_overridden_paths
+            .insert("web_search.deepseek_api_key".into());
+        let error = WebSearchTool::from_config(&config)
+            .execute_with_deepseek_origin(json!({"query": "rust"}), &server.uri())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            get_required_tool_string("tool-web-search-tool-error-deepseek-key-missing")
+        );
+
+        config.env_overridden_paths.clear();
+        let tool = WebSearchTool::from_config(&config);
+        for (contents, message) in [
+            (
+                "[web_search]\ndeepseek_api_key = \"private-marker\n",
+                "tool-web-search-tool-error-deepseek-config-parse",
+            ),
+            (
+                "[web_search]\ndeepseek_api_key = \"op://private-marker\"\n",
+                "tool-web-search-tool-error-deepseek-key-resolve",
+            ),
+        ] {
+            std::fs::write(&config.config_path, contents).unwrap();
+            let error = tool
+                .execute_with_deepseek_origin(json!({"query": "rust"}), &server.uri())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), get_required_tool_string(message));
+            assert!(!format!("{error:#}").contains("private-marker"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deepseek_reports_http_and_body_failures_without_echoing_the_response() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let mut config = Config::default();
+        config.web_search.search_provider = "deepseek".into();
+        config.web_search.deepseek_api_key = Some("fixture-key".into());
+        config
+            .env_overridden_paths
+            .insert("web_search.deepseek_api_key".into());
+        let tool = WebSearchTool::from_config(&config);
+        let server = MockServer::start().await;
+        for (response, expected_error) in [
+            (
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/redirected", server.uri())),
+                "http=307",
+            ),
+            (
+                ResponseTemplate::new(401).set_body_string("fixture-key"),
+                "http=401",
+            ),
+            (
+                ResponseTemplate::new(200).set_body_string("fixture-key"),
+                "transport=decode",
+            ),
+            (
+                ResponseTemplate::new(200)
+                    .set_body_bytes(vec![b'x'; DEEPSEEK_RESPONSE_LIMIT_BYTES + 1]),
+                "transport=oversized",
+            ),
+        ] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/tools/search"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = tool
+                .execute_with_deepseek_origin(json!({"query": "rust"}), &server.uri())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+            assert!(!format!("{error:#}").contains("fixture-key"));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
 
     #[test]
     fn test_tool_name() {
@@ -4006,26 +4448,17 @@ mod tests {
 
     #[test]
     fn test_resolve_searxng_instance_url_from_boot() {
-        let tool = WebSearchTool {
-            model_provider: "searxng".into(),
-            boot_brave_api_key: None,
-            boot_tavily_api_key: None,
-            boot_jina_api_key: None,
-            anysearch_api_key_override: None,
-            serply_api_key_override: None,
-            searxng_instance_url: Some("https://searx.example.com".to_string()),
-            searxng_tls_ca_cert_path: None,
-            max_results: 5,
-            timeout_secs: 15,
-            config_path: PathBuf::new(),
-            secrets_encrypt: false,
-            keenable_api_key_override: None,
-            firecrawl_api_key_override: None,
-            autom_api_key_override: None,
-            autom_engine_override: None,
-            sofya_api_key_override: None,
-            perplexity_api_key_override: None,
-        };
+        let tool = WebSearchTool::new_with_config(
+            "searxng".into(),
+            None,
+            None,
+            None,
+            Some("https://searx.example.com".into()),
+            5,
+            15,
+            PathBuf::new(),
+            false,
+        );
         let url = tool.resolve_searxng_instance_url().unwrap();
         assert_eq!(url, "https://searx.example.com");
     }
@@ -7834,8 +8267,16 @@ mod tests {
             "[web_search]\nfirecrawl_api_key = \"stored-key\"\n",
         )
         .unwrap();
-        let tool = firecrawl_tool(config_path, false)
-            .with_firecrawl_api_key_override(Some(Some("env-key".to_string())));
+        let mut config = Config {
+            config_path,
+            ..Config::default()
+        };
+        config.web_search.search_provider = "firecrawl".into();
+        config.web_search.firecrawl_api_key = Some("env-key".into());
+        config
+            .env_overridden_paths
+            .insert(FIRECRAWL_API_KEY_PROP_PATH.into());
+        let tool = WebSearchTool::from_config(&config);
 
         tool.search_firecrawl_with_client(
             &firecrawl_test_client(),
@@ -8300,6 +8741,7 @@ searxng_instance_url = "https://searx.example"
 autom_api_key = "autom-from-disk"
 autom_engine = "bing"
 sofya_api_key = "sofya-from-disk"
+specstream_api_key = "specstream-from-disk"
 perplexity_api_key = "perplexity-from-disk"
 "#;
 
@@ -8335,6 +8777,7 @@ perplexity_api_key = "perplexity-from-disk"
             ("searxng", required(tool.resolve_searxng_instance_url())),
             ("autom", required(tool.resolve_autom_engine_and_key())),
             ("sofya", required(tool.resolve_sofya_api_key())),
+            ("specstream", required(tool.resolve_specstream_api_key())),
             ("perplexity", required(tool.resolve_perplexity_api_key())),
         ]
     }

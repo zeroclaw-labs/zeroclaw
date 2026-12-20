@@ -22,6 +22,7 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    static PATCH_WRITER_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PATCH_WRITER_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -2263,7 +2264,7 @@ fn with_existing_initialized_connection<T>(
         return Ok(None);
     }
 
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -2273,7 +2274,7 @@ fn with_existing_initialized_connection<T>(
             db_path.display().to_string()
         )
     })?;
-    initialize_schema(&conn, config)?;
+    initialize_schema(&mut conn, config)?;
 
     f(&conn).map(Some)
 }
@@ -2302,9 +2303,11 @@ pub(super) fn with_initialized_connection<T>(
         })?;
     }
 
-    let conn = Connection::open(&db_path)
+    let mut conn = Connection::open(&db_path)
         .with_context(|| format!("Failed to open cron DB: {}", db_path.display().to_string()))?;
-    initialize_schema(&conn, config)?;
+    initialize_schema(&mut conn, config)?;
+    #[cfg(test)]
+    install_patch_writer_wait_handler(&mut conn)?;
 
     f(&conn)
 }
@@ -2388,7 +2391,7 @@ fn apply_run_completion_state(
 /// before its write. Every lock wait during preparation, in any phase and
 /// any statement, ends at that same deadline, so a writer that outlasts the
 /// window is still refused once, at the window.
-fn initialize_schema(conn: &Connection, config: &Config) -> Result<()> {
+fn initialize_schema(conn: &mut Connection, config: &Config) -> Result<()> {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(CRON_BUSY_TIMEOUT_MS);
     let _window = PreparationWindow::open(conn, deadline)?;
@@ -2423,7 +2426,7 @@ fn initialize_schema(conn: &Connection, config: &Config) -> Result<()> {
 struct PreparationWindow;
 
 impl PreparationWindow {
-    fn open(conn: &Connection, deadline: std::time::Instant) -> Result<Self> {
+    fn open(conn: &mut Connection, deadline: std::time::Instant) -> Result<Self> {
         PREPARATION_DEADLINE.set(Some(deadline));
         let window = Self;
         conn.busy_handler(Some(wait_within_preparation_window))
@@ -2645,25 +2648,35 @@ const MIGRATION_CONTENTION_CONTEXT: &str = concat!(
     "incomplete; the operation was not started and can be retried"
 );
 
+#[cfg(test)]
+fn install_patch_writer_wait_handler(conn: &mut Connection) -> Result<()> {
+    if PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
+        conn.busy_handler(Some(|attempt| {
+            if PATCH_WRITER_ACTIVE.get() {
+                PATCH_WRITER_WAIT.with(|sender| {
+                    if let Some(sender) = sender.borrow_mut().take() {
+                        let _ = sender.send(());
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            attempt < 500
+        }))?;
+    }
+    Ok(())
+}
+
 /// Begin an IMMEDIATE transaction for a recovery or migration write: the
 /// write lock is taken up front, so the busy timeout applies to acquiring
 /// it — unlike a deferred transaction's read-to-write upgrade, which SQLite
 /// fails immediately without consulting the busy handler.
 fn begin_immediate<'c>(conn: &'c Connection, phase: &str) -> Result<Transaction<'c>> {
     #[cfg(test)]
-    if phase == "job patch" && PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
-        conn.busy_handler(Some(|attempt| {
-            PATCH_WRITER_WAIT.with(|sender| {
-                if let Some(sender) = sender.borrow_mut().take() {
-                    let _ = sender.send(());
-                }
-            });
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            attempt < 500
-        }))?;
-    }
-    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
-        .with_context(|| format!("Failed to begin cron {phase} transaction"))
+    let previous = PATCH_WRITER_ACTIVE.replace(phase == "job patch");
+    let result = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    #[cfg(test)]
+    PATCH_WRITER_ACTIVE.set(previous);
+    result.with_context(|| format!("Failed to begin cron {phase} transaction"))
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
