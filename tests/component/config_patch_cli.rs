@@ -19,6 +19,7 @@ use tower::ServiceExt;
 use zeroclaw::gateway::{self, AppState};
 #[cfg(feature = "gateway")]
 use zeroclaw_api::attribution::Attributable;
+use zeroclaw_config::migration::CURRENT_SCHEMA_VERSION;
 use zeroclaw_config::schema::Config;
 #[cfg(feature = "gateway")]
 use zeroclaw_memory::NoneMemory;
@@ -295,11 +296,13 @@ fn config_set_and_patch_persist_a2a_peers() {
     let config_path = dir.path().join("config.toml");
     std::fs::write(
         &config_path,
-        r#"schema_version = 4
+        format!(
+            r#"schema_version = {CURRENT_SCHEMA_VERSION}
 [[a2a.client.peers]]
 name = "existing"
 base_url = "http://localhost:9000"
-"#,
+"#
+        ),
     )
     .unwrap();
 
@@ -618,7 +621,7 @@ fn config_dir_with_unwritable_trace_log() -> tempfile::TempDir {
     std::fs::write(
         config_dir.path().join("config.toml"),
         format!(
-            "schema_version = 4\n\n[observability]\nlog_persistence = \"rolling\"\n\
+            "schema_version = {CURRENT_SCHEMA_VERSION}\n\n[observability]\nlog_persistence = \"rolling\"\n\
              log_persistence_path = {log_path}\n\n[verifiable_intent]\nenabled = true\n"
         ),
     )
@@ -1026,11 +1029,10 @@ fn config_patch_add_does_not_materialize_resource_keyed_rate_alias() {
 #[test]
 fn config_patch_replace_on_dotted_resource_id_does_not_plant_phantom_sibling() {
     let config_dir = tempfile::tempdir().expect("temp config dir");
-    let version = zeroclaw_config::migration::CURRENT_SCHEMA_VERSION;
     std::fs::write(
         config_dir.path().join("config.toml"),
         format!(
-            "schema_version = {version}\n\n\
+            "schema_version = {CURRENT_SCHEMA_VERSION}\n\n\
              [cost.rates.providers.models.openai.\"gpt-4.1\"]\n\
              input_per_mtok = 1.0\n"
         ),
