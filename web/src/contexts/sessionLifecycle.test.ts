@@ -1328,11 +1328,20 @@ test('CAPABILITY_MISSING refuses the request but keeps the running turn', async 
   assert.equal(mounted.context().typing, true);
 
   await act(async () => {
-    runtime.sockets[0]!.emitMessage({
+    const socket = runtime.sockets[0]!;
+    socket.emitMessage({ type: 'thinking', content: 'Checking' });
+    socket.emitMessage({ type: 'chunk', content: 'In progress' });
+    socket.emitMessage({
+      type: 'approval_request', request_id: 'pending', tool: 'shell', timeout_secs: 120,
+    });
+    socket.emitMessage({
       type: 'error', code: 'CAPABILITY_MISSING', message: 'Steering is not available here',
     } as WsMessage);
   });
   assert.equal(mounted.context().typing, true);
+  assert.equal(mounted.context().streamingThinking, 'Checking');
+  assert.equal(mounted.context().streamingContent, 'In progress');
+  assert.equal(mounted.context().pendingApproval?.requestId, 'pending');
   assert.ok(mounted.context().messages.some((message) =>
     message.content.includes('Steering is not available here')));
 
@@ -1493,6 +1502,31 @@ const answered = (...contents: string[]): SessionMessagesResponse => ({
 
 const stateCallsFor = (runtime: FakeSessionRuntime, id: string) =>
   runtime.stateCalls.filter((call) => call.id === id).length;
+
+test('an idle ACP attachment catches a reply committed after the first history read exactly once', async () => {
+  const runtime = new FakeSessionRuntime();
+  Object.defineProperty(runtime, 'getState', { value: undefined });
+  runtime.queueMessages('A', async () => answered('earlier', 'old answer'));
+  const mounted = await mountChat(runtime);
+  try {
+    await settle();
+    const contents = () => mounted.context().messages.map((message) => message.content);
+    assert.deepEqual(contents(), ['earlier', 'old answer']);
+    runtime.queueMessages('A', async () => answered('earlier', 'old answer', 'last prompt', 'saved reply'));
+    await act(async () => {
+      const socket = runtime.sockets[0]!;
+      socket.emitMessage({ type: 'turn_reset' });
+      socket.emitOpen();
+      socket.emitMessage({ type: 'session_start', session_id: 'A', message_count: 2 });
+    });
+    await settle();
+    assert.deepEqual(runtime.messageCalls, ['A', 'A']);
+    assert.deepEqual(contents(), ['earlier', 'old answer', 'last prompt', 'saved reply']);
+    assert.equal(mounted.context().hydrated, true);
+  } finally {
+    await unmount(mounted.renderer);
+  }
+});
 
 for (const historyIncludesReply of [false, true]) {
   test(`an ACP replay uses saved history when the initial load ${historyIncludesReply ? 'already included' : 'missed'} its reply`, async () => {

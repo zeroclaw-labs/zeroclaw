@@ -320,9 +320,13 @@ export class AcpChatSocket {
       }).catch((error: unknown) => {
         if (this.generation !== generation) return;
         const data = error instanceof AcpError ? record(error.data) : null;
+        // A scoped socket can follow the turn even when it cannot steer it.
+        const fallback = error instanceof AcpError && error.code === ACP_FORBIDDEN
+          ? 'CAPABILITY_MISSING'
+          : 'STEERING_FAILED';
         this.onMessage?.({
           type: 'error',
-          code: stringValue(data?.code) ?? 'STEERING_FAILED',
+          code: stringValue(data?.code) ?? fallback,
           message: error instanceof Error ? error.message : String(error),
         });
       });
@@ -430,8 +434,9 @@ export class AcpChatSocket {
           acceptPartial: true,
         });
         if (this.generation !== generation) return;
-        if ((this.cursor && this.cursor.turnId !== attachment.turnId)
-          || (this.interruptedPrompt && !attachment.turnId)) {
+        // History may have loaded before a turn finished. An idle attachment
+        // has no replay to deliver that answer, so refresh history on open.
+        if (!attachment.turnId || (this.cursor && this.cursor.turnId !== attachment.turnId)) {
           this.cursor = null;
           this.onMessage?.({ type: 'turn_reset' });
         }

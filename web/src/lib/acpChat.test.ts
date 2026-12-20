@@ -134,6 +134,18 @@ test('permission requests count down to the server deadline across replay', () =
   assert.equal(acpPermissionToWsMessage(request, issued + 4_000_000).timeout_secs, 0);
 });
 
+test('only an offered and permitted ACP option enables persistent approval', () => {
+  const permission = (ids: string[], allow_always?: boolean) => acpPermissionToWsMessage({
+    jsonrpc: '2.0',
+    id: 'approval',
+    method: 'session/request_permission',
+    params: { options: ids.map((optionId) => ({ optionId })), allow_always },
+  }, Date.now());
+  assert.equal(permission(['allow-once', 'reject-once']).allow_always, false);
+  assert.equal(permission(['allow-once', 'allow-always']).allow_always, true);
+  assert.equal(permission(['allow-once', 'allow-always'], false).allow_always, false);
+});
+
 test('ACP reconnect requests the turn cursor and keeps a single tool card', async (t) => {
   const sockets: TestSocket[] = [];
   class TestSocket {
@@ -191,6 +203,16 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
   }
 
   const first = await connect('turn-one');
+  await t.test('forbidden steering refuses the follow-up without ending the active turn', async () => {
+    chat.sendMessage('follow up');
+    const steer = first.socket.sent[first.socket.sent.length - 1]!;
+    assert.equal(steer.method, '_zeroclaw/session/steer');
+    first.socket.receive({
+      id: steer.id, error: { code: -32012, message: 'Scoped chat does not support steering' },
+    });
+    await Promise.resolve();
+    assert.equal(updates[updates.length - 1]?.code, 'CAPABILITY_MISSING');
+  });
   const toolCall = {
     method: 'session/update',
     params: {
@@ -258,6 +280,24 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
   assert.equal(retry?.method, 'session/close');
   third.socket.receive({ id: retry.id, error: { code: -32000, message: 'Session not found' } });
   await closeAgain;
+
+  await t.test('fresh idle reattachment requests a transcript refresh before opening', async (t) => {
+    const fresh = new AcpChatSocket({ agentAlias: 'test', sessionId: 'conversation', autoReconnect: false });
+    t.after(() => fresh.disconnect());
+    const events: string[] = [];
+    fresh.onMessage = (message) => events.push(message.type);
+    fresh.onOpen = () => events.push('open');
+    fresh.connect();
+    const socket = sockets[sockets.length - 1]!;
+    socket.open();
+    socket.reply('initialize', { protocolVersion: 1 });
+    await Promise.resolve();
+    socket.reply('session/resume', { messageCount: 2 });
+    await Promise.resolve();
+    socket.reply('_zeroclaw/session/reattach', { inFlight: false, replayed: 0 });
+    await Promise.resolve();
+    assert.deepEqual(events, ['turn_reset', 'open', 'session_start']);
+  });
 
   await t.test('a tombstoned session stops automatic reconnect without creating a replacement', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
