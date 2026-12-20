@@ -2019,6 +2019,7 @@ pub async fn run(
                             // failure cannot consume queues or retry state.
                             chat_pane.commit_reconnect_handoff();
                             acp_pane.commit_reconnect_handoff();
+                            quickstart.carry_apply_failure_to(&mut panes.6);
                             let previous_flushed = inbound_router.cancel_pending().await;
                             config_app.hand_off_mutation_outcome(&mut panes.1);
                             // Assigned as one tuple: every pane the builder

@@ -28,6 +28,8 @@ pub mod wire;
 #[cfg(test)]
 mod agent_integration_tests;
 #[cfg(test)]
+mod goal_model_call_tests;
+#[cfg(test)]
 mod loop_integration_tests;
 #[cfg(test)]
 mod turn_reassembly_tests;
