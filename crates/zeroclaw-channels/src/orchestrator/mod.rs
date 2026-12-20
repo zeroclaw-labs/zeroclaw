@@ -14269,7 +14269,6 @@ fn build_channel_by_id(
             feature = "channel-wechat",
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
-            feature = "channel-xmpp",
             feature = "whatsapp-web"
         )),
         expect(
@@ -15892,6 +15891,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
             feature = "channel-whatsapp-cloud",
+            feature = "channel-xmpp",
             feature = "voice-wake",
             feature = "whatsapp-web"
         )),
