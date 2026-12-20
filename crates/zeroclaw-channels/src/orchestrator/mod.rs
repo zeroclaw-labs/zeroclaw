@@ -14269,6 +14269,7 @@ fn build_channel_by_id(
             feature = "channel-wechat",
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
+            feature = "channel-xmpp",
             feature = "whatsapp-web"
         )),
         expect(
