@@ -1342,6 +1342,43 @@ test('CAPABILITY_MISSING refuses the request but keeps the running turn', async 
   await unmount(mounted.renderer);
 });
 
+test('a refused steering message keeps the running turn', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+  await act(async () => { mounted.context().sendMessage('hello'); });
+  assert.equal(mounted.context().typing, true);
+
+  // The gateway refuses the mid-turn steering message but the turn keeps
+  // streaming, so the refusal must not unlock the composer mid-turn.
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'error', code: 'STEERING_QUEUE_FULL', message: 'Steering queue is full for the running turn',
+    } as WsMessage);
+  });
+  assert.equal(mounted.context().typing, true);
+  assert.ok(mounted.context().messages.some((message) =>
+    message.content.includes('Steering queue is full for the running turn')));
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'error', code: 'STEERING_CLOSED', message: 'Running turn is no longer accepting steering messages',
+    } as WsMessage);
+  });
+  assert.equal(mounted.context().typing, true);
+  assert.ok(mounted.context().messages.some((message) =>
+    message.content.includes('Running turn is no longer accepting steering messages')));
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'error', code: 'AGENT_ERROR', message: 'The turn failed',
+    } as WsMessage);
+  });
+  assert.equal(mounted.context().typing, false);
+  await unmount(mounted.renderer);
+});
+
 
 function seedLocalTranscript(sessionId: string): void {
   saveChatHistory(sessionId, [
