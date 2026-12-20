@@ -552,6 +552,7 @@ fn delete_channel(
 /// is never scrubbed (a delete carrying one is refused before reaching here).
 /// Comparisons `.trim()` to mirror `find_all_references` and `validate()`.
 fn scrub_channel_refs(cfg: &mut Config, target: &str) {
+    cfg.channels.debounce_ms_by_alias.remove(target);
     for agent in cfg.agents.values_mut() {
         agent.channels.retain(|ch| ch.trim() != target);
     }
@@ -955,6 +956,13 @@ fn rewrite_channel_refs(cfg: &mut Config, channel_type: &str, old: &str, new: &s
     let old_target = format!("{channel_type}.{old}");
     let new_target = format!("{channel_type}.{new}");
     let mut dirty = Vec::new();
+    if let Some(ms) = cfg.channels.debounce_ms_by_alias.remove(&old_target) {
+        cfg.channels
+            .debounce_ms_by_alias
+            .entry(new_target.clone())
+            .or_insert(ms);
+        dirty.push("channels.debounce_ms_by_alias".to_string());
+    }
     for (name, agent) in cfg.agents.iter_mut() {
         let mut touched = false;
         for ch in agent.channels.iter_mut() {
@@ -1175,6 +1183,15 @@ fn collect_provider_refs(
 
 fn collect_channel_refs(cfg: &Config, channel_type: &str, alias: &str, sites: &mut Vec<RefSite>) {
     let target = format!("{channel_type}.{alias}");
+    if cfg.channels.debounce_ms_by_alias.contains_key(&target) {
+        sites.push(RefSite::soft(
+            format!("channels.debounce_ms_by_alias[{target}]"),
+            ScrubAction::RemoveMapKey {
+                key: target.clone(),
+            },
+            &target,
+        ));
+    }
     // validate() trims channel refs before resolving (agent channels
     // schema.rs:17183, peer-group channel :17418); trim the stored value before
     // matching, mirror the dotted-vs-bare rule, and keep the raw text.
@@ -2430,6 +2447,47 @@ mod tests {
             .unwrap_or_default()
             .iter()
             .any(|k| k == alias)
+    }
+
+    #[test]
+    fn debounce_override_follows_channel_rename_and_delete() {
+        let mut cfg = empty_config();
+        cfg.create_map_key("channels.discord", "main").unwrap();
+        cfg.channels
+            .debounce_ms_by_alias
+            .insert("discord.main".into(), 250);
+        cfg.channels
+            .debounce_ms_by_alias
+            .insert("signal.main".into(), 800);
+        let kind = channel_kind();
+        let rename = rename_with_cascade(&mut cfg, &kind, "main", "primary").unwrap();
+        assert_eq!(cfg.channels.debounce_ms_by_alias["discord.primary"], 250);
+        assert!(
+            !cfg.channels
+                .debounce_ms_by_alias
+                .contains_key("discord.main")
+        );
+        assert!(
+            rename
+                .dirty_paths
+                .iter()
+                .any(|path| path == "channels.debounce_ms_by_alias")
+        );
+
+        let delete =
+            delete_with_cascade(&mut cfg, &kind, "primary", CascadePolicy::RefuseOnHard).unwrap();
+        assert!(
+            delete
+                .dirty_paths()
+                .iter()
+                .any(|path| path == "channels.debounce_ms_by_alias")
+        );
+        assert!(
+            !cfg.channels
+                .debounce_ms_by_alias
+                .contains_key("discord.primary")
+        );
+        assert_eq!(cfg.channels.debounce_ms_by_alias["signal.main"], 800);
     }
 
     #[test]
