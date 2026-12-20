@@ -96,6 +96,9 @@ async fn exercise_matrix_revision_delivery(
     );
     let ctx = Arc::get_mut(&mut context).unwrap();
     let mut config = fixture_goal_config(ctx);
+    // This fixture injects its own channel but exercises full config validation.
+    config.channels.matrix.get_mut("test").unwrap().homeserver =
+        "https://matrix.example.invalid".into();
     config.data_dir = directory.path().to_path_buf();
     config.heartbeat.enabled = false;
     config.goal.default_token_limit = Some(1000);
