@@ -248,9 +248,9 @@ Contract points, each anchored in the host source:
 - **The schema is the model's entire view of your tool.** The host parses it
   as JSON at load (`tool parameters-schema is not valid JSON` is a hard
   registration failure) and forwards it to the LLM verbatim. Describe every
-  property. Never declare `__config` in it: that key is host-reserved, and
-  the host strips any caller-supplied value before injection precisely so the
-  model cannot pose as your operator.
+  property. Do not declare `__config` or `__agent` in it. The host reserves
+  those keys and strips caller-supplied values so the model cannot spoof
+  operator configuration or executing-agent identity.
 - **`success: false` versus `Err`.** A `ToolResult` with `success: false`
   flows back to the model as a normal tool response it can react to (retry
   with fixed arguments, apologize, pick another tool). An `Err(String)`
@@ -353,6 +353,14 @@ items = { type = "string" }
 These properties are optional, matching the guest's defaults. For a credential
 that must exist, add its name to `required` in `[config_schema]`; a denied grant
 or missing value will then prevent the component from starting.
+
+Add `caller_identity` only if the tool needs to distinguish the executing
+agent. The host strips any caller-supplied `__agent` and injects the effective
+agent alias as a string only when this permission is granted and the host
+knows the caller. Identity-dependent plugins should refuse the call if the
+field is absent; do not fall back to model-supplied identity. This field does
+not identify the user or their permissions, and is not available during
+metadata discovery. It does not change which tools bounded delegates inherit.
 
 Add `agent_dispatch` only if the tool needs to enqueue asynchronous wake turns
 for configured agents: bind `wit/v0` with `features: ["plugins-wit-v0",

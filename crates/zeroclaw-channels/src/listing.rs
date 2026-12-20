@@ -441,16 +441,7 @@ mod tests {
 
     #[test]
     fn channel_compile_specs_cover_schema_channel_types() {
-        let out_of_scope = BTreeSet::from([
-            // Voice duplex is a gateway event-stream config surface, not a
-            // `zeroclaw-channels` Channel implementation with its own feature.
-            "voice_duplex",
-        ]);
-
         for channel_type in zeroclaw_config::schema::v2::V3_CHANNEL_TYPES {
-            if out_of_scope.contains(channel_type) {
-                continue;
-            }
             let kebab = channel_type.replace('_', "-");
             assert!(
                 CHANNEL_COMPILE_SPECS.iter().any(|spec| spec

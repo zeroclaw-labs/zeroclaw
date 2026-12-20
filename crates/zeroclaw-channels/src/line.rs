@@ -406,7 +406,7 @@ async fn handle_webhook(
                 }
             }
 
-            if !is_line_user_allowed(&*state, user_id) {
+            if !is_line_user_allowed(&state, user_id) {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -425,7 +425,7 @@ async fn handle_webhook(
         if !is_group
             && msg_type != "text"
             && !matches!(state.dm_policy, LineDmPolicy::Open)
-            && !is_line_user_allowed(&*state, user_id)
+            && !is_line_user_allowed(&state, user_id)
         {
             ::zeroclaw_log::record!(
                 DEBUG,
@@ -521,7 +521,7 @@ async fn handle_webhook(
             match state.dm_policy {
                 LineDmPolicy::Open => {}
                 LineDmPolicy::Allowlist => {
-                    if !is_line_user_allowed(&*state, user_id) {
+                    if !is_line_user_allowed(&state, user_id) {
                         ::zeroclaw_log::record!(
                             WARN,
                             ::zeroclaw_log::Event::new(
@@ -536,7 +536,7 @@ async fn handle_webhook(
                     }
                 }
                 LineDmPolicy::Pairing => {
-                    if !is_line_user_allowed(&*state, user_id) {
+                    if !is_line_user_allowed(&state, user_id) {
                         // Try pairing bind
                         if let Some(code) = LineChannel::extract_bind_code(text) {
                             // Pairing is the authorization handshake; show loading during bind.
@@ -596,7 +596,7 @@ async fn handle_webhook(
                                 match guard.reserve_pair(code, user_id).await {
                                     Ok(Some(reservation)) => {
                                         if let Err(e) =
-                                            persist_line_paired_identity(&*state, user_id).await
+                                            persist_line_paired_identity(&state, user_id).await
                                         {
                                             // Reply with the failure message
                                             // rather than the success one: the
@@ -1071,14 +1071,21 @@ impl LineChannel {
                 .nth(chunk_limit)
                 .map_or(remaining.len(), |(i, _)| i);
 
-            let split_at = remaining[..hard_end]
+            // `hard_end` comes from `char_indices` and `split_at` sits just
+            // past an ASCII newline or space, so both are char boundaries.
+            // The fallback keeps the whole rest as the last chunk.
+            let window = remaining.get(..hard_end).unwrap_or(remaining);
+            let split_at = window
                 .rfind('\n')
-                .or_else(|| remaining[..hard_end].rfind(' '))
+                .or_else(|| window.rfind(' '))
                 .map(|p| p + 1)
                 .unwrap_or(hard_end);
 
-            chunks.push(format!("{}\n(continued)", &remaining[..split_at]));
-            remaining = remaining[split_at..].trim_start();
+            let (chunk, rest) = remaining
+                .split_at_checked(split_at)
+                .unwrap_or((remaining, ""));
+            chunks.push(format!("{chunk}\n(continued)"));
+            remaining = rest.trim_start();
         }
 
         chunks
