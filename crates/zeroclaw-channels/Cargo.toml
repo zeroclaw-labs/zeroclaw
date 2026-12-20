@@ -207,6 +207,7 @@ channels-full = [
   "channel-line",
   "channel-linq",
   "channel-mattermost",
+  "channel-zulip",
   "channel-mochat",
   "channel-mqtt",
   "channel-amqp",
@@ -283,6 +284,7 @@ channel-xmpp = [
   "dep:cbc",
   "dep:thiserror",
 ]
+channel-zulip = []
 channel-imessage = ["dep:rusqlite"]
 channel-dingtalk = ["ws-transport"]
 channel-qq = ["ws-transport"]
