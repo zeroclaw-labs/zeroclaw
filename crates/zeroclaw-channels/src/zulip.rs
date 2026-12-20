@@ -3204,6 +3204,7 @@ mod wire_tests {
             arguments_summary: "command: date".into(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         }
     }
 
