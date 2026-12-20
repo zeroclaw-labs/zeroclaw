@@ -7,13 +7,13 @@ use crate::protocol_detect::{
     starts_suspicious_tag_or_fence_prefix,
 };
 use crate::{
-    EXAMPLE_FRAMING_WINDOW, TERMINAL_MARKERS, ToolProtocolEnvelopeKind,
-    classify_tool_protocol_envelope, contains_parseable_tool_call, contains_tool_call_opener,
-    contains_tool_protocol_tag_call, embedded_tool_protocol_envelope_mentions_known_tool,
-    has_reply_example_context, looks_like_malformed_tool_protocol_envelope_for_known_tools,
-    looks_like_tool_protocol_envelope, looks_like_tool_protocol_example, names_known_tool,
-    strip_trailing_terminal_markers, tool_protocol_envelope_mentions_known_tool,
-    unframed_embedded_protocol_mentions_known_tool,
+    EXAMPLE_FRAMING_WINDOW, SPECIAL_TOKEN_TOOL_CALL_OPEN, TERMINAL_MARKERS,
+    ToolProtocolEnvelopeKind, classify_tool_protocol_envelope, contains_parseable_tool_call,
+    contains_tool_call_opener, contains_tool_protocol_tag_call,
+    embedded_tool_protocol_envelope_mentions_known_tool, has_reply_example_context,
+    looks_like_malformed_tool_protocol_envelope_for_known_tools, looks_like_tool_protocol_envelope,
+    looks_like_tool_protocol_example, names_known_tool, strip_trailing_terminal_markers,
+    tool_protocol_envelope_mentions_known_tool, unframed_embedded_protocol_mentions_known_tool,
 };
 use std::collections::HashSet;
 
@@ -152,6 +152,9 @@ pub struct StreamTextGuard {
     example_context_released: bool,
     known_tool_names: HashSet<String>,
     has_active_tools: bool,
+    private_special_tokens_only: bool,
+    special_token_example: bool,
+    special_token_private: bool,
     // Text already delivered to the caller before the current candidate
     // was established: it is part of the message, not protocol, and it
     // positions any later candidate past the start of the message.
@@ -627,9 +630,35 @@ impl StreamTextGuard {
             || unframed_embedded_protocol_mentions_known_tool(framing, text, &self.known_tool_names)
     }
 
+    pub fn for_strict_text() -> Self {
+        Self {
+            private_special_tokens_only: true,
+            ..Self::default()
+        }
+    }
+
     pub fn push(&mut self, chunk: &str) -> Option<String> {
         if self.suppress_forwarding || chunk.is_empty() {
             return None;
+        }
+
+        if self.private_special_tokens_only {
+            let opener = SPECIAL_TOKEN_TOOL_CALL_OPEN;
+            self.pending.push_str(chunk);
+            if let Some(start) = self.pending.find(opener) {
+                self.pending_candidate_start = Some(start);
+                return None;
+            }
+            let suffix = longest_suffix_matching_prefix(&self.pending, opener);
+            let release_end = self.pending.len() - suffix;
+            self.pending_candidate_start = None;
+            if release_end == 0 {
+                return None;
+            }
+            let retained = self.pending.split_off(release_end);
+            let release = std::mem::replace(&mut self.pending, retained);
+            self.note_released(&release);
+            return Some(release);
         }
 
         // A chunk carrying a full protocol pattern (a key, tag, or fence) is
@@ -665,6 +694,24 @@ impl StreamTextGuard {
             return None;
         }
         self.evaluate_pending(false)
+    }
+
+    /// Finalize with the whole response and the host's private-protocol policy.
+    pub fn finish_with_context(
+        &mut self,
+        response: &str,
+        is_private_protocol: impl FnOnce(&str) -> bool,
+    ) -> Option<String> {
+        if self.pending.contains(SPECIAL_TOKEN_TOOL_CALL_OPEN) {
+            let context = if response.is_empty() {
+                &self.pending
+            } else {
+                response
+            };
+            self.special_token_example = looks_like_tool_protocol_example(context);
+            self.special_token_private = is_private_protocol(context);
+        }
+        self.finish()
     }
 
     pub fn finish(&mut self) -> Option<String> {
@@ -756,6 +803,27 @@ impl StreamTextGuard {
             && self.releases_as_quoted_result(candidate, body)
         {
             return self.release_through(candidate_start + end, finalizing);
+        }
+
+        if candidate.contains(SPECIAL_TOKEN_TOOL_CALL_OPEN) {
+            if !finalizing {
+                return None;
+            }
+            if self.special_token_private {
+                return self.suppress_protocol("tagged");
+            }
+            if self.private_special_tokens_only || self.special_token_example {
+                return self.release_pending();
+            }
+            if !looks_like_tool_protocol_example(candidate)
+                && contains_tool_protocol_tag_call(candidate)
+            {
+                return self.suppress_protocol("tagged");
+            }
+        }
+
+        if self.private_special_tokens_only {
+            return self.release_pending();
         }
 
         if !finalizing && starts_suspicious_tag_or_fence_prefix(candidate) {
