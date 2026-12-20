@@ -44,10 +44,10 @@ impl Name {
         }
     }
 
-    fn parse(leaf: &Path) -> Option<Self> {
+    fn candidate(leaf: &Path) -> Option<Self> {
         [Self::Soul, Self::Agents]
             .into_iter()
-            .find(|name| leaf == Path::new(name.leaf()))
+            .find(|name| leaf.as_os_str().eq_ignore_ascii_case(name.leaf()))
     }
 }
 
@@ -206,6 +206,10 @@ impl Store {
         let bytes = serde_json::to_vec(journal)?;
         ensure!(bytes.len() <= MAX_BYTES);
         write_file_atomic(&self.dir, Path::new(JOURNAL), &bytes)?;
+        self.sync_directory()
+    }
+
+    fn sync_directory(&self) -> Result<()> {
         #[cfg(unix)]
         {
             // A capability may be an O_PATH descriptor on Linux. Acquire
@@ -300,7 +304,10 @@ fn readable(policy: &SecurityPolicy, path: &Path) -> bool {
 }
 
 fn current(dir: &Dir, file: Name) -> Result<Vec<u8>> {
-    let handle = open_file_nofollow(dir, Path::new(file.leaf()))?;
+    read_current(open_file_nofollow(dir, Path::new(file.leaf()))?)
+}
+
+fn read_current(handle: cap_std::fs::File) -> Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt;
@@ -314,19 +321,22 @@ fn current(dir: &Dir, file: Name) -> Result<Vec<u8>> {
 
 /// Keep the lock across read, edit and atomic replacement. No invocation
 /// scope, write-only access or outstanding read approval means no capture.
-pub(crate) struct Capture {
+pub(crate) struct Capture<'a> {
+    requested: &'a Path,
     store: Store,
-    journal: Journal,
     file: Name,
 }
 
-impl Capture {
+impl<'a> Capture<'a> {
     pub(crate) fn begin(
         policy: &SecurityPolicy,
-        target: &Path,
+        target: &'a Path,
         admitted: bool,
     ) -> Result<Option<Self>> {
-        let Some(file) = target.file_name().and_then(|s| Name::parse(Path::new(s))) else {
+        let Some(requested) = target.file_name().map(Path::new) else {
+            return Ok(None);
+        };
+        let Some(file) = Name::candidate(requested) else {
             return Ok(None);
         };
         if !admitted
@@ -336,26 +346,57 @@ impl Capture {
         {
             return Ok(None);
         }
+        if requested != Path::new(file.leaf()) {
+            let canonical = target.with_file_name(file.leaf());
+            if !readable(policy, &canonical) || !policy.is_resolved_path_allowed(&canonical) {
+                return Ok(None);
+            }
+        }
         let Some(store) = Store::open(policy, false)? else {
             return Ok(None);
         };
-        let Some(journal) = store.read()?.filter(|j| j.enabled) else {
-            return Ok(None);
-        };
         Ok(Some(Self {
+            requested,
             store,
-            journal,
             file,
         }))
     }
 
     pub(crate) fn before(&mut self, dir: &Dir, expected: Option<&[u8]>, next: &[u8]) -> Result<()> {
+        // Only the bound workspace can tell whether a spelling is an alias.
+        // Compare no-follow handles under the lock before consulting the
+        // journal. A distinct lowercase file must not depend on its integrity.
+        let canonical = Path::new(self.file.leaf());
+        let matched = if self.requested != canonical {
+            use cap_fs_ext::MetadataExt;
+            match dir.symlink_metadata(canonical) {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+            let requested = open_file_nofollow(dir, self.requested)?;
+            let identity = open_file_nofollow(dir, canonical)?;
+            let a = requested.metadata()?;
+            let b = identity.metadata()?;
+            if (a.dev(), a.ino()) != (b.dev(), b.ino()) || a.nlink() != 1 {
+                return Ok(());
+            }
+            Some(requested)
+        } else {
+            None
+        };
+        let Some(mut journal) = self.store.read()?.filter(|j| j.enabled) else {
+            return Ok(());
+        };
         ensure!(next.len() <= MAX_TEXT && std::str::from_utf8(next).is_ok());
-        let previous = Zeroizing::new(current(dir, self.file)?);
+        let previous = Zeroizing::new(match matched {
+            Some(handle) => read_current(handle)?,
+            None => current(dir, self.file)?,
+        });
         ensure!(expected.is_none_or(|e| e == previous.as_slice()));
         if previous.as_slice() != next {
-            self.store
-                .preserve(&mut self.journal, self.file, &previous)?;
+            self.store.preserve(&mut journal, self.file, &previous)?;
         }
         Ok(())
     }
@@ -408,10 +449,16 @@ pub fn disable(policy: &SecurityPolicy) -> Result<()> {
 /// Remove even an unreadable journal, including the recipient. Never touch
 /// workspace files. The empty lock directory can still be used by other callers.
 pub fn purge(policy: &SecurityPolicy) -> Result<()> {
-    if let Some(store) = Store::open(policy, false)?
-        && !missing(&store.dir, JOURNAL)?
-    {
-        store.dir.remove_file(JOURNAL)?;
+    purge_with_sync(policy, Store::sync_directory)
+}
+
+fn purge_with_sync(policy: &SecurityPolicy, sync: impl FnOnce(&Store) -> Result<()>) -> Result<()> {
+    if let Some(store) = Store::open(policy, false)? {
+        if !missing(&store.dir, JOURNAL)? {
+            store.dir.remove_file(JOURNAL)?;
+        }
+        // A retry after a failed sync can already see the entry as absent.
+        sync(&store)?;
     }
     Ok(())
 }
@@ -608,6 +655,78 @@ mod tests {
             fs::read_to_string(p.workspace_dir.join("AGENTS.md"))?,
             "private-synthetic alpha"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_case_captures_only_the_same_workspace_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = policy(tmp.path());
+        let key = generate_key();
+        enable(&p, &key)?;
+        let root = &p.workspace_dir;
+        fs::write(root.join("SOUL.md"), "first")?;
+        fs::write(root.join("AGENTS.md"), "second")?;
+        // Probe the actual filesystem rather than guessing from the OS.
+        let folded = root.join("soul.md").try_exists()?;
+        if !folded {
+            fs::write(root.join("soul.md"), "distinct")?;
+            fs::write(root.join("AgEnTs.Md"), "distinct second")?;
+        }
+        write(&p, "soul.md", "replacement").await?;
+        let edit = FileEditTool::new(Arc::new(p.clone()));
+        let result =
+            ToolExecutionContext::default()
+                .with_native_file_read(true)
+                .run(edit.execute(
+                    json!({"path":"AgEnTs.Md","old_string":"second","new_string":"edited"}),
+                ))
+                .await?;
+        assert!(result.success);
+        if folded {
+            assert_eq!(status(&p)?.versions.len(), 2);
+            assert_eq!(
+                preview(&p, 1, &key)?.comparison()?,
+                ("SOUL.md", "replacement", "first")
+            );
+            assert_eq!(
+                preview(&p, 2, &key)?.comparison()?,
+                ("AGENTS.md", "edited", "second")
+            );
+        } else {
+            assert!(status(&p)?.versions.is_empty());
+            assert_eq!(fs::read_to_string(root.join("SOUL.md"))?, "first");
+            assert_eq!(fs::read_to_string(root.join("AGENTS.md"))?, "second");
+            assert_eq!(fs::read_to_string(root.join("soul.md"))?, "replacement");
+            assert_eq!(
+                fs::read_to_string(root.join("AgEnTs.Md"))?,
+                "distinct edited"
+            );
+            Store::open(&p, false)?
+                .unwrap()
+                .dir
+                .write(JOURNAL, "malformed")?;
+            write(&p, "soul.md", "independent").await?;
+            assert_eq!(fs::read_to_string(root.join("soul.md"))?, "independent");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn purge_propagates_sync_failure_and_retries_after_unlink() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = policy(tmp.path());
+        enable(&p, &generate_key())?;
+        for _ in 0..2 {
+            let error = purge_with_sync(&p, |store| {
+                assert!(missing(&store.dir, JOURNAL)?);
+                anyhow::bail!("injected directory sync failure")
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "injected directory sync failure");
+        }
+        purge(&p)?;
+        assert!(!status(&p)?.enrolled);
         Ok(())
     }
 
