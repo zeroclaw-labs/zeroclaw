@@ -19,6 +19,7 @@ pub enum WebSearchProvider {
     Keenable,
     Parallel,
     Firecrawl,
+    SpecStream,
     Autom,
     Sofya,
     SearchApi,
@@ -27,7 +28,7 @@ pub enum WebSearchProvider {
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -39,6 +40,7 @@ impl WebSearchProvider {
         Self::Parallel,
         Self::Keenable,
         Self::Firecrawl,
+        Self::SpecStream,
         Self::Autom,
         Self::Sofya,
         Self::SearchApi,
@@ -62,6 +64,7 @@ impl WebSearchProvider {
             Self::Keenable => "keenable",
             Self::Parallel => "parallel",
             Self::Firecrawl => "firecrawl",
+            Self::SpecStream => "specstream",
             Self::Autom => "autom",
             Self::Sofya => "sofya",
             Self::SearchApi => "searchapi",
@@ -92,6 +95,7 @@ impl WebSearchProvider {
             "keenable" | "keenable-search" | "keenable_search" => Self::Keenable,
             "parallel" => Self::Parallel,
             "firecrawl" | "firecrawl-search" | "firecrawl_search" => Self::Firecrawl,
+            "specstream" | "specstream-search" | "specstream_search" => Self::SpecStream,
             "autom" | "autom-dev" | "autom_dev" => Self::Autom,
             "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
             "searchapi" | "searchapi-io" | "searchapi_io" => Self::SearchApi,
