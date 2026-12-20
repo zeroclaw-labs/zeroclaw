@@ -467,7 +467,8 @@ pub(crate) async fn finish_after_max_iterations(
                     crate::agent::history::estimate_history_tokens(&messages) as u64;
                 let summary_request = zeroclaw_providers::ChatRequest {
                     messages: &messages,
-                    tools: None, // No tools — force a text response
+                    // No tools — force a text response.
+                    tools: None,
                     thinking_level: zeroclaw_api::current_native_thinking_level(),
                     thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
                         .try_with(Clone::clone)
