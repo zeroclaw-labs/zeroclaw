@@ -691,6 +691,29 @@ model = "z-ai/glm-5.3"
 api_key = "..."
 ```
 
+**Inference.net**: slot `inference_net`. OpenAI-compatible endpoint
+`https://api.inference.net/v1` with bearer-token auth.
+`GET https://api.inference.net/v1/models` lists available model IDs without a
+key. Create a key at [inference.net/dashboard](https://inference.net/dashboard).
+
+```toml
+[providers.models.inference_net.default]
+model = "deepseek-v4.1-flash-1017"
+api_key = "..."
+```
+
+**MartLLM**: slot `martllm`. OpenAI-compatible endpoint
+`https://api.martllm.com/v1` with bearer-token auth.
+`GET https://api.martllm.com/v1/models` lists available model IDs without a
+key. Create a key at
+[martllm.com](https://martllm.com/signup?ref=agent:zeroclaw&next=/dashboard/keys).
+
+```toml
+[providers.models.martllm.default]
+model = "deepseek/deepseek-v4.1-flash"
+api_key = "..."
+```
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 
@@ -731,16 +754,56 @@ Variants: `cn`, `intl`, `code`.
 
 OAuth-backed Qwen accounts use the same slot with `auth_mode = "o_auth"`.
 
+Qwen video-file input uses the Chat Completions wire. For a video-capable model
+such as `qwen3.8-flash`, supply an explicit `[VIDEO:/absolute/path/clip.mp4]`
+reference or `[VIDEO:data:video/mp4;base64,...]` in the user message. ZeroClaw
+reads the MP4 under the current turn's agent filesystem policy using a bounded
+loader and sends a `video_url` content
+part containing the full Base64 Data URL. Frame sampling uses Qwen's service
+default. Existing image inputs can accompany the video.
+
+The supported IDs and dated snapshots are defined by `qwen_video::supports_model`
+in `zeroclaw-providers`. The request-wide raw-video budget is strictly below
+7,000,000 bytes, including videos retained in history. Container checks validate
+the MP4 signature; the service validates codec decodability. References that
+cannot be loaded, unsupported models, invalid Base64 and
+exhausted budgets retain their literal video-marker text so the request can
+continue. Video history is processed newest-first, with successful loads alone
+spending the request budget. Older references that no longer load remain text.
+Files remain in their original location. Low-level provider callers must scope
+local reads with `with_video_read_policy`; an unscoped caller can supply inline
+video bytes. Video reference syntax in tool-result
+body text, system messages and assistant messages remains literal text.
+
+For an explicit live smoke test with a public MP4 fixture, set
+`ZEROCLAW_TEST_QWEN_API_KEY`, `ZEROCLAW_TEST_QWEN_ENDPOINT`,
+`ZEROCLAW_TEST_QWEN_VIDEO` and optionally `ZEROCLAW_TEST_QWEN_MODEL`, then run:
+
+```sh
+cargo test --locked -p zeroclaw-providers --test live \
+  qwen_video_file_factory_to_real_provider -- --ignored --nocapture
+```
+
+This test makes a paid provider request. Credentials are read only from the
+explicit test environment. See [Qwen's visual input documentation](https://platform.qianwenai.com/docs/developer-guides/multimodal/vision)
+for the service's video-file format and size requirements.
+
 ### GLM: slot `glm`
 
 ### MiniMax: slot `minimax`
 
 ```toml
 [providers.models.minimax.intl]
-model    = "MiniMax-M3"                       # or MiniMax-M2.7, MiniMax-M2.7-highspeed
+model    = "MiniMax-M3.1-Flash"               # or MiniMax-M3
 api_key  = "..."
 endpoint = "intl"                            # variants: cn, intl
 ```
+
+The direct MiniMax fallback catalog recommends `MiniMax-M3.1-Flash` first, then
+`MiniMax-M3`. Discovered MiniMax text choices put the same pair first when they
+are returned, while retaining every other catalog ID, including gateway and
+`:free` routes. Existing saved or explicitly entered model IDs remain valid
+configuration choices.
 
 For MiniMax's Anthropic-compatible API, use `[providers.models.anthropic.minimax]` with `uri = "https://api.minimax.io/anthropic"` (Global) or `uri = "https://api.minimaxi.com/anthropic"` (China) instead.
 
