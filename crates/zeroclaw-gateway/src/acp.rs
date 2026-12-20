@@ -975,7 +975,7 @@ async fn handle_socket(
                             continue;
                         }
                         attached_sessions.entry(sid.to_owned()).or_default();
-                        let generation = turn_hub.queue.generation(sid);
+                        let generation = turn_hub.queue.transcript_generation(sid);
                         let stale = local_generations.lock()
                             .unwrap_or_else(|e|e.into_inner())
                             .get(sid).copied().unwrap_or(0) != generation;
