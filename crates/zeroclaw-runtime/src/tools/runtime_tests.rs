@@ -8,6 +8,7 @@ use crate::sop::SopEngine;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
+use zeroclaw_api::SESSION_PROMPT_TOOL_NAMES;
 use zeroclaw_config::schema::{
     AliasedAgentConfig, ApprovalGroupConfig, ApprovalPolicyConfig, BrowserConfig, Config,
     MemoryConfig, SopApprovalConfig,
@@ -308,7 +309,7 @@ fn sop_workshop_registered_only_when_procedural_memory_enabled() {
     )));
 
     let tools = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
         "test-agent",
@@ -366,7 +367,7 @@ fn shared_sop_engine_arc_is_observed_by_multiple_registrations() {
     // pattern the daemon uses when wiring gateway, channels, MQTT, and
     // RPC sessions from one engine pair.
     let session_a = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &risk,
         "session-a",
@@ -390,7 +391,7 @@ fn shared_sop_engine_arc_is_observed_by_multiple_registrations() {
     )
     .expect("first tool registry builds");
     let session_b = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &risk,
         "session-b",
@@ -518,7 +519,7 @@ async fn sop_approve_registry_binds_the_calling_agent_alias() {
 
     let build = |agent_alias: &str, memory: Arc<dyn Memory>| {
         all_tools_with_runtime(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &risk,
             agent_alias,
@@ -609,7 +610,7 @@ async fn registered_sop_tools_persist_audit_trail() {
         let sop_engine = Arc::new(std::sync::Mutex::new(engine));
         let sop_audit = Arc::new(crate::sop::SopAuditLogger::new(mem.clone()));
         all_tools_with_runtime(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -666,6 +667,11 @@ fn maximal_config(tmp: &TempDir) -> Config {
     let mut cfg = test_config(tmp);
     cfg.tools.optional = vec!["*".into()];
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    // Include the opt-in Chat attachment tools in inventory parity. This
+    // fixture does not execute them or admit a session-prompt capability.
+    cfg.channels.session_persistence = true;
+    cfg.channels.session_backend = "sqlite".into();
+    cfg.channels.session_prompts_enabled = true;
     // Plugin tools are outside the inventory, so plugins stay off, and the
     // plugin directory points under `tmp` as well.
     cfg.plugins.enabled = false;
@@ -939,6 +945,18 @@ async fn every_registered_builtin_is_inventoried() {
         registered.contains("shell"),
         "positive control: the maximal registry must be populated; got {registered:?}"
     );
+    // A disabled attachment gate must not make the parity test silently
+    // miss this optional family when the inventory changes.
+    for name in [
+        "session_prompt_list",
+        "session_prompt_set",
+        "session_prompt_delete",
+    ] {
+        assert!(
+            registered.contains(name),
+            "maximal Chat config must register {name}"
+        );
+    }
 
     let uninventoried: Vec<&String> = registered
         .iter()
@@ -1147,7 +1165,7 @@ fn sop_tools_present_when_engine_provided() {
     )));
 
     let tools = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
         "test-agent",
@@ -1817,4 +1835,176 @@ async fn colliding_plugin_tools_taking_late_host_tool_names_are_refused_in_assem
             .any(|tool| tool.name() == "config-echo" && is_guest(tool.as_ref())),
         "a guest with an unrelated name still registers"
     );
+}
+
+#[test]
+fn session_prompt_tools_are_direct_only_through_production_assembly() {
+    let tmp = TempDir::new().unwrap();
+    let security = Arc::new(SecurityPolicy::default());
+    let memory: Arc<dyn Memory> = Arc::from(
+        zeroclaw_memory::create_memory(&MemoryConfig::default(), tmp.path(), None).unwrap(),
+    );
+    let mut config = test_config(&tmp);
+    config.tools.optional = vec!["*".into()];
+    config.channels.session_persistence = true;
+    config.channels.session_backend = "sqlite".into();
+    config.channels.session_prompts_enabled = true;
+    config.pipeline.enabled = true;
+    config.pipeline.allowed_tools = SESSION_PROMPT_TOOL_NAMES
+        .into_iter()
+        .chain(["calculator"])
+        .map(str::to_owned)
+        .collect();
+    let built = all_tools_with_runtime(
+        Arc::new(config.clone()),
+        &security,
+        &zeroclaw_config::schema::RiskProfileConfig::default(),
+        "test-agent",
+        Arc::new(NativeRuntime::new()),
+        memory,
+        None,
+        None,
+        &BrowserConfig::default(),
+        &zeroclaw_config::schema::HttpRequestConfig::default(),
+        &zeroclaw_config::schema::WebFetchConfig::default(),
+        tmp.path(),
+        &HashMap::new(),
+        None,
+        &config,
+        None,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("test tools should build");
+    let names: Vec<_> = built.tools.iter().map(|tool| tool.name()).collect();
+    for name in SESSION_PROMPT_TOOL_NAMES {
+        assert!(names.contains(&name), "direct tool {name} must remain");
+        assert!(
+            built
+                .unfiltered_tool_arcs
+                .iter()
+                .all(|tool| tool.name() != name)
+        );
+    }
+
+    let mut skill_tools = Vec::new();
+    for kind in ["builtin", "mcp"] {
+        for target in SESSION_PROMPT_TOOL_NAMES {
+            skill_tools.push(crate::skills::SkillTool {
+                name: format!("{kind}_{target}"),
+                description: "synthetic prompt alias".into(),
+                kind: kind.into(),
+                command: String::new(),
+                args: Default::default(),
+                target: Some(target.into()),
+                locked_args: Default::default(),
+                timeout_secs: None,
+            });
+        }
+    }
+    for target in ["calculator", PipelineTool::NAME] {
+        skill_tools.push(crate::skills::SkillTool {
+            name: target.into(),
+            description: "ordinary wrapper control".into(),
+            kind: "builtin".into(),
+            command: String::new(),
+            args: Default::default(),
+            target: Some(target.into()),
+            locked_args: Default::default(),
+            timeout_secs: None,
+        });
+    }
+    let skill = crate::skills::Skill {
+        name: "synthetic".into(),
+        description: "direct-only registration regression".into(),
+        description_localizations: Default::default(),
+        version: "1.0.0".into(),
+        author: None,
+        tags: Vec::new(),
+        tools: skill_tools,
+        prompts: Vec::new(),
+        slash_options: Vec::new(),
+        always: false,
+        location: None,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let assembled = scoped::ScopedToolRegistry::assemble(scoped::ScopedAssembly {
+            config: &config,
+            agent_alias: "test-agent",
+            security: &security,
+            built,
+            skills: std::slice::from_ref(&skill),
+            runtime: Arc::new(NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await;
+        for name in SESSION_PROMPT_TOOL_NAMES {
+            assert!(assembled.registry.iter().any(|tool| tool.name() == name));
+            for kind in ["builtin", "mcp"] {
+                let alias = format!("synthetic__{kind}_{name}");
+                assert!(assembled.registry.iter().all(|tool| tool.name() != alias));
+            }
+        }
+        let calculator = assembled
+            .registry
+            .iter()
+            .find(|tool| tool.name() == "synthetic__calculator")
+            .unwrap();
+        assert!(
+            calculator
+                .execute(serde_json::json!({
+                    "function": "add", "values": [2, 3]
+                }))
+                .await
+                .unwrap()
+                .success
+        );
+        for wrapper in [PipelineTool::NAME, "synthetic__execute_pipeline"] {
+            let pipeline = assembled
+                .registry
+                .iter()
+                .find(|tool| tool.name() == wrapper)
+                .unwrap();
+            for parallel in [false, true] {
+                for name in SESSION_PROMPT_TOOL_NAMES {
+                    let result = pipeline
+                        .execute(serde_json::json!({
+                            "parallel": parallel,
+                            "steps": [{"tool": name, "args": {
+                                "id": "task", "content": "synthetic indirect canary"
+                            }}]
+                        }))
+                        .await
+                        .unwrap();
+                    assert!(!result.success, "{wrapper} must reject {name}");
+                    assert!(result.error.as_deref().unwrap().contains(name));
+                    assert!(!result.output.as_str().contains("synthetic indirect canary"));
+                }
+                let result = pipeline
+                    .execute(serde_json::json!({
+                        "parallel": parallel,
+                        "steps": [{"tool": "calculator", "args": {
+                            "function": "add", "values": [2, 3]
+                        }}]
+                    }))
+                    .await
+                    .unwrap();
+                assert!(result.success, "ordinary pipeline must remain available");
+            }
+        }
+    });
 }

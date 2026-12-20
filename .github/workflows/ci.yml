@@ -713,7 +713,9 @@ jobs:
   # Split out of the Windows build leg so the recovery harness compiles in
   # parallel with `cargo check` and voice-wake instead of after them. The three
   # compiles share nothing (check metadata cannot feed a test-profile build), so
-  # running them serially made the Windows leg the most common pacing job.
+  # running them serially made the Windows leg the most common pacing job. The
+  # same test build also runs the named-pipe server identity checks, which only
+  # Windows can exercise.
   # Recovery-filter invariant and retirement condition: README.md bespoke CI gate registry.
   windows-task-owner-recovery:
     name: Test Windows task-owner recovery
@@ -738,7 +740,7 @@ jobs:
       - name: Ensure web/dist placeholder exists
         shell: bash
         run: mkdir -p web/dist && touch web/dist/.gitkeep
-      - name: Test Windows task-owner recovery
+      - name: Test Windows task-owner recovery and pipe-server identity
         shell: bash
         run: |
           set -euo pipefail
@@ -758,6 +760,14 @@ jobs:
             --target x86_64-pc-windows-msvc \
             platform::job_object::tests::a_breakaway_child_survives_its_parent -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-process-tree-breakaway.log"
           grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-process-tree-breakaway.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::pipe_server::tests::the_server_of_a_pipe_this_process_serves_is_this_process -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-pipe-server-pid.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-pipe-server-pid.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::pipe_server::tests::this_process_runs_as_this_user -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-pipe-server-account.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-pipe-server-account.log"
 
   check:
     name: Check (${{ matrix.name }})
@@ -1710,10 +1720,16 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-lark --lib lark::"
           - name: Matrix
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-matrix --lib matrix::"
+          - name: WhatsApp gateway
+            command: "cargo nextest run --locked -p zeroclaw-gateway --features channel-whatsapp-cloud --lib whatsapp_"
+          - name: XMPP
+            command: "cargo clippy --locked -p zeroclaw-channels --no-default-features --features channel-xmpp --lib -- -D warnings && cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-xmpp --lib xmpp:: xmpp_omemo:: xmpp_delivery:: build_channel_by_id_xmpp_ native_ingress_ compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: MQTT
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-mqtt --lib orchestrator::mqtt"
           - name: QQ
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+          - name: Zulip
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-zulip --lib zulip:: deliver_announcement_routes_zulip_to_zulip_arm deliver_announcement_sends_to_the_zulip_alias_site deliver_announcement_rejects_disabled_zulip_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -1739,6 +1755,18 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      - name: Install XMPP boundary fixture dependencies
+        if: matrix.name == 'XMPP'
+        run: bash scripts/ci/apt_install.sh prosody openssl python3-venv
+      - name: Exercise native XMPP encrypted listener and shared dispatcher
+        if: matrix.name == 'XMPP'
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/xmpp-peer"
+          "$RUNNER_TEMP/xmpp-peer/bin/pip" install -r crates/zeroclaw-channels/tests/xmpp_native/requirements.txt
+          "$RUNNER_TEMP/xmpp-peer/bin/python" crates/zeroclaw-channels/tests/xmpp_native/managed_server.py --output "$RUNNER_TEMP/native-xmpp-result.json"
 
 
   # The SaaS and coding-CLI tools are out of Cargo `default`, so `test` no
