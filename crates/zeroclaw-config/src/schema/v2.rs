@@ -72,6 +72,7 @@ pub const V3_CHANNEL_TYPES: &[&str] = &[
     "slack",
     "mattermost",
     "msteams",
+    "zulip",
     "webhook",
     "imessage",
     "matrix",

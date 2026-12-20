@@ -8,6 +8,7 @@ pub const CRON_DELIVERY_SCHEMA_CHANNELS: &[&str] = &[
     "slack",
     "mattermost",
     "msteams",
+    "zulip",
     "matrix",
     "xmpp",
     "qq",
