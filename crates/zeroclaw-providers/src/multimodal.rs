@@ -14,7 +14,7 @@ use zeroclaw_api::tool_carrier::{
     CarrierKind, CarrierParts, classify, image_refs, is_tool_result_carrier, rebuild_carrier,
     render_prompt_tool_carrier,
 };
-use zeroclaw_config::schema::{MultimodalConfig, build_runtime_proxy_client_with_timeouts};
+use zeroclaw_config::schema::MultimodalConfig;
 
 pub const IMAGE_MARKER_PREFIX: &str = "[IMAGE:";
 
@@ -70,6 +70,103 @@ const BASE64_LENGTH_SLACK_BYTES: usize = 64;
 /// generous enough to never reject a valid marker while still bounding the
 /// source string before any allocation proportional to it occurs.
 const DATA_URI_HEADER_SLACK_BYTES: usize = 256;
+
+/// Turn-local attachments are deliberately smaller and shorter-lived than the
+/// local-image cache: they exist only while an explicit turn scope is alive.
+const EPHEMERAL_PNG_REFERENCE_PREFIX: &str = "zeroclaw-ephemeral-png:";
+/// Maximum raw bytes whose padded base64 payload fits the shared provider
+/// adapter ceiling. Applies to both local files and ephemeral PNGs.
+pub const MAX_PROVIDER_IMAGE_RAW_BYTES: usize = (MAX_ENCODED_IMAGE_PAYLOAD_BYTES / 4) * 3;
+const EPHEMERAL_PNG_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const EPHEMERAL_PNG_MAX_COUNT: usize = 32;
+const EPHEMERAL_PNG_INPUT: &str = "[ephemeral PNG]";
+
+#[derive(Default)]
+struct EphemeralPngRegistry {
+    images: HashMap<String, Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl EphemeralPngRegistry {
+    fn register(&mut self, bytes: Vec<u8>) -> anyhow::Result<String> {
+        validate_size(
+            EPHEMERAL_PNG_INPUT,
+            bytes.len(),
+            MAX_PROVIDER_IMAGE_RAW_BYTES,
+        )?;
+        let mime = detect_mime(None, &bytes, None).unwrap_or_else(|| "unknown".to_string());
+        if mime != "image/png" {
+            return Err(MultimodalError::UnsupportedMime {
+                input: EPHEMERAL_PNG_INPUT.to_string(),
+                mime,
+            }
+            .into());
+        }
+        validate_mime(EPHEMERAL_PNG_INPUT, &mime)?;
+
+        let next_bytes = self
+            .bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| anyhow::Error::msg("ephemeral PNG aggregate size limit exceeded"))?;
+        if self.images.len() >= EPHEMERAL_PNG_MAX_COUNT {
+            anyhow::bail!("ephemeral PNG attachment count limit exceeded");
+        }
+        if next_bytes > EPHEMERAL_PNG_MAX_TOTAL_BYTES {
+            anyhow::bail!("ephemeral PNG aggregate size limit exceeded");
+        }
+
+        let reference = loop {
+            let candidate = format!(
+                "{EPHEMERAL_PNG_REFERENCE_PREFIX}{}",
+                uuid::Uuid::new_v4().simple()
+            );
+            if !self.images.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        self.bytes = next_bytes;
+        self.images.insert(reference.clone(), Arc::new(bytes));
+        Ok(reference)
+    }
+
+    fn get(&self, reference: &str) -> Option<Arc<Vec<u8>>> {
+        self.images.get(reference).cloned()
+    }
+}
+
+tokio::task_local! {
+    static EPHEMERAL_PNG_REGISTRY: std::cell::RefCell<EphemeralPngRegistry>;
+}
+
+/// Run a future with an in-memory PNG attachment registry scoped to this turn.
+/// Nested scopes reuse the existing registry so attachments remain visible
+/// throughout the complete turn, then disappear when the outer scope ends.
+pub async fn scope_ephemeral_images<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    if EPHEMERAL_PNG_REGISTRY.try_with(|_| ()).is_ok() {
+        future.await
+    } else {
+        EPHEMERAL_PNG_REGISTRY
+            .scope(
+                std::cell::RefCell::new(EphemeralPngRegistry::default()),
+                future,
+            )
+            .await
+    }
+}
+
+/// Register PNG bytes in the active turn and return an opaque, turn-local
+/// reference suitable for an `[IMAGE:...]` marker. No filesystem or session
+/// state is used; calling this outside [`scope_ephemeral_images`] is an error.
+pub fn register_ephemeral_png(bytes: Vec<u8>) -> anyhow::Result<String> {
+    EPHEMERAL_PNG_REGISTRY
+        .try_with(|registry| registry.borrow_mut().register(bytes))
+        .map_err(|_| {
+            anyhow::Error::msg("ephemeral PNG registration requires an active turn scope")
+        })?
+}
 
 // Counts full decodes performed by `validate_image_content`.
 //
@@ -354,12 +451,10 @@ pub(crate) fn split_base64_image_data_uri(
     let rest = candidate
         .strip_prefix("data:")
         .ok_or(ImageDataUriRejection::NotADataUri)?;
-    let Some(comma) = rest.find(',') else {
+    let Some((header, payload)) = rest.split_once(',') else {
         return Err(ImageDataUriRejection::NotADataUri);
     };
-
-    let header = &rest[..comma];
-    let payload = rest[comma + 1..].trim();
+    let payload = payload.trim();
 
     // Matched case-sensitively, exactly as `normalize_data_uri` does, but on a
     // whole parameter rather than a substring. `contains(";base64")` also
@@ -454,7 +549,8 @@ fn is_standard_base64_char(byte: u8) -> bool {
 }
 
 fn is_loadable_image_reference(candidate: &str) -> bool {
-    candidate.starts_with('/')
+    candidate.starts_with(EPHEMERAL_PNG_REFERENCE_PREFIX)
+        || candidate.starts_with('/')
         || candidate.starts_with("http://")
         || candidate.starts_with("https://")
         || candidate.starts_with("data:")
@@ -704,22 +800,25 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
     let mut text_bytes = 0usize;
     let mut retained_ends_with_whitespace = None;
     let mut loadable_spans: Vec<(usize, usize)> = Vec::new();
-    let mut cursor = 0usize;
+    // The part of `content` not yet parsed. A literal marker is retained in
+    // its pieces (prefix, body, `]`), which leaves the same text, byte count
+    // and trailing-whitespace state as retaining it whole.
+    let mut rest = content;
 
-    while let Some(rel_start) = content[cursor..].find(IMAGE_MARKER_PREFIX) {
-        let start = cursor + rel_start;
+    while let Some((before, after_prefix)) = rest.split_once(IMAGE_MARKER_PREFIX) {
         retain_marker_text(
             &mut cleaned,
             materialize,
             &mut text_bytes,
             &mut retained_ends_with_whitespace,
-            &content[cursor..start],
+            before,
         );
 
-        let marker_start = start + IMAGE_MARKER_PREFIX.len();
-        let Some(rel_end) = content[marker_start..].find(']') else {
-            let marker_len = content.len() - marker_start;
-            if marker_len > MAX_IMAGE_MARKER_BYTES {
+        // `after_prefix` runs to the end of `content`, so this is the byte
+        // offset of the marker body in `content`.
+        let marker_start = content.len() - after_prefix.len();
+        let Some((body, after_marker)) = after_prefix.split_once(']') else {
+            if after_prefix.len() > MAX_IMAGE_MARKER_BYTES {
                 rejected_count += 1;
                 push_rejected_image_marker(
                     &mut cleaned,
@@ -728,19 +827,21 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                     &mut retained_ends_with_whitespace,
                 );
             } else {
-                retain_marker_text(
-                    &mut cleaned,
-                    materialize,
-                    &mut text_bytes,
-                    &mut retained_ends_with_whitespace,
-                    &content[start..],
-                );
+                for piece in [IMAGE_MARKER_PREFIX, after_prefix] {
+                    retain_marker_text(
+                        &mut cleaned,
+                        materialize,
+                        &mut text_bytes,
+                        &mut retained_ends_with_whitespace,
+                        piece,
+                    );
+                }
             }
-            cursor = content.len();
+            rest = "";
             break;
         };
 
-        let end = marker_start + rel_end;
+        let end = marker_start + body.len();
 
         // Bound the candidate span before it is copied.
         //
@@ -757,16 +858,18 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
         // — preserving either verbatim would forward an attacker-sized body
         // as provider-visible prose. Placeholder/prose markers retain their
         // historical literal treatment.
-        if end - marker_start > MAX_IMAGE_MARKER_BYTES {
-            match marker_span_class(&content[marker_start..end]) {
+        if body.len() > MAX_IMAGE_MARKER_BYTES {
+            match marker_span_class(body) {
                 MarkerSpanClass::Prose => {
-                    retain_marker_text(
-                        &mut cleaned,
-                        materialize,
-                        &mut text_bytes,
-                        &mut retained_ends_with_whitespace,
-                        &content[start..=end],
-                    );
+                    for piece in [IMAGE_MARKER_PREFIX, body, "]"] {
+                        retain_marker_text(
+                            &mut cleaned,
+                            materialize,
+                            &mut text_bytes,
+                            &mut retained_ends_with_whitespace,
+                            piece,
+                        );
+                    }
                 }
                 MarkerSpanClass::Loadable | MarkerSpanClass::Undecidable => {
                     rejected_count += 1;
@@ -778,7 +881,7 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                     );
                 }
             }
-            cursor = end + 1;
+            rest = after_marker;
             continue;
         }
 
@@ -791,18 +894,20 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
         // undecidable image-shaped span is refused with the same fixed note
         // rather than preserved verbatim: its body is attacker-controlled
         // text wearing an image marker's shape.
-        match marker_span_class(&content[marker_start..end]) {
+        match marker_span_class(body) {
             MarkerSpanClass::Prose => {
                 // Preserve the original marker text (placeholders like
                 // `[IMAGE:...]` or `[IMAGE:<path>]` should survive as prose
                 // rather than triggering a loader error).
-                retain_marker_text(
-                    &mut cleaned,
-                    materialize,
-                    &mut text_bytes,
-                    &mut retained_ends_with_whitespace,
-                    &content[start..=end],
-                );
+                for piece in [IMAGE_MARKER_PREFIX, body, "]"] {
+                    retain_marker_text(
+                        &mut cleaned,
+                        materialize,
+                        &mut text_bytes,
+                        &mut retained_ends_with_whitespace,
+                        piece,
+                    );
+                }
             }
             MarkerSpanClass::Undecidable => {
                 rejected_count += 1;
@@ -817,7 +922,7 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                 loadable_count += 1;
                 loadable_spans.push((marker_start, end));
                 if collect_refs {
-                    let candidate = collapse_wrapped_marker(&content[marker_start..end]);
+                    let candidate = collapse_wrapped_marker(body);
                     #[cfg(test)]
                     record_candidate_ownership(candidate.len());
                     refs.push(candidate.into_owned());
@@ -825,18 +930,17 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
             }
         }
 
-        cursor = end + 1;
+        rest = after_marker;
     }
 
-    if cursor < content.len() {
-        retain_marker_text(
-            &mut cleaned,
-            materialize,
-            &mut text_bytes,
-            &mut retained_ends_with_whitespace,
-            &content[cursor..],
-        );
-    }
+    // Empty when the loop consumed everything; `retain_marker_text` ignores that.
+    retain_marker_text(
+        &mut cleaned,
+        materialize,
+        &mut text_bytes,
+        &mut retained_ends_with_whitespace,
+        rest,
+    );
 
     ParsedImageMarkers {
         cleaned: if materialize {
@@ -1810,7 +1914,7 @@ async fn normalize_carrier_attachments(
     message: &ChatMessage,
     config: &MultimodalConfig,
     max_bytes: usize,
-    remote_client: &Client,
+    nat64_prefixes: &[String],
     ctx: &ImageNormalizeCtx<'_>,
     cache: Option<&mut LocalImageCache>,
     remaining_budget: &mut u64,
@@ -1828,7 +1932,7 @@ async fn normalize_carrier_attachments(
         &refs,
         config,
         max_bytes,
-        remote_client,
+        nat64_prefixes,
         ctx,
         cache,
         remaining_budget,
@@ -1872,29 +1976,64 @@ async fn normalize_carrier_attachments(
     ))
 }
 
-pub async fn prepare_messages_for_provider(
+/// Borrow the image limits and the installation's outbound address policy
+/// together for one preparation pass, including cached and retry paths.
+#[derive(Clone, Copy)]
+pub struct ImagePreparationPolicy<'a> {
+    config: &'a MultimodalConfig,
+    nat64_prefixes: &'a [String],
+}
+
+impl<'a> ImagePreparationPolicy<'a> {
+    pub fn new(config: &'a MultimodalConfig, nat64_prefixes: &'a [String]) -> Self {
+        Self {
+            config,
+            nat64_prefixes,
+        }
+    }
+
+    pub fn for_turn(
+        config: &'a MultimodalConfig,
+        root: Option<&'a zeroclaw_config::schema::Config>,
+    ) -> Self {
+        Self::new(
+            config,
+            root.map_or(&[], |root| root.security.nat64_prefixes.as_slice()),
+        )
+    }
+}
+
+// Standalone library callers have no installation-level network configuration.
+impl<'a> From<&'a MultimodalConfig> for ImagePreparationPolicy<'a> {
+    fn from(config: &'a MultimodalConfig) -> Self {
+        Self::new(config, &[])
+    }
+}
+
+pub async fn prepare_messages_for_provider<'a>(
     messages: &[ChatMessage],
-    config: &MultimodalConfig,
+    config: impl Into<ImagePreparationPolicy<'a>>,
 ) -> anyhow::Result<PreparedMessages> {
-    prepare_messages_inner(messages, config, None).await
+    prepare_messages_inner(messages, config.into(), None).await
 }
 
 /// Like [`prepare_messages_for_provider`] but reuses a [`LocalImageCache`]
 /// across calls so each unique local image file is read from disk at most
 /// once per session (or once per modification for mutable files).
-pub async fn prepare_messages_for_provider_cached(
+pub async fn prepare_messages_for_provider_cached<'a>(
     messages: &[ChatMessage],
-    config: &MultimodalConfig,
+    config: impl Into<ImagePreparationPolicy<'a>>,
     cache: &mut LocalImageCache,
 ) -> anyhow::Result<PreparedMessages> {
-    prepare_messages_inner(messages, config, Some(cache)).await
+    prepare_messages_inner(messages, config.into(), Some(cache)).await
 }
 
 async fn prepare_messages_inner(
     messages: &[ChatMessage],
-    config: &MultimodalConfig,
+    policy: ImagePreparationPolicy<'_>,
     mut cache: Option<&mut LocalImageCache>,
 ) -> anyhow::Result<PreparedMessages> {
+    let config = policy.config;
     // Strip loadable audio markers before any provider sees the history. Left
     // in place, an audio path reaches the model as literal text and fails
     // silently — the model typically hallucinates having played the file,
@@ -1946,7 +2085,6 @@ async fn prepare_messages_inner(
     // budget further bounds total work, (2) most images that pass the
     // encoded-byte check will decode successfully, and (3) preventing the
     // resource exhaustion hazard takes precedence over the marginal UX loss.
-    let remote_client = build_runtime_proxy_client_with_timeouts("model_provider.ollama", 30, 10);
     // First pass: apply age-based trimming when configured.
     let age_trimmed = if config.max_image_turns > 0 {
         let before = count_image_markers_with_current_turn_tool_results(
@@ -2049,7 +2187,7 @@ async fn prepare_messages_inner(
                 message,
                 config,
                 max_bytes,
-                &remote_client,
+                policy.nat64_prefixes,
                 &ImageNormalizeCtx {
                     message_index: index,
                     role: &message.role,
@@ -2094,7 +2232,7 @@ async fn prepare_messages_inner(
             &refs,
             config,
             max_bytes,
-            &remote_client,
+            policy.nat64_prefixes,
             &ImageNormalizeCtx {
                 message_index: index,
                 role: &message.role,
@@ -2407,13 +2545,16 @@ fn trim_image_markers(text: &str, drop_here: usize) -> String {
             parsed.cleaned
         }
     } else {
+        // The spans were recorded while parsing this same `text`, so `get`
+        // always finds them. A span it did not find would drop that image,
+        // as eviction does, rather than keep something unparsed.
         let retained: Vec<String> = retained_spans
             .iter()
-            .map(|&(start, end)| {
-                let candidate = collapse_wrapped_marker(&text[start..end]);
+            .filter_map(|&(start, end)| {
+                let candidate = collapse_wrapped_marker(text.get(start..end)?);
                 #[cfg(test)]
                 record_candidate_ownership(candidate.len());
-                candidate.into_owned()
+                Some(candidate.into_owned())
             })
             .collect();
         compose_multimodal_message(&parsed.cleaned, &retained)
@@ -2539,7 +2680,7 @@ async fn normalize_image_references(
     refs: &[String],
     config: &MultimodalConfig,
     max_bytes: usize,
-    remote_client: &Client,
+    nat64_prefixes: &[String],
     ctx: &ImageNormalizeCtx<'_>,
     mut cache: Option<&mut LocalImageCache>,
     remaining_budget: &mut u64,
@@ -2552,7 +2693,7 @@ async fn normalize_image_references(
             reference,
             config,
             max_bytes,
-            remote_client,
+            nat64_prefixes,
             cache.as_deref_mut(),
             &mut *remaining_budget,
         )
@@ -2748,10 +2889,26 @@ async fn normalize_image_reference(
     source: &str,
     config: &MultimodalConfig,
     max_bytes: usize,
-    remote_client: &Client,
+    nat64_prefixes: &[String],
     cache: Option<&mut LocalImageCache>,
     remaining_budget: &mut u64,
 ) -> anyhow::Result<String> {
+    // The reserved scheme must be handled before the local-path fallback. An
+    // unknown or expired token is an error, never a path or remote fetch.
+    if source.starts_with(EPHEMERAL_PNG_REFERENCE_PREFIX) {
+        let bytes = EPHEMERAL_PNG_REGISTRY
+            .try_with(|registry| registry.borrow().get(source))
+            .map_err(|_| anyhow::Error::msg("ephemeral PNG reference is outside its turn scope"))?
+            .ok_or_else(|| anyhow::Error::msg("ephemeral PNG reference is not registered"))?;
+        validate_size(EPHEMERAL_PNG_INPUT, bytes.len(), max_bytes)?;
+        validate_mime(EPHEMERAL_PNG_INPUT, "image/png")?;
+        validate_within_budget(EPHEMERAL_PNG_INPUT, "image/png", &bytes, remaining_budget).await?;
+        return Ok(format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(bytes.as_slice())
+        ));
+    }
+
     if source.starts_with("data:") {
         return normalize_data_uri(source, max_bytes, remaining_budget).await;
     }
@@ -2764,7 +2921,12 @@ async fn normalize_image_reference(
             .into());
         }
 
-        return normalize_remote_image(source, max_bytes, remote_client, remaining_budget).await;
+        // Keep the HTTP transport future out of the enclosing agent turn's
+        // future type. Local and inline image preparation stay allocation-free here.
+        use futures_util::FutureExt as _;
+        return normalize_remote_image(source, max_bytes, nat64_prefixes, remaining_budget)
+            .boxed()
+            .await;
     }
 
     match cache {
@@ -2803,16 +2965,14 @@ async fn normalize_data_uri(
         .into());
     }
 
-    let Some(comma_idx) = source.find(',') else {
+    let Some((header, payload)) = source.split_once(',') else {
         return Err(MultimodalError::InvalidMarker {
             input: "[data URI]".to_string(),
             reason: "expected data URI payload".to_string(),
         }
         .into());
     };
-
-    let header = &source[..comma_idx];
-    let payload = source[comma_idx + 1..].trim();
+    let payload = payload.trim();
 
     if !header.contains(";base64") {
         return Err(MultimodalError::InvalidMarker {
@@ -2882,13 +3042,165 @@ async fn normalize_data_uri(
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(decoded)))
 }
 
+const MULTIMODAL_REMOTE_PROXY_SERVICE_KEY: &str = "tool.http_request";
+const MULTIMODAL_PROXY_PINNING_ERROR: &str = "remote image fetch cannot use a configured runtime proxy while enforcing validated DNS pinning; disable proxy for this service or disable multimodal.allow_remote_fetch";
+
+fn validate_remote_image_ips(
+    host: &str,
+    ips: &[std::net::IpAddr],
+    nat64_prefixes: &[String],
+) -> anyhow::Result<()> {
+    let prefixes =
+        zeroclaw_infra::net_guard::parse_nat64_prefixes(nat64_prefixes, "security.nat64_prefixes")?;
+    zeroclaw_infra::net_guard::validate_resolved_ips_are_public(host, ips, &prefixes)
+}
+
+fn build_pinned_remote_image_client(
+    source: &str,
+    host: &str,
+    resolved_addrs: &[std::net::SocketAddr],
+    proxy_config: &zeroclaw_config::schema::ProxyConfig,
+) -> Result<Client, MultimodalError> {
+    if proxy_config.should_apply_to_service(MULTIMODAL_REMOTE_PROXY_SERVICE_KEY) {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: MULTIMODAL_PROXY_PINNING_ERROR.to_string(),
+        });
+    }
+
+    if let Some(variable) = zeroclaw_config::schema::environment_proxy_for_url(source) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"proxy_variable": variable})),
+            "multimodal: environment proxy ignored to preserve validated DNS pin"
+        );
+    }
+
+    // Select direct transport explicitly (`.no_proxy()`) so reqwest never routes
+    // past the validated DNS pin through an independently resolving proxy.
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = if host.parse::<std::net::IpAddr>().is_ok() {
+        builder
+    } else {
+        builder.resolve_to_addrs(host, resolved_addrs)
+    };
+    builder
+        .build()
+        .map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("failed to build pinned HTTP client: {error}"),
+        })
+}
+
+async fn resolve_remote_image_addrs(
+    source: &str,
+    parsed: &reqwest::Url,
+    port: u16,
+) -> Result<(String, Vec<std::net::SocketAddr>), MultimodalError> {
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: "URL missing host".to_string(),
+        })?;
+    // `Url::host_str()` wraps IPv6 literals in `[...]` (e.g. `[2606:4700:4700::1111]`).
+    // Unwrap brackets before parsing as an IP literal so public IPv6 image URLs
+    // do not fail numeric address parsing or `lookup_host`.
+    let bare_host = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        return Ok((ip.to_string(), vec![std::net::SocketAddr::new(ip, port)]));
+    }
+    let resolved_addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare_host, port))
+        .await
+        .map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("DNS resolution failed: {error}"),
+        })?
+        .collect();
+    if resolved_addrs.is_empty() {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("DNS returned no addresses for {bare_host}"),
+        });
+    }
+    Ok((bare_host.to_string(), resolved_addrs))
+}
+
 async fn normalize_remote_image(
     source: &str,
     max_bytes: usize,
-    remote_client: &Client,
+    nat64_prefixes: &[String],
     remaining_budget: &mut u64,
 ) -> anyhow::Result<String> {
-    let response = remote_client.get(source).send().await.map_err(|error| {
+    let proxy_config = zeroclaw_config::schema::runtime_proxy_config();
+    if proxy_config.should_apply_to_service(MULTIMODAL_REMOTE_PROXY_SERVICE_KEY) {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: MULTIMODAL_PROXY_PINNING_ERROR.to_string(),
+        }
+        .into());
+    }
+    let parsed =
+        reqwest::Url::parse(source).map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("invalid URL: {error}"),
+        })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("unsupported URL scheme: {}", parsed.scheme()),
+        }
+        .into());
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: "URL missing host".to_string(),
+        })?;
+    let host_for_check = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if zeroclaw_infra::net_guard::is_private_or_local_host(host_for_check) {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("blocked local or private host: {host_for_check}"),
+        }
+        .into());
+    }
+    let port =
+        parsed
+            .port_or_known_default()
+            .ok_or_else(|| MultimodalError::RemoteFetchFailed {
+                input: source.to_string(),
+                reason: "URL missing known port".to_string(),
+            })?;
+    let (host, resolved_addrs) = resolve_remote_image_addrs(source, &parsed, port).await?;
+    let resolved_ips: Vec<std::net::IpAddr> = resolved_addrs
+        .iter()
+        .map(std::net::SocketAddr::ip)
+        .collect();
+    validate_remote_image_ips(&host, &resolved_ips, nat64_prefixes).map_err(|error| {
+        MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("blocked non-public address: {error}"),
+        }
+    })?;
+
+    let pinned_client =
+        build_pinned_remote_image_client(source, &host, &resolved_addrs, &proxy_config)?;
+
+    let mut response = pinned_client.get(source).send().await.map_err(|error| {
         MultimodalError::RemoteFetchFailed {
             input: source.to_string(),
             reason: error.to_string(),
@@ -2915,13 +3227,20 @@ async fn normalize_remote_image(
         .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| MultimodalError::RemoteFetchFailed {
-            input: source.to_string(),
-            reason: error.to_string(),
-        })?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) =
+        response
+            .chunk()
+            .await
+            .map_err(|error| MultimodalError::RemoteFetchFailed {
+                input: source.to_string(),
+                reason: error.to_string(),
+            })?
+    {
+        let next_len = bytes.len().saturating_add(chunk.len());
+        validate_size(source, next_len, max_bytes)?;
+        bytes.extend_from_slice(&chunk);
+    }
 
     validate_size(source, bytes.len(), max_bytes)?;
 
@@ -3227,19 +3546,41 @@ const GIF_ANIMATION_SCRATCH_BYTES_PER_PIXEL: u64 = 8;
 /// accepted types is **12 B/px** (15 peak − 3 min output).
 const APNG_SCRATCH_BYTES_PER_PIXEL: u64 = 12;
 
-/// JPEG coefficient samples are signed 16-bit values. `zune-jpeg` keeps a
-/// full padded coefficient plane for progressive images and for baseline
-/// images whose first scan does not contain every component, so the projection
-/// must account for those planes before admitting a decode. A baseline image
-/// whose first scan contains every component is decoded one MCU row at a time
-/// and never allocates them (`all_components_in_first_scan` in zune-jpeg
-/// 0.5.15 `src/mcu.rs`). The row-sized buffers both paths use are covered by
-/// the additional scratch factor in [`jpeg_auxiliary_allocation`].
-const JPEG_COEFFICIENT_BYTES_PER_SAMPLE: u64 = 2;
+/// `zune-jpeg` keeps a full padded coefficient plane for progressive images
+/// and for sequential images whose first scan does not contain every
+/// component, so the projection must account for those planes before admitting
+/// a decode. A sequential image whose first scan contains every component is
+/// decoded one MCU row at a time and never allocates them
+/// (`all_components_in_first_scan` in zune-jpeg 0.5.17 `src/mcu.rs`).
+/// Progressive planes hold signed 16-bit coefficients
+/// (`JPEG_PROGRESSIVE_COEFFICIENT_BYTES`); sequential planes hold 32-bit ones
+/// (`baseline_coefficients`, `Layout::array::<i32>` in `src/mcu.rs`). The
+/// row-sized buffers both paths use are covered by the additional scratch
+/// factor in [`jpeg_auxiliary_allocation`].
+const JPEG_PROGRESSIVE_COEFFICIENT_BYTES: u64 = 2;
+const JPEG_SEQUENTIAL_COEFFICIENT_BYTES: u64 = 4;
+/// Bytes per sample of one padded i16 row, the unit the row scratch below is
+/// charged in. The row buffers did not change with the coefficient planes.
+const JPEG_ROW_BYTES_PER_SAMPLE: u64 = 2;
 // The largest upsampling ratio accepted by zune-jpeg is 4x4. Charging 32
 // copies of one padded coefficient row covers the row/row_up, upsample
 // destination and conversion scratch vectors even for that shape.
 const JPEG_SCRATCH_ROWS_MULTIPLIER: u64 = 32;
+/// zune-jpeg 0.5.17 reads every marker body into one scratch buffer
+/// (`with_marker_body` in `src/headers.rs`) and keeps its capacity for the rest
+/// of the decode. `Vec::resize` grows it to at most twice its previous
+/// capacity, so it ends below two maximal segments, and the old buffer is live
+/// while it grows: three maximal segments bound it.
+const JPEG_MARKER_BODY_SCRATCH_BYTES: u64 = 3 * u16::MAX as u64;
+
+/// Frame markers zune-jpeg 0.5.17's `Marker::from_u8` maps to `SOF(n)`. Only
+/// SOF0, SOF1 and SOF2 are projected; the rest (lossless, arithmetic, and the
+/// hierarchical types) either fail to decode or take the malformed-header
+/// fallback, and any of them before the first scan is a second frame header,
+/// which zune-jpeg rejects.
+fn is_zune_jpeg_frame_marker(marker: u8) -> bool {
+    matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
+}
 
 #[derive(Debug, Clone, Copy)]
 struct JpegComponentSampling {
@@ -3256,6 +3597,8 @@ struct JpegFrameHeader {
     width: u32,
     height: u32,
     components: Vec<JpegComponentSampling>,
+    /// SOF2, whose coefficient planes are narrower than a sequential frame's.
+    progressive: bool,
     /// The frame is sequential (SOF0/SOF1) and its first scan names every
     /// frame component, so zune-jpeg decodes MCU rows straight to pixels
     /// without full-image coefficient planes. `false` whenever that cannot be
@@ -3276,16 +3619,11 @@ enum JpegFirstScan {
     AnotherFrame,
 }
 
-/// Bytes zune-jpeg 0.5.15 reads past a segment's declared end. Its APP0 parser
-/// reads a 5-byte probe whenever the length exceeds 5 and then skips the
-/// saturating remainder, so a declared length of exactly 6 consumes one byte
-/// more than declared. Every other segment it accepts consumes exactly the
-/// declared length. `jpeg_projection_matches_locked_decoder_version` guards
-/// the decoder version modeled by these walks.
-fn zune_jpeg_segment_overread(marker: u8, declared: usize) -> usize {
-    usize::from(marker == 0xe0 && declared == 6)
-}
-
+/// Walks the markers before the first scan the way zune-jpeg 0.5.17 does.
+/// Every segment it accepts consumes exactly its declared length
+/// (`with_marker_body` in `src/headers.rs`).
+/// `jpeg_projection_matches_locked_decoder_version` guards the decoder version
+/// modeled by these walks.
 fn jpeg_frame_header(bytes: &[u8]) -> Option<JpegFrameHeader> {
     if bytes.get(..2) != Some(&[0xff, 0xd8]) {
         return None;
@@ -3323,11 +3661,10 @@ fn jpeg_frame_header(bytes: &[u8]) -> Option<JpegFrameHeader> {
         let payload_end = payload_start.checked_add(segment_len - 2)?;
         let payload = bytes.get(payload_start..payload_end)?;
 
-        // Keep this set aligned with zune-jpeg's Marker::from_u8 mapping.
-        // Other SOF-shaped, length-bearing markers are skipped by that decoder
-        // and must not hide the later frame header used for allocation.
-        let is_sof = matches!(marker, 0xc0..=0xc2);
-        if is_sof {
+        if is_zune_jpeg_frame_marker(marker) && !matches!(marker, 0xc0..=0xc2) {
+            return None;
+        }
+        if matches!(marker, 0xc0..=0xc2) {
             if payload.len() < 6 {
                 return None;
             }
@@ -3352,9 +3689,10 @@ fn jpeg_frame_header(bytes: &[u8]) -> Option<JpegFrameHeader> {
                 });
             }
 
+            let progressive = marker == 0xc2;
             let first_scan_decodes_rows = match jpeg_first_scan(bytes, payload_end, &components) {
                 Some(JpegFirstScan::AnotherFrame) => return None,
-                Some(JpegFirstScan::CoversFrame) => marker != 0xc2,
+                Some(JpegFirstScan::CoversFrame) => !progressive,
                 Some(JpegFirstScan::Unclassified) | None => false,
             };
 
@@ -3362,11 +3700,12 @@ fn jpeg_frame_header(bytes: &[u8]) -> Option<JpegFrameHeader> {
                 width: u32::from_be_bytes([0, 0, payload[3], payload[4]]),
                 height: u32::from_be_bytes([0, 0, payload[1], payload[2]]),
                 components,
+                progressive,
                 first_scan_decodes_rows,
             });
         }
 
-        offset = payload_end + zune_jpeg_segment_overread(marker, segment_len);
+        offset = payload_end;
     }
 
     None
@@ -3396,7 +3735,7 @@ fn jpeg_first_scan(
         if marker == 0xd8 || marker == 0xd9 || (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
             return Some(JpegFirstScan::Unclassified);
         }
-        if matches!(marker, 0xc0..=0xc2) {
+        if is_zune_jpeg_frame_marker(marker) {
             return Some(JpegFirstScan::AnotherFrame);
         }
 
@@ -3436,7 +3775,7 @@ fn jpeg_first_scan(
             });
         }
 
-        offset = payload_end + zune_jpeg_segment_overread(marker, segment_len);
+        offset = payload_end;
     }
 }
 
@@ -3446,7 +3785,7 @@ fn jpeg_first_scan(
 const JPEG_METADATA_SEGMENT_OVERHEAD_BYTES: u64 = 192;
 
 /// The marker context [`jpeg_retained_metadata_allocation`] is in, following
-/// zune-jpeg 0.5.15. Which markers carry a length differs between them.
+/// zune-jpeg 0.5.17. Which markers carry a length differs between them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JpegWalkContext {
     /// Before the first SOS (`decode_headers_internal`): every marker other
@@ -3455,13 +3794,15 @@ enum JpegWalkContext {
     Headers,
     /// Entropy-coded data after an SOS, where restart markers carry no length.
     Scan,
-    /// Markers after a scan. Baseline frames read every marker other than SOS
-    /// and EOI with its length (`advance_to_next_sos`); progressive frames
+    /// Markers after a scan. Sequential frames read every marker other than
+    /// SOS and EOI with its length (`advance_to_next_sos`); progressive frames
     /// handle RST without one and the rest through `parse_marker_inner`.
+    /// zune-jpeg 0.5.17 ends a sequential decode early in more cases, such as
+    /// a restart or unknown marker after the final scan; see below.
     BetweenScans,
 }
 
-/// Upper bound on the metadata zune-jpeg 0.5.15 copies out of the stream and
+/// Upper bound on the metadata zune-jpeg 0.5.17 copies out of the stream and
 /// keeps for the whole decode: EXIF, XMP, extended XMP, IPTC, ICC, MPF, and
 /// gain-map payloads, all carried in APPn segments, wherever they appear
 /// (zune-jpeg also parses markers between and after scans). Twice each payload
@@ -3469,12 +3810,23 @@ enum JpegWalkContext {
 /// while its chunks are still held.
 ///
 /// The walk follows zune-jpeg's marker handling in each [`JpegWalkContext`],
-/// skipping each segment by the length zune-jpeg consumes: the declared length,
-/// plus [`zune_jpeg_segment_overread`]. Stuffed zeros and fill bytes are never markers, and
+/// skipping each segment by the length zune-jpeg consumes, which is exactly
+/// the declared length. Stuffed zeros and fill bytes are never markers, and
 /// nothing after EOI is parsed. Where zune-jpeg stops early, on an error or a
 /// marker that ends a baseline decode, the walk carries on, which can only
 /// over-count.
+///
+/// After each scan of a sequential frame whose first scan omits a component,
+/// zune-jpeg 0.5.17 reads the next marker through `advance_to_next_sos`, which
+/// reads a restart marker the entropy decoder stopped on with a length. Whether
+/// a restart marker in scan data carries a length then depends on where the
+/// decoder is in the scan, which no walk can tell. For such frames, and for
+/// frames [`jpeg_frame_header`] cannot classify, everything from the first
+/// scan on is charged by [`jpeg_metadata_markers_from`] instead, without
+/// trusting any segment length.
 fn jpeg_retained_metadata_allocation(bytes: &[u8]) -> u64 {
+    let lengths_after_first_scan_are_reliable = jpeg_frame_header(bytes)
+        .is_some_and(|header| header.progressive || header.first_scan_decodes_rows);
     let mut total = 0u64;
     let mut offset = 2usize;
     let mut context = JpegWalkContext::Headers;
@@ -3527,10 +3879,13 @@ fn jpeg_retained_metadata_allocation(bytes: &[u8]) -> u64 {
         if context == JpegWalkContext::Headers && marker == 0xc2 {
             progressive = true;
         }
-        // zune-jpeg skips `declared - 2` bytes after the length field, plus
-        // its APP0 over-read. A length below 2 is rejected in headers and read
-        // without a skip between baseline scans.
-        offset = at + 4 + declared.saturating_sub(2) + zune_jpeg_segment_overread(marker, declared);
+        // zune-jpeg skips `declared - 2` bytes after the length field. A
+        // length below 2 is rejected in headers and read without a skip
+        // between sequential scans.
+        offset = at + 4 + declared.saturating_sub(2);
+        if marker == 0xda && !lengths_after_first_scan_are_reliable {
+            return total.saturating_add(jpeg_metadata_markers_from(bytes, offset));
+        }
         context = match (marker, context) {
             (0xda, _) => JpegWalkContext::Scan,
             (_, JpegWalkContext::Headers) => JpegWalkContext::Headers,
@@ -3538,6 +3893,30 @@ fn jpeg_retained_metadata_allocation(bytes: &[u8]) -> u64 {
         };
     }
     total
+}
+
+/// Charges every APPn or COM marker from `offset` to the end of the input at
+/// its declared size, the way [`jpeg_retained_metadata_allocation`] charges
+/// one, without skipping any segment and without stopping at EOI, which a
+/// segment zune-jpeg reads with a length can contain. Entropy-coded data
+/// cannot contain these markers, so this only over-counts where other segment
+/// bodies or data after the image contain such byte pairs; a split-scan file
+/// with megabytes appended after it can be refused.
+fn jpeg_metadata_markers_from(bytes: &[u8], offset: usize) -> u64 {
+    let Some(rest) = bytes.get(offset..) else {
+        return 0;
+    };
+    rest.windows(4)
+        .enumerate()
+        .filter(|(_, window)| window[0] == 0xff && matches!(window[1], 0xe0..=0xef | 0xfe))
+        .map(|(at, window)| {
+            let declared = usize::from(u16::from_be_bytes([window[2], window[3]]));
+            let available = rest.len().saturating_sub(at + 4);
+            (declared.saturating_sub(2).min(available) as u64)
+                .saturating_mul(2)
+                .saturating_add(JPEG_METADATA_SEGMENT_OVERHEAD_BYTES)
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Conservative JPEG auxiliary allocation (coefficients plus row scratch),
@@ -3548,6 +3927,11 @@ fn jpeg_retained_metadata_allocation(bytes: &[u8]) -> u64 {
 /// malformed input is refused rather than admitted cheaply.
 fn jpeg_auxiliary_allocation(bytes: &[u8], width: u32, height: u32) -> Option<u64> {
     let header = jpeg_frame_header(bytes)?;
+    let coefficient_bytes_per_sample = if header.progressive {
+        JPEG_PROGRESSIVE_COEFFICIENT_BYTES
+    } else {
+        JPEG_SEQUENTIAL_COEFFICIENT_BYTES
+    };
     let width = u64::from(width.max(header.width));
     let height = u64::from(height.max(header.height));
     let h_max = u64::from(header.components.iter().map(|c| c.horizontal).max()?);
@@ -3573,7 +3957,7 @@ fn jpeg_auxiliary_allocation(bytes: &[u8], width: u32, height: u32) -> Option<u6
         let blocks = blocks_x.checked_mul(blocks_y)?;
         let component_bytes = blocks
             .checked_mul(64)?
-            .checked_mul(JPEG_COEFFICIENT_BYTES_PER_SAMPLE)?;
+            .checked_mul(coefficient_bytes_per_sample)?;
         coefficient_bytes = coefficient_bytes.checked_add(component_bytes)?;
 
         // Baseline decoding reuses a row, but its upsampling and conversion
@@ -3581,7 +3965,7 @@ fn jpeg_auxiliary_allocation(bytes: &[u8], width: u32, height: u32) -> Option<u6
         // and keeps the bound independent of the selected output colorspace.
         let row = blocks_x
             .checked_mul(64)?
-            .checked_mul(JPEG_COEFFICIENT_BYTES_PER_SAMPLE)?;
+            .checked_mul(JPEG_ROW_BYTES_PER_SAMPLE)?;
         row_bytes = row_bytes.checked_add(row)?;
     }
 
@@ -3769,14 +4153,24 @@ fn projected_allocation(source: &str, mime: &str, bytes: &[u8]) -> anyhow::Resul
         image::ImageFormat::Jpeg => {
             // zune-jpeg's full-image coefficient planes are not visible via
             // `ImageDecoder::total_bytes`. Use the SOF-derived bound, falling
-            // back to a deliberately expensive estimate when a malformed
-            // header cannot be projected. The latter is only reached for
-            // input that will fail full decode anyway, and ensures it cannot
-            // sneak past the pre-decode per-image cap. On every path two copies
-            // of the encoded input are live for the decode: the owned buffer
+            // back to a deliberately expensive estimate when a header cannot
+            // be projected. The fallback is reached for malformed input that
+            // will fail full decode anyway, and for frame types the walk does
+            // not model, such as lossless JPEG, which zune-jpeg 0.5.17 decodes;
+            // it over-charges those so they cannot sneak past the pre-decode
+            // per-image cap. On every path two copies of the encoded input are
+            // live for the decode: the owned buffer
             // `validate_image_content_with_projection` moves into the blocking
             // task, and the `Vec` `image`'s JPEG adapter reads that buffer into.
-            // The decoder's retained metadata is live alongside them.
+            // The decoder's retained metadata and its marker-body scratch are
+            // live alongside them.
+            //
+            // zune-jpeg 0.5.17 accepts a frame height of 0, to be defined by a
+            // later DNL marker, so no header bounds that decode. Refuse it, as
+            // earlier versions did by rejecting the frame.
+            if height == 0 {
+                return Ok(MAX_DECODED_IMAGE_ALLOC_BYTES.saturating_add(1));
+            }
             jpeg_auxiliary_allocation(bytes, width, height)
                 .unwrap_or_else(|| {
                     pixels
@@ -3785,6 +4179,7 @@ fn projected_allocation(source: &str, mime: &str, bytes: &[u8]) -> anyhow::Resul
                 })
                 .saturating_add((bytes.len() as u64).saturating_mul(2))
                 .saturating_add(jpeg_retained_metadata_allocation(bytes))
+                .saturating_add(JPEG_MARKER_BODY_SCRATCH_BYTES)
         }
         _ => 0,
     };
@@ -4126,7 +4521,8 @@ fn webp_vp8_chunks(bytes: &[u8]) -> (bool, u64) {
 }
 
 /// Header-only per-image gate for callers that decode untrusted image bytes
-/// outside [`prepare_messages_for_provider`], such as channel ingestion.
+/// outside [`prepare_messages_for_provider`], such as channel ingestion and the
+/// outgoing WhatsApp image preview.
 ///
 /// Runs the same `projected_allocation` and `per_image_cap_refusal` pair the
 /// validator applies to the encoded bytes before it constructs a decoder, so
@@ -4780,6 +5176,9 @@ fn normalize_content_type(content_type: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The projection also assumes zune-jpeg's `arith` feature stays off:
+    /// `image` does not enable it, so arithmetic-coded frames fail to decode.
+    /// Enabling it would need these walks to model those frames too.
     #[test]
     fn jpeg_projection_matches_locked_decoder_version() {
         let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
@@ -4803,9 +5202,9 @@ mod tests {
             .collect();
         assert_eq!(
             versions,
-            ["0.5.15"],
+            ["0.5.17"],
             "Recheck jpeg_frame_header, jpeg_first_scan, jpeg_retained_metadata_allocation, and \
-             zune_jpeg_segment_overread against the locked decoder before updating this test. \
+             jpeg_auxiliary_allocation against the locked decoder before updating this test. \
              See https://github.com/zeroclaw-labs/zeroclaw/pull/11637 for the measurement harness \
              and decoder source references."
         );
@@ -4826,6 +5225,212 @@ mod tests {
         buf.into_inner()
     }
 
+    #[test]
+    fn raw_image_ceiling_matches_provider_base64_payload_boundary() {
+        assert_eq!(
+            MAX_PROVIDER_IMAGE_RAW_BYTES.div_ceil(3) * 4,
+            MAX_ENCODED_IMAGE_PAYLOAD_BYTES
+        );
+        assert!(
+            (MAX_PROVIDER_IMAGE_RAW_BYTES + 1).div_ceil(3) * 4 > MAX_ENCODED_IMAGE_PAYLOAD_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_png_registry_is_turn_scoped_and_nested_scopes_reuse_it() {
+        let reference = scope_ephemeral_images(async {
+            let reference = register_ephemeral_png(valid_png())?;
+            assert!(reference.starts_with(EPHEMERAL_PNG_REFERENCE_PREFIX));
+            assert!(!reference.contains('/'));
+            assert!(!reference.contains('\\'));
+
+            let nested_reference =
+                scope_ephemeral_images(async { register_ephemeral_png(valid_png()) }).await?;
+            let (_, parsed_references) =
+                parse_image_markers(&format!("{IMAGE_MARKER_PREFIX}{nested_reference}]"));
+            assert_eq!(parsed_references.len(), 1);
+            assert_eq!(parsed_references[0], nested_reference);
+            let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+            let normalized = normalize_image_reference(
+                &nested_reference,
+                &MultimodalConfig::default(),
+                1024,
+                &[],
+                None,
+                &mut budget,
+            )
+            .await?;
+            assert!(normalized.starts_with("data:image/png;base64,"));
+            Ok::<_, anyhow::Error>(reference)
+        })
+        .await
+        .expect("registration and nested lookup succeed within the same turn");
+
+        assert!(register_ephemeral_png(valid_png()).is_err());
+        let error = scope_ephemeral_images(async {
+            let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+            normalize_image_reference(
+                &reference,
+                &MultimodalConfig::default(),
+                1024,
+                &[],
+                None,
+                &mut budget,
+            )
+            .await
+        })
+        .await
+        .expect_err("a reference from a completed scope must not resolve in another turn");
+        assert!(error.to_string().contains("not registered"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_ephemeral_scopes_cannot_resolve_each_others_images() {
+        let (send_first, recv_first) = tokio::sync::oneshot::channel::<String>();
+        let (send_second, recv_second) = tokio::sync::oneshot::channel::<String>();
+        let first = zeroclaw_spawn::spawn!(scope_ephemeral_images(async {
+            let own = register_ephemeral_png(valid_png()).unwrap();
+            send_first.send(own.clone()).unwrap();
+            let other = recv_second.await.unwrap();
+            let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+            assert!(
+                normalize_image_reference(
+                    &other,
+                    &MultimodalConfig::default(),
+                    1024,
+                    &[],
+                    None,
+                    &mut budget
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                normalize_image_reference(
+                    &own,
+                    &MultimodalConfig::default(),
+                    1024,
+                    &[],
+                    None,
+                    &mut budget
+                )
+                .await
+                .is_ok()
+            );
+        }));
+        let second = zeroclaw_spawn::spawn!(scope_ephemeral_images(async {
+            let own = register_ephemeral_png(valid_png()).unwrap();
+            send_second.send(own.clone()).unwrap();
+            let other = recv_first.await.unwrap();
+            let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+            assert!(
+                normalize_image_reference(
+                    &other,
+                    &MultimodalConfig::default(),
+                    1024,
+                    &[],
+                    None,
+                    &mut budget
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                normalize_image_reference(
+                    &own,
+                    &MultimodalConfig::default(),
+                    1024,
+                    &[],
+                    None,
+                    &mut budget
+                )
+                .await
+                .is_ok()
+            );
+        }));
+        first.await.unwrap();
+        second.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ephemeral_png_registry_fails_closed_for_unregistered_reserved_references() {
+        let error = scope_ephemeral_images(async {
+            let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+            normalize_image_reference(
+                "zeroclaw-ephemeral-png:00000000000040008000000000000000",
+                &MultimodalConfig::default(),
+                1024,
+                &[],
+                None,
+                &mut budget,
+            )
+            .await
+        })
+        .await
+        .expect_err("an unknown reserved reference must not fall through to local path handling");
+        assert!(error.to_string().contains("not registered"));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_png_registry_is_discarded_when_turn_future_is_cancelled() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let task = zeroclaw_spawn::spawn!(async move {
+            scope_ephemeral_images(async move {
+                let reference = register_ephemeral_png(valid_png())?;
+                sender
+                    .send(reference)
+                    .map_err(|_| anyhow::Error::msg("test receiver was dropped"))?;
+                std::future::pending::<anyhow::Result<()>>().await
+            })
+            .await
+        });
+        let reference = receiver.await.expect("the scoped task registers its image");
+        task.abort();
+        let _ = task.await;
+
+        let error = scope_ephemeral_images(async {
+            let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+            normalize_image_reference(
+                &reference,
+                &MultimodalConfig::default(),
+                1024,
+                &[],
+                None,
+                &mut budget,
+            )
+            .await
+        })
+        .await
+        .expect_err("cancellation must drop the turn-local registry");
+        assert!(error.to_string().contains("not registered"));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_png_registry_enforces_attachment_count_limit() {
+        let error = scope_ephemeral_images(async {
+            for _ in 0..EPHEMERAL_PNG_MAX_COUNT {
+                register_ephemeral_png(valid_png())?;
+            }
+            register_ephemeral_png(valid_png()).map(|_| ())
+        })
+        .await
+        .expect_err("the registry must reject attachment 33");
+        assert!(error.to_string().contains("count limit"));
+    }
+
+    #[test]
+    fn ephemeral_png_registry_enforces_aggregate_byte_limit() {
+        // Model a full registry without allocating a 64 MiB fixture.
+        let mut registry = EphemeralPngRegistry {
+            images: HashMap::new(),
+            bytes: EPHEMERAL_PNG_MAX_TOTAL_BYTES,
+        };
+        let error = registry
+            .register(valid_png())
+            .expect_err("the aggregate byte ceiling must be strict");
+        assert!(error.to_string().contains("aggregate size limit"));
+    }
+
     fn valid_jpeg() -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0])))
@@ -4838,13 +5443,7 @@ mod tests {
         let mut bytes = valid_jpeg();
         let sof = bytes
             .windows(2)
-            .position(|marker| {
-                marker[0] == 0xff
-                    && matches!(
-                        marker[1],
-                        0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
-                    )
-            })
+            .position(|marker| marker[0] == 0xff && is_zune_jpeg_frame_marker(marker[1]))
             .expect("encoded test JPEG has a frame header");
         bytes[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
         bytes[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
@@ -6385,21 +6984,21 @@ mod tests {
     fn jpeg_projection_accounts_for_padded_sampling_coefficients_and_scratch() {
         // 17x9 pixels with 4:2:0 sampling: two padded MCU columns make the Y
         // plane use 4x2 blocks and
-        // each chroma plane uses 2x1. Every coefficient is an i16 in zune-
-        // jpeg's progressive/full-image path.
+        // each chroma plane uses 2x1. Every coefficient of a sequential
+        // frame's full-image planes is an i32 in zune-jpeg 0.5.17.
         let bytes = jpeg_sof_header(17, 9, &[(2, 2), (1, 1), (1, 1)]);
         let auxiliary = jpeg_auxiliary_allocation(&bytes, 17, 9)
             .expect("synthetic SOF should yield a conservative projection");
-        let coefficient_bytes = (8 + 2 + 2) * 64 * JPEG_COEFFICIENT_BYTES_PER_SAMPLE;
+        let coefficient_bytes = (8 + 2 + 2) * 64 * JPEG_SEQUENTIAL_COEFFICIENT_BYTES;
         let row_scratch =
-            (4 + 2 + 2) * 64 * JPEG_COEFFICIENT_BYTES_PER_SAMPLE * JPEG_SCRATCH_ROWS_MULTIPLIER;
+            (4 + 2 + 2) * 64 * JPEG_ROW_BYTES_PER_SAMPLE * JPEG_SCRATCH_ROWS_MULTIPLIER;
         assert_eq!(auxiliary, coefficient_bytes + row_scratch);
     }
 
     #[test]
     fn oversized_jpeg_coefficients_are_refused_before_decode() {
-        // A 6000x6000 progressive 1x1 grayscale JPEG needs 72 MB of i16
-        // coefficients before its 36 MB output buffer, so it must fail the
+        // A 6000x6000 1x1 grayscale JPEG without a first scan needs 144 MB of
+        // i32 coefficients before its 36 MB output buffer, so it must fail the
         // 64 MiB per-image admission check without entering the decoder.
         let bytes = jpeg_sof_header(6000, 6000, &[(1, 1)]);
         let auxiliary = jpeg_auxiliary_allocation(&bytes, 6000, 6000).unwrap();
@@ -6409,10 +7008,17 @@ mod tests {
     }
 
     // Same 17x9 4:2:0 shape as the padded-sampling test above.
-    const SMALL_420_COEFFICIENTS: u64 = (8 + 2 + 2) * 64 * JPEG_COEFFICIENT_BYTES_PER_SAMPLE;
+    const SMALL_420_SEQUENTIAL_COEFFICIENTS: u64 =
+        (8 + 2 + 2) * 64 * JPEG_SEQUENTIAL_COEFFICIENT_BYTES;
+    const SMALL_420_PROGRESSIVE_COEFFICIENTS: u64 =
+        (8 + 2 + 2) * 64 * JPEG_PROGRESSIVE_COEFFICIENT_BYTES;
     const SMALL_420_ROW_SCRATCH: u64 =
-        (4 + 2 + 2) * 64 * JPEG_COEFFICIENT_BYTES_PER_SAMPLE * JPEG_SCRATCH_ROWS_MULTIPLIER;
+        (4 + 2 + 2) * 64 * JPEG_ROW_BYTES_PER_SAMPLE * JPEG_SCRATCH_ROWS_MULTIPLIER;
     const SAMPLING_420: [(u8, u8); 3] = [(2, 2), (1, 1), (1, 1)];
+    /// Markers zune-jpeg 0.5.17 maps to frame headers that are not projected,
+    /// written out independently of `is_zune_jpeg_frame_marker`.
+    const UNPROJECTED_FRAME_MARKERS: [u8; 10] =
+        [0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf];
 
     #[test]
     fn sequential_first_scan_with_every_component_charges_row_scratch_only() {
@@ -6435,18 +7041,18 @@ mod tests {
 
     #[test]
     fn progressive_or_split_first_scan_keeps_coefficient_planes() {
-        let full = Some(SMALL_420_COEFFICIENTS + SMALL_420_ROW_SCRATCH);
-        for (sof, scan) in [
-            (0xc2, &[1, 2, 3][..]),
-            (0xc2, &[1][..]),
-            (0xc0, &[1][..]),
-            (0xc0, &[1, 2][..]),
-            (0xc1, &[2, 3][..]),
+        // Progressive planes are i16, sequential ones i32.
+        for (sof, scan, coefficients) in [
+            (0xc2, &[1, 2, 3][..], SMALL_420_PROGRESSIVE_COEFFICIENTS),
+            (0xc2, &[1][..], SMALL_420_PROGRESSIVE_COEFFICIENTS),
+            (0xc0, &[1][..], SMALL_420_SEQUENTIAL_COEFFICIENTS),
+            (0xc0, &[1, 2][..], SMALL_420_SEQUENTIAL_COEFFICIENTS),
+            (0xc1, &[2, 3][..], SMALL_420_SEQUENTIAL_COEFFICIENTS),
         ] {
             let bytes = jpeg_frame_and_first_scan(sof, &SAMPLING_420, scan);
             assert_eq!(
                 jpeg_auxiliary_allocation(&bytes, 17, 9),
-                full,
+                Some(coefficients + SMALL_420_ROW_SCRATCH),
                 "SOF{:x} with first scan {scan:?} must keep the coefficient charge",
                 sof - 0xc0
             );
@@ -6455,7 +7061,7 @@ mod tests {
 
     #[test]
     fn unclassifiable_first_scan_keeps_coefficient_planes() {
-        let full = Some(SMALL_420_COEFFICIENTS + SMALL_420_ROW_SCRATCH);
+        let full = Some(SMALL_420_SEQUENTIAL_COEFFICIENTS + SMALL_420_ROW_SCRATCH);
         let cases: [(&str, Vec<u8>); 6] = [
             ("no scan header", jpeg_sof_header(17, 9, &SAMPLING_420)),
             (
@@ -6503,7 +7109,10 @@ mod tests {
         let auxiliary = jpeg_auxiliary_allocation(&bytes, 1, 1).unwrap();
         assert_eq!(
             projected_allocation("pixel.jpg", "image/jpeg", &bytes).unwrap(),
-            3 + auxiliary + 2 * bytes.len() as u64 + jpeg_retained_metadata_allocation(&bytes)
+            3 + auxiliary
+                + 2 * bytes.len() as u64
+                + jpeg_retained_metadata_allocation(&bytes)
+                + JPEG_MARKER_BODY_SCRATCH_BYTES
         );
     }
 
@@ -6519,8 +7128,11 @@ mod tests {
 
         let row_scratch = jpeg_auxiliary_allocation(&bytes, 4000, 4000).unwrap();
         let input = bytes.len() as u64;
-        let with_one_copy =
-            4000u64 * 4000 * 3 + row_scratch + input + jpeg_retained_metadata_allocation(&bytes);
+        let with_one_copy = 4000u64 * 4000 * 3
+            + row_scratch
+            + input
+            + jpeg_retained_metadata_allocation(&bytes)
+            + JPEG_MARKER_BODY_SCRATCH_BYTES;
         assert!(with_one_copy <= MAX_DECODED_IMAGE_ALLOC_BYTES);
         assert_eq!(
             projected_allocation("near-limit.jpg", "image/jpeg", &bytes).unwrap(),
@@ -6553,14 +7165,20 @@ mod tests {
         let mut out = bytes[..2].to_vec();
         for index in 0..chunks {
             let len = CHUNK.min(total - index * CHUNK);
-            out.extend_from_slice(&[0xff, 0xe2]);
-            out.extend_from_slice(&((2 + 14 + len) as u16).to_be_bytes());
-            out.extend_from_slice(b"ICC_PROFILE\0");
-            out.extend_from_slice(&[(index + 1) as u8, chunks as u8]);
-            out.resize(out.len() + len, 0x5a);
+            out.extend_from_slice(&icc_chunk((index + 1) as u8, chunks as u8, len));
         }
         out.extend_from_slice(&bytes[2..]);
         out
+    }
+
+    /// One APP2 ICC chunk, `seq` of `count`, carrying `len` bytes of profile.
+    fn icc_chunk(seq: u8, count: u8, len: usize) -> Vec<u8> {
+        let mut chunk = vec![0xff, 0xe2];
+        chunk.extend_from_slice(&((2 + 14 + len) as u16).to_be_bytes());
+        chunk.extend_from_slice(b"ICC_PROFILE\0");
+        chunk.extend_from_slice(&[seq, count]);
+        chunk.resize(chunk.len() + len, 0x5a);
+        chunk
     }
 
     #[test]
@@ -6574,6 +7192,9 @@ mod tests {
         // A DQT segment is skipped by its declared length too (14-byte payload).
         bytes.extend_from_slice(&[0xff, 0xdb, 0x00, 16, 0xff, 0xef, 0x00, 10]);
         bytes.resize(bytes.len() + 10, 0);
+        // A one-component sequential frame, so its first scan covers it and
+        // segment lengths after the scan are followed.
+        bytes.extend_from_slice(&[0xff, 0xc0, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
         // A one-component SOS header, then entropy-coded bytes: a stuffed
         // zero, a restart marker, and fill bytes are not metadata.
         bytes.extend_from_slice(&[0xff, 0xda, 0x00, 8, 1, 1, 0, 0, 0x3f, 0]);
@@ -6581,7 +7202,9 @@ mod tests {
         // APP2 after the scan: 50-byte payload.
         bytes.extend_from_slice(&[0xff, 0xe2, 0x00, 52]);
         bytes.resize(bytes.len() + 50, 0);
-        // Between baseline scans a restart marker carries a length.
+        // A restart marker read with a length, as between the scans of a
+        // sequential frame. (After this frame's only scan zune-jpeg stops at
+        // it instead, so the charge below over-counts.)
         bytes.extend_from_slice(&[0xff, 0xd0, 0x00, 4, 0xaa, 0xbb]);
         // COM: 10-byte payload.
         bytes.extend_from_slice(&[0xff, 0xfe, 0x00, 12]);
@@ -6628,24 +7251,22 @@ mod tests {
         }
     }
 
-    /// One 65,516-byte block that walks reading a length-6 APP0 as 6 bytes
-    /// see as a DQT, while zune-jpeg, which reads it as 7, parses the ICC chunk
-    /// inside: `FF E0 00 06 'ABCD'`, `FF DB`, then `FF E2 FF E0` and an ICC
-    /// chunk header followed by 65,488 bytes of profile.
-    fn app0_overread_icc_block(seq: u8, count: u8) -> Vec<u8> {
-        let mut block = vec![0xff, 0xe0, 0x00, 0x06, b'A', b'B', b'C', b'D', 0xff, 0xdb];
-        block.extend_from_slice(&[0xff, 0xe2, 0xff, 0xe0]);
-        block.extend_from_slice(b"ICC_PROFILE\0");
-        block.extend_from_slice(&[seq, count]);
-        block.resize(65_516, 0x5a);
+    /// A length-6 APP0 (`FF E0 00 06 'ABCD'`) followed directly by one full
+    /// ICC chunk, which zune-jpeg parses.
+    fn app0_then_icc_block(seq: u8, count: u8) -> Vec<u8> {
+        let mut block = vec![0xff, 0xe0, 0x00, 0x06, b'A', b'B', b'C', b'D'];
+        block.extend_from_slice(&icc_chunk(seq, count, ICC_CHUNK_BYTES));
         block
     }
 
+    /// Payload of one full ICC chunk: its 14-byte header plus the profile.
+    const ICC_CHUNK_PAYLOAD: u64 = 14 + ICC_CHUNK_BYTES as u64;
+
     #[test]
-    fn app0_with_length_six_is_read_one_byte_past_its_end() {
+    fn app0_with_length_six_is_read_to_its_declared_end() {
         let per_segment = JPEG_METADATA_SEGMENT_OVERHEAD_BYTES;
-        // zune-jpeg consumes the FF of `FF D9` as the APP0's fifth probe byte,
-        // so that EOI is not a marker and the APP2 after it is parsed.
+        // zune-jpeg 0.5.17 consumes exactly the declared length, so the EOI
+        // right after the APP0 is a marker and nothing after it is parsed.
         let mut bytes = vec![
             0xff, 0xd8, 0xff, 0xe0, 0x00, 0x06, b'A', b'B', b'C', b'D', 0xff, 0xd9,
         ];
@@ -6653,39 +7274,34 @@ mod tests {
         bytes.resize(bytes.len() + 1000, 0x5a);
         assert_eq!(
             jpeg_retained_metadata_allocation(&bytes),
-            2 * (4 + 1000) + 2 * per_segment
+            2 * 4 + per_segment
         );
 
-        // The same over-read means a frame header placed right after such an
-        // APP0 is not one zune-jpeg sees; the projection must not trust it.
-        let mut hidden = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x06, b'A', b'B', b'C', b'D'];
-        hidden.extend_from_slice(&jpeg_frame_and_first_scan(0xc0, &[(1, 1)], &[1])[2..]);
-        assert!(jpeg_frame_header(&hidden).is_none());
+        // A frame header right after such an APP0 is the one zune-jpeg uses.
+        let mut frame = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x06, b'A', b'B', b'C', b'D'];
+        frame.extend_from_slice(&jpeg_frame_and_first_scan(0xc0, &[(1, 1)], &[1])[2..]);
+        assert!(jpeg_frame_header(&frame).is_some());
 
-        let block = app0_overread_icc_block(1, 1);
+        // And the ICC chunk right after one is charged.
+        let block = app0_then_icc_block(1, 1);
         assert_eq!(
             jpeg_retained_metadata_allocation(&[&[0xff, 0xd8][..], &block].concat()),
-            2 * (4 + 65_502) + 2 * per_segment
+            2 * 4 + per_segment + 2 * ICC_CHUNK_PAYLOAD + per_segment
         );
     }
 
     #[tokio::test]
-    async fn app0_overread_cannot_hide_a_profile_from_admission() {
-        // The ordinary 3840x2160 photo behind 255 such blocks: ~15.9 MiB of
-        // profile that zune-jpeg keeps for the whole decode. Walks reading the
-        // APP0 as 6 bytes saw only DQTs and charged the photo as ordinary,
-        // under the cap. Aligned with zune-jpeg, the metadata walk charges the
-        // profile, and the frame walk meets the byte zune-jpeg treats as junk
-        // and takes the malformed-header fallback.
+    async fn profile_after_a_short_app0_is_charged_at_admission() {
+        // An ordinary 3840x2160 photo behind 255 such blocks: ~15.9 MiB of
+        // profile that zune-jpeg keeps for the whole decode.
         let photo = encoded_jpeg(3840, 2160);
         let mut bytes = photo[..2].to_vec();
         for seq in 1..=255u8 {
-            bytes.extend_from_slice(&app0_overread_icc_block(seq, 255));
+            bytes.extend_from_slice(&app0_then_icc_block(seq, 255));
         }
         bytes.extend_from_slice(&photo[2..]);
 
-        assert!(jpeg_retained_metadata_allocation(&bytes) >= 2 * 255 * 65_488);
-        assert!(jpeg_frame_header(&bytes).is_none());
+        assert!(jpeg_retained_metadata_allocation(&bytes) >= 2 * 255 * ICC_CHUNK_PAYLOAD);
         let projected = projected_allocation("app0.jpg", "image/jpeg", &bytes).unwrap();
         assert!(projected > MAX_DECODED_IMAGE_ALLOC_BYTES);
 
@@ -6693,7 +7309,7 @@ mod tests {
         let (error, decodes) = counting_decodes(async {
             validate_within_budget("app0.jpg", "image/jpeg", &bytes, &mut budget)
                 .await
-                .expect_err("the hidden profile takes the frame over the per-image cap")
+                .expect_err("the profile takes the frame over the per-image cap")
         })
         .await;
         assert!(matches!(
@@ -6703,14 +7319,57 @@ mod tests {
         assert_eq!(decodes, 0);
     }
 
+    /// A sequential three-component frame whose first scan names only
+    /// component 1, a restart marker in that scan, and `chunks` full ICC
+    /// chunks after it. zune-jpeg 0.5.17 reads the restart marker after the
+    /// scan with a length, skipping `FF DB FF F0`, then keeps every chunk; a
+    /// walk reading the restart marker without one sees a 65,520-byte DQT
+    /// instead, and the same fake DQT planted where it lands keeps it out of
+    /// step for every chunk.
+    fn split_scan_restart_hiding_icc(chunks: u8) -> Vec<u8> {
+        let mut bytes = jpeg_sof_header(8, 8, &[(1, 1), (1, 1), (1, 1)]);
+        bytes.extend_from_slice(&[
+            0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x2b,
+        ]);
+        bytes.extend_from_slice(&[0xff, 0xd0, 0x00, 0x06]);
+        let fake = [0xff, 0xdb, 0xff, 0xf0];
+        let mut lands = bytes.len() + 4 + 0xfff0 - 2;
+        bytes.extend_from_slice(&fake);
+        for seq in 1..=chunks {
+            let start = bytes.len();
+            bytes.extend_from_slice(&icc_chunk(seq, chunks, ICC_CHUNK_BYTES));
+            if lands >= start + 20 && lands + 4 <= bytes.len() {
+                bytes[lands..lands + 4].copy_from_slice(&fake);
+                lands += 4 + 0xfff0 - 2;
+            }
+        }
+        bytes.resize(bytes.len().max(lands), 0);
+        for component in [2, 3] {
+            bytes.extend_from_slice(&[
+                0xff, 0xda, 0x00, 0x08, 0x01, component, 0x00, 0x00, 0x3f, 0x00, 0x2b,
+            ]);
+        }
+        bytes.extend_from_slice(&[0xff, 0xd9]);
+        bytes
+    }
+
+    #[test]
+    fn restart_marker_in_a_split_sequential_scan_cannot_hide_metadata() {
+        let bytes = split_scan_restart_hiding_icc(8);
+        let header = jpeg_frame_header(&bytes).expect("the frame header is projected");
+        assert!(!header.progressive && !header.first_scan_decodes_rows);
+        assert!(jpeg_retained_metadata_allocation(&bytes) >= 2 * 8 * ICC_CHUNK_PAYLOAD);
+    }
+
     #[test]
     fn restart_markers_between_scans_follow_the_frame_type() {
         // After a scan, an APP2 (30-byte payload), then a restart marker whose
         // next bytes look like an APP1 header with a 20-byte payload. zune-jpeg's
         // progressive marker loop handles that RST without a length and would
-        // parse the APP1; its baseline loop reads FF E1 as the RST's length and
-        // skips it. This checks the walk's model of each loop; the synthetic
-        // scan data is not decodable.
+        // parse the APP1. Between sequential scans the RST is read with FF E1
+        // as its length; after a sequential frame's final scan zune-jpeg 0.5.17
+        // stops at it, so the sequential case over-counts. This checks the
+        // walk's model of each loop; the synthetic scan data is not decodable.
         let stream = |sof: u8| {
             let mut bytes = jpeg_sof_header(16, 16, &[(1, 1)]);
             bytes[3] = sof;
@@ -6774,6 +7433,48 @@ mod tests {
         bytes.extend_from_slice(&jpeg_frame_and_first_scan(0xc2, &SAMPLING_420, &[1, 2, 3])[2..]);
         assert!(jpeg_frame_header(&bytes).is_none());
         assert!(jpeg_auxiliary_allocation(&bytes, 17, 9).is_none());
+
+        // Every other marker zune-jpeg 0.5.17 maps to a frame header is a
+        // second frame header too.
+        for marker in UNPROJECTED_FRAME_MARKERS {
+            let mut bytes = jpeg_sof_header(17, 9, &SAMPLING_420);
+            let header_len = bytes.len();
+            bytes.extend_from_slice(&[0xff, marker, 0x00, 0x02]);
+            bytes.extend_from_slice(
+                &jpeg_frame_and_first_scan(0xc0, &SAMPLING_420, &[1, 2, 3])[header_len..],
+            );
+            assert!(
+                jpeg_frame_header(&bytes).is_none(),
+                "marker {marker:02x} before the first scan"
+            );
+        }
+    }
+
+    #[test]
+    fn unprojected_frame_types_take_the_malformed_fallback() {
+        // Lossless (SOF3) decodes in zune-jpeg 0.5.17 but is not modelled;
+        // the arithmetic and hierarchical types do not decode. None of them
+        // may be projected as an ordinary frame.
+        for marker in UNPROJECTED_FRAME_MARKERS {
+            // The unprojected frame header comes first; the ordinary frame and
+            // scan after it must not be projected in its place.
+            let mut bytes = vec![0xff, 0xd8, 0xff, marker, 0x00, 0x02];
+            bytes.extend_from_slice(&jpeg_frame_and_first_scan(0xc0, &[(1, 1)], &[1])[2..]);
+            assert!(
+                jpeg_auxiliary_allocation(&bytes, 17, 9).is_none(),
+                "SOF marker {marker:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_height_defined_later_by_dnl_is_refused() {
+        // zune-jpeg 0.5.17 accepts a frame height of 0 and takes the height
+        // from a later DNL marker, so no header bounds the decode.
+        let bytes = jpeg_with_declared_dimensions(17, 0);
+        let projected = projected_allocation("dnl.jpg", "image/jpeg", &bytes)
+            .expect("the header reports a height of 0 rather than failing");
+        assert!(per_image_cap_refusal("dnl.jpg", "image/jpeg", projected).is_some());
     }
 
     #[tokio::test]
@@ -6901,14 +7602,14 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_jpeg_sof_marker_cannot_undercharge_admission() {
-        // The encoded first scan covers every component, so the real frame is
-        // charged row scratch rather than coefficient planes. What this pins is
-        // that the projection reads the real three-component frame; refusal at
-        // 5000x5000 follows from the output buffer alone.
+        // What this pins is that a frame marker the walk does not project
+        // cannot hide the real frame behind a smaller fake one.
         let mut bytes = jpeg_with_declared_dimensions(5000, 5000);
-        // zune-jpeg 0.5.15 treats C3 as an unknown length-bearing marker and
-        // continues to the real three-component frame header. The projection
-        // must do the same instead of trusting this smaller fake header.
+        // zune-jpeg 0.5.17 maps C3 to a lossless frame header, so the real
+        // three-component frame after it is a second frame header and the
+        // decode fails. The projection must not trust either header: it takes
+        // the malformed-header fallback rather than projecting the smaller
+        // fake frame.
         bytes.splice(
             2..2,
             [
@@ -6916,12 +7617,8 @@ mod tests {
             ],
         );
 
-        let header = jpeg_frame_header(&bytes).expect("the real frame header must be found");
-        assert_eq!(header.components.len(), 3);
-        let projected = 5000u64 * 5000 * 3
-            + jpeg_auxiliary_allocation(&bytes, 5000, 5000)
-                .expect("the real frame must have a conservative projection");
-        assert!(projected > MAX_DECODED_IMAGE_ALLOC_BYTES);
+        assert!(jpeg_frame_header(&bytes).is_none());
+        assert!(jpeg_auxiliary_allocation(&bytes, 5000, 5000).is_none());
 
         let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
         let initial_budget = budget;
@@ -11195,10 +11892,7 @@ mod tests {
                 role: "assistant".to_string(),
                 content: "I generated the screenshot.".to_string(),
             },
-            ChatMessage::user(format!(
-                "Now inspect this [IMAGE:{}]",
-                fresh_path.display().to_string()
-            )),
+            ChatMessage::user(format!("Now inspect this [IMAGE:{}]", fresh_path.display())),
         ];
 
         let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
@@ -12293,9 +12987,9 @@ mod tests {
         }
 
         let messages = vec![
-            ChatMessage::user(format!("[IMAGE:{}]\nOld", paths[0].display().to_string())),
-            ChatMessage::user(format!("[IMAGE:{}]\nMid", paths[1].display().to_string())),
-            ChatMessage::user(format!("[IMAGE:{}]\nNew", paths[2].display().to_string())),
+            ChatMessage::user(format!("[IMAGE:{}]\nOld", paths[0].display())),
+            ChatMessage::user(format!("[IMAGE:{}]\nMid", paths[1].display())),
+            ChatMessage::user(format!("[IMAGE:{}]\nNew", paths[2].display())),
         ];
 
         let config = MultimodalConfig {
@@ -13814,5 +14508,87 @@ mod tests {
 
         assert_eq!(prepared.messages[2].content, "thanks");
         assert!(prepared.messages[4].content.contains("data:image"));
+    }
+
+    #[test]
+    fn image_preparation_uses_installed_nat64_policy() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.security.nat64_prefixes = vec!["2001:67c:2b0:db32::/96".into()];
+        let policy = ImagePreparationPolicy::for_turn(&config.multimodal, Some(&config));
+        let ips = ["2001:67c:2b0:db32::c000:201".parse().unwrap()];
+        assert!(validate_remote_image_ips("images.example", &ips, &[]).is_ok());
+        assert!(validate_remote_image_ips("images.example", &ips, policy.nat64_prefixes).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_remote_image_addrs_preserves_public_ipv6_literals() {
+        let url = "https://[2606:4700:4700::1111]/img.png";
+        let parsed = reqwest::Url::parse(url).unwrap();
+        let port = parsed.port_or_known_default().unwrap();
+        let (host, addrs) = resolve_remote_image_addrs(url, &parsed, port)
+            .await
+            .expect("public IPv6 literal must resolve without bracket error");
+        assert_eq!(host, "2606:4700:4700::1111");
+        assert_eq!(addrs, vec!["[2606:4700:4700::1111]:443".parse().unwrap()]);
+        let ips: Vec<_> = addrs.iter().map(std::net::SocketAddr::ip).collect();
+        assert!(validate_remote_image_ips(&host, &ips, &[]).is_ok());
+        assert!(
+            build_pinned_remote_image_client(
+                url,
+                &host,
+                &addrs,
+                &zeroclaw_config::schema::ProxyConfig::default()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn pinned_remote_image_client_rejects_conflicting_runtime_proxy() {
+        let proxy = zeroclaw_config::schema::ProxyConfig {
+            enabled: true,
+            http_proxy: Some("http://127.0.0.1:8888".into()),
+            scope: zeroclaw_config::schema::ProxyScope::Zeroclaw,
+            ..Default::default()
+        };
+        let addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let err = build_pinned_remote_image_client(
+            "https://example.com/img.png",
+            "example.com",
+            &[addr],
+            &proxy,
+        )
+        .expect_err("configured runtime proxy must be refused to preserve DNS pin");
+        assert!(err.to_string().contains("DNS pinning"));
+    }
+
+    #[tokio::test]
+    async fn pinned_remote_image_client_uses_direct_transport_ignoring_system_proxy() {
+        use axum::{Router, routing::get};
+        let app = Router::new().route("/img.png", get(|| async { "direct-ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let disabled_proxy = zeroclaw_config::schema::ProxyConfig::default();
+        let client = build_pinned_remote_image_client(
+            "http://example.invalid/img.png",
+            "example.invalid",
+            &[addr],
+            &disabled_proxy,
+        )
+        .unwrap();
+        let body = client
+            .get(format!("http://example.invalid:{}/img.png", addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "direct-ok");
+        server.abort();
     }
 }

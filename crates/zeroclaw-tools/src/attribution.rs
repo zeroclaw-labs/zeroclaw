@@ -2,6 +2,7 @@
 //! crate. Each invocation surfaces `Role::Tool(ToolKind::*)` and uses
 //! the tool's `name()` as its alias so log emissions can attribute
 //! tool activity with the same `<kind>.<alias>` composite the rest of
+//! the workspace uses.
 
 use zeroclaw_api::attribution::{ToolKind, ToolProvenance};
 use zeroclaw_api::tool_attribution;
@@ -75,6 +76,7 @@ use crate::proxy_config::ProxyConfigTool;
 #[cfg(feature = "tools-external")]
 use crate::pushover::PushoverTool;
 use crate::reaction::ReactionTool;
+use crate::read_image::ReadImageTool;
 #[cfg(feature = "tool-project-intel")]
 use crate::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]
@@ -87,6 +89,7 @@ use crate::sessions::{
 #[cfg(feature = "tools-external")]
 use crate::text_browser::TextBrowserTool;
 use crate::tool_search::ToolSearchTool;
+use crate::verifiable_intent_tool::VerifiableIntentTool;
 #[cfg(feature = "tools-external")]
 use crate::weather_tool::WeatherTool;
 use crate::web_fetch::WebFetchTool;
@@ -135,6 +138,7 @@ tool_attribution!(HttpRequestTool, ToolKind::HttpRequest);
 #[cfg(feature = "tools-external")]
 tool_attribution!(ImageGenTool, ToolKind::Plugin);
 tool_attribution!(ImageInfoTool, ToolKind::Plugin);
+tool_attribution!(ReadImageTool, ToolKind::Plugin);
 #[cfg(feature = "tool-jira")]
 tool_attribution!(JiraTool, ToolKind::Plugin);
 tool_attribution!(KnowledgeTool, ToolKind::Plugin);
@@ -176,6 +180,7 @@ tool_attribution!(SessionsSendTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(TextBrowserTool, ToolKind::Plugin);
 tool_attribution!(ToolSearchTool, ToolKind::Search);
+tool_attribution!(VerifiableIntentTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(WeatherTool, ToolKind::Plugin);
 tool_attribution!(WebFetchTool, ToolKind::FetchUrl);
