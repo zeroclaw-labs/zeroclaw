@@ -12008,10 +12008,17 @@ mod tests {
         .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(CountingEchoTool {
             executions: Arc::clone(&executions),
         })])));
+        // The rooted target policy creates the agent workspace under the
+        // config's install root, so keep it out of the real `$HOME/.zeroclaw`.
+        let root_dir = TempDir::new().unwrap();
         if rooted {
             use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
 
-            let mut root_config = Config::default();
+            let mut root_config = Config {
+                data_dir: root_dir.path().join("data"),
+                config_path: root_dir.path().join("config.toml"),
+                ..Config::default()
+            };
             root_config.risk_profiles.insert(
                 "caller_profile".to_string(),
                 RiskProfileConfig {
@@ -15243,6 +15250,96 @@ mod tests {
         (tool, target)
     }
 
+    /// Runs a real independent delegation the way a caller's Agent turn does:
+    /// through tool dispatch, inside the caller's scoped prompt variants.
+    /// Returns the request body the target's provider received.
+    async fn independent_child_request_under_caller_scope(native: bool, cap: usize) -> String {
+        let temp = TempDir::new().unwrap();
+        let (server, requests) = start_final_text_chat_server("target done").await;
+        let mut config = (*bounded_subdelegation_fixture(
+            &temp,
+            &server.uri,
+            &[("caller", &[]), ("target", &[])],
+            &["caller"],
+            3,
+            true,
+            false,
+        ))
+        .clone();
+        config.agents.get_mut("caller").unwrap().delegates = vec![DelegateTargetConfig {
+            agent: "target".to_string(),
+            mode: DelegateExecutionMode::Independent,
+        }];
+        config
+            .providers
+            .models
+            .custom
+            .get_mut("local")
+            .unwrap()
+            .base
+            .native_tools = Some(native);
+        let workspace = config.agent_workspace_dir("target");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("IDENTITY.md"), "TARGET_IDENTITY").unwrap();
+        let config = Arc::new(config);
+        let tool = bounded_subdelegation_tool(&config).with_runtime(Arc::new(DelegateTestRuntime));
+        let registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(tool)]);
+        let caller_prompt = "## Interaction Context\n\nCALLER_IDENTITY\n\n## Tools\n\n\
+                             CALLER_TOOLS\n\n## Safety\n\nrules";
+        let prompts = Arc::new(crate::agent::turn::ToolProtocolPrompts::with_max_chars(
+            caller_prompt.to_string(),
+            caller_prompt.to_string(),
+            cap,
+        ));
+        let meta = crate::agent::turn::TurnMeta {
+            parent_agent_alias: None,
+            agent_alias: Some("caller"),
+            turn_id: "test-turn-id",
+            channel_name: "test",
+        };
+
+        let outcome = crate::agent::turn::scope_tool_protocol_prompts(
+            prompts,
+            crate::agent::tool_execution::execute_one_tool(
+                DelegateTool::NAME,
+                serde_json::json!({"agent": "target", "prompt": "who are you"}),
+                None,
+                crate::agent::tool_execution::ToolDispatchContext {
+                    tools_registry: &registry,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                },
+                &meta,
+                &NoopObserver,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.success, "delegation failed: {}", outcome.output);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "expected one target request");
+        requests[0].clone()
+    }
+
+    #[tokio::test]
+    async fn independent_delegate_request_carries_target_prompt_under_caller_scope() {
+        for (native, cap) in [(true, 64_000), (true, 0), (false, 64_000), (false, 0)] {
+            let body = independent_child_request_under_caller_scope(native, cap).await;
+            let case = format!("native={native} cap={cap}");
+            assert!(body.contains("TARGET_IDENTITY"), "{case}: {body}");
+            for leaked in ["CALLER_IDENTITY", "CALLER_TOOLS", "## Interaction Context"] {
+                assert!(!body.contains(leaked), "{case} leaked {leaked}: {body}");
+            }
+        }
+    }
+
     async fn native_openai_delegate_body(
         mode: DelegateExecutionMode,
         native: bool,
@@ -17540,8 +17637,15 @@ mod tests {
             AliasedAgentConfig, RiskProfileConfig, RuntimeProfileConfig,
         };
 
+        // Resolving the caller and target policies creates their workspaces
+        // under the config's install root; keep them out of `$HOME/.zeroclaw`.
+        let tmp = TempDir::new().unwrap();
         let build = |caller_cost: u32, target_cost: u32| {
-            let mut config = Config::default();
+            let mut config = Config {
+                data_dir: tmp.path().join("data"),
+                config_path: tmp.path().join("config.toml"),
+                ..Config::default()
+            };
             for (profile, cost) in [
                 ("caller_profile", caller_cost),
                 ("target_profile", target_cost),
@@ -21764,10 +21868,17 @@ command = "rm independent-delegate-marker"
     /// Build a config where `caller` (`broad` profile) can delegate, but
     /// `target` is a different-profile peer that is not in the explicit
     /// delegate roster. This exercises the reachable-set rejection path.
-    fn config_with_narrowed_target() -> Arc<zeroclaw_config::schema::Config> {
+    /// The config is rooted in the returned `TempDir` so resolving agent
+    /// policies creates workspaces there, not in the real `$HOME/.zeroclaw`.
+    fn config_with_narrowed_target() -> (Arc<zeroclaw_config::schema::Config>, TempDir) {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
         use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
-        let mut config = Config::default();
+        let temp_dir = TempDir::new().expect("temporary delegate fixture directory");
+        let mut config = Config {
+            data_dir: temp_dir.path().join("data"),
+            config_path: temp_dir.path().join("config.toml"),
+            ..Config::default()
+        };
         config.risk_profiles.insert(
             "broad".to_string(),
             RiskProfileConfig {
@@ -21801,7 +21912,7 @@ command = "rm independent-delegate-marker"
                 ..AliasedAgentConfig::default()
             },
         );
-        Arc::new(config)
+        (Arc::new(config), temp_dir)
     }
 
     #[tokio::test]
@@ -21810,7 +21921,7 @@ command = "rm independent-delegate-marker"
         // the target is on a narrower profile, but it is not listed in the
         // caller's delegates roster and is not a same-profile peer, so the
         // reachability gate must refuse.
-        let config = config_with_narrowed_target();
+        let (config, _fixture_dir) = config_with_narrowed_target();
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
         let mut delegate_agents = HashMap::new();
