@@ -31,6 +31,8 @@ pub mod opencode_session;
 pub mod openrouter;
 pub mod openrouter_catalog;
 pub mod pricing;
+mod qwen_video;
+pub use qwen_video::with_video_read_policy;
 pub mod reliable;
 pub mod router;
 pub mod safeguard_notice;
@@ -744,6 +746,15 @@ pub struct ModelProviderRuntimeOptions {
     /// Maximum output tokens for LLM model_provider API requests.
     /// `None` uses the model_provider's built-in default.
     pub provider_max_tokens: Option<u32>,
+    /// Nucleus sampling probability threshold (`0.0..=1.0`).
+    /// Propagated from `ModelProviderConfig::top_p`.
+    pub top_p: Option<f64>,
+    /// Top-K sampling token limit (`>= 0`).
+    /// Propagated from `ModelProviderConfig::top_k`.
+    pub top_k: Option<u32>,
+    /// Minimum probability threshold relative to the most likely token (`0.0..=1.0`).
+    /// Propagated from `ModelProviderConfig::min_p`.
+    pub min_p: Option<f64>,
     /// When true, system messages are merged into the first user message before
     /// sending. Propagated from `ModelProviderConfig::merge_system_into_user`.
     pub merge_system_into_user: bool,
@@ -824,6 +835,9 @@ impl Default for ModelProviderRuntimeOptions {
             extra_headers: std::collections::HashMap::new(),
             api_path: None,
             provider_max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             merge_system_into_user: false,
             provider_extra: None,
             replay_assistant_reasoning: None,
@@ -894,6 +908,9 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
         extra_headers: entry.map(|e| e.extra_headers.clone()).unwrap_or_default(),
         api_path: None,
         provider_max_tokens: entry.and_then(|e| e.max_tokens),
+        top_p: entry.and_then(|e| e.top_p),
+        top_k: entry.and_then(|e| e.top_k),
+        min_p: entry.and_then(|e| e.min_p),
         merge_system_into_user,
         provider_extra: entry.and_then(|e| e.provider_extra.clone()),
         replay_assistant_reasoning: entry.and_then(|e| e.replay_assistant_reasoning),
@@ -991,6 +1008,12 @@ pub fn options_for_provider_ref(
             // alias's cache opt-ins (there is no entry to turn them off on).
             options.cache_ttl = None;
             options.cache_passthrough = false;
+            // Sampling overrides are per-alias opt-ins; non-standard keys like
+            // `top_k` / `min_p` are rejected by strict endpoints, so a bare
+            // family ref must not inherit another alias's sampling parameters.
+            options.top_p = None;
+            options.top_k = None;
+            options.min_p = None;
             // `multimodal` is deliberately NOT reset: it is the root
             // `[multimodal]` section, identical for every alias, so a bare
             // family ref inherits the same operator policy rather than
@@ -1177,10 +1200,17 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
 
 /// Fit the per-turn reasoning effort (`minimal` through `xhigh`) to `model`.
 /// Only GPT-5 base models keep `minimal` and only GPT-5.2+ or `*-codex-max`
-/// keep `xhigh`; every other model gets the `low`/`medium`/`high` all
-/// reasoning models accept.
+/// keep `xhigh`; `gpt-5.1-codex-mini` accepts only `medium` and `high`.
+/// Every other model gets the `low`/`medium`/`high` all reasoning models
+/// accept.
 pub(crate) fn turn_reasoning_effort_for_model(model: &str, effort: &'static str) -> &'static str {
     let id = bare_model_id(model);
+    if id == "gpt-5.1-codex-mini" {
+        return match effort {
+            "high" | "xhigh" => "high",
+            _ => "medium",
+        };
+    }
     match effort {
         "minimal" if !((id == "gpt-5" || id.starts_with("gpt-5-")) && !id.contains("codex")) => {
             "low"
@@ -2351,11 +2381,13 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("vercel", "Vercel AI Gateway", false),
             ("cloudflare", "Cloudflare AI", false),
             ("atlascloud", "Atlas Cloud", false),
+            ("standardcompute", "Standard Compute", false),
             ("cheaperinference", "Cheaper Inference", false),
             ("bf16", "bf16.ai", false),
             ("lowrefusal", "LowRefusal", false),
             ("obscurify", "Obscurify.ai", false),
             ("inference_net", "Inference.net", false),
+            ("martllm", "MartLLM", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2382,6 +2414,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("kilocli", "KiloCLI", true),
             ("kilo", "Kilo", false),
             ("zerorouter", "ZeroRouter", false),
+            ("llmtr", "LLMTR", false),
             ("lmstudio", "LM Studio", true),
             ("llamacpp", "llama.cpp server", true),
             ("sglang", "SGLang", true),
@@ -2560,6 +2593,10 @@ mod tests {
             "low"
         );
         assert_eq!(turn_reasoning_effort_for_model("gpt-5.1", "minimal"), "low");
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex", "minimal"),
+            "low"
+        );
         assert_eq!(turn_reasoning_effort_for_model("o3", "minimal"), "low");
 
         assert_eq!(turn_reasoning_effort_for_model("gpt-5.2", "xhigh"), "xhigh");
@@ -2572,12 +2609,37 @@ mod tests {
             "xhigh"
         );
         assert_eq!(turn_reasoning_effort_for_model("gpt-5.1", "xhigh"), "high");
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex", "xhigh"),
+            "high"
+        );
         assert_eq!(turn_reasoning_effort_for_model("gpt-5", "xhigh"), "high");
         assert_eq!(turn_reasoning_effort_for_model("o4-mini", "xhigh"), "high");
 
         assert_eq!(
             turn_reasoning_effort_for_model("o4-mini", "medium"),
             "medium"
+        );
+
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "minimal"),
+            "medium"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "low"),
+            "medium"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "medium"),
+            "medium"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "high"),
+            "high"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "xhigh"),
+            "high"
         );
     }
 
@@ -2681,6 +2743,24 @@ mod tests {
         assert!(
             create_model_provider("atlascloud", Some("provider-test-credential")).is_ok(),
             "Atlas Cloud should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn standardcompute_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let standardcompute = providers
+            .iter()
+            .find(|provider| provider.name == "standardcompute")
+            .expect("Standard Compute provider should be listed");
+        assert_eq!(standardcompute.display_name, "Standard Compute");
+        assert_eq!(
+            canonicalize_v2_model_provider_name("standardcompute"),
+            "standardcompute"
+        );
+        assert!(
+            create_model_provider("standardcompute", Some("provider-test-credential")).is_ok(),
+            "Standard Compute should construct through the OpenAI-compatible family factory"
         );
     }
 
@@ -2821,6 +2901,21 @@ model = "{MODEL}"
     }
 
     #[test]
+    fn martllm_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let martllm = providers
+            .iter()
+            .find(|provider| provider.name == "martllm")
+            .expect("MartLLM provider should be listed");
+        assert_eq!(martllm.display_name, "MartLLM");
+        assert_eq!(canonicalize_v2_model_provider_name("martllm"), "martllm");
+        assert!(
+            create_model_provider("martllm", Some("provider-test-credential")).is_ok(),
+            "MartLLM should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
     fn resolve_cheaperinference_credential_stays_on_typed_alias_boundary() {
         let _env_lock = env_lock();
         let _guard = EnvGuard::set("CHEAPER_INFERENCE_API_KEY", Some("  cheaper-env-key  "));
@@ -2855,6 +2950,47 @@ model = "{MODEL}"
             create_model_provider("cheaperinference", Some("provider-test-credential")).is_ok(),
             "Cheaper Inference should construct through the OpenAI-compatible family factory"
         );
+    }
+
+    #[test]
+    fn resolve_llmtr_credential_ignores_llmtr_api_key_env() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("LLMTR_API_KEY", Some("llmtr-env-key"));
+        assert!(resolve_model_provider_credential("llmtr", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("llmtr", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+    }
+
+    #[test]
+    fn llmtr_uses_canonical_provider_id_only() {
+        assert_eq!(canonicalize_v2_model_provider_name("llmtr"), "llmtr");
+        for alias in ["llmtr-cloud", "llmtr_com", "LLMTR"] {
+            assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+            assert!(
+                create_model_provider(alias, Some("provider-test-credential")).is_err(),
+                "{alias} must not select the llmtr family"
+            );
+        }
+    }
+
+    #[test]
+    fn llmtr_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let llmtr = providers
+            .iter()
+            .find(|provider| provider.name == "llmtr")
+            .expect("LLMTR provider should be listed");
+        assert_eq!(llmtr.display_name, "LLMTR");
+        assert!(!llmtr.local);
+        let provider = create_model_provider("llmtr", Some("provider-test-credential"))
+            .expect("LLMTR should construct through the OpenAI-compatible family factory");
+        assert_eq!(
+            provider.default_base_url(),
+            Some(zeroclaw_config::schema::LLMTR_DEFAULT_URL)
+        );
+        assert_eq!(provider.default_wire_api(), "chat_completions");
     }
 
     #[test]
@@ -3398,6 +3534,67 @@ model = "{MODEL}"
         let dotted = options_for_provider_ref(&config, "anthropic.direct", &fallback);
         assert_eq!(dotted.cache_ttl, Some(CacheTtl::FiveMinutes));
         assert!(!dotted.cache_passthrough);
+    }
+
+    #[test]
+    fn sampling_params_config_fields_map_into_runtime_options() {
+        use zeroclaw_config::schema::{Config, ModelProviderConfig};
+        let entry = ModelProviderConfig {
+            top_p: Some(0.9),
+            top_k: Some(40),
+            min_p: Some(0.05),
+            ..Default::default()
+        };
+        let opts = model_provider_runtime_options_from_model_provider_entry(
+            &Config::default(),
+            Some(&entry),
+        );
+        assert_eq!(opts.top_p, Some(0.9));
+        assert_eq!(opts.top_k, Some(40));
+        assert_eq!(opts.min_p, Some(0.05));
+
+        let defaults =
+            model_provider_runtime_options_from_model_provider_entry(&Config::default(), None);
+        assert_eq!(defaults.top_p, None);
+        assert_eq!(defaults.top_k, None);
+        assert_eq!(defaults.min_p, None);
+    }
+
+    #[test]
+    fn bare_family_provider_ref_does_not_inherit_sampling_params() {
+        use zeroclaw_config::schema::{Config, CustomModelProviderConfig, ModelProviderConfig};
+        let mut config = Config::default();
+        let fallback = model_provider_runtime_options_from_model_provider_entry(
+            &config,
+            Some(&ModelProviderConfig {
+                top_p: Some(0.9),
+                top_k: Some(40),
+                min_p: Some(0.05),
+                ..Default::default()
+            }),
+        );
+
+        let bare = options_for_provider_ref(&config, "openai", &fallback);
+        assert_eq!(bare.top_p, None);
+        assert_eq!(bare.top_k, None);
+        assert_eq!(bare.min_p, None);
+
+        config.providers.models.custom.insert(
+            "local".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("http://127.0.0.1:8080/v1".into()),
+                    top_p: Some(0.85),
+                    top_k: Some(0),
+                    min_p: Some(0.1),
+                    ..Default::default()
+                },
+            },
+        );
+        let dotted = options_for_provider_ref(&config, "custom.local", &fallback);
+        assert_eq!(dotted.top_p, Some(0.85));
+        assert_eq!(dotted.top_k, Some(0));
+        assert_eq!(dotted.min_p, Some(0.1));
     }
 
     #[test]

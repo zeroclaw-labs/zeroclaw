@@ -694,21 +694,26 @@ fn clamp_reasoning_effort(model: &str, effort: &str) -> String {
             _ => "high".to_string(),
         };
     }
-    if (id.starts_with("gpt-5.2") || id.starts_with("gpt-5.3")) && effort == "minimal" {
-        return "low".to_string();
-    }
-    if id.starts_with("gpt-5-codex") && effort == "xhigh" {
-        return "high".to_string();
-    }
-    if id == "gpt-5.1" && effort == "xhigh" {
-        return "high".to_string();
-    }
     if id == "gpt-5.1-codex-mini" {
         return if effort == "high" || effort == "xhigh" {
             "high".to_string()
         } else {
             "medium".to_string()
         };
+    }
+    // Only GPT-5 base models keep `minimal`; other models require at least `low`.
+    if effort == "minimal"
+        && !((id == "gpt-5" || id.starts_with("gpt-5-")) && !id.contains("codex"))
+    {
+        return "low".to_string();
+    }
+    if id.starts_with("gpt-5-codex") && effort == "xhigh" {
+        return "high".to_string();
+    }
+    if (id == "gpt-5.1" || (id.starts_with("gpt-5.1-codex") && !id.contains("codex-max")))
+        && effort == "xhigh"
+    {
+        return "high".to_string();
     }
     effort.to_string()
 }
@@ -3221,9 +3226,85 @@ mod tests {
             "high".to_string()
         );
         assert_eq!(
+            clamp_reasoning_effort("gpt-5.1-codex-mini", "minimal"),
+            "medium".to_string()
+        );
+        assert_eq!(
+            clamp_reasoning_effort("gpt-5.1", "minimal"),
+            "low".to_string()
+        );
+        assert_eq!(
+            clamp_reasoning_effort("gpt-5.1-codex", "minimal"),
+            "low".to_string()
+        );
+        assert_eq!(
+            clamp_reasoning_effort("gpt-5.1-codex", "xhigh"),
+            "high".to_string()
+        );
+        assert_eq!(
+            clamp_reasoning_effort("gpt-5.1-codex-max", "xhigh"),
+            "xhigh".to_string()
+        );
+        assert_eq!(
             clamp_reasoning_effort("gpt-5.3-codex", "xhigh"),
             "xhigh".to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn turn_effort_clamps_fit_model_bounds_on_both_request_paths() {
+        use futures_util::StreamExt as _;
+
+        let (mut provider, captured, server, _temp_dir, _proxy_guard) =
+            mock_codex_provider((0..6).map(|_| MockCodexReply::Sse(COMPLETED_SSE)).collect()).await;
+        provider.reasoning_effort = Some("high".into());
+        let messages = [ChatMessage::user("hello")];
+        let cases: [(&'static str, &'static str, &'static str); 3] = [
+            ("gpt-5.1", "minimal", "low"),
+            ("gpt-5.1-codex", "minimal", "low"),
+            ("gpt-5.1-codex-mini", "low", "medium"),
+        ];
+        let mut seen = 0;
+        for (model, effort, expected) in cases {
+            zeroclaw_api::REASONING_EFFORT_OVERRIDE
+                .scope(Some(effort), async {
+                    provider
+                        .chat(
+                            ProviderChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking: None,
+                                thinking_level: None,
+                            },
+                            model,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let mut stream = provider.stream_chat(
+                        ProviderChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                            thinking_level: None,
+                        },
+                        model,
+                        None,
+                        StreamOptions::new(true),
+                    );
+                    while let Some(chunk) = stream.next().await {
+                        chunk.unwrap();
+                    }
+                })
+                .await;
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), seen + 2, "{model}: both request paths");
+            for body in &requests[seen..] {
+                assert_eq!(body["reasoning"]["effort"], expected, "{model}");
+            }
+            seen += 2;
+        }
+        server.abort();
     }
 
     #[test]
