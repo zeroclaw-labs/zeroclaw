@@ -90,6 +90,7 @@ impl zeroclaw_a2a::a2a_server::A2aExecutor for GatewayA2aExecutor {
             &prompt,
             Some(&session_id),
             Some(&self.alias),
+            None,
             Vec::new(),
         )
         .await?;

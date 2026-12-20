@@ -2827,7 +2827,7 @@ async fn run_heartbeat_worker(
                             while end > 0 && !output.is_char_boundary(end) {
                                 end -= 1;
                             }
-                            &output[..end]
+                            output.get(..end).unwrap_or_default()
                         } else {
                             &output
                         };
@@ -3140,7 +3140,7 @@ fn load_heartbeat_session_context(config: &Config) -> Option<String> {
                 .take_while(|&i| i <= 500)
                 .last()
                 .unwrap_or(0);
-            format!("{}…", &msg.content[..truncate_at])
+            format!("{}…", msg.content.get(..truncate_at).unwrap_or_default())
         } else {
             msg.content.clone()
         };
@@ -4493,6 +4493,7 @@ mod tests {
                 interrupt_on_new_message: false,
                 mention_only: false,
                 trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4782,6 +4783,7 @@ mod tests {
                 interrupt_on_new_message: false,
                 mention_only: false,
                 trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4818,6 +4820,7 @@ mod tests {
                 interrupt_on_new_message: false,
                 mention_only: false,
                 trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4877,6 +4880,7 @@ mod tests {
                 interrupt_on_new_message: false,
                 mention_only: false,
                 trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 ack_reactions: None,
                 proxy_url: None,
@@ -8077,6 +8081,7 @@ mod tests {
                 "operator".to_string(),
             )]),
             interactive_clients: vec![client_id.to_string()],
+            device_refresh: true,
             ..zeroclaw_config::schema::OidcConfig::default()
         }
     }
