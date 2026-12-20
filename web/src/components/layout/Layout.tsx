@@ -1,12 +1,16 @@
 import { useState, useEffect } from 'react';
-import { Outlet, useLocation } from 'react-router-dom';
+import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import Sidebar from '@/components/layout/Sidebar';
 import Header from '@/components/layout/Header';
 import ReloadBanner from '@/components/layout/ReloadBanner';
 import UnsavedChangesBanner from '@/components/layout/UnsavedChangesBanner';
+import { MainColumn } from '@/components/layout/MainColumn';
 import CommandPalette, { useCommandPalette } from '@/components/CommandPalette';
+import { NotAvailable } from '@/components/auth/NotAvailable';
 import { ErrorBoundary } from '@/App';
+import { useAuth } from '@/hooks/useAuth';
 import { t } from '@/lib/i18n';
+import { homePathFor, navAccessFor, pathAccess } from '@/lib/navAccess';
 
 // First-path-segment → i18n title key, so the browser tab/history/bookmark
 // reflects the current page instead of a constant "ZeroClaw".
@@ -31,11 +35,15 @@ export default function Layout() {
   const { pathname } = useLocation();
   const { open: paletteOpen, openPalette, closePalette } = useCommandPalette();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  // Chat owns its own scroll container (the message list). Letting the page
-  // shell scroll too would move the composer and header with the transcript.
-  // Exclude /agent/:alias/workspace — that route has its own page-level scroll
-  // and is not a chat view.
-  const isChat = pathname.startsWith('/agent/') && !pathname.includes('/workspace');
+  // A signed-in account without the operator dashboard lands on chat or
+  // config, and a deep link to another page says it isn't available. An
+  // account with neither sees that at `/` too.
+  const { session, viaRelay } = useAuth();
+  const access = navAccessFor(session);
+  const routeAccess = pathAccess(pathname, access);
+  const home = homePathFor(access);
+  // Only the transcript scrolls in chat. The workspace explorer still needs page scrolling.
+  const isChat = routeAccess === 'allowed' && /^\/agent\/[^/]+(?:\/new)?\/*$/i.test(pathname);
 
   // Close the mobile drawer on route change.
   useEffect(() => {
@@ -65,7 +73,7 @@ export default function Layout() {
 
       {/* Main area — offset by the fixed 56px rail on desktop, full-width on
           mobile. The rail is always slim, so the offset is constant. */}
-      <div className="flex flex-col flex-1 min-w-0 h-full md:ml-14 ml-0">
+      <MainColumn viaRelay={viaRelay}>
         <Header
           onMenuToggle={() => setSidebarOpen((v) => !v)}
           onOpenPalette={openPalette}
@@ -81,10 +89,16 @@ export default function Layout() {
             on every section click and reset scroll/state. */}
         <main className={`flex-1 min-h-0 ${isChat ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           <ErrorBoundary key={pathname.split('/')[1] ?? ''}>
-            <Outlet />
+            {pathname === '/' && !access.operatorPages && home ? (
+              <Navigate to={home} replace />
+            ) : routeAccess === 'allowed' ? (
+              <Outlet />
+            ) : (
+              <NotAvailable access={routeAccess} />
+            )}
           </ErrorBoundary>
         </main>
-      </div>
+      </MainColumn>
 
       {/* Command palette — mounted once for the whole app. Toggled globally
           via ⌘K / Ctrl+K and from the Header search trigger. */}
