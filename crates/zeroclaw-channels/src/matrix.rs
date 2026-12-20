@@ -3107,12 +3107,7 @@ mod inbound {
                     if let Some((root_sender, root_body)) =
                         extract_root_summary(timeline_event.into_raw())
                     {
-                        content = format!(
-                            "{}{}{}",
-                            &body[..at],
-                            ctx_mod::format_preamble(&root_sender, &root_body),
-                            &body[at..]
-                        );
+                        content.insert_str(at, &ctx_mod::format_preamble(&root_sender, &root_body));
                     }
                 }
                 Err(e) => ::zeroclaw_log::record!(
@@ -8679,6 +8674,17 @@ mod tests {
             })
         }
 
+        async fn mount_room_event(matrix: &MatrixMockServer, response: ResponseTemplate) {
+            Mock::given(method("GET"))
+                .and(path_regex(format!(
+                    r"^/_matrix/client/v3/rooms/{}/event/[^/]+$",
+                    test_room()
+                )))
+                .respond_with(response)
+                .mount(matrix.server())
+                .await;
+        }
+
         /// Sync `events` through the registered inbound handler and return
         /// what it forwarded. `fetched` answers every `/event/` lookup.
         async fn forward_events(
@@ -8689,12 +8695,7 @@ mod tests {
             let matrix = MatrixMockServer::new().await;
             let client = matrix.client_builder().build().await;
             matrix.sync_joined_room(&client, test_room()).await;
-            matrix
-                .mock_room_event()
-                .room(test_room())
-                .ok_with_template(ResponseTemplate::new(200).set_body_json(fetched))
-                .mount()
-                .await;
+            mount_room_event(&matrix, ResponseTemplate::new(200).set_body_json(fetched)).await;
             let workspace = tempfile::tempdir().unwrap();
             let (tx, mut rx) = mpsc::channel(8);
             let mut ctx = handler_ctx_with_resolver(None, workspace.path(), tx);
@@ -8832,15 +8833,14 @@ mod tests {
             let matrix = MatrixMockServer::new().await;
             let client = matrix.client_builder().build().await;
             matrix.sync_joined_room(&client, test_room()).await;
-            matrix
-                .mock_room_event()
-                .room(test_room())
-                .ok_with_template(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            mount_room_event(
+                &matrix,
+                ResponseTemplate::new(404).set_body_json(serde_json::json!({
                     "errcode": "M_NOT_FOUND",
                     "error": "Event not found"
-                })))
-                .mount()
-                .await;
+                })),
+            )
+            .await;
             let workspace = tempfile::tempdir().unwrap();
             let (tx, mut rx) = mpsc::channel(8);
             let ctx = handler_ctx_with_resolver(None, workspace.path(), tx);
@@ -8873,12 +8873,7 @@ mod tests {
                 serde_json::json!({ "rel_type": "m.thread", "event_id": "$root:localhost" }),
             );
             original["sender"] = serde_json::json!("@mallory:localhost");
-            matrix
-                .mock_room_event()
-                .room(test_room())
-                .ok_with_template(ResponseTemplate::new(200).set_body_json(&original))
-                .mount()
-                .await;
+            mount_room_event(&matrix, ResponseTemplate::new(200).set_body_json(&original)).await;
             let workspace = tempfile::tempdir().unwrap();
             let (tx, mut rx) = mpsc::channel(8);
             let ctx = handler_ctx_with_resolver(None, workspace.path(), tx);

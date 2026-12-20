@@ -2987,7 +2987,7 @@ fn resolve_channel_thinking(
 pub(crate) fn context_insertion_point(channel_name: &str, content: &str) -> Option<usize> {
     let at = zeroclaw_runtime::agent::thinking::parse_thinking_directive(content)
         .map_or(0, |(_, rest)| content.len() - rest.len());
-    let rest = &content[at..];
+    let rest = content.get(at..)?;
     let control = rest.trim().is_empty()
         || is_stop_command(rest)
         || parse_runtime_command(channel_name, rest).is_some();
