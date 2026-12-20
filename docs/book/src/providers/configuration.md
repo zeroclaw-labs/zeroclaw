@@ -539,11 +539,12 @@ sends `medium` even when `runtime.reasoning_effort = "high"`.
 The per-turn effort is fitted to the model: only GPT-5 base models keep
 `minimal` (others get `low`), and only GPT-5.2 and later or `*-codex-max`
 models keep `xhigh` (others get `high`). `gpt-5.1-codex-mini` accepts only
-`medium` and `high`, so lower efforts become `medium`. The Codex provider
-applies the same model bounds. A per-turn effort is only sent to OpenAI
-reasoning models (o-series and GPT-5, except `gpt-5*-chat-latest`); other
-models keep the configured effort, and OpenAI-compatible providers with
-`reasoning_effort_passthrough` forward it to any model.
+`medium` and `high`, so lower efforts become `medium`; `gpt-5-pro` accepts
+only `high`. The Codex provider applies the same model bounds. A per-turn
+effort is only sent to OpenAI reasoning models (o-series and GPT-5, except
+`gpt-5*-chat-latest`); other models keep the configured effort, and
+OpenAI-compatible providers with `reasoning_effort_passthrough` forward it
+to any model.
 
 ## Prompt cache passthrough (chat-completions gateways)
 

@@ -1199,12 +1199,15 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
 }
 
 /// Fit the per-turn reasoning effort (`minimal` through `xhigh`) to `model`.
-/// Only GPT-5 base models keep `minimal` and only GPT-5.2+ or `*-codex-max`
-/// keep `xhigh`; `gpt-5.1-codex-mini` accepts only `medium` and `high`.
-/// Every other model gets the `low`/`medium`/`high` all reasoning models
-/// accept.
+/// `gpt-5-pro` accepts only `high`; only GPT-5 base models keep `minimal`
+/// and only GPT-5.2+ or `*-codex-max` keep `xhigh`; `gpt-5.1-codex-mini`
+/// accepts only `medium` and `high`. Every other model gets the
+/// `low`/`medium`/`high` all reasoning models accept.
 pub(crate) fn turn_reasoning_effort_for_model(model: &str, effort: &'static str) -> &'static str {
     let id = bare_model_id(model);
+    if id == "gpt-5-pro" || id.starts_with("gpt-5-pro-") {
+        return "high";
+    }
     if id == "gpt-5.1-codex-mini" {
         return match effort {
             "high" | "xhigh" => "high",
@@ -2641,6 +2644,14 @@ mod tests {
             turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "xhigh"),
             "high"
         );
+
+        for effort in ["minimal", "low", "medium", "high", "xhigh"] {
+            assert_eq!(turn_reasoning_effort_for_model("gpt-5-pro", effort), "high");
+            assert_eq!(
+                turn_reasoning_effort_for_model("openai/gpt-5-pro-2025-10-06", effort),
+                "high"
+            );
+        }
     }
 
     #[test]
