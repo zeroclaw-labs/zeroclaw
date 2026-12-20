@@ -176,6 +176,18 @@ impl DeferredMcpToolSet {
     }
 }
 
+/// A catalog can outlive the turn that refreshed it. Never let its last
+/// writer decide whether a reader should expect a reply or a Goal pause.
+pub(crate) fn discovery_description(spec: &ToolSpec) -> &str {
+    if spec.name == "ask_user" {
+        let goal = zeroclaw_api::tool::ToolExecutionContext::current()
+            .is_some_and(|context| context.is_goal_foreground());
+        crate::ask_user::AskUserTool::description_for_goal(goal)
+    } else {
+        &spec.description
+    }
+}
+
 /// Shared keyword ranking for MCP stubs and built-in schema metadata.
 pub(crate) fn deferred_search_score(name: &str, description: &str, terms: &[String]) -> usize {
     let haystack = format!("{name} {description}").to_ascii_lowercase();
@@ -454,7 +466,7 @@ fn render_deferred_builtin_tools_section(
         let spec = projected.as_ref().unwrap_or(spec);
         out.push_str(&spec.name);
         out.push_str(" - ");
-        out.push_str(&summary_line(&spec.description, 120));
+        out.push_str(&summary_line(discovery_description(spec), 120));
         out.push('\n');
     }
     out.push_str("</available-deferred-builtin-tools>\n");

@@ -69,6 +69,597 @@ impl ::zeroclaw_api::attribution::Attributable for MockModelProvider {
     }
 }
 
+type SopRoundRequests = Arc<
+    Mutex<
+        Vec<(
+            zeroclaw_api::model_provider::ToolRoundPolicy,
+            Vec<zeroclaw_api::model_provider::ChatMessage>,
+        )>,
+    >,
+>;
+
+struct SopRoundProvider {
+    responses: Mutex<Vec<zeroclaw_providers::ChatResponse>>,
+    requests: SopRoundRequests,
+}
+
+impl zeroclaw_api::attribution::Attributable for SopRoundProvider {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        zeroclaw_api::attribution::Role::Provider(zeroclaw_api::attribution::ProviderKind::Model(
+            zeroclaw_api::attribution::ModelProviderKind::Custom,
+        ))
+    }
+
+    fn alias(&self) -> &str {
+        "custom.rounds"
+    }
+}
+
+#[async_trait]
+impl ModelProvider for SopRoundProvider {
+    fn supports_native_tools(&self) -> bool {
+        true
+    }
+
+    async fn chat_with_system(
+        &self,
+        _system: Option<&str>,
+        _message: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> Result<String> {
+        unreachable!("fixture uses structured requests")
+    }
+
+    async fn chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> Result<zeroclaw_providers::ChatResponse> {
+        self.requests
+            .lock()
+            .push((policy, request.messages.to_vec()));
+        Ok(self.responses.lock().remove(0))
+    }
+}
+
+struct SopGoalAccountingProbe {
+    admissions: Mutex<Vec<zeroclaw_goal::accounting::GoalOperationRequest>>,
+    settlements: Mutex<Vec<zeroclaw_goal::accounting::GoalOperationSettlement>>,
+    durable: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+}
+
+#[async_trait]
+impl zeroclaw_goal::accounting::GoalOperationAccounting for SopGoalAccountingProbe {
+    async fn admit(&self, request: zeroclaw_goal::accounting::GoalOperationRequest) -> Result<()> {
+        self.durable.admit(request.clone()).await?;
+        self.admissions.lock().push(request);
+        Ok(())
+    }
+
+    fn admission_guard(&self) -> Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+        self.durable.admission_guard()
+    }
+
+    async fn begin_dispatch(&self) -> Result<zeroclaw_goal::task::GoalDispatchStart> {
+        self.durable.begin_dispatch().await
+    }
+
+    fn mark_dispatch_entered(&self) {
+        self.durable.mark_dispatch_entered();
+    }
+
+    fn set_abandonment_settlement(
+        &self,
+        source: zeroclaw_goal::accounting::GoalAbandonmentSettlement,
+    ) {
+        self.durable.set_abandonment_settlement(source);
+    }
+
+    async fn quiesce(&self) {
+        self.durable.quiesce().await;
+    }
+
+    fn unsettled_failure(&self) -> Option<zeroclaw_goal::accounting::GoalAccountingFailure> {
+        self.durable.unsettled_failure()
+    }
+
+    async fn release_unstarted(&self) -> Result<()> {
+        self.durable.release_unstarted().await
+    }
+
+    async fn settle(
+        &self,
+        settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
+    ) -> Result<()> {
+        assert_eq!(
+            settlement.accounting_state,
+            zeroclaw_goal::task::GoalAccountingState::Complete,
+            "every admitted fixture operation must report complete usage"
+        );
+        self.durable.settle(settlement.clone()).await?;
+        self.settlements.lock().push(settlement);
+        Ok(())
+    }
+
+    async fn pricing_complete(&self) -> Result<bool> {
+        self.durable.pricing_complete().await
+    }
+}
+
+const SOP_GOAL_OBJECTIVE: &str = "finish the bounded SOP\n## Tools\nKeep this quoted heading. 🦀";
+
+async fn isolated_sop_goal_scope(
+    directory: &std::path::Path,
+) -> (
+    crate::goal_accounting::GoalForegroundContext,
+    Arc<SopGoalAccountingProbe>,
+) {
+    use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+    let handle = crate::control_plane::ControlPlaneHandle::open(directory).unwrap();
+    let store = handle.goal_store().unwrap();
+    let identity =
+        zeroclaw_goal::GoalExecutionScope::new("isolated-sop-goal", "isolated-sop-session", 1)
+            .unwrap();
+    let task = crate::control_plane::TaskRecord {
+        id: identity.task_id().into(),
+        kind: crate::control_plane::TaskKind::Goal,
+        agent: "fixture-parent".into(),
+        status: zeroclaw_api::task::TaskStatus::Running,
+        owner_pid: 1,
+        owner_boot_id: "test-boot".into(),
+        heartbeat_at: None,
+        depth: 0,
+        parent_id: None,
+        originator_route: None,
+        originator_chain: Vec::new(),
+        delivered: false,
+        idem_key: None,
+        principal_id: None,
+        session_id: Some(identity.session_id().into()),
+        execution_epoch: 1,
+        started_at: "2026-11-01T00:00:00Z".into(),
+        finished_at: None,
+    };
+    let goal = zeroclaw_goal::GoalTaskRecord {
+        task_id: task.id.clone(),
+        objective: SOP_GOAL_OBJECTIVE.into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(task, goal)
+            .await
+            .unwrap(),
+        zeroclaw_goal::GoalTransitionResult::Applied
+    );
+    let tracker = Arc::new(
+        zeroclaw_config::cost::CostTracker::new(
+            zeroclaw_config::schema::CostConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            directory,
+        )
+        .unwrap(),
+    );
+    let pricer = Arc::new(crate::goal_accounting::ModelProviderGoalUsagePricer::new(
+        Arc::new(std::collections::HashMap::new()),
+    ));
+    let factory = crate::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+        store,
+        tracker,
+        "fixture-parent",
+        pricer,
+    )
+    .unwrap();
+    let accounting = Arc::new(SopGoalAccountingProbe {
+        admissions: Mutex::default(),
+        settlements: Mutex::default(),
+        durable: factory.for_scope(identity.clone()),
+    });
+    let root = crate::goal_accounting::GoalForegroundContext::new_root(
+        identity,
+        handle,
+        tokio_util::sync::CancellationToken::new(),
+        None,
+    );
+    (root, accounting)
+}
+
+enum IsolatedSopStep {
+    SameAgent { prompt_cap: usize },
+    CrossAgent { with_config: bool },
+}
+
+async fn isolated_sop_reassembly_status(
+    goal: bool,
+    step: IsolatedSopStep,
+) -> crate::sop::types::SopRunStatus {
+    use crate::agent::agent::IsolatedTranscriptSource;
+    use crate::sop::types::{Sop, SopExecutionMode, SopPriority, SopStep, SopTrigger};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    const PRIVATE_HISTORY: &str = "fixture-parent-private-history";
+    let same_agent = matches!(step, IsolatedSopStep::SameAgent { .. });
+    let with_config = !matches!(step, IsolatedSopStep::CrossAgent { with_config: false });
+    crate::install_default_ports();
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    struct SopStepReply;
+    impl wiremock::Respond for SopStepReply {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            if body["stream"] == true {
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"step candidate\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+                        "data: [DONE]\n\n",
+                    ))
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "step candidate"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+                }))
+            }
+        }
+    }
+    Mock::given(method("POST"))
+        .respond_with(SopStepReply)
+        .mount(&server)
+        .await;
+    let mut config = zeroclaw_config::schema::Config {
+        data_dir: tmp.path().join("data"),
+        config_path: tmp.path().join("config.toml"),
+        ..Default::default()
+    };
+    config.reliability.provider_retries = 0;
+    let target = config.providers.models.ensure("custom", "step").unwrap();
+    target.uri = Some(server.uri());
+    target.api_key = Some("synthetic-key".into());
+    target.kind = Some("openai-compatible".into());
+    target.wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+    target.model = Some("step-model".into());
+    target.live_pricing = false;
+    config.risk_profiles.insert(
+        "step-policy".into(),
+        zeroclaw_config::schema::RiskProfileConfig {
+            allowed_tools: vec!["file_read".into()],
+            ..Default::default()
+        },
+    );
+    config.agents.insert(
+        "fixture-step".into(),
+        zeroclaw_config::schema::AliasedAgentConfig {
+            enabled: true,
+            model_provider: "custom.step".into(),
+            risk_profile: "step-policy".into(),
+            memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
+                backend: zeroclaw_config::multi_agent::MemoryBackendKind::Markdown,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let mut engine = crate::sop::SopEngine::new(Default::default());
+    engine.set_sops_for_test(vec![Sop {
+        name: "fixture-sop".into(),
+        description: "bounded live step fixture".into(),
+        version: "0.1.0".into(),
+        priority: SopPriority::Normal,
+        execution_mode: SopExecutionMode::Auto,
+        triggers: vec![SopTrigger::Manual],
+        steps: vec![SopStep {
+            number: 1,
+            title: "bounded step".into(),
+            body: "report the bounded result".into(),
+            agent: (!same_agent).then(|| "fixture-step".into()),
+            ..Default::default()
+        }],
+        cooldown_secs: 0,
+        max_concurrent: 1,
+        location: None,
+        deterministic: false,
+        admission_policy: Default::default(),
+        max_pending_approvals: 0,
+        agent: None,
+        decision: None,
+    }]);
+    let engine = Arc::new(std::sync::Mutex::new(engine));
+    let mut responses = vec![
+        zeroclaw_providers::ChatResponse {
+            text: None,
+            tool_calls: vec![zeroclaw_providers::ToolCall {
+                id: "start-sop".into(),
+                name: "sop_execute".into(),
+                arguments: "{\"name\":\"fixture-sop\"}".into(),
+                extra_content: None,
+            }],
+            usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                ..Default::default()
+            }),
+            reasoning_content: None,
+        },
+        zeroclaw_providers::ChatResponse {
+            text: Some("done".into()),
+            tool_calls: Vec::new(),
+            usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                ..Default::default()
+            }),
+            reasoning_content: None,
+        },
+    ];
+    let parent_requests = SopRoundRequests::default();
+    let provider: Box<dyn ModelProvider> = if same_agent {
+        responses.insert(
+            1,
+            zeroclaw_providers::ChatResponse {
+                text: Some("step candidate".into()),
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                    input_tokens: Some(11),
+                    output_tokens: Some(5),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            },
+        );
+        Box::new(SopRoundProvider {
+            responses: Mutex::new(responses),
+            requests: Arc::clone(&parent_requests),
+        })
+    } else {
+        Box::new(MockModelProvider {
+            responses: Mutex::new(responses),
+        })
+    };
+    let mut builder = Agent::builder()
+        .model_provider(provider)
+        .workspace_dir(tmp.path().to_owned())
+        .agent_alias("fixture-parent".into())
+        .model_provider_name("custom.parent".into())
+        .model_name("parent-model".into())
+        .tool_dispatcher(Box::new(NativeToolDispatcher))
+        .memory(Arc::new(zeroclaw_memory::NoneMemory::new("fixture-parent")))
+        .observer(Arc::new(crate::observability::NoopObserver {}))
+        .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+            vec![Box::new(
+                crate::tools::SopExecuteTool::new(engine.clone()).with_initiator("fixture-parent"),
+            )],
+        ));
+    if let IsolatedSopStep::SameAgent { prompt_cap } = step {
+        builder = builder.config(AliasedAgentConfig {
+            resolved: zeroclaw_config::schema::ResolvedRuntime {
+                max_system_prompt_chars: prompt_cap,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    if with_config {
+        let config = Arc::new(config);
+        builder = builder.provider_switch_config(crate::agent::agent::ProviderSwitchConfig {
+            config: Some(config.clone()),
+            live_config: Some(
+                zeroclaw_config::live::LiveConfig::new(config.as_ref().clone()).handle(),
+            ),
+            live: None,
+        });
+    }
+    let mut agent = builder.build().unwrap();
+    agent.set_model_route_resolver(Arc::new(
+        zeroclaw_providers::router::ModelRouteResolver::new(
+            Vec::new(),
+            "custom.parent".into(),
+            "parent-model".into(),
+        ),
+    ));
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    if goal {
+        let input =
+            zeroclaw_goal::control::goal_parent_turn_input(&zeroclaw_goal::GoalParentTurn {
+                kind: zeroclaw_goal::GoalParentTurnKind::Start,
+                objective: SOP_GOAL_OBJECTIVE.into(),
+                working_history: Vec::new(),
+            });
+        let (root, accounting) = isolated_sop_goal_scope(tmp.path()).await;
+        let outcome = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accounting.clone()),
+                root.scope(agent.run_isolated_turn(
+                    IsolatedTranscriptSource::Canonical {
+                        prefix: vec![zeroclaw_api::model_provider::ChatMessage::user(
+                            PRIVATE_HISTORY,
+                        )],
+                    },
+                    &input,
+                    "finish",
+                )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.response, "done");
+        if same_agent {
+            let requests = parent_requests.lock();
+            assert_eq!(requests.len(), 3, "parent, same-agent step, resumed parent");
+            let tail = input.compose_goal_system_row("").content;
+            for (_, messages) in requests.iter() {
+                assert!(messages[0].is_system());
+                assert!(messages[0].content.ends_with(&tail));
+                assert!(
+                    messages
+                        .iter()
+                        .any(|row| row.content.contains(PRIVATE_HISTORY))
+                );
+            }
+            assert!(
+                requests[1]
+                    .1
+                    .iter()
+                    .any(|row| row.role == "user"
+                        && row.content.contains("report the bounded result"))
+            );
+            assert!(
+                requests[2]
+                    .1
+                    .iter()
+                    .any(|row| row.role == "assistant" && row.content.contains("step candidate"))
+            );
+            assert!(outcome.working_history[0].content.ends_with(&tail));
+        }
+        let admissions = accounting.admissions.lock();
+        let settlements = accounting.settlements.lock();
+        assert_eq!(admissions.len(), settlements.len());
+        assert_eq!(
+            admissions
+                .iter()
+                .filter(|row| row.model_provider == "custom.parent" && row.model == "parent-model")
+                .count(),
+            2 + usize::from(same_agent),
+            "synthetic fixture admissions: {admissions:?}; settlements: {settlements:?}"
+        );
+        let child_count = admissions
+            .iter()
+            .filter(|row| row.model_provider == "custom.step" && row.model == "step-model")
+            .count();
+        assert_eq!(
+            child_count,
+            usize::from(with_config && !same_agent),
+            "the cross-agent step inherits the Goal accounting scope"
+        );
+        assert_eq!(
+            settlements
+                .iter()
+                .flat_map(|row| &row.events)
+                .filter(|row| row.provider_ref == "custom.step"
+                    && row.model == "step-model"
+                    && row.usage.input_tokens == Some(10)
+                    && row.usage.output_tokens == Some(2))
+                .count(),
+            child_count
+        );
+    } else {
+        assert_eq!(
+            agent.turn_streamed("finish", tx, None).await.unwrap().0,
+            "done"
+        );
+    }
+    let (status, failure_reason) = {
+        let finished = engine.lock().unwrap();
+        let runs = finished.finished_runs(Some("fixture-sop"));
+        assert_eq!(
+            runs.len(),
+            1,
+            "registered SOP tool must actually start and settle the step"
+        );
+        (runs[0].status, runs[0].failure_reason.clone())
+    };
+    let requests = server.received_requests().await.unwrap();
+    if same_agent {
+        assert!(
+            requests.is_empty(),
+            "shared step must use the parent provider"
+        );
+    } else if status == crate::sop::types::SopRunStatus::Completed {
+        assert_eq!(
+            requests.len(),
+            1,
+            "wire operations: {:?}",
+            requests
+                .iter()
+                .map(|request| (
+                    request.method.as_str(),
+                    request.url.path(),
+                    serde_json::from_slice::<serde_json::Value>(&request.body)
+                        .ok()
+                        .and_then(|body| body.get("model").cloned()),
+                ))
+                .collect::<Vec<_>>()
+        );
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["model"], "step-model");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert!(messages[0]["content"].to_string().contains("step-model"));
+        let transcript = body["messages"].to_string();
+        for marker in [
+            PRIVATE_HISTORY,
+            "Turn kind (trusted runtime fact)",
+            "finish the bounded SOP",
+            "Keep this quoted heading",
+            "parent-model",
+        ] {
+            assert!(
+                !transcript.contains(marker),
+                "cross-agent step inherited {marker}"
+            );
+        }
+        assert!(
+            !body.to_string().contains("sop_execute"),
+            "step does not inherit the parent's tool"
+        );
+    } else {
+        assert!(
+            requests.is_empty(),
+            "failed-closed step must not contact the child provider"
+        );
+        assert!(
+            failure_reason
+                .as_deref()
+                .unwrap()
+                .contains("re-assembly handle")
+        );
+    }
+    status
+}
+
+#[tokio::test]
+async fn isolated_turn_sop_same_agent_preserves_goal_across_nested_dispatch() {
+    for prompt_cap in [64_000, 0] {
+        assert_eq!(
+            isolated_sop_reassembly_status(true, IsolatedSopStep::SameAgent { prompt_cap }).await,
+            crate::sop::types::SopRunStatus::Completed
+        );
+    }
+}
+
+#[tokio::test]
+async fn isolated_turn_sop_reassembly_matches_ordinary_with_live_configuration() {
+    use crate::sop::types::SopRunStatus;
+    assert_eq!(
+        isolated_sop_reassembly_status(false, IsolatedSopStep::CrossAgent { with_config: true })
+            .await,
+        SopRunStatus::Completed
+    );
+    assert_eq!(
+        isolated_sop_reassembly_status(true, IsolatedSopStep::CrossAgent { with_config: true })
+            .await,
+        SopRunStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn isolated_turn_sop_reassembly_without_configuration_fails_closed_like_ordinary() {
+    use crate::sop::types::SopRunStatus;
+    assert_eq!(
+        isolated_sop_reassembly_status(false, IsolatedSopStep::CrossAgent { with_config: false })
+            .await,
+        SopRunStatus::Failed
+    );
+    assert_eq!(
+        isolated_sop_reassembly_status(true, IsolatedSopStep::CrossAgent { with_config: false })
+            .await,
+        SopRunStatus::Failed
+    );
+}
+
 fn factory_test_config() -> Config {
     use zeroclaw_config::schema::{AliasedAgentConfig, RiskProfileConfig};
     let mut config = Config::default();

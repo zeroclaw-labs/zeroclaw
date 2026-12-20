@@ -292,7 +292,11 @@ impl ToolSearchTool {
         for spec in builtin_specs {
             let projected = crate::send_via::contextual_discovery_spec(spec);
             let spec = projected.as_ref().unwrap_or(spec);
-            let hits = deferred_search_score(&spec.name, &spec.description, &terms);
+            let hits = deferred_search_score(
+                &spec.name,
+                crate::mcp_deferred::discovery_description(spec),
+                &terms,
+            );
             if hits > 0 && self.is_allowed(&spec.name) {
                 results.push((spec.name.clone(), hits));
             }
@@ -428,7 +432,7 @@ fn write_schema(output: &mut String, spec: &ToolSpec) -> serde_json::Result<()> 
         output,
         "<function>{{\"name\": {}, \"description\": {}, \"parameters\": {}",
         serde_json::to_string(&spec.name)?,
-        serde_json::to_string(&spec.description)?,
+        serde_json::to_string(crate::mcp_deferred::discovery_description(spec))?,
         spec.parameters
     );
     if let Some(schema) = &spec.output {
@@ -453,6 +457,49 @@ mod tests {
         DeferredMcpToolStub, build_deferred_tools_section, build_deferred_tools_section_filtered,
     };
     use crate::mcp_protocol::McpToolDef;
+
+    #[tokio::test]
+    async fn goal_ask_user_discovery_follows_the_reader_not_the_previous_turn() {
+        use crate::ask_user::AskUserTool;
+        use zeroclaw_api::tool::ToolExecutionContext;
+
+        let state = Arc::new(Mutex::new(ActivatedToolSet::new()));
+        let ask = AskUserTool::new(Default::default(), Default::default());
+        let spec = ask.spec();
+        state
+            .lock()
+            .unwrap()
+            .set_deferred_builtin_specs(vec![spec.clone()]);
+        let search = ToolSearchTool::for_builtin_schemas(Arc::clone(&state));
+        ToolExecutionContext::default()
+            .with_goal_foreground()
+            .scope_only(async {
+                let listing = state.lock().unwrap().deferred_builtin_prompt_section();
+                assert!(listing.contains("this Goal"));
+                let result = search
+                    .execute(serde_json::json!({"query":"authorization"}))
+                    .await
+                    .unwrap();
+                let schemas = returned_schemas(&result);
+                assert_eq!(schemas[0]["name"], "ask_user");
+                assert!(
+                    schemas[0]["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("this Goal")
+                );
+                assert_eq!(schemas[0]["parameters"], *spec.parameters);
+            })
+            .await;
+        let result = search
+            .execute(serde_json::json!({"query":"select:ask_user"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            returned_schemas(&result)[0]["description"],
+            ask.description()
+        );
+    }
 
     #[tokio::test]
     async fn send_via_discovery_uses_current_turn_without_rewriting_shared_catalog() {

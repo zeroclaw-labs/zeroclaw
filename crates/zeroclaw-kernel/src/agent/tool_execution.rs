@@ -7,18 +7,20 @@ use tokio_util::sync::CancellationToken;
 
 use crate::approval::{ApprovalManager, ApprovalRequirement};
 use crate::observability::{Observer, ObserverEvent};
-use crate::tools::{ActivatedToolSet, Tool};
+use crate::tools::{ActivatedToolSet, Tool, goal_ask_user};
 use tokio::sync::mpsc::Sender;
 use zeroclaw_api::agent::{ToolArtifact, TurnEvent};
 use zeroclaw_api::attribution::ToolProvenance;
 use zeroclaw_api::local_file_diff::{
     LOCAL_FILE_DIFF_CAPTURE, LOCAL_FILE_DIFFS_ALLOWED, LocalFileDiffCapture,
 };
-use zeroclaw_api::tool::{ToolExecutionCancelled, ToolExecutionContext};
+use zeroclaw_api::tool::{GoalChildOperationError, ToolExecutionCancelled, ToolExecutionContext};
 
 // Items that still live in `loop_` — import via the parent module.
+use super::goal_delegate;
 use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
 use super::turn::{ModelSwitchCallback, TurnMeta, scope_model_switch_state};
+use zeroclaw_goal::accounting::GoalOperationFenced;
 
 /// Where a foreground delegate reports its child's tool calls: the parent
 /// turn's event sender and the parent's delegate tool-call id.
@@ -279,7 +281,7 @@ pub(crate) fn undispatchable_tool_outcome(
         DispatchResolution::Unavailable => false,
         DispatchResolution::Unknown => true,
     };
-    let full_args = call_arguments.to_string();
+    let full_args = goal_ask_user::event_args(call_name, call_arguments).to_string();
     let tool_call_id_owned = tool_call_id.map(str::to_string);
     record_tool_call_start(
         call_name,
@@ -336,6 +338,7 @@ fn unknown_tool_outcome(
         output: reason.clone(),
         success: false,
         error_reason: Some(reason),
+        terminal_error: None,
         duration,
         receipt: None,
         output_data: None,
@@ -368,6 +371,7 @@ fn unavailable_tool_outcome(
         output: reason.clone(),
         success: false,
         error_reason: Some(reason),
+        terminal_error: None,
         duration,
         receipt: None,
         output_data: None,
@@ -398,6 +402,8 @@ pub struct ToolExecutionOutcome {
     /// post-execution log line, CLI progress) and, unlike this field, on the
     /// model-visible `output`.
     pub error_reason: Option<String>,
+    /// Original Goal child boundary failure, retained only for in-process control flow.
+    pub terminal_error: Option<anyhow::Error>,
     pub duration: Duration,
     /// Cryptographic HMAC receipt proving this tool actually executed.
     /// Present only when tool receipts are enabled in config.
@@ -407,6 +413,8 @@ pub struct ToolExecutionOutcome {
 // ── Single tool execution ────────────────────────────────────────────────
 
 pub(crate) struct CompletedToolExecution {
+    /// Original result, including any native Goal terminal cause independent
+    /// from the completed call's canonical dispatch evidence.
     pub(crate) outcome: ToolExecutionOutcome,
     /// Created by the executor only after `Tool::execute` completes. An
     /// unavailable name returns an outcome without dispatch evidence.
@@ -442,6 +450,37 @@ pub(crate) async fn execute_one_tool(
     .map(|completed| completed.outcome)
 }
 
+/// Exercise the real tool dispatch in cross-subsystem runtime fixtures.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub async fn test_execute_scoped_tool(
+    name: &str,
+    args: serde_json::Value,
+    registry: &crate::tools::scoped::ScopedToolRegistry,
+    meta: &TurnMeta<'_>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<ToolExecutionOutcome> {
+    let dispatch = ToolDispatchContext {
+        tools_registry: registry,
+        activated_tools: None,
+        excluded_tools: &[],
+        approval: None,
+        model_switch_callback: None,
+    };
+    execute_one_tool(
+        name,
+        args,
+        None,
+        dispatch,
+        meta,
+        &crate::observability::NoopObserver,
+        cancellation,
+        None,
+        None,
+    )
+    .await
+}
+
 async fn execute_one_tool_with_provenance(
     call_name: &str,
     call_arguments: serde_json::Value,
@@ -453,7 +492,8 @@ async fn execute_one_tool_with_provenance(
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
 ) -> Result<CompletedToolExecution> {
-    let full_args = call_arguments.to_string();
+    let event_args = goal_ask_user::event_args(call_name, &call_arguments);
+    let full_args = event_args.to_string();
     let tool_call_id_owned = tool_call_id.map(str::to_string);
     record_tool_call_start(
         call_name,
@@ -515,7 +555,7 @@ async fn execute_one_tool_with_provenance(
             .with_attrs(::serde_json::json!({
                 "tool": call_name,
                 "tool_call_id": tool_call_id,
-                "input": call_arguments,
+                "input": event_args,
             })),
         format!("tool call: {call_name}")
     );
@@ -534,17 +574,45 @@ async fn execute_one_tool_with_provenance(
             .send(TurnEvent::ToolCall {
                 id: event_call_id.clone(),
                 name: call_name.to_string(),
-                args: call_arguments.clone(),
+                args: event_args.as_ref().clone(),
             })
             .await;
     }
 
+    let participating = crate::goal_accounting::GoalForegroundContext::is_participating();
     let local_file_diff_capture = may_capture_local_file_diff(tool, dispatch, event_tx.is_some())
         .then(LocalFileDiffCapture::new);
-    // The effective turn (including a bounded delegate) owns the identity.
-    // The registry may hold a tool object inherited from a different agent.
+    // Use the effective turn identity even when a delegate inherited the tool object.
     let context =
         ToolExecutionContext::new(cancellation_token.cloned()).with_agent_alias(meta.agent_alias);
+    let context = if participating {
+        context.with_goal_foreground()
+    } else {
+        context
+    };
+    let possible_child = participating && tool.may_invoke_agent_child(&call_arguments);
+    let execute = async {
+        // Event delivery above can suspend: recheck at the actual invocation,
+        // including for child-capable tools that must not be dropped once started.
+        if crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed() {
+            return (Err(ToolExecutionCancelled.into()), None);
+        }
+        let call = tool.execute_with_context(call_arguments.clone(), &context);
+        if possible_child {
+            goal_delegate::track(context.scope_only(call)).await
+        } else if participating
+            && call_name == "ask_user"
+            && matches!(resolved, ResolvedTool::Static(_))
+            && !crate::ports::sop::step_capture_active()
+        {
+            (
+                goal_ask_user::direct_dispatch(context.run(call)).await,
+                None,
+            )
+        } else {
+            (context.run(call).await, None)
+        }
+    };
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
         tx: tx.clone(),
         parent_tool_call_id: event_call_id.clone(),
@@ -555,12 +623,10 @@ async fn execute_one_tool_with_provenance(
     // thread stack (cron_uses_memory_free_8695).
     let execute = scope_parent_turn_events(
         parent_events,
-        Box::pin(crate::agent::turn::without_tool_protocol_prompts(
-            context.run(tool.execute_with_context(call_arguments.clone(), &context)),
-        )),
+        Box::pin(crate::agent::turn::without_tool_protocol_prompts(execute)),
     )
     .instrument(tool_span.clone());
-    let tool_result = LOCAL_FILE_DIFF_CAPTURE
+    let (tool_result, progress) = LOCAL_FILE_DIFF_CAPTURE
         .scope(local_file_diff_capture.clone(), async {
             if let Some(model_switch_callback) = dispatch.model_switch_callback {
                 scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
@@ -569,17 +635,35 @@ async fn execute_one_tool_with_provenance(
             }
         })
         .await;
-    if tool_result
-        .as_ref()
-        .is_err_and(|error| error.is::<ToolExecutionCancelled>())
-    {
+    if tool_result.as_ref().is_err_and(|error| {
+        !(participating && error.is::<GoalChildOperationError>())
+            && error.is::<ToolExecutionCancelled>()
+    }) {
         return Err(ToolLoopCancelled.into());
     }
 
+    // A completed answer wins. Only a sole pre-dispatch refusal can be
+    // replaced by progress; never hide a child, provider or settlement fault.
+    let paused_delegate = if let Some(progress) = progress
+        && match &tool_result {
+            Ok(result) => result.success,
+            Err(error) => {
+                goal_delegate::child_refusal(error)
+                    || goal_delegate::pipeline_pause(error).is_some()
+            }
+        }
+        && !cancellation_token.is_some_and(CancellationToken::is_cancelled)
+        && !crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed()
+        && zeroclaw_goal::tool_pairing::operator_paused_active_batch().await?
+    {
+        Some(progress)
+    } else {
+        None
+    };
     let outcome = {
         let _result_guard = tool_span.entered();
-        match tool_result {
-            Ok(r) => {
+        match (tool_result, paused_delegate) {
+            (Ok(r), _) => {
                 let duration = start.elapsed();
                 if r.success {
                     ::zeroclaw_log::record!(
@@ -594,7 +678,7 @@ async fn execute_one_tool_with_provenance(
                         .with_attrs(::serde_json::json!({
                             "tool": call_name,
                             "tool_call_id": tool_call_id,
-                            "input": call_arguments,
+                            "input": event_args,
                             "output": r.output,
                         })),
                         format!("tool result: {call_name}")
@@ -609,7 +693,7 @@ async fn execute_one_tool_with_provenance(
                             .with_attrs(::serde_json::json!({
                                 "tool": call_name,
                                 "tool_call_id": tool_call_id,
-                                "input": call_arguments,
+                                "input": event_args,
                                 "error": r.error.clone().unwrap_or_default(),
                                 "output": r.output,
                             })),
@@ -643,6 +727,7 @@ async fn execute_one_tool_with_provenance(
                         output_data: r.output.into_data(),
                         success: true,
                         error_reason: None,
+                        terminal_error: None,
                         duration,
                         receipt,
                     })
@@ -692,6 +777,7 @@ async fn execute_one_tool_with_provenance(
                         output: format!("Error: {model_visible}"),
                         success: false,
                         error_reason: Some(reason),
+                        terminal_error: None,
                         duration,
                         receipt: None,
                         attachments,
@@ -699,7 +785,41 @@ async fn execute_one_tool_with_provenance(
                     })
                 }
             }
-            Err(e) => {
+            (Err(error), Some(progress)) => {
+                let duration = start.elapsed();
+                let pipeline = goal_delegate::pipeline_pause(&error);
+                let notice = progress.notice(pipeline);
+                let output = match pipeline.and_then(|pause| pause.outputs.as_deref()) {
+                    Some(outputs) => format!("{notice}\n{}", scrub_credentials(outputs)),
+                    None => notice.clone(),
+                };
+                observer.record_event(&ObserverEvent::ToolCall {
+                    tool: call_name.to_string(),
+                    tool_call_id: tool_call_id_owned.clone(),
+                    duration,
+                    success: false,
+                    arguments: Some(full_args.clone()),
+                    result: Some(scrub_credentials(&notice)),
+                    channel: Some(meta.channel_name.to_string()),
+                    agent_alias: meta.agent_alias.map(str::to_owned),
+                    parent_agent_alias: meta.parent_agent_alias.map(str::to_owned),
+                    turn_id: Some(meta.turn_id.to_string()),
+                });
+                Ok(ToolExecutionOutcome {
+                    output,
+                    success: false,
+                    error_reason: None,
+                    terminal_error: Some(goal_delegate::StoppedNotice(notice).into()),
+                    duration,
+                    receipt: None,
+                    output_data: None,
+                    attachments: Vec::new(),
+                })
+            }
+            (Err(e), None) => {
+                let is_goal_child_error = participating
+                    && (e.is::<GoalChildOperationError>()
+                        || e.is::<zeroclaw_tools::pipeline::PipelineDelegatePause>());
                 let duration = start.elapsed();
                 ::zeroclaw_log::record!(
                     ERROR,
@@ -710,7 +830,7 @@ async fn execute_one_tool_with_provenance(
                         .with_attrs(::serde_json::json!({
                             "tool": call_name,
                             "tool_call_id": tool_call_id,
-                            "input": call_arguments,
+                            "input": event_args,
                             "error": format!("{e:?}"),
                         })),
                     format!("tool error: {call_name}")
@@ -738,6 +858,7 @@ async fn execute_one_tool_with_provenance(
                     output: model_visible,
                     success: false,
                     error_reason: Some(reason),
+                    terminal_error: if is_goal_child_error { Some(e) } else { None },
                     duration,
                     receipt: None,
                     output_data: None,
@@ -792,10 +913,15 @@ async fn execute_one_tool_with_provenance(
         let _ = tx.send(plan_event).await;
     }
 
-    outcome.map(|outcome| CompletedToolExecution {
-        outcome,
-        executed_tool_name: Some(tool.name().to_owned()),
-        loop_refused: false,
+    outcome.map(|mut outcome| {
+        if paused_delegate.is_some() && outcome.success {
+            outcome.terminal_error = Some(GoalOperationFenced::DELEGATE_PAUSED.into());
+        }
+        CompletedToolExecution {
+            outcome,
+            executed_tool_name: Some(tool.name().to_owned()),
+            loop_refused: false,
+        }
     })
 }
 
@@ -858,6 +984,22 @@ pub(crate) async fn execute_tools_parallel(
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
+    if crate::goal_accounting::GoalForegroundContext::is_participating()
+        || ToolExecutionContext::current().is_some_and(|context| context.is_goal_foreground())
+    {
+        return execute_tools_sequential(
+            tool_calls,
+            dispatch,
+            meta,
+            observer,
+            cancellation_token,
+            receipt_generator,
+            event_tx,
+            None,
+            None,
+        )
+        .await;
+    }
     let futures: Vec<_> = tool_calls
         .iter()
         .map(|call| {
@@ -904,13 +1046,35 @@ pub(crate) async fn execute_tools_sequential(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
+    goal_draft: Option<(
+        &Sender<super::turn::events::DraftEvent>,
+        &[Option<super::turn::call_prep::StreamToolCall>],
+    )>,
     mut loop_guard: Option<&mut SequentialLoopGuard>,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     let mut slots: Vec<Option<CompletedToolExecution>> = Vec::with_capacity(tool_calls.len());
 
-    for call in tool_calls {
-        if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
+    for (index, call) in tool_calls.iter().enumerate() {
+        if cancellation_token.is_some_and(CancellationToken::is_cancelled)
+            || crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed()
+            || goal_delegate::stopping().await?
+        {
             break;
+        }
+        // Prepared siblings may never run. Open their draft cards only
+        // when sequential execution actually reaches them.
+        if let Some((tx, calls)) = goal_draft
+            && let Some(stream) = &calls[index]
+        {
+            use super::turn::events::{ProgressEvent, StreamDelta, send_progress};
+            send_progress(Some(tx), ProgressEvent::RunningTool).await;
+            let _ = tx
+                .send(StreamDelta::ToolStart {
+                    tool: call.name.clone(),
+                    arguments: Arc::clone(&stream.arguments),
+                    tool_provenance: stream.tool_provenance,
+                })
+                .await;
         }
         // Re-derive the active SOP step's tool scope against the CURRENT
         // callable set, per call rather than per response. `dispatch` carries
@@ -943,6 +1107,7 @@ pub(crate) async fn execute_tools_sequential(
                 attachments: Vec::new(),
                 success: false,
                 error_reason: Some(message),
+                terminal_error: None,
                 duration: Duration::ZERO,
                 receipt: None,
                 output_data: None,
@@ -974,6 +1139,7 @@ pub(crate) async fn execute_tools_sequential(
             Err(e) if is_tool_loop_cancelled(&e) => break,
             Err(e) => return Err(e),
         };
+        let fatal = outcome.outcome.terminal_error.is_some();
         if let Some(guard) = loop_guard.as_deref_mut()
             && let Some(name) = outcome.executed_tool_name.as_deref()
             && !guard.ignore_tools.iter().any(|ignored| ignored == name)
@@ -983,6 +1149,9 @@ pub(crate) async fn execute_tools_sequential(
                 .record(name, &call.arguments, &outcome.outcome.output);
         }
         slots.push(Some(outcome));
+        if fatal || zeroclaw_goal::child_fence::pending_input().is_some() {
+            break;
+        }
     }
 
     slots.resize_with(tool_calls.len(), || None);
@@ -1580,6 +1749,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(&mut guard),
         )
         .await
@@ -1641,6 +1811,7 @@ mod tests {
                 },
                 &meta,
                 &NoopObserver,
+                None,
                 None,
                 None,
                 None,
@@ -3154,6 +3325,199 @@ mod tests {
             arguments: serde_json::json!({}),
             tool_call_id: None,
         }
+    }
+
+    struct GoalDispatchProbe {
+        calls: Arc<AtomicUsize>,
+    }
+    zeroclaw_api::mock_tool_attribution!(GoalDispatchProbe);
+
+    #[async_trait]
+    impl Tool for GoalDispatchProbe {
+        fn name(&self) -> &str {
+            "goal_dispatch_probe"
+        }
+        fn description(&self) -> &str {
+            "records Goal dispatch and returns a marked failure"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
+            args.get("child").and_then(|v| v.as_bool()).unwrap_or(false)
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<zeroclaw_api::tool::ToolResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                ToolExecutionContext::current()
+                    .unwrap()
+                    .is_goal_foreground()
+            );
+            if args.get("fail").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(
+                    anyhow::Error::new(zeroclaw_api::tool::ToolExecutionCancelled)
+                        .context(zeroclaw_api::tool::GoalChildOperationError),
+                );
+            }
+            Ok(zeroclaw_api::tool::ToolResult::ok("done"))
+        }
+        async fn execute_with_context(
+            &self,
+            args: serde_json::Value,
+            context: &ToolExecutionContext,
+        ) -> Result<zeroclaw_api::tool::ToolResult> {
+            context.scope_only(self.execute(args)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_parallel_dispatch_preserves_marked_failure_and_stops_tail() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry: Vec<Box<dyn Tool>> = vec![Box::new(GoalDispatchProbe {
+            calls: calls.clone(),
+        })];
+        let mut batch = vec![
+            parsed_tool_call("goal_dispatch_probe"),
+            parsed_tool_call("goal_dispatch_probe"),
+            parsed_tool_call("goal_dispatch_probe"),
+        ];
+        batch[1].arguments = serde_json::json!({"child": true, "fail": true});
+        let meta = TurnMeta {
+            parent_agent_alias: None,
+            agent_alias: None,
+            turn_id: "goal-dispatch",
+            channel_name: "test",
+        };
+        let dispatch = ToolDispatchContext {
+            tools_registry: &registry,
+            activated_tools: None,
+            excluded_tools: &[],
+            model_switch_callback: None,
+            approval: None,
+        };
+        let context = ToolExecutionContext::default().with_goal_foreground();
+        let outcomes = context
+            .scope_only(super::execute_tools_parallel(
+                &batch,
+                dispatch,
+                &meta,
+                &NoopObserver,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let prefix = outcomes[0].as_ref().unwrap();
+        assert_eq!(
+            prefix.executed_tool_name.as_deref(),
+            Some("goal_dispatch_probe")
+        );
+        assert!(prefix.outcome.success);
+        let failed = outcomes[1].as_ref().unwrap();
+        assert_eq!(
+            failed.executed_tool_name.as_deref(),
+            Some("goal_dispatch_probe")
+        );
+        assert!(!failed.outcome.success);
+        let error = failed.outcome.terminal_error.as_ref().unwrap();
+        assert!(error.is::<zeroclaw_api::tool::GoalChildOperationError>());
+        assert!(error.is::<zeroclaw_api::tool::ToolExecutionCancelled>());
+        assert!(outcomes[2].is_none());
+    }
+
+    struct GoalDrainProbe {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    zeroclaw_api::mock_tool_attribution!(GoalDrainProbe);
+    #[async_trait]
+    impl Tool for GoalDrainProbe {
+        fn name(&self) -> &str {
+            "goal_drain_probe"
+        }
+        fn description(&self) -> &str {
+            "awaits cleanup after cancellation"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
+            args["child"] == true
+        }
+        async fn execute(&self, _: serde_json::Value) -> Result<zeroclaw_api::tool::ToolResult> {
+            let context = ToolExecutionContext::current().unwrap();
+            self.entered.notify_one();
+            context.cancellation_token().unwrap().cancelled().await;
+            self.release.notified().await;
+            Err(
+                anyhow::Error::new(zeroclaw_api::tool::ToolExecutionCancelled)
+                    .context(zeroclaw_api::tool::GoalChildOperationError),
+            )
+        }
+        async fn execute_with_context(
+            &self,
+            args: serde_json::Value,
+            context: &ToolExecutionContext,
+        ) -> Result<zeroclaw_api::tool::ToolResult> {
+            context.scope_only(self.execute(args)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_dispatch_awaits_child_cleanup_before_terminal_outcome() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let registry: Vec<Box<dyn Tool>> = vec![Box::new(GoalDrainProbe {
+            entered: entered.clone(),
+            release: release.clone(),
+        })];
+        let token = CancellationToken::new();
+        let meta = TurnMeta {
+            parent_agent_alias: None,
+            agent_alias: None,
+            turn_id: "goal-drain",
+            channel_name: "test",
+        };
+        let dispatch = ToolDispatchContext {
+            tools_registry: &registry,
+            activated_tools: None,
+            excluded_tools: &[],
+            model_switch_callback: None,
+            approval: None,
+        };
+        let context = ToolExecutionContext::default().with_goal_foreground();
+        let future = context.scope_only(execute_one_tool(
+            "goal_drain_probe",
+            serde_json::json!({"child": true}),
+            None,
+            dispatch,
+            &meta,
+            &NoopObserver,
+            Some(&token),
+            None,
+            None,
+        ));
+        let mut call = Box::pin(future);
+        tokio::select! {
+            () = entered.notified() => {},
+            result = &mut call => panic!("child completed before cancellation: {}", result.is_ok()),
+        }
+        token.cancel();
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(call.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release.notify_one();
+        let outcome = call.await.unwrap();
+        assert!(
+            outcome
+                .terminal_error
+                .unwrap()
+                .is::<zeroclaw_api::tool::GoalChildOperationError>()
+        );
     }
 
     fn supervised_risk_profile() -> RiskProfileConfig {
