@@ -1091,6 +1091,8 @@ mod i18n;
 #[cfg(feature = "agent-runtime")]
 mod identity;
 #[cfg(feature = "agent-runtime")]
+mod identity_history;
+#[cfg(feature = "agent-runtime")]
 mod integrations;
 #[cfg(feature = "agent-runtime")]
 mod memory;
@@ -1670,6 +1672,16 @@ Examples:
     Peripheral {
         #[command(subcommand)]
         peripheral_command: zeroclaw::PeripheralCommands,
+    },
+
+    /// Manage private history for workspace-root SOUL.md and AGENTS.md
+    #[cfg(feature = "agent-runtime")]
+    IdentityHistory {
+        /// Configured agent whose workspace to use
+        #[arg(long)]
+        agent: String,
+        #[command(subcommand)]
+        action: identity_history::Action,
     },
 
     /// Manage agent memory (list, get, stats, clear)
@@ -10727,6 +10739,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "agent-runtime")]
+    if matches!(
+        cli.command,
+        Commands::Daemon { .. } | Commands::Agent { .. }
+    ) {
+        let data = config.data_dir.clone();
+        ::zeroclaw_spawn::spawn!(async move { identity_history::maintain(data).await });
+    }
     // Enrollment's contract is that stdout carries exactly the token and
     // nothing else, so the `oidc` commands are dispatched before any
     // startup prelude that may print: the OTP prelude below discloses a
@@ -13171,6 +13191,9 @@ Add pricing to the active provider profile or supply a catalog entry."
             migration::handle_command(migrate_command, &config).await
         }
 
+        Commands::IdentityHistory { agent, action } => {
+            Box::pin(identity_history::run(&config, &agent, action)).await
+        }
         Commands::Memory { memory_command } => {
             memory::cli::handle_command(memory_command, &config).await
         }

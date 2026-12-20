@@ -2013,3 +2013,16 @@ cli-auth-usage-err-no-windows = The usage response contained no five-hour or wee
 cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.
 cli-channels-xmpp-account-live-required = XMPP delivery requires the running account {$account}. Start or reload the daemon and retry.
 cli-log-flush-at-exit-failed = warning: the trace log may be missing events: {$error}
+
+# Local workspace identity recovery
+cli-history-terminal = Identity history requires a private interactive terminal.
+cli-history-key = Enter the offline recovery key
+cli-history-save = Save this recovery key privately outside the agent's reach. It will only be shown once. Re-enter it to enable capture.
+cli-history-enabled = Identity history enabled. Retention is 30 days and 1 MiB per workspace.
+cli-history-disabled = Identity history disabled. Existing versions still expire.
+cli-history-error = Cannot complete identity history operation. Check the agent, permissions, file, size and recovery key. Preview again if the file or history changed.
+cli-history-restore = Replace this file with the previewed version and save the current version for undo?
+cli-history-restored = Restored. List versions to undo this change.
+cli-history-purge = Permanently remove all saved versions for both files and disable capture?
+cli-history-purged = History purged. Capture is off.
+cli-history-prune-error = Could not prune identity history. Check private storage permissions and integrity.
