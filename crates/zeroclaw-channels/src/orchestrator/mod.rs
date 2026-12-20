@@ -66259,7 +66259,7 @@ Done."#;
             _: &str,
             _: Option<f64>,
         ) -> anyhow::Result<String> {
-            anyhow::bail!("fixture expects conversation history")
+            Ok("REPLY".into())
         }
         fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
             zeroclaw_api::model_provider::ProviderCapabilities {
@@ -66283,8 +66283,13 @@ Done."#;
             &self,
             request: zeroclaw_providers::ChatRequest<'_>,
             model: &str,
-            _: Option<f64>,
+            temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
             self.respond(request.messages, model).await
         }
     }
@@ -66494,7 +66499,7 @@ Done."#;
             _: &str,
             _: Option<f64>,
         ) -> anyhow::Result<String> {
-            Ok("unused".into())
+            Ok("REPLY".into())
         }
         fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
             zeroclaw_api::model_provider::ProviderCapabilities {
@@ -66524,6 +66529,11 @@ Done."#;
             model: &str,
             temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
             if !self.native {
                 return Ok(zeroclaw_providers::ChatResponse {
                     text: Some(
