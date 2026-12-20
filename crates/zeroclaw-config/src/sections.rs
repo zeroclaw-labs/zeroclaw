@@ -309,6 +309,14 @@ sections! {
                 Agents reference one via `agents.<alias>.runtime_profile`.",
     },
 
+    SessionPromptApproval => {
+        key:   "session_prompt_approval",
+        shape: DirectForm,
+        group: Agent,
+        help:  "Default approval policy for persistent session-prompt changes. \
+                Risk profiles may override it for their assigned agents.",
+    },
+
     // Tier 3 — Storage. memory.backend points at a storage.<type>.<alias>
     // instance, so storage must exist first.
     Storage => {
@@ -472,6 +480,15 @@ sections! {
     },
 }
 
+impl Section {
+    /// A schema-derived section can contain keyed entries without having a
+    /// picker. Only curated sections with a picker shape support that route.
+    #[must_use]
+    pub const fn has_picker(self) -> bool {
+        !matches!(self.shape(), SectionShape::DirectForm)
+    }
+}
+
 impl std::fmt::Display for Section {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
@@ -539,6 +556,7 @@ pub fn section_has_signal(cfg: &crate::schema::Config, section: Section) -> bool
         | Section::SkillBundles
         | Section::RiskProfiles
         | Section::RuntimeProfiles
+        | Section::SessionPromptApproval
         | Section::PeerGroups
         | Section::Storage
         | Section::DecisionModels

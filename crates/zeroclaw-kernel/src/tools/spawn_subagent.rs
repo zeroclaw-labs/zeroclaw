@@ -594,7 +594,7 @@ impl Tool for SpawnSubagentTool {
         let bound = self.capabilities.get().cloned();
         let config = (*config).clone();
         let timeout_secs = resolve_subagent_timeout_secs(&config, &self.parent_alias);
-        let run_future = Box::pin(scope!(
+        let subagent_turn = Box::pin(scope!(
             agent_alias: parent_alias,
             session_key: run_id,
             =>
@@ -639,8 +639,10 @@ impl Tool for SpawnSubagentTool {
                 }
             }
         ));
+        let scoped_turn =
+            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, subagent_turn);
         let run_result =
-            run_with_subagent_timeout(run_future, &self.parent_alias, timeout_secs).await;
+            run_with_subagent_timeout(scoped_turn, &self.parent_alias, timeout_secs).await;
 
         // Supervision: mirror the subagent's terminal state into the control-plane.
         if let Some(cp) = crate::control_plane::control_plane() {
@@ -684,10 +686,25 @@ impl Tool for SpawnSubagentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
     use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 
-    fn config_with_agent(alias: &str) -> Config {
-        let mut config = Config::default();
+    /// A `Config::default()` rooted under a fresh temp dir instead of the
+    /// real `$HOME/.zeroclaw`: an admitted spawn runs `agent::run`, which
+    /// opens the memory and session databases under `data_dir`. Keep the
+    /// returned `TempDir` alive for the duration of the test.
+    fn isolated_config() -> (TempDir, Config) {
+        let tmp = TempDir::new().unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        (tmp, config)
+    }
+
+    fn config_with_agent(alias: &str) -> (TempDir, Config) {
+        let (tmp, mut config) = isolated_config();
         config
             .risk_profiles
             .insert("default".to_string(), RiskProfileConfig::default());
@@ -698,7 +715,7 @@ mod tests {
                 ..AliasedAgentConfig::default()
             },
         );
-        config
+        (tmp, config)
     }
 
     /// A bound spawn tool runs its child through the bound provider and
@@ -711,10 +728,7 @@ mod tests {
         };
         use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig};
 
-        let tmp = tempfile::TempDir::new().unwrap();
-        let mut config = config_with_agent("alpha");
-        config.data_dir = tmp.path().join("data");
-        config.config_path = tmp.path().join("config.toml");
+        let (_tmp, mut config) = config_with_agent("alpha");
         config.memory.backend = "none".to_string();
         config.providers.models.openai.insert(
             "alpha".to_string(),
@@ -760,7 +774,7 @@ mod tests {
 
     #[tokio::test]
     async fn closed_authority_rejects_subagent_before_construction() {
-        let config = config_with_agent("alpha");
+        let (_tmp, config) = config_with_agent("alpha");
         let authority = crate::LiveConfigAuthority::new(config.clone());
         let tool = SpawnSubagentTool::new(
             Arc::new(config),
@@ -783,8 +797,9 @@ mod tests {
 
     #[tokio::test]
     async fn empty_or_missing_prompt_is_rejected() {
+        let (_tmp, config) = config_with_agent("alpha");
         let tool = SpawnSubagentTool::new(
-            Arc::new(config_with_agent("alpha")),
+            Arc::new(config),
             "alpha",
             Arc::new(SecurityPolicy::default()),
         );
@@ -836,8 +851,9 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_recursive_spawn_when_caller_is_subagent() {
+        let (_tmp, config) = config_with_agent("alpha");
         let tool = SpawnSubagentTool::new(
-            Arc::new(config_with_agent("alpha")),
+            Arc::new(config),
             "alpha",
             Arc::new(SecurityPolicy::default()),
         )
@@ -860,8 +876,9 @@ mod tests {
         // (e.g. no model provider configured in this minimal harness),
         // but it MUST NOT trip the depth-cap refusal. Pin that the
         // depth-cap error is absent.
+        let (_tmp, config) = config_with_agent("alpha");
         let tool = SpawnSubagentTool::new(
-            Arc::new(config_with_agent("alpha")),
+            Arc::new(config),
             "alpha",
             Arc::new(SecurityPolicy::default()),
         )
@@ -879,8 +896,8 @@ mod tests {
 
     // ── risk-profile tool gates spawn_subagent ──
 
-    fn config_with_allowed_tools(alias: &str, allowed_tools: Vec<String>) -> Config {
-        let mut config = Config::default();
+    fn config_with_allowed_tools(alias: &str, allowed_tools: Vec<String>) -> (TempDir, Config) {
+        let (tmp, mut config) = isolated_config();
         config.risk_profiles.insert(
             "default".to_string(),
             RiskProfileConfig {
@@ -895,11 +912,11 @@ mod tests {
                 ..AliasedAgentConfig::default()
             },
         );
-        config
+        (tmp, config)
     }
 
-    fn config_with_deny_all_tools(alias: &str) -> Config {
-        let mut config = Config::default();
+    fn config_with_deny_all_tools(alias: &str) -> (TempDir, Config) {
+        let (tmp, mut config) = isolated_config();
         config.risk_profiles.insert(
             "default".to_string(),
             RiskProfileConfig {
@@ -914,7 +931,7 @@ mod tests {
                 ..AliasedAgentConfig::default()
             },
         );
-        config
+        (tmp, config)
     }
 
     #[tokio::test]
@@ -922,7 +939,7 @@ mod tests {
         // Parent's non-empty risk_profile.allowed_tools omits
         // "spawn_subagent" — the tool itself refuses pre-spawn so the
         // dispatch-site filter doesn't have to be the only line of defense.
-        let config = config_with_allowed_tools("alpha", vec!["shell".into()]);
+        let (_tmp, config) = config_with_allowed_tools("alpha", vec!["shell".into()]);
         let tool = SpawnSubagentTool::new(
             Arc::new(config),
             "alpha",
@@ -946,7 +963,7 @@ mod tests {
         // spawn_subagent, the tool does NOT short-circuit on the gate.
         // It may still fail later for unrelated reasons; pin only that
         // the gate refusal is absent.
-        let config =
+        let (_tmp, config) =
             config_with_allowed_tools("alpha", vec!["spawn_subagent".into(), "shell".into()]);
         let tool = SpawnSubagentTool::new(
             Arc::new(config),
@@ -969,7 +986,7 @@ mod tests {
         // `allowed_tools = []` is legacy-unrestricted, so the gate must not
         // refuse. The spawn may still fail later for unrelated reasons; pin
         // only that the gate refusal is absent.
-        let config = config_with_allowed_tools("alpha", vec![]);
+        let (_tmp, config) = config_with_allowed_tools("alpha", vec![]);
         let tool = SpawnSubagentTool::new(
             Arc::new(config),
             "alpha",
@@ -988,7 +1005,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_when_risk_profile_deny_all_tools() {
-        let config = config_with_deny_all_tools("alpha");
+        let (_tmp, config) = config_with_deny_all_tools("alpha");
         let tool = SpawnSubagentTool::new(
             Arc::new(config),
             "alpha",
@@ -1008,7 +1025,7 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_when_risk_profile_uses_legacy_deny_all_sentinel() {
-        let config = config_with_allowed_tools(
+        let (_tmp, config) = config_with_allowed_tools(
             "alpha",
             vec![
                 RiskProfileConfig::LEGACY_DENY_ALL_TOOLS_SENTINEL.into(),
@@ -1040,11 +1057,8 @@ mod tests {
             max_actions_per_hour: 2,
             ..SecurityPolicy::default()
         });
-        let tool = SpawnSubagentTool::new(
-            Arc::new(config_with_agent("alpha")),
-            "alpha",
-            Arc::clone(&security),
-        );
+        let (_tmp, config) = config_with_agent("alpha");
+        let tool = SpawnSubagentTool::new(Arc::new(config), "alpha", Arc::clone(&security));
 
         for attempt in 1..=2 {
             let result = tool
@@ -1083,11 +1097,8 @@ mod tests {
             max_actions_per_hour: 1,
             ..SecurityPolicy::default()
         });
-        let tool = SpawnSubagentTool::new(
-            Arc::new(config_with_agent("alpha")),
-            "alpha",
-            Arc::clone(&security),
-        );
+        let (_tmp, config) = config_with_agent("alpha");
+        let tool = SpawnSubagentTool::new(Arc::new(config), "alpha", Arc::clone(&security));
 
         for _ in 0..3 {
             let result = tool
@@ -1178,8 +1189,9 @@ mod tests {
     #[test]
     fn a_pinned_sessions_child_is_started_over_the_routed_memory() {
         let route = Arc::new(zeroclaw_tools::session_memory::SessionMemoryRoute::default());
+        let (_tmp, config) = config_with_agent("alpha");
         let tool = SpawnSubagentTool::new(
-            Arc::new(config_with_agent("alpha")),
+            Arc::new(config),
             "alpha",
             Arc::new(SecurityPolicy::default()),
         )
@@ -1218,8 +1230,9 @@ mod tests {
     fn spawn_subagent_dyn_tool_implements_attributable() {
         use zeroclaw_api::attribution::{Attributable, Role, ToolKind};
 
+        let (_tmp, config) = config_with_agent("alpha");
         let tool: Box<dyn Tool> = Box::new(SpawnSubagentTool::new(
-            Arc::new(config_with_agent("alpha")),
+            Arc::new(config),
             "alpha",
             Arc::new(SecurityPolicy::default()),
         ));
@@ -1237,8 +1250,8 @@ mod tests {
     /// An agent with one declared route that is also allowed to choose a
     /// model: `model_switch` auto-approved, which the default Supervised
     /// profile does not do on its own.
-    fn config_with_route(alias: &str, hint: &str) -> Config {
-        let mut config = config_with_agent(alias);
+    fn config_with_route(alias: &str, hint: &str) -> (TempDir, Config) {
+        let (tmp, mut config) = config_with_agent(alias);
         config
             .model_routes
             .push(zeroclaw_config::schema::ModelRouteConfig {
@@ -1248,7 +1261,7 @@ mod tests {
                 ..Default::default()
             });
         authorize_model_switch(&mut config);
-        config
+        (tmp, config)
     }
 
     fn authorize_model_switch(config: &mut Config) {
@@ -1273,14 +1286,14 @@ mod tests {
     fn route_authorization_follows_the_parents_model_switch_authority() {
         use zeroclaw_config::autonomy::AutonomyLevel;
 
-        let mut config = config_with_route("alpha", "light");
+        let (_tmp, mut config) = config_with_route("alpha", "light");
         assert_eq!(
             route_authorization(&config, "alpha"),
             RouteAuthorization::Allowed
         );
 
         // Supervised default: switching is admitted but needs a prompt.
-        let mut supervised = config_with_agent("alpha");
+        let (_tmp, mut supervised) = config_with_agent("alpha");
         assert_eq!(
             route_authorization(&supervised, "alpha"),
             RouteAuthorization::NeedsApproval
@@ -1302,7 +1315,7 @@ mod tests {
             route_authorization(&supervised, "alpha"),
             RouteAuthorization::NotPermitted
         );
-        let mut listed = config_with_route("alpha", "light");
+        let (_tmp, mut listed) = config_with_route("alpha", "light");
         profile(&mut listed).allowed_tools = vec!["file_read".into(), "spawn_subagent".into()];
         assert_eq!(
             route_authorization(&listed, "alpha"),
@@ -1310,7 +1323,7 @@ mod tests {
         );
 
         // A read-only agent cannot act, so it cannot choose a provider either.
-        let mut read_only = config_with_route("alpha", "light");
+        let (_tmp, mut read_only) = config_with_route("alpha", "light");
         profile(&mut read_only).level = AutonomyLevel::ReadOnly;
         assert_eq!(
             route_authorization(&read_only, "alpha"),
@@ -1322,7 +1335,7 @@ mod tests {
     /// even when routes exist.
     #[test]
     fn the_schema_hides_model_hint_from_a_parent_that_may_not_switch() {
-        let mut config = config_with_agent("alpha");
+        let (_tmp, mut config) = config_with_agent("alpha");
         config
             .model_routes
             .push(zeroclaw_config::schema::ModelRouteConfig {
@@ -1348,7 +1361,7 @@ mod tests {
     /// tool-calling models express an optional parameter left unset.
     #[test]
     fn no_model_hint_keeps_the_parent_model() {
-        let config = config_with_route("alpha", "light");
+        let (_tmp, config) = config_with_route("alpha", "light");
         for args in [
             json!({"prompt": "p"}),
             json!({"prompt": "p", "model_hint": null}),
@@ -1363,7 +1376,7 @@ mod tests {
     /// the cost the caller was trying to avoid.
     #[test]
     fn a_present_but_malformed_hint_is_refused_not_ignored() {
-        let config = config_with_route("alpha", "light");
+        let (_tmp, config) = config_with_route("alpha", "light");
         let invalid =
             crate::i18n::get_required_cli_string("tool-spawn-subagent-error-model-hint-invalid");
         for hint in [
@@ -1384,7 +1397,7 @@ mod tests {
 
     #[test]
     fn a_declared_hint_resolves_to_its_route() {
-        let config = config_with_route("alpha", "light");
+        let (_tmp, config) = config_with_route("alpha", "light");
         assert_eq!(
             resolve_model_hint(&config, &json!({"prompt": "p", "model_hint": "light"})),
             Ok(Some(("custom.light".into(), "light-model".into())))
@@ -1395,7 +1408,7 @@ mod tests {
     /// model: the operator's route list is the whole permission.
     #[test]
     fn an_undeclared_hint_is_refused_and_names_the_valid_ones() {
-        let config = config_with_route("alpha", "light");
+        let (_tmp, config) = config_with_route("alpha", "light");
         assert_eq!(
             resolve_model_hint(&config, &json!({"model_hint": "cloud"})),
             Err(crate::i18n::get_required_cli_string_with_args(
@@ -1405,8 +1418,9 @@ mod tests {
             "an undeclared hint must be refused, naming the valid ones"
         );
 
+        let (_tmp, without_routes) = config_with_agent("alpha");
         assert_eq!(
-            resolve_model_hint(&config_with_agent("alpha"), &json!({"model_hint": "x"})),
+            resolve_model_hint(&without_routes, &json!({"model_hint": "x"})),
             Err(crate::i18n::get_required_cli_string_with_args(
                 "tool-spawn-subagent-error-model-hint-no-routes",
                 &[("hint", "x")],
@@ -1417,8 +1431,9 @@ mod tests {
 
     #[test]
     fn the_schema_offers_model_hint_only_when_routes_exist() {
+        let (_tmp, config) = config_with_agent("alpha");
         let without = SpawnSubagentTool::new(
-            Arc::new(config_with_agent("alpha")),
+            Arc::new(config),
             "alpha",
             Arc::new(SecurityPolicy::default()),
         );
@@ -1429,8 +1444,9 @@ mod tests {
             "no routes, no parameter"
         );
 
+        let (_tmp, config) = config_with_route("alpha", "light");
         let with = SpawnSubagentTool::new(
-            Arc::new(config_with_route("alpha", "light")),
+            Arc::new(config),
             "alpha",
             Arc::new(SecurityPolicy::default()),
         );
@@ -1445,8 +1461,9 @@ mod tests {
     /// cannot start a run on the parent's model by accident.
     #[tokio::test]
     async fn an_undeclared_hint_is_refused_before_spawning() {
+        let (_tmp, config) = config_with_agent("alpha");
         let tool = SpawnSubagentTool::new(
-            Arc::new(config_with_agent("alpha")),
+            Arc::new(config),
             "alpha",
             Arc::new(SecurityPolicy::default()),
         );
@@ -1519,7 +1536,7 @@ mod tests {
         let mut config = Config {
             data_dir: tmp.join("data"),
             config_path: tmp.join("config.toml"),
-            ..config_with_agent("alpha")
+            ..config_with_agent("alpha").1
         };
         config.providers.models.ollama.insert(
             "parent".into(),
@@ -1955,7 +1972,7 @@ mod tests {
 
     #[test]
     fn resolve_subagent_timeout_matches_delegate_agentic_timeout_hierarchy() {
-        let mut cfg = config_with_agent("alpha");
+        let (_tmp, mut cfg) = config_with_agent("alpha");
         cfg.delegate.agentic_timeout_secs = 420;
         assert_eq!(resolve_subagent_timeout_secs(&cfg, "alpha"), 420);
 
