@@ -4154,6 +4154,47 @@ pub struct ZerorouterModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── LLMTR (OpenAI-compatible chat gateway) ──
+
+/// LLMTR endpoint. The single variant is the public gateway base
+/// `https://llmtr.com/v1`. Chat uses `POST /v1/chat/completions` only.
+/// `GET /v1/models` is public and does not validate an API key.
+/// [`LLMTR_DEFAULT_URL`] is the canonical default consumed by both schema
+/// and provider construction.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LlmtrEndpoint {
+    #[default]
+    Default,
+}
+
+/// Default API base for the LLMTR chat-completions gateway.
+pub const LLMTR_DEFAULT_URL: &str = "https://llmtr.com/v1";
+
+/// Model id verified on the public LLMTR catalog. Examples and the local
+/// one-chat smoke use this id verbatim. It is not a generated alias and it
+/// is not a token-limit default.
+pub const LLMTR_EXAMPLE_MODEL: &str = "minimax/minimax-m3.1-flash";
+
+impl ModelEndpoint for LlmtrEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => LLMTR_DEFAULT_URL,
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.llmtr"]
+pub struct LlmtrModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Custom (user-supplied URL, no canonical default) ──
 
 /// Custom catch-all for operator-defined endpoints. The endpoint variant has
@@ -4276,6 +4317,7 @@ impl_default_family_endpoint! {
     NearaiModelProviderConfig,
     NovitaModelProviderConfig,
     ZerorouterModelProviderConfig,
+    LlmtrModelProviderConfig,
     NvidiaModelProviderConfig,
     TelnyxModelProviderConfig,
     VercelModelProviderConfig,
@@ -10138,7 +10180,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), or "perplexity" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "perplexity" (requires API key), or "deepseek" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -10216,6 +10258,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub perplexity_api_key: Option<String>,
+    /// DeepSeek API key (required if search_provider is `"deepseek"`).
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub deepseek_api_key: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -10264,6 +10312,7 @@ impl Default for WebSearchConfig {
             autom_engine: None,
             sofya_api_key: None,
             perplexity_api_key: None,
+            deepseek_api_key: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
@@ -17680,6 +17729,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub gmail_push: HashMap<String, crate::scattered_types::GmailPushConfig>,
+    /// XMPP client instances, compatible with Prosody (`[channels.xmpp.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub xmpp: HashMap<String, XmppConfig>,
     /// Lark channel instances (`[channels.lark.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17954,6 +18007,13 @@ impl ChannelsConfig {
                 configured: !self.gmail_push.is_empty(),
             },
             ChannelInfo {
+                kind: "xmpp",
+                config_key: "xmpp",
+                name: "XMPP",
+                desc: "XMPP / Prosody over TLS",
+                configured: !self.xmpp.is_empty(),
+            },
+            ChannelInfo {
                 kind: "lark",
                 config_key: "lark",
                 name: "Lark",
@@ -18152,6 +18212,7 @@ impl ChannelsConfig {
             "webhook" => excluded!(webhook),
             "imessage" => excluded!(imessage),
             "matrix" => excluded!(matrix),
+            "xmpp" => excluded!(xmpp),
             "signal" => excluded!(signal),
             "whatsapp" => excluded!(whatsapp),
             "linq" => excluded!(linq),
@@ -18202,6 +18263,7 @@ impl ChannelsConfig {
             || self.nextcloud_talk.values().any(|c| c.enabled)
             || self.email.values().any(|c| c.enabled)
             || self.gmail_push.values().any(|c| c.enabled)
+            || self.xmpp.values().any(|c| c.enabled)
             || self.lark.values().any(|c| c.enabled)
             || self.line.values().any(|c| c.enabled)
             || self.dingtalk.values().any(|c| c.enabled)
@@ -18231,7 +18293,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 33] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -18246,6 +18308,7 @@ impl ChannelsConfig {
             ("nextcloud_talk", !self.nextcloud_talk.is_empty(), true),
             ("email", !self.email.is_empty(), true),
             ("gmail_push", !self.gmail_push.is_empty(), true),
+            ("xmpp", !self.xmpp.is_empty(), true),
             ("lark", !self.lark.is_empty(), true),
             ("line", !self.line.is_empty(), true),
             ("dingtalk", !self.dingtalk.is_empty(), true),
@@ -18342,6 +18405,7 @@ impl Default for ChannelsConfig {
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
+            xmpp: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -21394,6 +21458,102 @@ fn default_amqp_sender_label() -> String {
 
 fn default_amqp_durable_ack() -> bool {
     true
+}
+
+/// Encrypted client-to-server XMPP transport. Plaintext is never supported.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum XmppProtocol {
+    /// TLS starts immediately on the configured TCP port (normally 5223).
+    #[default]
+    DirectTls,
+    /// Require STARTTLS before authentication (normally port 5222).
+    Starttls,
+}
+
+/// XMPP direct text chat. Authorization is owned by peer_groups.external_peers
+/// and ignore, not duplicated in a transport-specific allowed_users list.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.xmpp"]
+#[serde(default)]
+pub struct XmppConfig {
+    /// Enable the listener only after configuring credentials, peers and agent binding.
+    #[tab(Connection)]
+    pub enabled: bool,
+    /// Bare account JID, for example bot@example.org. This domain is the TLS
+    /// service identity; it need not equal the TCP connection hostname.
+    #[tab(Connection)]
+    pub username: String,
+    /// TCP hostname of the XMPP service, without a scheme or URL path.
+    #[tab(Connection)]
+    pub server: String,
+    /// TCP port. Default 5223; set 443 only when the server offers XMPP there.
+    #[tab(Connection)]
+    pub port: u16,
+    /// Encrypted transport: Direct TLS or mandatory STARTTLS. No insecure fallback.
+    #[tab(Connection)]
+    pub protocol: XmppProtocol,
+    /// Account password. For LDAP-backed Prosody this is the account's AD password.
+    /// Stored through the encrypted secret store; never returned to the WebUI.
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[tab(Connection)]
+    pub password: String,
+    /// Resource identifying this client. Use a different resource for other clients.
+    #[tab(Advanced)]
+    pub resource: String,
+    /// Maximum direct-message body in characters. Larger messages are ignored.
+    #[tab(Advanced)]
+    pub max_message_chars: usize,
+    /// Deadline for connection, TLS and authentication in seconds.
+    #[tab(Advanced)]
+    pub connect_timeout_secs: u64,
+    /// Require OMEMO for both inbound and outbound text. No plaintext fallback.
+    /// Uses native Linux legacy OMEMO and manually trusted device fingerprints below.
+    #[tab(Advanced)]
+    pub omemo_enabled: bool,
+    /// Trusted devices as "bare-jid Curve25519-fingerprint" entries (64 hex
+    /// characters, optionally grouped with spaces). Empty denies all
+    /// encrypted senders/devices. Confirm fingerprints out of band before adding.
+    /// Supports the legacy OMEMO namespace used by Conversations/Gajim; not omemo:2.
+    #[tab(Advanced)]
+    pub omemo_trusted_devices: Vec<String>,
+    /// Tools excluded for turns received through this channel instance.
+    #[tab(Advanced)]
+    pub excluded_tools: Vec<String>,
+}
+
+impl Default for XmppConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            username: String::new(),
+            server: String::new(),
+            port: 5223,
+            protocol: XmppProtocol::DirectTls,
+            password: String::new(),
+            resource: "zeroclaw".into(),
+            max_message_chars: 16000,
+            connect_timeout_secs: 30,
+            omemo_enabled: false,
+            omemo_trusted_devices: Vec::new(),
+            excluded_tools: Vec::new(),
+        }
+    }
+}
+
+impl ChannelConfig for XmppConfig {
+    fn name() -> &'static str {
+        "XMPP"
+    }
+    fn desc() -> &'static str {
+        "XMPP / Prosody over TLS"
+    }
 }
 
 /// How ZeroClaw receives events from Feishu / Lark.
@@ -27091,6 +27251,64 @@ impl Config {
         // enabled channel built with an empty credential never connects and
         // its per-channel supervisor restarts it forever (crashloop), so
         // reject at config-load time instead.
+        for (alias, xmpp) in &self.channels.xmpp {
+            if !xmpp.enabled {
+                continue;
+            }
+            let enabled_path = format!("channels.xmpp.{alias}.enabled");
+            for (field, value) in [
+                ("username", &xmpp.username),
+                ("server", &xmpp.server),
+                ("password", &xmpp.password),
+                ("resource", &xmpp.resource),
+            ] {
+                validate_required_field(
+                    &format!("channels.xmpp.{alias}.{field}"),
+                    &enabled_path,
+                    true,
+                    value,
+                )?;
+            }
+            anyhow::ensure!(
+                xmpp.username.contains('@')
+                    && !xmpp.username.contains('/')
+                    && !xmpp.username.chars().any(char::is_whitespace),
+                "XMPP username must be a bare account JID"
+            );
+            anyhow::ensure!(
+                !xmpp.server.contains('/') && !xmpp.server.chars().any(char::is_whitespace),
+                "XMPP server must be a hostname, not a URL"
+            );
+            anyhow::ensure!(
+                xmpp.port > 0
+                    && (1..=120).contains(&xmpp.connect_timeout_secs)
+                    && (1..=64000).contains(&xmpp.max_message_chars),
+                "XMPP port, timeout or message limit is invalid"
+            );
+            anyhow::ensure!(
+                !xmpp.resource.contains('/') && !xmpp.resource.chars().any(char::is_control),
+                "XMPP resource is invalid"
+            );
+            if xmpp.omemo_enabled {
+                for pin in &xmpp.omemo_trusted_devices {
+                    let mut parts = pin.split_whitespace();
+                    let account = parts.next().unwrap_or_default();
+                    let fingerprint: String = parts.collect();
+                    let fingerprint = fingerprint
+                        .strip_prefix("05")
+                        .filter(|_| fingerprint.len() == 66)
+                        .unwrap_or(&fingerprint);
+                    anyhow::ensure!(
+                        account.contains('@')
+                            && !account.contains('/')
+                            && fingerprint.len() == 64
+                            && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "XMPP trusted devices must contain a bare JID and a 64-hex-character fingerprint"
+                    );
+                }
+            }
+        }
+
         for (alias, sig) in &self.channels.signal {
             sig.validate_required(alias)?;
         }
@@ -38920,6 +39138,7 @@ auto_save = true
                 nextcloud_talk: HashMap::new(),
                 email: HashMap::new(),
                 gmail_push: HashMap::new(),
+                xmpp: HashMap::new(),
                 lark: HashMap::new(),
                 line: HashMap::new(),
                 dingtalk: HashMap::new(),
@@ -41594,6 +41813,7 @@ access_token = "tok"
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
+            xmpp: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -42266,6 +42486,7 @@ allowed_numbers = ["+1", "+2"]
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
+            xmpp: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -62565,6 +62786,43 @@ model_provider = \"ollama.default\"
             channels
                 .excluded_tools_for("no-such-channel", None)
                 .is_none()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn xmpp_excluded_tools_follow_current_instance_policy() {
+        let mut channels = ChannelsConfig::default();
+        channels.xmpp.insert(
+            "restricted".into(),
+            XmppConfig {
+                excluded_tools: vec!["shell".into()],
+                ..Default::default()
+            },
+        );
+        channels
+            .xmpp
+            .insert("ordinary".into(), XmppConfig::default());
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("restricted")),
+            Some(vec!["shell".into()])
+        );
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("ordinary")),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", None),
+            Some(vec!["shell".into()])
+        );
+        channels
+            .xmpp
+            .get_mut("restricted")
+            .unwrap()
+            .excluded_tools
+            .clear();
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("restricted")),
+            Some(Vec::new())
         );
     }
 

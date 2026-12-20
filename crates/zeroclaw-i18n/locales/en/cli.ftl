@@ -1524,6 +1524,7 @@ channel-runtime-no-reply-refused = 🚫 I can't help with that request.
 channel-runtime-no-reply-failed = ⚠️ I couldn't complete that request.
 channel-runtime-session-prompt-load-failed = ⚠️ I couldn't load the persistent session context, so this request was not sent to the model.
 channel-runtime-session-prompt-budget-exceeded = ⚠️ The persistent session context exceeds the system prompt budget, so this request was not sent to the model.
+channel-runtime-checkpoint-incomplete = ⚠️ Conversation results could not be fully saved. Check operation outcomes before retrying; completed actions may be missing from saved history.
 channel-runtime-current-model-status =
     Current model_provider: `{ $provider }`
     Current model: `{ $model }`
@@ -1976,4 +1977,7 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.
+cli-channels-xmpp-account-live-required = XMPP delivery requires the running account {$account}. Start or reload the daemon and retry.
 cli-log-flush-at-exit-failed = warning: the trace log may be missing events: {$error}
