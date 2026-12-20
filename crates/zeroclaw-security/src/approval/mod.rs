@@ -59,7 +59,11 @@ pub fn sanitize_tool_replacement(replacement: &str) -> String {
     while end > 0 && !cleaned.is_char_boundary(end) {
         end -= 1;
     }
-    cleaned[..end].to_string()
+    // The loop leaves `end` on a char boundary, so the split always succeeds;
+    // were it ever to fail, returning nothing keeps the bound.
+    cleaned
+        .split_at_checked(end)
+        .map_or_else(String::new, |(head, _)| head.to_string())
 }
 
 /// A single audit log entry for an approval decision.
@@ -227,6 +231,16 @@ impl ApprovalManager {
 
     pub fn propagates_runtime_command_approval(&self) -> bool {
         self.propagate_runtime_command_approval
+    }
+
+    /// Whether `tool_name` proceeds without a prompt only because the profile
+    /// lists it in `auto_approve`. That lets the tool itself run, but nobody
+    /// approved the command it carries, so callers must not forward it as a
+    /// runtime command approval.
+    pub fn is_auto_approved_by_policy(&self, tool_name: &str) -> bool {
+        self.autonomy_level != AutonomyLevel::Full
+            && self.approval_requirement(tool_name) == ApprovalRequirement::Approved
+            && (self.auto_approve.contains("*") || self.auto_approve.contains(tool_name))
     }
 
     /// The autonomy level this manager enforces. Prompt rendering reads the
