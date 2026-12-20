@@ -269,6 +269,18 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
     assert.equal(updates[updates.length - 1]?.replayed_completion, persisted);
   }
 
+  third.socket.receive({
+    method: '_zeroclaw/turn_complete',
+    params: {
+      sessionId: 'conversation',
+      error: { code: -32603, message: 'Upstream interrupted' },
+      _meta: { zeroclawTurn: { sessionId: 'conversation', turnId: 'turn-two', seq: 4 } },
+    },
+  });
+  assert.deepEqual(updates[updates.length - 1], {
+    type: 'error', code: 'PROVIDER_ERROR', message: 'Upstream interrupted', replayed_completion: true,
+  });
+
   let closed = false;
   const close = chat.closeSession().then(() => { closed = true; });
   assert.equal(closed, false);

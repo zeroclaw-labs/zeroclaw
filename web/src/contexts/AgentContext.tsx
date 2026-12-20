@@ -38,9 +38,11 @@ import { resolveAvailableModels } from './modelPicker.logic';
 import type { ToolCallInfo } from '@/components/ToolCallCard';
 import { resolveToolResultIndex } from '@/lib/toolCardMatch';
 import {
+  classifyCompletion,
   errorEndsTurn,
   initialTurnStreamState,
   reduceTurnFrame,
+  type CompletionOutcome,
   type TurnStreamFrame,
   type TurnStreamState,
 } from '@/contexts/turnStream.logic';
@@ -89,7 +91,7 @@ export interface ChatMessage {
   notice?: boolean;
 }
 
-type ReplayedCompletion = { sessionId: string; content: string; thinking?: string };
+type ReplayedCompletion = { sessionId: string; content: string; thinking?: string; failure?: ChatMessage };
 
 function transcriptText(message: ChatMessage): string {
   if (message.role === 'agent') return message.content.trim();
@@ -740,6 +742,7 @@ export function AgentProvider({
             setMessages((previous) => [
               ...(getState ? hydrated : preserveAcpChatDetails(hydrated, previous, completedReplay)),
               ...tail,
+              ...(completedReplay?.failure ? [completedReplay.failure] : []),
             ]);
           }
           // A turn running on the gateway may not be in this snapshot, and its
@@ -863,6 +866,18 @@ export function AgentProvider({
     return result;
   }, []);
 
+  // The initial history read may already include the completed turn. Use
+  // saved text exactly once and keep details delivered only on the socket.
+  const refreshReplayedTurn = useCallback((outcome: CompletionOutcome | null, failure?: ChatMessage) => {
+    replayedCompletionRef.current = {
+      sessionId: activeSessionIdRef.current,
+      content: outcome?.kind === 'commit' ? outcome.content : '',
+      thinking: outcome?.kind === 'commit' ? outcome.thinking : undefined,
+      failure,
+    };
+    setTranscriptVersion((version) => version + 1);
+  }, []);
+
   // Centralised WebSocket message handler — reused across initial connect and reconnects.
   const handleWsMessage = useCallback((msg: WsMessage) => {
     switch (msg.type) {
@@ -969,15 +984,7 @@ export function AgentProvider({
           content: msg.content,
         });
         if (msg.replayed_completion && !perSocket) {
-          // ACP persists the turn before publishing completion. The initial
-          // REST snapshot may already include it. Refresh text from the store
-          // and keep the details delivered by the socket.
-          replayedCompletionRef.current = {
-            sessionId: activeSessionIdRef.current,
-            content: outcome?.kind === 'commit' ? outcome.content : '',
-            thinking: outcome?.kind === 'commit' ? outcome.thinking : undefined,
-          };
-          setTranscriptVersion((version) => version + 1);
+          refreshReplayedTurn(outcome);
         } else if (outcome?.kind === 'commit') {
           // `commit` includes reasoning-only turns: empty content but present
           // thinking, so the turn renders instead of vanishing silently.
@@ -1209,7 +1216,7 @@ export function AgentProvider({
         break;
       }
 
-      case 'error':
+      case 'error': {
         // The limit line says it, and its Retry sends the waiting message; a
         // chat bubble would say it twice.
         if (perSocket && msg.code === 'CONVERSATION_LIMIT') break;
@@ -1219,15 +1226,17 @@ export function AgentProvider({
             ? t('agent.approval_action_unavailable')
           : friendlyAgentError(msg.message);
         localMessageMutationVersionRef.current += 1;
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: generateUUID(),
-            role: 'agent',
-            content: `${t('agent.error_prefix')} ${friendlyMessage}`,
-            timestamp: new Date(),
-          },
-        ]);
+        const failure: ChatMessage = {
+          id: generateUUID(),
+          role: 'agent',
+          content: `${t('agent.error_prefix')} ${friendlyMessage}`,
+          timestamp: new Date(),
+          ephemeral: msg.replayed_completion,
+        };
+        setMessages((prev) => [...prev, failure]);
+        if (msg.replayed_completion && !perSocket) {
+          refreshReplayedTurn(classifyCompletion(turnStreamStateRef.current, {}), failure);
+        }
         if (msg.code === 'AGENT_INIT_FAILED' || msg.code === 'AUTH_ERROR' || msg.code === 'PROVIDER_ERROR') {
           setError(`${t('agent.configuration_error')}: ${friendlyMessage}`);
         } else if (msg.code === 'INVALID_JSON' || msg.code === 'UNKNOWN_MESSAGE_TYPE' || msg.code === 'EMPTY_CONTENT') {
@@ -1241,8 +1250,9 @@ export function AgentProvider({
         setStreamingThinking('');
         setPendingApproval(null);
         break;
+      }
     }
-  }, [foldTurnStream, perSocket, showStartedOver]);
+  }, [foldTurnStream, perSocket, refreshReplayedTurn, showStartedOver]);
 
   // Wire up a WebSocketClient instance with version-guarded callbacks.
   const attachSocketCallbacks = useCallback((ws: SessionSocket) => {
@@ -1592,10 +1602,16 @@ export function AgentProvider({
 
   const abortLiveSession = useCallback(async (target: string | null) => {
     if (!target) return;
-    if (wsRef.current?.abortSession) {
-      await wsRef.current.abortSession();
-      return;
+    const socket = wsRef.current;
+    if (socket?.connected && socket.abortSession) {
+      try {
+        await socket.abortSession();
+        return;
+      } catch (error) {
+        if (socket.connected) throw error;
+      }
     }
+    // The gateway can still be running a turn while ACP reconnects.
     return abortSession(target);
   }, []);
 

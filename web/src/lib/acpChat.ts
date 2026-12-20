@@ -261,6 +261,7 @@ export class AcpChatSocket {
               type: 'error',
               code: 'PROVIDER_ERROR',
               message: stringValue(record(params.error)?.message),
+              replayed_completion: true,
             });
           } else if (params?.result) {
             const result = params.result as AcpSessionPromptResult;
@@ -381,7 +382,7 @@ export class AcpChatSocket {
 
   async abortSession(): Promise<void> {
     const client = this.client;
-    if (!client?.connected) return;
+    if (!this.ready || !client?.connected) throw new Error('ACP session is not ready');
     await client.request('session/cancel', { sessionId: this.sessionId });
   }
 

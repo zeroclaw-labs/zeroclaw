@@ -1503,6 +1503,36 @@ const answered = (...contents: string[]): SessionMessagesResponse => ({
 const stateCallsFor = (runtime: FakeSessionRuntime, id: string) =>
   runtime.stateCalls.filter((call) => call.id === id).length;
 
+test('a failed ACP replay restores the saved prompt and partial reply while keeping the error', async () => {
+  const runtime = new FakeSessionRuntime();
+  Object.defineProperty(runtime, 'getState', { value: undefined });
+  runtime.queueMessages('A', async () => answered('earlier', 'old answer'));
+  runtime.queueMessages('A', async () => answered('earlier', 'old answer', 'resumed prompt', 'partial reply'));
+  const mounted = await mountChat(runtime);
+  try {
+    await openSocket(runtime, 0);
+    await settle();
+    const socket = runtime.sockets[0]!;
+    await act(async () => {
+      socket.emitMessage({ type: 'thinking', content: 'replayed reasoning' });
+      socket.emitMessage({ type: 'chunk', content: 'partial reply' });
+      socket.emitMessage({
+        type: 'error', code: 'PROVIDER_ERROR', message: 'Upstream interrupted', replayed_completion: true,
+      });
+    });
+    await settle();
+    const { messages, typing } = mounted.context();
+    assert.equal(typing, false);
+    assert.deepEqual(messages.slice(0, -1).map((m) => m.content), [
+      'earlier', 'old answer', 'resumed prompt', 'partial reply',
+    ]);
+    assert.equal(messages[3]?.thinking, 'replayed reasoning');
+    assert.match(messages[4]!.content, /Upstream interrupted/);
+  } finally {
+    await unmount(mounted.renderer);
+  }
+});
+
 test('an idle ACP attachment catches a reply committed after the first history read exactly once', async () => {
   const runtime = new FakeSessionRuntime();
   Object.defineProperty(runtime, 'getState', { value: undefined });
@@ -1682,6 +1712,29 @@ test('a page that loads while its turn runs shows the turn and loads the outcome
     await unmount(mounted.renderer);
   } finally {
     mock.timers.reset();
+  }
+});
+
+test('Stop uses HTTP while the ACP socket cannot send and uses the socket once connected', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  try {
+    await openSocket(runtime, 0);
+    await settle();
+    abortReply = 'aborted';
+    const abort = mock.fn(async () => {});
+    const socket = Object.assign(runtime.sockets[0]!, { abortSession: abort });
+    await act(async () => { mounted.context().sendMessage('hello'); });
+    socket.beginClosing();
+    await act(async () => { await mounted.context().abortSession(); });
+    assert.equal(abort.mock.callCount(), 0);
+    assert.ok(requestedUrls.includes('POST /api/sessions/A/abort'));
+    await openSocket(runtime, 0);
+    await act(async () => { await mounted.context().abortSession(); });
+    assert.equal(abort.mock.callCount(), 1);
+    assert.equal(requestedUrls.filter((url) => url.endsWith('/abort')).length, 1);
+  } finally {
+    await unmount(mounted.renderer);
   }
 });
 
