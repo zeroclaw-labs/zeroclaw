@@ -107,6 +107,12 @@ pub struct OpenAiCompatibleModelProvider {
     api_path: Option<String>,
     /// Maximum output tokens to include in API requests.
     max_tokens: Option<u32>,
+    /// Nucleus sampling probability threshold (`0.0..=1.0`).
+    top_p: Option<f64>,
+    /// Top-K sampling token limit (`>= 0`).
+    top_k: Option<u32>,
+    /// Minimum probability threshold relative to the most likely token (`0.0..=1.0`).
+    min_p: Option<f64>,
     /// models.dev catalog key for this model_provider (e.g. "xai").
     /// When set, `list_models` fetches from the models.dev catalog.
     models_dev_key: Option<String>,
@@ -560,6 +566,9 @@ pub struct OpenAiCompatibleBuilder {
     thinking_passthrough: bool,
     api_path: Option<String>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     models_dev_key: Option<String>,
     openrouter_vendor_prefix: Option<String>,
     local_model_tool_sanitize: bool,
@@ -765,6 +774,24 @@ impl OpenAiCompatibleBuilder {
         self
     }
 
+    /// Set the nucleus sampling `top_p` threshold for API requests.
+    pub fn top_p(mut self, top_p: Option<f64>) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    /// Set the top-K sampling `top_k` token limit for API requests.
+    pub fn top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    /// Set the minimum probability `min_p` threshold for API requests.
+    pub fn min_p(mut self, min_p: Option<f64>) -> Self {
+        self.min_p = min_p;
+        self
+    }
+
     /// Set the models.dev catalog key for this model_provider.
     pub fn models_dev_key(mut self, key: &str) -> Self {
         self.models_dev_key = Some(key.to_string());
@@ -895,6 +922,9 @@ impl OpenAiCompatibleBuilder {
             thinking_passthrough: self.thinking_passthrough,
             api_path: self.api_path,
             max_tokens: self.max_tokens,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             models_dev_key: self.models_dev_key,
             openrouter_vendor_prefix: self.openrouter_vendor_prefix,
             local_model_tool_sanitize: self.local_model_tool_sanitize,
@@ -940,6 +970,9 @@ impl OpenAiCompatibleModelProvider {
             thinking_passthrough: false,
             api_path: None,
             max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             models_dev_key: None,
             openrouter_vendor_prefix: None,
             local_model_tool_sanitize: false,
@@ -1576,6 +1609,9 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages: api_messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
             reasoning_effort: self.reasoning_effort_for_model(model),
@@ -1633,6 +1669,22 @@ impl OpenAiCompatibleModelProvider {
                 );
                 anyhow::Error::msg(format!("No response from {}", self.name))
             })
+    }
+
+    /// Yield `configured` unless `self.extra_body` explicitly supplies `key`,
+    /// so `provider_extra` overrides win without emitting duplicate JSON keys
+    /// via `#[serde(flatten)]`.
+    fn effective_sampling_param<T: Copy>(&self, configured: Option<T>, key: &str) -> Option<T> {
+        if self
+            .extra_body
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|obj| obj.contains_key(key))
+        {
+            None
+        } else {
+            configured
+        }
     }
 
     fn thinking_request_object(
@@ -1809,6 +1861,12 @@ struct ApiChatRequest {
     messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2330,6 +2388,12 @@ struct NativeChatRequest<T = Vec<NativeToolSpec>> {
     messages: Vec<NativeMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3304,6 +3368,9 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             // Non-streaming path; `usage` is on the final response body, not
             // gated on `stream_options.include_usage`.
@@ -3341,6 +3408,9 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
             reasoning_effort: self.reasoning_effort_for_model(model),
@@ -3419,6 +3489,9 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             reasoning_effort: self.reasoning_effort_for_model(model),
             tool_stream: if options_enabled {
                 self.tool_stream_for_tools(true)
@@ -4753,6 +4826,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
             reasoning_effort: self.reasoning_effort_for_model(model),
@@ -5100,6 +5176,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     model: model.clone(),
                     messages,
                     temperature: shape.temperature,
+                    top_p: provider.effective_sampling_param(provider.top_p, "top_p"),
+                    top_k: provider.effective_sampling_param(provider.top_k, "top_k"),
+                    min_p: provider.effective_sampling_param(provider.min_p, "min_p"),
                     reasoning_effort: reasoning_effort.clone(),
                     tool_stream: if options_enabled {
                         provider.tool_stream_for_tools(false)
@@ -5345,6 +5424,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 model: model.clone(),
                 messages,
                 temperature,
+                top_p: provider.effective_sampling_param(provider.top_p, "top_p"),
+                top_k: provider.effective_sampling_param(provider.top_k, "top_k"),
+                min_p: provider.effective_sampling_param(provider.min_p, "min_p"),
                 stream: Some(options_enabled),
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
@@ -5508,6 +5590,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 model: model.clone(),
                 messages: api_messages,
                 temperature,
+                top_p: provider.effective_sampling_param(provider.top_p, "top_p"),
+                top_k: provider.effective_sampling_param(provider.top_k, "top_k"),
+                min_p: provider.effective_sampling_param(provider.min_p, "min_p"),
                 stream: Some(options_enabled),
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
@@ -10777,6 +10862,9 @@ mod tests {
                 name: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(true),
             stream_options: Some(StreamOptionsBody {
                 include_usage: true,
@@ -10818,6 +10906,9 @@ mod tests {
             model: "gpt-4o".to_string(),
             messages: vec![],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -10840,6 +10931,9 @@ mod tests {
             model: "qwen".to_string(),
             messages: vec![],
             temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: None,
             stream_options: None,
             reasoning_effort: None,
@@ -10870,6 +10964,9 @@ mod tests {
             model: "qwen".to_string(),
             messages: vec![],
             temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: None,
             stream_options: None,
             reasoning_effort: None,
@@ -10930,6 +11027,9 @@ mod tests {
                 },
             ],
             temperature: Some(0.4),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -13430,6 +13530,9 @@ mod tests {
             model: "mistral-large-latest".to_string(),
             messages: provider.convert_messages_for_native(&messages, true),
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -14295,6 +14398,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -14321,6 +14427,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -14358,6 +14467,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -17950,6 +18062,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: None,
             stream_options: None,
             reasoning_effort: None,
@@ -17971,6 +18086,189 @@ mod tests {
             body.get("temperature").is_none(),
             "unset temperature must be omitted from the request body, got: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn sampling_params_reach_wire_across_chat_and_streaming_paths() {
+        use axum::{Json, Router, routing::post};
+        use futures_util::StreamExt as _;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use zeroclaw_api::tool::ToolSpec;
+
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |body: String| {
+                let captured = Arc::clone(&captured_for_route);
+                async move {
+                    let is_stream = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("stream").and_then(serde_json::Value::as_bool))
+                        .unwrap_or(false);
+                    captured.lock().unwrap().push(body);
+                    if is_stream {
+                        axum::response::IntoResponse::into_response((
+                            [("content-type", "text/event-stream")],
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+                        ))
+                    } else {
+                        axum::response::IntoResponse::into_response(Json(serde_json::json!({
+                            "choices": [{"message": {"content": "ok"}}]
+                        })))
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = OpenAiCompatibleModelProvider::builder("custom.local")
+            .display_name("Custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("k"))
+            .auth_style(AuthStyle::Bearer)
+            .top_p(Some(0.92))
+            .top_k(Some(0))
+            .min_p(Some(0.05))
+            .build();
+
+        let _ = provider
+            .chat_with_system(Some("sys"), "hello", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        let messages = vec![ChatMessage::user("hi")];
+        let tools = vec![ToolSpec::new(
+            "echo",
+            "Echo text",
+            serde_json::json!({"type": "object", "properties": {}}),
+        )];
+        let _ = provider
+            .chat(
+                ProviderChatRequest::new(&messages).with_tools(&tools),
+                "qwen3",
+                Some(0.7),
+            )
+            .await
+            .unwrap();
+
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "qwen3",
+            Some(0.7),
+            StreamOptions {
+                enabled: true,
+                count_tokens: false,
+            },
+        );
+        while stream.next().await.is_some() {}
+
+        let default_provider = OpenAiCompatibleModelProvider::builder("custom.default")
+            .display_name("Custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("k"))
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let _ = default_provider
+            .chat_with_system(None, "hello", "qwen3", None)
+            .await
+            .unwrap();
+
+        server.abort();
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        for (idx, raw) in bodies[..3].iter().enumerate() {
+            let json: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                json.get("top_p").and_then(serde_json::Value::as_f64),
+                Some(0.92),
+                "request {idx} missing top_p: {raw}"
+            );
+            assert_eq!(
+                json.get("top_k").and_then(serde_json::Value::as_u64),
+                Some(0),
+                "request {idx} missing top_k=0: {raw}"
+            );
+            assert_eq!(
+                json.get("min_p").and_then(serde_json::Value::as_f64),
+                Some(0.05),
+                "request {idx} missing min_p: {raw}"
+            );
+        }
+
+        let unset: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+        assert!(unset.get("top_p").is_none());
+        assert!(unset.get("top_k").is_none());
+        assert!(unset.get("min_p").is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_extra_overrides_sampling_params_without_duplicate_keys() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |body: String| {
+                let captured = Arc::clone(&captured_for_route);
+                async move {
+                    captured.lock().unwrap().push(body);
+                    Json(serde_json::json!({
+                        "choices": [{"message": {"content": "ok"}}]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = OpenAiCompatibleModelProvider::builder("custom.override")
+            .display_name("Custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("k"))
+            .auth_style(AuthStyle::Bearer)
+            .top_p(Some(0.9))
+            .top_k(Some(40))
+            .min_p(Some(0.05))
+            .extra_body(serde_json::json!({
+                "top_p": 0.75,
+                "min_p": 0.1
+            }))
+            .build();
+
+        let _ = provider
+            .chat_with_system(None, "hello", "qwen3", None)
+            .await
+            .unwrap();
+        server.abort();
+
+        let raw = captured.lock().unwrap()[0].clone();
+        assert_eq!(
+            raw.matches("\"top_p\"").count(),
+            1,
+            "raw JSON must not emit duplicate top_p keys: {raw}"
+        );
+        assert_eq!(
+            raw.matches("\"min_p\"").count(),
+            1,
+            "raw JSON must not emit duplicate min_p keys: {raw}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["top_p"], serde_json::json!(0.75));
+        assert_eq!(json["top_k"], serde_json::json!(40));
+        assert_eq!(json["min_p"], serde_json::json!(0.1));
     }
 
     #[test]
