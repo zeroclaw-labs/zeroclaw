@@ -8232,6 +8232,7 @@ mod tests {
                 "operator".to_string(),
             )]),
             interactive_clients: vec![client_id.to_string()],
+            device_refresh: true,
             ..zeroclaw_config::schema::OidcConfig::default()
         }
     }

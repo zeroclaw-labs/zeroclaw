@@ -1,6 +1,8 @@
 mod autom;
 mod parallel;
+mod perplexity;
 mod sofya;
+mod specstream;
 
 use super::web_search_provider_routing::{
     SearchStatus, WebSearchProviderRoute, resolve_web_search_provider,
@@ -204,21 +206,24 @@ impl SerplyConfigParseFailure {
 /// AnySearch (optional API key; anonymous access has a lower quota),
 /// Serply (Google web results, requires API key), Parallel (keyless), Keenable
 /// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
-/// (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
-/// or Yahoo results, requires API key), and Sofya (requires API key).
+/// (requires API key), SpecStream (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
+/// or Yahoo results, requires API key), Sofya (requires API key), and Perplexity
+/// (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, Autom and Sofya keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya and Perplexity keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
 /// override (`ZEROCLAW_web_search__anysearch_api_key`,
 /// `ZEROCLAW_web_search__serply_api_key`, `ZEROCLAW_web_search__keenable_api_key`,
 /// `ZEROCLAW_web_search__firecrawl_api_key`,
-/// `ZEROCLAW_web_search__autom_api_key`, `ZEROCLAW_web_search__sofya_api_key`):
+/// `ZEROCLAW_web_search__specstream_api_key`,
+/// `ZEROCLAW_web_search__autom_api_key`, `ZEROCLAW_web_search__sofya_api_key`,
+/// `ZEROCLAW_web_search__perplexity_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the runtime hands the effective value to the
 /// tool and the resolver uses it instead of the on-disk field for the lifetime
@@ -264,6 +269,10 @@ pub struct WebSearchTool {
     /// `Some(None)` for a blank override, `None` when no override is active
     /// and the key is resolved from `config.toml` at use time.
     firecrawl_api_key_override: Option<Option<String>>,
+    /// Effective SpecStream credential when
+    /// `ZEROCLAW_web_search__specstream_api_key` is applied by the config
+    /// loader, with the same shape as `firecrawl_api_key_override`.
+    specstream_api_key_override: Option<Option<String>>,
     /// Effective Autom credential when `ZEROCLAW_web_search__autom_api_key`
     /// is applied by the config loader, with the same states as
     /// `firecrawl_api_key_override`.
@@ -277,6 +286,10 @@ pub struct WebSearchTool {
     /// is applied by the config loader, with the same three states as
     /// `firecrawl_api_key_override`.
     sofya_api_key_override: Option<Option<String>>,
+    /// Effective Perplexity credential when
+    /// `ZEROCLAW_web_search__perplexity_api_key` is applied by the config
+    /// loader, with the same states as `firecrawl_api_key_override`.
+    perplexity_api_key_override: Option<Option<String>>,
 }
 
 impl WebSearchTool {
@@ -302,9 +315,11 @@ impl WebSearchTool {
             secrets_encrypt: false,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            specstream_api_key_override: None,
             autom_api_key_override: None,
             autom_engine_override: None,
             sofya_api_key_override: None,
+            perplexity_api_key_override: None,
         }
     }
 
@@ -340,6 +355,17 @@ impl WebSearchTool {
         config
             .prop_is_env_overridden(FIRECRAWL_API_KEY_PROP_PATH)
             .then(|| config.web_search.firecrawl_api_key.clone())
+    }
+
+    /// Read the Perplexity credential override state out of a loaded `Config`,
+    /// with the same contract as [`Self::firecrawl_api_key_override`] for
+    /// `ZEROCLAW_web_search__perplexity_api_key`.
+    pub fn perplexity_api_key_override(
+        config: &zeroclaw_config::schema::Config,
+    ) -> Option<Option<String>> {
+        config
+            .prop_is_env_overridden(perplexity::API_KEY_PROP_PATH)
+            .then(|| config.web_search.perplexity_api_key.clone())
     }
 
     /// Trust an extra PEM CA bundle for the SearXNG instance (`[web_search]
@@ -383,9 +409,11 @@ impl WebSearchTool {
             secrets_encrypt,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            specstream_api_key_override: None,
             autom_api_key_override: None,
             autom_engine_override: None,
             sofya_api_key_override: None,
+            perplexity_api_key_override: None,
         }
     }
 
@@ -439,6 +467,18 @@ impl WebSearchTool {
     /// at use time.
     pub fn with_firecrawl_api_key_override(mut self, override_key: Option<Option<String>>) -> Self {
         self.firecrawl_api_key_override =
+            override_key.map(|key| key.filter(|value| !value.is_empty()));
+        self
+    }
+
+    /// Carry the Perplexity env override into the tool, with the same
+    /// contract as [`Self::with_firecrawl_api_key_override`]. A blank value
+    /// stays an active override that means "not configured".
+    pub fn with_perplexity_api_key_override(
+        mut self,
+        override_key: Option<Option<String>>,
+    ) -> Self {
+        self.perplexity_api_key_override =
             override_key.map(|key| key.filter(|value| !value.is_empty()));
         self
     }
@@ -2382,7 +2422,7 @@ fn cap_provider_error(message: &str) -> String {
 }
 
 /// Header line for a rendered result list. Shared so the echoed query is
-/// bounded — and the wording stays identical — across all ten providers.
+/// bounded — and the wording stays identical — across providers.
 fn results_header(query: &str, provider: &str) -> String {
     format!(
         "Search results for: {} (via {provider})",
@@ -2392,7 +2432,7 @@ fn results_header(query: &str, provider: &str) -> String {
 
 /// The reply every provider returns when a search matched nothing.
 ///
-/// One shared function rather than ten copies: this path returns before
+/// One shared function: this path returns before
 /// [`render_results`], so it is the only place the echoed query is bounded at
 /// all, and a per-provider copy would be a per-provider chance to forget.
 fn no_results_message(query: &str) -> String {
@@ -2403,7 +2443,7 @@ fn no_results_message(query: &str) -> String {
 /// [`MAX_TOTAL_OUTPUT_CHARS`].
 ///
 /// Trimming happens at whole-result granularity so the model never receives a
-/// result cut off mid-field. Shared by all ten provider parsers — the cap must
+/// result cut off mid-field. Shared by the provider parsers — the cap must
 /// not depend on which provider answered.
 ///
 /// Every block line is flattened with [`single_line`] here, for the same
@@ -2900,9 +2940,19 @@ impl Tool for WebSearchTool {
             WebSearchProviderRoute::Parallel => self.search_parallel(parallel::URL, query).await?,
             WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
+            WebSearchProviderRoute::SpecStream => self.search_specstream(query).await?,
             WebSearchProviderRoute::Autom => self.search_autom(query).await?,
             WebSearchProviderRoute::Sofya => self.search_sofya(query).await?,
+            WebSearchProviderRoute::Perplexity => {
+                self.search_perplexity(perplexity::URL, query).await?
+            }
         };
+
+        // Result links count as seen for the fetch provenance rule; the
+        // runtime scopes a store only when that rule is on.
+        if let Some(store) = zeroclaw_api::link_provenance::LinkProvenance::current() {
+            crate::helpers::link_provenance::record_search_results(&store, query, &result);
+        }
 
         Ok(ToolResult {
             success: true,
@@ -3980,9 +4030,11 @@ mod tests {
             secrets_encrypt: false,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            specstream_api_key_override: None,
             autom_api_key_override: None,
             autom_engine_override: None,
             sofya_api_key_override: None,
+            perplexity_api_key_override: None,
         };
         let url = tool.resolve_searxng_instance_url().unwrap();
         assert_eq!(url, "https://searx.example.com");
@@ -8258,6 +8310,8 @@ searxng_instance_url = "https://searx.example"
 autom_api_key = "autom-from-disk"
 autom_engine = "bing"
 sofya_api_key = "sofya-from-disk"
+specstream_api_key = "specstream-from-disk"
+perplexity_api_key = "perplexity-from-disk"
 "#;
 
     /// Run every resolver that re-reads `config_path`, with no boot-time
@@ -8292,6 +8346,8 @@ sofya_api_key = "sofya-from-disk"
             ("searxng", required(tool.resolve_searxng_instance_url())),
             ("autom", required(tool.resolve_autom_engine_and_key())),
             ("sofya", required(tool.resolve_sofya_api_key())),
+            ("specstream", required(tool.resolve_specstream_api_key())),
+            ("perplexity", required(tool.resolve_perplexity_api_key())),
         ]
     }
 

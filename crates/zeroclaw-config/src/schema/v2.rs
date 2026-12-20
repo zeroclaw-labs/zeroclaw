@@ -383,7 +383,9 @@ impl V2Config {
         // all collapse into V3 [storage.<backend>.<alias>].
         fold_v2_storage_subsystems(&mut passthrough);
 
-        if let Some(channels_value) = channels {
+        // If both spellings are present, keep `channels_config` in
+        // passthrough so the existing duplicate-spelling checks can reject it.
+        if let Some(channels_value) = channels.or_else(|| passthrough.remove("channels_config")) {
             let mut peer_groups_for_fold = match passthrough.remove("peer_groups") {
                 Some(toml::Value::Table(t)) => t,
                 _ => toml::Table::new(),
