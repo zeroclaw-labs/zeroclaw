@@ -12452,6 +12452,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             if let Some(slot) = &self.goal_token {
                 let context = zeroclaw_runtime::goal_accounting::GoalForegroundContext::current()
                     .expect("cancellation fixture must run in the Goal foreground scope");
