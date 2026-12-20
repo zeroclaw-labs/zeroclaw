@@ -724,8 +724,13 @@ impl MariadbMemory {
             let score_expr = format!(
                 "CAST(
                   CASE WHEN :query = '' THEN 0.0 ELSE
-                    (CASE WHEN LOWER(m.`key`) LIKE :pattern {like_escape} THEN 2.0 ELSE 0.0 END +
-                     CASE WHEN LOWER(m.content) LIKE :pattern {like_escape} THEN 1.0 ELSE 0.0 END) / 3.0
+                    CASE
+                      WHEN LOWER(m.`key`) LIKE :pattern {like_escape}
+                       AND LOWER(m.content) LIKE :pattern {like_escape} THEN 1.0
+                      WHEN LOWER(m.`key`) LIKE :pattern {like_escape} THEN 0.75
+                      WHEN LOWER(m.content) LIKE :pattern {like_escape} THEN 0.5
+                      ELSE 0.0
+                    END
                   END
                 AS DOUBLE)"
             );
@@ -1696,6 +1701,11 @@ mod tests {
             assert!(
                 scored[0].score.unwrap() > scored[1].score.unwrap(),
                 "key matches must outrank content-only matches"
+            );
+            assert!(
+                scored[1].score.unwrap() >= 0.4,
+                "content-only matches must clear the default min_relevance_score: {:?}",
+                scored[1]
             );
 
             // Agent attribution: two agents may own the same key.
