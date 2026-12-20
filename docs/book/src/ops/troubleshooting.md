@@ -348,8 +348,8 @@ embedding_query_prefix = "query: "
 ```
 
 Include any spaces or line breaks the model expects between the prefix and the
-query. SQLite and Qdrant apply the prefix to vector recall. Lucid uses it for
-its local SQLite search. SQLite's keyword search uses the original query.
+query. SQLite and Qdrant apply the prefix to vector recall. SQLite's keyword
+search uses the original query.
 
 Restart ZeroClaw after changing the prefix. Stored memories are embedded from
 their original text, so you can reuse existing vectors when only the prefix

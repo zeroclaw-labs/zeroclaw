@@ -66,6 +66,10 @@ type ConfigDraftCtx = ConfigDraftState & {
   unstageTombstone: (path: string) => void;
   /** Drop everything. */
   discardAll: () => void;
+  /** Increments when the operator discards staged edits so mounted forms can
+   *  refresh their saved baseline. Save paths that also clear the store do
+   *  not change this value. */
+  discardGeneration: number;
   /** Drop no-op value drafts proven by an applied saved list, except paths held by another save. */
   reconcileSavedInputs: (
     saved: Readonly<Record<string, string>>,
@@ -86,6 +90,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
   const [drafts, setDrafts] = useState<Record<string, DraftEntry>>({});
   const [comments, setComments] = useState<ConfigDraftState['comments']>({});
   const [tombstones, setTombstones] = useState<ConfigDraftState['tombstones']>(() => new Map());
+  const [discardGeneration, setDiscardGeneration] = useState(0);
   const saveListeners = useRef(new Set<SaveListener>());
   const submitting = useRef(new Set<ReadonlySet<string>>());
 
@@ -150,6 +155,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
     setDrafts({});
     setComments({});
     setTombstones(new Map());
+    setDiscardGeneration((n) => n + 1);
   }, []);
 
   const reconcileSavedInputs = useCallback((
@@ -280,6 +286,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       stageTombstone,
       unstageTombstone,
       discardAll,
+      discardGeneration,
       reconcileSavedInputs,
       isSavingPath,
       subscribeToSave,
@@ -298,6 +305,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       stageTombstone,
       unstageTombstone,
       discardAll,
+      discardGeneration,
       reconcileSavedInputs,
       isSavingPath,
       subscribeToSave,
