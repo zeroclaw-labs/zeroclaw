@@ -2432,6 +2432,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             &mut settled_attempts,
@@ -5595,6 +5596,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 &route.model,
