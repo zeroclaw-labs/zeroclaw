@@ -243,6 +243,7 @@ impl ResolvedModelAccess<'_> {
         let dispatcher = ProviderDispatch::from_ref(self.model_provider);
         let scope = Arc::new(zeroclaw_providers::dispatch::AccountedChatScope::new());
         crate::agent::cost::register_goal_attempt_scope(&scope);
+        let mut unsettled = crate::agent::cost::SettleIfDropped::new(&scope);
         let mut dispatch_polled = false;
         let outcome = {
             // Drop the provider future before taking the scope so an in-flight
@@ -271,10 +272,10 @@ impl ResolvedModelAccess<'_> {
         let result = match outcome {
             Ok(result) => result,
             Err(interruption) => {
-                let accounting = scope.take();
                 // Goal operations must settle known attempts before fencing a
-                // successor. Ordinary turns retain their prior drop behavior.
+                // successor. The drop guard settles ordinary attempts.
                 if dispatch_polled && crate::agent::cost::goal_operation_accounting_is_scoped() {
+                    let accounting = scope.take();
                     let attempts = accounting.attempts();
                     extend_rejected_summaries(settled_out, attempts);
                     crate::agent::cost::settle_interrupted_provider_attempts(attempts)
@@ -298,6 +299,7 @@ impl ResolvedModelAccess<'_> {
                 return Err(interruption.into());
             }
         };
+        unsettled.disarm();
         if result.is_ok() {
             scope.mark_logical_success();
         }
@@ -884,6 +886,57 @@ mod run_model_query_tests {
 
         fn alias(&self) -> &str {
             "semantic-empty-test"
+        }
+    }
+
+    /// Answers empty once (billed, then retried by Reliable), and never
+    /// answers the retry.
+    struct EmptyThenHangProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for EmptyThenHangProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(ChatResponse {
+                text: None,
+                tool_calls: Vec::new(),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl Attributable for EmptyThenHangProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "empty-then-hang-test"
         }
     }
 
@@ -2029,6 +2082,77 @@ mod run_model_query_tests {
                 next.release_unstarted().await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_run_model_query_still_bills_its_finished_attempts() {
+        assert_interrupted_query_bills_finished_attempts(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_controlled_model_query_timeout_still_bills_its_finished_attempts() {
+        assert_interrupted_query_bills_finished_attempts(true).await;
+    }
+
+    async fn assert_interrupted_query_bills_finished_attempts(controlled: bool) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reliable = ReliableModelProvider::new(
+            "reliable",
+            vec![(
+                "primary".to_string(),
+                Box::new(EmptyThenHangProvider {
+                    calls: Arc::clone(&calls),
+                }) as Box<dyn ModelProvider>,
+            )],
+            1,
+            1,
+        );
+        let messages = [ChatMessage::user("hi")];
+        let ctx = ToolLoopCostTrackingContext::usage_only();
+        let turn_usage = Arc::clone(&ctx.turn_usage);
+
+        let mut summaries = Vec::new();
+        let timeout = std::time::Duration::from_millis(200);
+        let query = TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
+            ResolvedModelAccess {
+                model_provider: &reliable,
+                provider_name: "reliable",
+                model: "test-model",
+                dispatch_model: "test-model",
+                temperature: None,
+            }
+            .run_model_query_controlled(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                &mut summaries,
+                super::ModelQueryControl {
+                    deadline: controlled.then(|| tokio::time::Instant::now() + timeout),
+                    cancellation_token: None,
+                },
+            )
+            .await
+        });
+        let outcome =
+            tokio::time::timeout(if controlled { 10 * timeout } else { timeout }, query).await;
+
+        if controlled {
+            let error = outcome.expect("outer watchdog must not fire").unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<super::ModelQueryInterruption>(),
+                Some(super::ModelQueryInterruption::TimedOut)
+            ));
+        } else {
+            assert!(outcome.is_err(), "the caller times out and drops the query");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let recorded = *turn_usage.lock();
+        assert_eq!(recorded.input_tokens, 80);
+        assert_eq!(recorded.output_tokens, 5);
+        assert_eq!(recorded.last_input_tokens, 0);
     }
 
     #[tokio::test]
