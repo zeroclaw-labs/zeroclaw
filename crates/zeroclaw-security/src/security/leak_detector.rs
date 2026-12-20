@@ -322,6 +322,42 @@ impl LeakDetector {
         }
     }
 
+    // PEM-encoded private keys
+    const PRIVATE_KEYS: [(&'static str, &'static str, &'static str); 4] = [
+        (
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+            "RSA private key",
+        ),
+        (
+            "-----BEGIN EC PRIVATE KEY-----",
+            "-----END EC PRIVATE KEY-----",
+            "EC private key",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----",
+            "Private key",
+        ),
+        (
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----END OPENSSH PRIVATE KEY-----",
+            "OpenSSH private key",
+        ),
+    ];
+
+    /// Complete PEM blocks have already been redacted. A remaining opener
+    /// marks a suffix that is unsafe to send to a streaming provider.
+    pub fn hold_unfinished_private_keys(redacted: &mut String) {
+        if let Some(start) = Self::PRIVATE_KEYS
+            .iter()
+            .filter_map(|(begin, _, _)| redacted.find(begin))
+            .min()
+        {
+            redacted.truncate(start);
+        }
+    }
+
     /// Check for private keys.
     fn check_private_keys(
         &self,
@@ -330,31 +366,7 @@ impl LeakDetector {
         patterns: &mut Vec<String>,
         redactions: &mut Vec<Redaction>,
     ) {
-        // PEM-encoded private keys
-        let key_patterns = [
-            (
-                "-----BEGIN RSA PRIVATE KEY-----",
-                "-----END RSA PRIVATE KEY-----",
-                "RSA private key",
-            ),
-            (
-                "-----BEGIN EC PRIVATE KEY-----",
-                "-----END EC PRIVATE KEY-----",
-                "EC private key",
-            ),
-            (
-                "-----BEGIN PRIVATE KEY-----",
-                "-----END PRIVATE KEY-----",
-                "Private key",
-            ),
-            (
-                "-----BEGIN OPENSSH PRIVATE KEY-----",
-                "-----END OPENSSH PRIVATE KEY-----",
-                "OpenSSH private key",
-            ),
-        ];
-
-        for (begin, end, name) in key_patterns {
+        for (begin, end, name) in Self::PRIVATE_KEYS {
             let mut search_from = 0;
             let mut matched = false;
 
