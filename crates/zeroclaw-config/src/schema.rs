@@ -10000,6 +10000,7 @@ pub struct WebSearchConfig {
     pub codex_model: Option<String>,
     /// Explicit native Codex OAuth profile to charge for search. Does not switch the chat's account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "external_auth_store"]
     pub codex_auth_profile: Option<String>,
     /// Brave Search API key (required if search_provider is "brave")
     #[serde(default)]
