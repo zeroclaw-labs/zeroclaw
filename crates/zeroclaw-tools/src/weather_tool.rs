@@ -237,11 +237,11 @@ impl WeatherTool {
 
         let snow_note = if day.total_snow_cm != "0.0" && day.total_snow_cm != "0" {
             if metric {
-                format!(" | Snow: {} cm", day.total_snow_cm)
+                format!("Snow: {} cm | ", day.total_snow_cm)
             } else {
                 // convert cm → inches for imperial display
                 let cm: f64 = day.total_snow_cm.parse().unwrap_or(0.0);
-                format!(" | Snow: {:.1} in", cm / 2.54)
+                format!("Snow: {:.1} in | ", cm / 2.54)
             }
         } else {
             String::new()
@@ -752,6 +752,29 @@ mod tests {
         day.total_snow_cm = "2.54".into();
         let out = WeatherTool::format_day(&day, false, false);
         assert!(out.contains("1.0 in"));
+    }
+
+    #[test]
+    fn format_day_snow_note_is_separated_from_neighbours() {
+        let mut day = make_day("2026-03-21");
+        day.total_snow_cm = "5.0".into();
+        let metric = WeatherTool::format_day(&day, true, false);
+        assert!(
+            metric.contains("Sun: 8.5h | Snow: 5.0 cm | Sunrise: 06:00 AM"),
+            "{metric}"
+        );
+        let imperial = WeatherTool::format_day(&day, false, false);
+        assert!(
+            imperial.contains("Sun: 8.5h | Snow: 2.0 in | Sunrise: 06:00 AM"),
+            "{imperial}"
+        );
+    }
+
+    #[test]
+    fn format_day_without_snow_keeps_single_separator() {
+        let day = make_day("2026-03-21");
+        let out = WeatherTool::format_day(&day, true, false);
+        assert!(out.contains("Sun: 8.5h | Sunrise: 06:00 AM"), "{out}");
     }
 
     #[test]
