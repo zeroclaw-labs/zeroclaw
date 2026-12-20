@@ -273,6 +273,7 @@ async fn isolated_sop_reassembly_status(
             risk_profile: "step-policy".into(),
             memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
                 backend: zeroclaw_config::multi_agent::MemoryBackendKind::Markdown,
+                ..Default::default()
             },
             ..Default::default()
         },
