@@ -24,6 +24,8 @@ tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI fo
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
+
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.
 tool-channel-room-param-action = Room-management action to perform.
 tool-channel-room-param-channel = Active channel key such as 'matrix.default'.
@@ -301,6 +303,12 @@ tool-web-search-tool-error-firecrawl-invalid-response = Invalid Firecrawl API re
 tool-web-search-tool-error-firecrawl-api = Firecrawl search returned an error: { $message }
 tool-web-search-tool-firecrawl-no-title = No title
 tool-web-search-tool-firecrawl-no-error-details = (no message)
+tool-web-search-tool-error-specstream-api-key-not-configured = SpecStream API key not configured. Set [web_search] specstream_api_key in config.toml (or ZEROCLAW_web_search__specstream_api_key). Create one at https://specstream.ai
+tool-web-search-tool-error-specstream-api-key-decrypted-empty = SpecStream API key not configured (decrypted value is empty)
+tool-web-search-tool-error-specstream-config-read = Failed to read config file { $path } for SpecStream API key: { $error }
+tool-web-search-tool-error-specstream-config-parse = Failed to parse config file { $path } for SpecStream API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-specstream-config-parse-line = , line={ $line }
+tool-web-search-tool-error-specstream-invalid-response = Invalid SpecStream API response
 tool-web-search-tool-error-autom-api-key-not-configured = Autom API key not configured. Set [web_search] autom_api_key in config.toml (or ZEROCLAW_web_search__autom_api_key). Obtain one at https://autom.dev
 tool-web-search-tool-error-autom-api-key-decrypted-empty = Autom API key not configured (decrypted value is empty)
 tool-web-search-tool-error-autom-config-read = Failed to read config file { $path } for Autom API key: { $error }
