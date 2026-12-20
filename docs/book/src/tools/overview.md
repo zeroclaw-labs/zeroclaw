@@ -137,13 +137,14 @@ The following built-in capabilities are available when compiled and selected, wh
 | Tool | What it does |
 |---|---|
 | `shell` | Execute a shell command in the workspace directory. Subject to command allow/deny lists |
-| `file_read` | Read a file with line numbers; supports partial reads and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise) |
+| `file_read` | Read a file with line numbers; supports partial reads and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise). Image files are rejected; use `read_image` to view them |
+| `read_image` | Load a png, jpeg, webp, gif, or tiff into visual context. png, jpeg, webp, and gif are attached directly. tiff is transcoded to png first, because the vision path does not accept it. The image is declared as an attachment on the tool result and sent to vision-capable models on the next call of this turn. Direct images and transcoded PNGs must fit the shared provider payload ceiling (7.5 MiB raw); TIFF input remains capped at 10 MiB. TIFF conversion stays in bounded turn-local memory and creates no scratch file. Use `image_info` for metadata only |
 | `file_write` | Write a file (same path constraint) |
 | `file_edit` | Replace an exact string match in a file with new content |
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, Autom, Sofya, or Codex (opt-in subscription) |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, Perplexity, or Codex (opt-in subscription) |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -177,6 +178,33 @@ timeout_secs = 60
 Choosing the billed account is a separate permission: a delegated `web_search.*` config writer can tune search but cannot change `web_search.codex_auth_profile` or replace the entire section without an additional exact grant for the binding. This changes whole-section writes on upgrade even when Codex search is disabled. Existing delegates can still update non-billing fields individually. Administrators and unrestricted config writers retain access. After a change of billing profile, a retained search tool refuses lookups until rebuilt on reload; it cannot switch accounts mid-conversation.
 
 Each tool call sends the explicit query (not chat history, workspace files, or other tools) to the native ChatGPT Codex endpoint. It reads only the named ZeroClaw Codex OAuth profile, never switches the active profile, and uses neither the Codex CLI nor a custom gateway. Subscription search requires a locally stored OAuth access token (plaintext or ZeroClaw-encrypted). It rejects a 1Password (`op://`) reference before invoking `op`, charging an action, or sending a request. The CLI and WebUI quota checks still report their own selected account, not the last search account. The lookup does not refresh an expired token. For the example above, refresh the research profile explicitly with `zeroclaw auth refresh --model-provider openai-codex --profile research`. If refresh cannot renew it (for example, the token expired before the stored expiry), sign in again with `zeroclaw auth login --model-provider openai-codex --profile research`. For login, use the short name (`research`), not the full ID (`openai-codex:research`). Login activates that profile; use `zeroclaw auth use` to restore the previous chat profile if needed. Search uses the `tool.web_search` proxy policy; quota checks continue to use `model_provider.openai`. A lookup consumes one action when the request is dispatched, even if the transport fails or the answer lacks citations. A local rejection (such as a missing profile) does not consume an action. OpenAI may perform multiple searches within one request. The reply is JSON text: `answer`, URL `citations`, and `additional_sources` (consulted URLs, not necessarily cited). Answers longer than 4,000 characters return the first 4,000 characters followed by `[excerpt truncated]`; the source lists still describe the full answer. `max_results` limits the combined source list (1–10), not upstream searches. No snippets or rankings are inferred. Missing auth, timeout, or missing evidence of a completed cited search is an error, not a fallback. Restore your previous `search_provider` to switch back.
+
+### Keenable provider
+
+Keenable is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "keenable"
+# Optional; omit to use Keenable's keyless endpoint, rate limited per IP address.
+keenable_api_key = "..."
+```
+
+Search queries, the configured result limit and a fixed
+`X-Keenable-Title: zeroclaw` header are sent to
+`https://api.keenable.ai/v1/search/public`. When `keenable_api_key` is
+configured, ZeroClaw sends them to `https://api.keenable.ai/v1/search` instead,
+with the key in an `X-API-Key` header. Keenable
+[logs every request](https://docs.keenable.ai/data-privacy), with or without a
+key, including the query, the results, and the caller's IP address and user
+agent, and sets no fixed retention period. Queries may be retained and used to
+improve Keenable's service and train its models under its
+[Terms of Service](https://keenable.ai/terms) and
+[Privacy Policy](https://keenable.ai/privacy). Keenable's zero data retention
+option is an Enterprise agreement tied to an API key, so keyless requests are
+never covered by it. Selecting this provider sends search queries to a
+third-party service. It does not change the default provider and is not used as
+an automatic fallback.
 
 ### AnySearch provider
 
@@ -216,6 +244,27 @@ key. Selecting this provider
 sends search queries to a third-party service. It does not change the default
 provider and is not used as an automatic fallback.
 
+### SpecStream provider
+
+[SpecStream](https://specstream.ai/docs) is an explicit, opt-in backend for
+`web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "specstream"
+specstream_api_key = "..."
+```
+
+The key can also come from `ZEROCLAW_web_search__specstream_api_key`. Search
+queries and the configured result limit are sent to
+`https://api.specstream.ai/v1/web-search` with the fast speed tier, which costs
+$1 per 1,000 searches. ZeroClaw sends the key only as a Bearer authorization
+header and does not follow redirects. Each result is a title, URL, and short
+snippet like the other providers. Selecting this provider sends search queries
+to a third-party service under SpecStream's
+[Terms](https://specstream.ai/terms) and
+[Privacy Policy](https://specstream.ai/privacy). It does not change the default
+provider and is not used as an automatic fallback.
 ### Autom provider
 
 [Autom](https://autom.dev) is an explicit, opt-in backend for `web_search_tool`
@@ -264,6 +313,39 @@ logs kept up to 30 days ([privacy policy](https://sofya.co/privacy)). Selecting
 this provider sends search queries to a third-party service. It does not change
 the default provider and is not used as an automatic fallback.
 
+### Perplexity provider
+
+Perplexity is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "perplexity"
+perplexity_api_key = "..."
+```
+
+Search queries and the configured result limit are sent to
+`https://api.perplexity.ai/search`, the
+[Perplexity Search API](https://docs.perplexity.ai/api-reference/search-post).
+ZeroClaw sends the key only as a Bearer authorization header. Each result has a
+title and URL. A snippet appears when available. A query longer than 8192
+bytes is shortened to at most 8192 UTF-8 bytes.
+
+The
+[Search Addendum](https://www.perplexity.ai/hub/legal/perplexity-api-terms-of-service-search)
+to the Perplexity API terms governs this endpoint. It defines Search Data as
+"Input and Output". It says that Perplexity "may retain, copy, distribute and
+otherwise use Search Data". The stated purpose is "its lawful business
+purposes, including the improvement and development of products and
+services". It also says that
+the customer "shall not submit Personal Data" without written authorization
+from Perplexity. Do not put personal data in queries when this provider is
+selected.
+
+Selecting this provider sends search queries to a third-party service. It does
+not change the default provider and is not used as an automatic fallback. This
+key is separate from any `[providers.models.perplexity.<alias>]` model
+provider key.
+
 Additional first-party built-ins, included in full but not in minimal:
 
 | Tool | Notes |
@@ -272,6 +354,8 @@ Additional first-party built-ins, included in full but not in minimal:
 | `schedule` | Shell-only one-shot/recurring scheduling |
 | `memory_export`, `memory_purge` | Long-term memory management |
 | `spawn_subagent`, `delegate` | Run a subtask in a child agent |
+
+When you supply both `namespace` and `session_id`, `memory_purge` deletes matching memories in the namespace first, then any remaining memories in the session. If the session purge fails, the first deletion still takes effect. The error includes the namespace, the number of memories already removed and the session failure.
 
 Selected tools also retain these prerequisites:
 
