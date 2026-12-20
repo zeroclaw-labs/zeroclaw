@@ -195,6 +195,8 @@ pub struct AcpSessionSummary {
     pub session_uuid: String,
     /// Owning principal (RFC 7141). `None` = unscoped/legacy row.
     pub principal_id: Option<String>,
+    /// Generated WebChat title imported separately from the user's editable name.
+    pub title: Option<String>,
     pub agent_alias: String,
     pub workspace_dir: String,
     pub token_count: u64,
@@ -340,8 +342,8 @@ impl AcpSessionStore {
             tx.execute(
                 "INSERT INTO acp_sessions
                     (session_uuid, agent_alias, workspace_dir, name, interaction_surface,
-                     created_at, last_activity, principal_id, trim_breadcrumb)
-                 VALUES (?1, ?2, ?3, ?4, 'webchat', ?5, ?6, ?7, ?8)",
+                     created_at, last_activity, principal_id, trim_breadcrumb, title)
+                 VALUES (?1, ?2, ?3, ?4, 'webchat', ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id,
                     alias,
@@ -351,6 +353,7 @@ impl AcpSessionStore {
                     metadata.last_activity.to_rfc3339(),
                     metadata.principal_id,
                     breadcrumb,
+                    metadata.title,
                 ],
             )?;
             let session_row = tx.last_insert_rowid();
@@ -402,6 +405,7 @@ impl AcpSessionStore {
                  agent_alias   TEXT NOT NULL,
                  workspace_dir TEXT NOT NULL,
                  name          TEXT,
+                 title         TEXT,
                  interaction_surface TEXT,
                  token_count   INTEGER NOT NULL DEFAULT 0,
                  killed_at     TEXT,
@@ -475,7 +479,7 @@ impl AcpSessionStore {
 
         Self::ensure_interaction_surface_column(&conn)
             .context("Failed to migrate ACP session interaction surface")?;
-        Self::ensure_name_column(&conn).context("Failed to migrate ACP session name")?;
+        Self::ensure_label_columns(&mut conn).context("Failed to migrate ACP session labels")?;
 
         Self::ensure_projected_message_count_columns(&conn)
             .context("Failed to migrate ACP session projected message count")?;
@@ -628,27 +632,23 @@ impl AcpSessionStore {
         }
     }
 
-    fn ensure_name_column(conn: &Connection) -> Result<()> {
-        if conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('acp_sessions') WHERE name = 'name'",
-                [],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some()
-        {
-            return Ok(());
-        }
-        match conn.execute("ALTER TABLE acp_sessions ADD COLUMN name TEXT", []) {
-            Ok(_) => Ok(()),
-            Err(rusqlite::Error::SqliteFailure(_, Some(ref message)))
-                if message == "duplicate column name: name" =>
-            {
-                Ok(())
+    fn ensure_label_columns(conn: &mut Connection) -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (column, migration) in [
+            ("name", "ALTER TABLE acp_sessions ADD COLUMN name TEXT"),
+            ("title", "ALTER TABLE acp_sessions ADD COLUMN title TEXT"),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('acp_sessions') WHERE name = ?1)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(migration)?;
             }
-            Err(error) => Err(error.into()),
         }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Idempotent migration for the host-validated interaction surface bound
@@ -1847,7 +1847,8 @@ impl AcpSessionStore {
                         s.last_activity,
                         s.projected_message_count AS message_count,
                         s.principal_id,
-                        s.name
+                        s.name,
+                        s.title
                  FROM acp_sessions s
                  WHERE s.killed_at IS NULL AND (NOT ?1 OR s.principal_id IS ?2) AND (?3 IS NULL OR s.interaction_surface = ?3)
                  ORDER BY s.last_activity DESC, s.session_uuid",
@@ -1868,6 +1869,7 @@ impl AcpSessionStore {
                         row.get::<_, i64>(6)?,
                         row.get::<_, Option<String>>(7)?,
                         row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
                     ))
                 },
             )
@@ -1885,6 +1887,7 @@ impl AcpSessionStore {
                 msg_count,
                 principal_id,
                 name,
+                title,
             ) = row.context("Failed to read ACP session row")?;
             out.push((
                 AcpSessionSummary {
@@ -1892,6 +1895,7 @@ impl AcpSessionStore {
                     last_activity: parse_ts(&activity_s, "last_activity", &session_uuid),
                     session_uuid,
                     principal_id,
+                    title,
                     agent_alias,
                     workspace_dir,
                     token_count: token_count.max(0) as u64,
@@ -1922,7 +1926,8 @@ impl AcpSessionStore {
                         s.created_at,
                         s.last_activity,
                         s.projected_message_count AS message_count,
-                        s.principal_id
+                        s.principal_id,
+                        s.title
                  FROM acp_sessions s
                  WHERE s.agent_alias = ?1 AND s.killed_at IS NULL
                  ORDER BY s.last_activity DESC",
@@ -1940,6 +1945,7 @@ impl AcpSessionStore {
                     row.get::<_, String>(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             })
             .context("Failed to query live ACP sessions for agent")?;
@@ -1955,12 +1961,14 @@ impl AcpSessionStore {
                 activity_s,
                 msg_count,
                 principal_id,
+                title,
             ) = row.context("Failed to read live ACP session row")?;
             out.push(AcpSessionSummary {
                 created_at: parse_ts(&created_s, "created_at", &session_uuid),
                 last_activity: parse_ts(&activity_s, "last_activity", &session_uuid),
                 session_uuid,
                 principal_id,
+                title,
                 agent_alias: owner_alias,
                 workspace_dir,
                 token_count: token_count.max(0) as u64,
@@ -3834,7 +3842,8 @@ impl AcpSessionStore {
                         s.created_at,
                         s.last_activity,
                         s.projected_message_count AS message_count,
-                        s.principal_id
+                        s.principal_id,
+                        s.title
                  FROM acp_sessions s
                  WHERE s.agent_alias = ?1
                  ORDER BY s.last_activity DESC",
@@ -3852,6 +3861,7 @@ impl AcpSessionStore {
                     row.get::<_, String>(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             })
             .context("Failed to query ACP sessions for agent")?;
@@ -3867,12 +3877,14 @@ impl AcpSessionStore {
                 activity_s,
                 msg_count,
                 principal_id,
+                title,
             ) = row.context("Failed to read ACP session row")?;
             out.push(AcpSessionSummary {
                 created_at: parse_ts(&created_s, "created_at", &session_uuid),
                 last_activity: parse_ts(&activity_s, "last_activity", &session_uuid),
                 session_uuid,
                 principal_id,
+                title,
                 agent_alias,
                 workspace_dir,
                 token_count: token_count.max(0) as u64,
@@ -4985,7 +4997,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_gateway_import_preserves_owner_name_and_timestamps() {
+    fn legacy_gateway_import_preserves_owner_labels_and_timestamps() {
         use crate::session_backend::SessionBackend;
         use crate::session_sqlite::SqliteSessionBackend;
 
@@ -4999,6 +5011,11 @@ mod tests {
             .append(key, &ChatMessage::assistant("answer"))
             .unwrap();
         legacy.set_session_principal(key, "owner").unwrap();
+        assert!(
+            legacy
+                .set_generated_session_title(key, "Planning", legacy.transcript_token(key))
+                .unwrap()
+        );
         legacy.set_session_name(key, "Project").unwrap();
         let fixture = Connection::open(SqliteSessionBackend::db_path(dir.path())).unwrap();
         fixture.execute(
@@ -5029,6 +5046,7 @@ mod tests {
         };
         assert_eq!(session.session_uuid, "private");
         assert_eq!(name.as_deref(), Some("Project"));
+        assert_eq!(session.title.as_deref(), Some("Planning"));
         assert_eq!(session.created_at.to_rfc3339(), created);
         assert_eq!(session.last_activity.to_rfc3339(), replied);
 
@@ -5070,10 +5088,13 @@ mod tests {
         assert_eq!(store.delete_sessions_by_agent("alpha").unwrap(), 1);
         drop(store);
 
-        // Simulate upgrading a ledger written before it tracked pending imports.
+        // Simulate upgrading a store from before pending imports and generated titles.
         Connection::open(dir.path().join("sessions/acp-sessions.db"))
             .unwrap()
-            .execute_batch("ALTER TABLE acp_legacy_gateway_imports DROP COLUMN pending")
+            .execute_batch(
+                "ALTER TABLE acp_legacy_gateway_imports DROP COLUMN pending;
+                 ALTER TABLE acp_sessions DROP COLUMN title;",
+            )
             .unwrap();
         let reopened = AcpSessionStore::new(dir.path()).unwrap();
         assert_eq!(

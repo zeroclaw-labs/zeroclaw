@@ -1783,11 +1783,12 @@ pub(crate) async fn sessions_list(
         (None, Some(Extension(CutoverWebChat { store, .. }))) => {
             let legacy_state = state.clone();
             webchat_store_result(&state, &headers, store, move |s| {
+                let show_titles = legacy_state.config.read().gateway.session_titles;
                 let mut sessions = s
                     .operator_webchats()?
                     .into_iter()
                     .map(|(session, name)| {
-                        json!({
+                        let mut entry = json!({
                             "session_id": session.session_uuid,
                             "session_key": format!("{}{}", crate::GW_SESSION_PREFIX, session.session_uuid),
                             "channel_id": null,
@@ -1795,8 +1796,9 @@ pub(crate) async fn sessions_list(
                             "created_at": session.created_at,
                             "last_activity": session.last_activity,
                             "message_count": session.message_count,
-                            "name": name,
-                        })
+                        });
+                        crate::api::add_session_labels(&mut entry, name, session.title, show_titles);
+                        entry
                     })
                     .collect::<Vec<_>>();
                 sessions.extend(crate::api::legacy_session_list(&legacy_state, false));

@@ -2015,6 +2015,21 @@ pub async fn handle_api_sessions_list(
     Json(serde_json::json!({ "sessions": legacy_session_list(&state, true) })).into_response()
 }
 
+pub(crate) fn add_session_labels(
+    entry: &mut serde_json::Value,
+    name: Option<String>,
+    title: Option<String>,
+    show_titles: bool,
+) {
+    if let Some(name) = name {
+        entry["name"] = serde_json::Value::String(name);
+    }
+    // Disabling generated titles restores the id label without deleting the title.
+    if show_titles && let Some(title) = title.filter(|title| !title.is_empty()) {
+        entry["title"] = serde_json::Value::String(title);
+    }
+}
+
 pub(crate) fn legacy_session_list(
     state: &AppState,
     include_webchat: bool,
@@ -2060,16 +2075,12 @@ pub(crate) fn legacy_session_list(
                 "agent_alias": agent_alias,
                 "channel_id": meta.channel_id,
             });
-            if let Some(name) = meta.name {
-                entry["name"] = serde_json::Value::String(name);
-            }
-            // A generated title is listed only while titling is on, so turning
-            // it off restores the id label without deleting stored titles.
-            if config.gateway.session_titles
-                && let Some(title) = meta.title.filter(|title| !title.is_empty())
-            {
-                entry["title"] = serde_json::Value::String(title);
-            }
+            add_session_labels(
+                &mut entry,
+                meta.name,
+                meta.title,
+                config.gateway.session_titles,
+            );
             entry
         })
         .collect()
@@ -4742,14 +4753,34 @@ pub(crate) mod tests {
         );
         backend.set_session_name("gw_named", "Billing DB").unwrap();
 
-        let listed = |enabled: bool| {
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        store
+            .import_legacy_gateway_sessions(backend.as_ref(), |_| {
+                ("default".into(), tmp.path().into())
+            })
+            .unwrap();
+        let listed = |cutover: bool, enabled: bool| {
             let mut config = zeroclaw_config::schema::Config::default();
             config.gateway.session_titles = enabled;
             let state = test_state_with_session_backend(config, backend.clone());
+            let cutover = cutover.then(|| {
+                axum::Extension(crate::dashboard_core::CutoverWebChat {
+                    store: Arc::clone(&store),
+                    turns: Arc::new(crate::acp::AcpTurnHub::new(Arc::clone(
+                        &state.session_queue,
+                    ))),
+                })
+            });
             async move {
-                let response = handle_api_sessions_list(State(state), HeaderMap::new())
-                    .await
-                    .into_response();
+                let response = crate::dashboard_core::sessions_list(
+                    State(state),
+                    cutover,
+                    None,
+                    None,
+                    HeaderMap::new(),
+                )
+                .await;
                 assert_eq!(response.status(), StatusCode::OK);
                 let json = response_json(response).await;
                 let row = |id: &str| {
@@ -4765,15 +4796,17 @@ pub(crate) mod tests {
             }
         };
 
-        let (titled, named) = listed(true).await;
-        assert_eq!(titled["title"], "Postgres migration");
-        assert!(titled.get("name").is_none());
-        assert_eq!(named["name"], "Billing DB");
-        assert!(named.get("title").is_none());
+        for cutover in [false, true] {
+            let (titled, named) = listed(cutover, false).await;
+            assert!(titled.get("title").is_none());
+            assert_eq!(named["name"], "Billing DB");
 
-        // Turned off: the id label comes back and the stored title survives.
-        let (titled, _) = listed(false).await;
-        assert!(titled.get("title").is_none());
+            let (titled, named) = listed(cutover, true).await;
+            assert_eq!(titled["title"], "Postgres migration");
+            assert!(titled.get("name").is_none());
+            assert_eq!(named["name"], "Billing DB");
+            assert!(named.get("title").is_none());
+        }
         assert_eq!(
             backend
                 .get_session_metadata("gw_titled")
