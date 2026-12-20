@@ -2150,10 +2150,6 @@ impl Tool for A2aCancelTool {
 
 #[cfg(test)]
 mod tests {
-    // A2aHttpClient does not impl Debug, so tests use `.err().expect(...)` to
-    // surface the error text of a failed construction/call (`unwrap_err` needs
-    // `T: Debug`). This is the idiomatic pattern here; keep the lint off.
-    #![allow(clippy::err_expect)]
     use super::*;
     use serial_test::serial;
     use zeroclaw_api::a2a_wire::{AgentCard, AgentInterface};
@@ -3518,8 +3514,7 @@ mod tests {
         // `resolved = None` → literal-IP branch.
         let err = client
             .pinned_client(&url, None)
-            .err()
-            .expect("literal-IP under active proxy must fail closed");
+            .expect_err("literal-IP under active proxy must fail closed");
         assert!(
             err.to_string().contains("proxy"),
             "literal-IP must fail closed under an active runtime proxy: {err}"
@@ -3958,54 +3953,45 @@ mod tests {
         assert!(shared.lock().is_empty());
     }
 
-    #[test]
+    #[tokio::test]
     #[serial(a2a)]
-    fn cancel_keeps_route_when_nonterminal() {
-        // B2: cancel must evict the route only when the returned state is
-        // terminal. A nonterminal cancellation response (spec allows it) keeps
-        // its exact route so a later poll/retry lands on the same endpoint.
-        // This mirrors the production `task.status.state.is_terminal()` guard
-        // in cancel(); the two branches below prove the semantics.
-        let shared = test_route_cache();
-        let config = LiveConfig::new(Config::default()).handle();
-        let client = A2aHttpClient::new(config, 30, None, false, shared.clone()).unwrap();
-        let route = RouteHandle {
-            rpc_url: "https://peer.example.com/a2a/beta".to_string(),
-            tenant: Some("t-beta".into()),
-            inserted_at: std::time::Instant::now(),
-        };
-        client.route_cache.lock().insert(
-            (
-                "local".to_string(),
-                "assistant".to_string(),
-                "task-77".to_string(),
-            ),
-            route,
+    async fn cancel_keeps_route_when_nonterminal() {
+        let server = MockServer::start().await;
+        let config = LiveConfig::new(test_config(&server)).handle();
+        let cache = test_route_cache();
+        cache.lock().insert(
+            ("local".into(), "assistant".into(), "task-77".into()),
+            RouteHandle {
+                rpc_url: format!("{}/original-route", server.uri()),
+                tenant: Some("tenant-a".into()),
+                inserted_at: std::time::Instant::now(),
+            },
         );
-
-        // Non-terminal cancel response (state not terminal) → route retained.
-        let is_terminal_state = false;
-        if is_terminal_state {
-            client
-                .route_cache
-                .lock()
-                .retain(|(p, _a, t), _| !(p == "local" && t == "task-77"));
+        let client = A2aHttpClient::new(config, 10, None, false, cache).unwrap();
+        for (id, operation, state) in [
+            (1, "CancelTask", "TASK_STATE_WORKING"),
+            (2, "GetTask", "TASK_STATE_COMPLETED"),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/original-route"))
+                .and(body_partial_json(json!({
+                    "method": operation, "params": {"id":"task-77","tenant":"tenant-a"}
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc":"2.0", "id":id,
+                    "result":{"id":"task-77","contextId":"ctx-77","status":{"state":state}}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
         }
-        assert_eq!(
-            client.route_cache.lock().len(),
-            1,
-            "non-terminal cancel must keep the route"
-        );
-
-        // Terminal cancel response → route evicted via evict_terminal_route.
-        let is_terminal_state = true;
-        if is_terminal_state {
-            client.evict_terminal_route("local", "task-77", "");
-        }
-        assert!(
-            client.route_cache.lock().is_empty(),
-            "terminal cancel must evict the route"
-        );
+        let task = client.cancel("local", "task-77", None).await.unwrap();
+        assert!(!task.status.state.is_terminal());
+        // No discovery endpoint is mounted: polling must reuse the original route.
+        let polled = client.get_task("local", "task-77", None).await.unwrap();
+        assert!(polled.status.state.is_terminal());
+        assert!(client.route_cache.lock().is_empty());
+        server.verify().await;
     }
 
     #[test]
@@ -4949,7 +4935,7 @@ mod tests {
     }
     #[tokio::test]
     #[serial(a2a)]
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "test spawns a background send to race a live TTL reload"
     )]

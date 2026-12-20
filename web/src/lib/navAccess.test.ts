@@ -64,6 +64,7 @@ test("a scoped account without chat: config only", () => {
     "/",
     "/agents",
     "/agent/main",
+    "/agent/main/new",
     "/tools",
     "/logs",
     "/pairing",
@@ -78,10 +79,10 @@ test("a scoped account without chat: config only", () => {
 
 test("a scoped account with chat: chat and config, not an agent's workspace", () => {
   const access = navAccessFor(session({ chat: true, operator_pages: false, config: true }));
-  for (const path of ["/agents", "/agent", "/agent/main", "/AGENT/Main/", "/config"]) {
+  for (const path of ["/agents", "/agent", "/agent/main", "/AGENT/Main/", "/agent/main/new", "/config"]) {
     assert.equal(pathAccess(path, access), "allowed", path);
   }
-  for (const path of ["/agent/main/workspace", "/agents/x", "/", "/cron"]) {
+  for (const path of ["/agent/main/workspace", "/agent/main/new/workspace", "/agents/x", "/", "/cron"]) {
     assert.equal(pathAccess(path, access), "not-available", path);
   }
   assert.equal(homePathFor(access), "/agents");

@@ -18,10 +18,12 @@ importantly, what changes for existing remote connections.
    principal id and the permission profiles the configuration assigns it.
    OIDC identities are keyed by validated issuer + subject, local roster
    identities by their durable `[users.<name>]` principal id.
-3. Every RPC method except the two handshake methods is classified to a
+3. Every RPC method except the handshake methods is classified to a
    required resource-verb grant and refused without it. `initialize`
-   carries the credential itself, and `cert/renew` is authenticated by the
-   mutual-TLS client certificate that presents it, not by a principal.
+   carries the credential itself and binds the connection's principal.
+   `cert/renew`, `auth/refresh`, and `auth/sign_out` are admitted only over
+   mutual-TLS WSS from an active, unrevoked certificate in the issued-certificate
+   ledger and never bind a principal on their own.
    Fine-grained selectors compose on top:
    - config writes check `config_write_paths`;
    - `session/new` and `session/prompt` check the agent selector and hold
@@ -68,13 +70,19 @@ importantly, what changes for existing remote connections.
    narrowed or its credential expired is refused when its turn comes.
 
 Authorization is **live** for edits made through the daemon's RPC config
-methods, which is what zerocode's config editor uses: editing
-`[permission_profiles]`, `[users]`, `[oidc]`, or `security.trust_daemon_uid`
-that way re-compiles the policy at save time. Established native-token and
+methods (used by zerocode's config editor) and its supervised gateway's
+configuration API (used by the web dashboard). Both share the daemon
+generation's live configuration, config write lock, and accepted authorization
+authority. Editing `[permission_profiles]`, `[users]`, `[oidc]`, or
+`security.trust_daemon_uid` through either surface compiles and publishes the
+policy at save time, before the write returns success. Established native-token and
 local connections re-resolve at their next operation, with no reconnect or
-restart, and an OIDC connection must initialize again. Edits made
-outside the daemon, directly in `config.toml`, through the web dashboard, or
-with `zeroclaw config set`, apply at the next daemon reload or restart.
+restart, and an OIDC connection must initialize again. The dashboard's
+pending-reload flag still covers daemon-owned subsystems that need rebuilding;
+it does not delay this authorization publication. Edits made outside the
+daemon, directly in `config.toml` or with `zeroclaw config set`, still apply
+at the next daemon reload or restart. These authorization CLI writes save to disk without
+publishing to the running daemon or triggering its reload.
 Revoking a gateway pairing token through the gateway's pairing controls
 invalidates connections authenticated with it before their next operation.
 Removing a token from `gateway.paired_tokens` by editing config, over RPC
@@ -193,6 +201,9 @@ they will be, so to rename an entry without orphaning its data later, set
 
 ### OIDC
 
+[Identity providers](./identity-providers.md) lists the providers tested
+with ZeroClaw, what each one needs, and the current limitations.
+
 Each `[oidc.<alias>]` entry is one trust relationship with one issuer;
 token verification (offline JWKS or RFC 7662 introspection), claim
 mapping, and the lifetime bounds are documented on the section reference:
@@ -233,8 +244,10 @@ the same URL policy as the issuer (`https`, or `http` only for an exact
 loopback host), redirects are never followed, response bodies are
 size-capped, and a token response is accepted only when it carries a
 non-empty `Bearer` access token. A confidential client (an entry with a
-`client_secret`) authenticates with HTTP Basic on every request; a public
-client sends its `client_id` in the form.
+`client_secret`) authenticates with HTTP Basic on device-grant and
+`client_credentials` requests, and sends the secret in the form body for the
+authorization-code exchange (`--browser`, the gateway's browser flow and
+dashboard sign-in); a public client sends its `client_id` in the form.
 
 `--browser` opens the system browser for you on macOS and Linux, and on
 every platform it also prints the sign-in URL so you can open it by
@@ -369,8 +382,92 @@ it refuses an advertised lifetime above one hour or a polling interval
 above five minutes rather than sleeping on a hostile answer. An
 advertised interval of `0` or `1` is floored at RFC 8628's five-second
 default, so a gateway answer cannot put zerocode on a once-a-second
-poll the per-client budget would only refuse. The token it receives is
-held in memory for that session only.
+poll the per-client budget would only refuse. The legacy automatic enrollment
+path holds the token in memory for that session only. That path uses the
+same device-grant helper as `zerocode login`, so it also sends an S256
+PKCE challenge; a provider that rejects `code_challenge` on its device
+authorization endpoint will fail here as well. For URL-scoped persistent login, use
+`zerocode login <alias> <wss-url> --gateway-url <https-origin>`; see
+[Remote setup](../zerocode/remote.md#sign-in-with-oidc-recommended-for-oidc-deployments).
+That command starts from an empty client directory: OIDC sign-in authorizes
+issuance of its first device certificate through the gateway, with no pre-created
+device, local user, daemon pairing code, SAS, or separate enrollment listener.
+The daemon verifies the bearer through the same accepted OIDC policy as RPC,
+requires a human with `sessions:create` and an allowed agent (or
+`system:execute` / admin), signs only the CSR's public key, and
+records the new device in the existing certificate ledger and audit trail.
+Static client-certificate pins still require out-of-band provisioning. WSS still
+requires both mTLS and a valid OIDC access token on every initialize.
+The command saves the accepted access token in the owner-only local
+`zerocode-config.toml`. When the provider opts in to daemon-held device refresh
+(`device_refresh = true`), `zerocode` renews expired or expiring access tokens
+silently over mutual-TLS `auth/refresh` and falls back to interactive sign-in
+only when refresh is unavailable or refused; without `device_refresh`, startup
+re-authenticates interactively when it needs a fresh token.
+
+#### Device-bound refresh grants
+
+By default, every OIDC device session ends when its access token expires. To
+keep device-bound `zerocode` sessions signed in across access-token expiry and
+laptop sleep without putting refresh tokens on client machines, opt in per
+provider:
+
+```toml
+[secrets]
+encrypt = true
+
+[oidc.corp]
+device_refresh = true
+```
+
+How daemon-held refresh grants work:
+
+- **Opt-in and encrypted at rest.** Both `[oidc.<alias>] device_refresh = true`
+  and `[secrets] encrypt = true` are required. Refresh tokens are never stored
+  in plaintext: disabling `[secrets] encrypt` stops both retention and
+  redemption.
+- **Device-bound clients only.** The daemon retains a refresh token only from
+  gateway device authorization or browser enrollment when paired with device
+  certificate issuance (`POST /api/oidc/{alias}/certificate`), binding it
+  atomically to the ledger's `device_id` (which survives `cert/renew`). Clients
+  never receive or persist a refresh token. Browser dashboard sign-in and CLI
+  commands (`zeroclaw oidc login`, `zeroclaw oidc token`) never retain or use
+  refresh tokens.
+- **Scopes remain explicit.** ZeroClaw never adds `offline_access` or any other
+  scope implicitly. If your identity provider requires a scope to issue refresh
+  tokens, list it explicitly in `[oidc.<alias>].scopes` alongside `"openid"`.
+  See [Identity providers](./identity-providers.md#keycloak) for how
+  `offline_access` changes session lifetime semantics in Keycloak.
+- **Single-flight refresh and fail-closed deletion.** Over mutual-TLS WSS,
+  `zerocode` calls `auth/refresh` ahead of `exp` and re-`initialize`s on the
+  open connection, refreshes before reconnecting after host sleep and resumes
+  by `tui_id`/`tui_sig`, and attempts at most one refresh-and-reinitialize on a
+  mid-session `-32010` before surfacing the error. The daemon serializes
+  refreshes per device, verifies every refreshed access token through the same
+  `oidc.<alias>` provider and canonical issuer + `sub`, and stores rotated
+  refresh tokens durably before releasing the new access token. Any refusal
+  (`invalid_grant`, subject mismatch, lost entitlement, revoked or lapsed
+  certificate, removed or repointed provider, or setting `device_refresh = false`)
+  deletes the grant and falls back to one interactive sign-in. An unknown IdP
+  outcome is retried at most once, never looped.
+- **Sign-out and containment.** Holding refresh tokens on the daemon means a
+  compromised daemon secret store, or a stolen device private key while its
+  certificate remains unrevoked, can mint fresh access tokens until revoked.
+  Two independent containment paths end access:
+  1. **Revoke the device certificate on the daemon** (through the certificate
+     ledger / CRL), which blocks the device's mutual-TLS handshake and deletes
+     its refresh grant immediately.
+  2. **Revoke the user or session at the IdP** (disable the user, end their SSO
+     or offline session, or revoke client sessions). The existing access token
+     expires on its own schedule; when the identity provider rejects the next
+     refresh, the daemon deletes the grant.
+  Setting `device_refresh = false` or removing/repointing the `[oidc.<alias>]`
+  entry also durably fences and retires existing grants for that alias before
+  sweeping them (blocking use immediately, even if cleanup has not finished,
+  and ensuring re-enabling the provider later cannot resurrect retired grants). A device can
+  delete its own grant via `auth/sign_out`, which commits local deletion first
+  and then attempts RFC 7009 revocation when the issuer advertises a
+  `revocation_endpoint`.
 
 ## Permission profiles
 
@@ -650,9 +747,11 @@ against the accepted snapshot as it stands. Nothing on the request
 path recompiles policy, so a request that read the configuration
 before a concurrent persist can never reinstall the older policy over
 the newer one; a persisted change to a provider's verification
-settings, a roster or a profile takes effect on the next request. The
-daemon's own RPC surface holds a separate live configuration and
-reaches the same state through the reload the gateway write flags.
+settings, a roster or a profile takes effect on the next request. In a
+supervised run, the gateway and RPC surface share the live configuration,
+write lock, and accepted policy authority, so a save through either surface
+publishes to both. A standalone gateway has its own authority; it does not
+publish changes to a separately running daemon.
 Other gateway surfaces keep the pairing check per handler and adopt the
 layer in follow-ups; a [dashboard sign-in](#dashboard-sign-in) session
 also satisfies that check when its account is an administrator.
@@ -677,12 +776,20 @@ Turning it on needs:
 
 - `gateway.require_pairing = true`. With pairing off every dashboard
   route is open to whoever reaches the gateway, so the config is refused.
-  The official Docker image writes `require_pairing = false` into its
-  default config; set it to `true` there, or with
-  `ZEROCLAW_gateway__require_pairing=true`.
-- HTTPS (`[gateway.tls]`, or a reverse proxy with
-  `trust_forwarded_headers`). Sign-in is refused over plain HTTP unless
-  the browser runs on the gateway's own machine.
+  On a new Docker volume, the initial value comes from the image. On an
+  existing volume or with a mounted config, check the saved value. If
+  pairing is disabled, set `gateway.require_pairing = true` there or set
+  `ZEROCLAW_gateway__require_pairing=true` in the container environment.
+- HTTPS (`[gateway.tls]`, a reverse proxy with
+  `trust_forwarded_headers`, or a relay-served dashboard with
+  `[relay.dashboard]`, which is relay-terminated: see
+  [secure transport, 3e](../zerocode/secure-transport.md)). Sign-in is
+  refused over plain HTTP unless the browser runs on the gateway's own
+  machine. A relay-served dashboard offers sign-in alone: the relay would
+  see a pairing code or token, so pairing and paired tokens are refused
+  there. An administrator signed in through the relay gives the relay
+  administrator power, including lasting changes, so administer the daemon
+  over a direct connection or with `zerocode`.
 - Behind a reverse proxy, the browser's `Host` passed through unchanged
   (for example `proxy_set_header Host $host;` in nginx). The callback URI
   and the dashboard's own origin are both taken from it, so a proxy that
@@ -695,9 +802,12 @@ Turning it on needs:
   gateway checks the URI against a configured dashboard origin (#12048),
   it builds it from the request's `Host`, and the identity provider's
   exact match is what keeps a sign-in code from going to another address.
+  Through a relay-served dashboard it is always that dashboard's own
+  address, which the daemon logs at startup.
   Its client must be listed in `interactive_clients` (or classified by
   `actor_claim`), and its access tokens must carry the configured
-  `audience`.
+  `audience`. [Identity providers](./identity-providers.md) lists the
+  providers tested for this and the settings each one needs.
 - An access-token lifetime that suits a working session, such as one to
   eight hours. The dashboard does not use refresh tokens: when the token
   expires the user signs in again.
@@ -734,8 +844,54 @@ What a signed-in account can do follows its permission profile:
   do.
 - Any other account reaches the configuration pages its `Config` grants
   allow. Other pages answer 403 with `"reason": "operator_required"`, and
-  the dashboard hides them. Use zerocode for that account's own chat
-  sessions.
+  the dashboard hides them.
+- When the gateway runs inside the daemon, an account without `admin` can
+  also chat in the dashboard, with the agents its grants allow, if its
+  profile grants `sessions` create, read, execute and update. The agent
+  uses only the tools the profile grants (`allowed_tools`, with
+  `tools = ["execute"]`). A disabled agent takes no new chat, and a chat
+  already open with it answers each message with an error until the agent
+  is enabled again. Its conversations are its own: the daemon runs
+  them as that account, under its grants, and nobody else's dashboard
+  lists them. Image upload is not offered. Each chat is one conversation,
+  and the conversation lasts only as long as the chat:
+  - Closing or reloading the page, leaving the chat, or a dropped
+    connection ends the conversation, and stops a reply under way. So do
+    signing out, the session expiring, and a daemon reload or restart. A
+    new chat starts a new conversation; none is reopened.
+  - A sign-in has at most four chats open at once (four tabs, say), and
+    an account at most 32 across all its sign-ins. A conversation still
+    being created, or not yet closed after its chat ended, counts too, so
+    signing out and in again frees nothing until it is closed. A chat
+    past either limit is refused until one closes.
+  - Each chat presents the token to the daemon bound to the identity
+    provider that issued it. If the provider's configuration is changed
+    to another issuer or client meanwhile, the chat is refused and the
+    token is not sent to the new one.
+  - If the account's access is revoked while it is signed in, its open
+    conversations can't be closed with its own authority, and nobody else
+    can reach them. The daemon closes such a conversation once its chat
+    has been gone for `wss.orphaned_session_timeout_secs` (30 minutes by
+    default), if it is idle, has no reply or approval pending, and its
+    saved transcript is up to date. Setting the timeout to `0` turns this
+    off, and what the dashboard could not close then stays live until the
+    daemon restarts.
+  - If the daemon takes more than ten minutes to create a chat's
+    conversation, the chat gives up, but the dashboard keeps waiting for
+    the daemon's answer, and the creation counts against the account's 32
+    until it comes. A conversation created after all is closed when it
+    arrives, and then no longer counts, whatever the timeout above. A
+    conversation the dashboard could not close, or whose creation lost its
+    connection to the daemon before the answer came, counts until the next
+    daemon reload or restart, since the dashboard can't tell when the
+    daemon lets it go.
+  - A closed conversation's transcript is kept, but the dashboard can't
+    open it. Use zerocode when an account needs history that outlasts its
+    chat.
+
+Completing sign-in in one dashboard tab tells the other open dashboard
+tabs to check their session. A tab showing the sign-in screen then opens
+the dashboard. Ordinary reloads keep other tabs quiet.
 
 Sign-out ends the session in this ZeroClaw and drops its cookie, also
 when the session had already ended; it does not sign the user out of the
@@ -753,7 +909,8 @@ that finishes later ends the other, and sign-out ends every session
 that shares a marker with the browser. A request admitted
 before its session ended that has not yet taken effect, such as a
 configuration change whose body is still arriving, is refused. A chat
-turn already running finishes unattended, as when a viewer leaves, and a
+turn already running finishes unattended, as when a viewer leaves (a
+scoped account's stops instead, since its conversation is closed), and a
 tool approval it was waiting on is refused; nothing the closed socket
 sent afterwards is acted on. A
 reload also closes the sockets a session opened, and the dashboard
@@ -793,14 +950,26 @@ Things to know before turning it on:
 - `session_lifetime_secs` caps sessions that start after it is set;
   sessions already signed in keep the cap they started with. To end them
   sooner, take the provider off `gateway.dashboard_sign_in.oidc`.
-- With introspection, an identity provider that cannot be reached when a
-  session is due for revalidation ends that session (it fails closed);
-  users sign in again once the provider is back.
+- An identity provider that cannot be reached, or answers with an error,
+  when a session's token is verified again ends that session (it fails
+  closed). That happens at each introspection revalidation deadline, and
+  in either validation mode after a configuration reload or a change to
+  the OIDC, user or permission-profile configuration. The dashboard
+  reports the session as expired; users sign in again once the provider is
+  back (#12096).
 
 ## Credential lifecycle
 
 - **Expiry** ends the connection's authorization at the deadline; the
-  client re-initializes with a fresh token.
+  client re-initializes with a fresh token (for an opted-in OIDC device
+  session, `zerocode` refreshes ahead of `exp` via `auth/refresh` and
+  re-initializes in place).
+- **Device refresh and sign-out**: `auth/refresh` returns a freshly verified
+  access token to an active ledger device over mutual-TLS WSS without binding a
+  principal (`initialize` remains the only principal-binding step). Turning
+  `device_refresh` off, or removing or repointing the `[oidc.<alias>]` entry,
+  retires and deletes existing grants for that alias; `auth/sign_out` deletes
+  the calling device's grant and attempts RFC 7009 revocation at the issuer.
 - **Introspection revalidation**: OIDC introspection identities carry a
   revalidation deadline; past it, the next operation is refused until the
   client re-initializes (which re-verifies against the IdP).
@@ -856,9 +1025,10 @@ durable owner's plane), so the memory tools and per-turn recall inside a
 scoped session never touch the shared plane. There is no grant that opens
 the shared plane to a scoped session. Private writes pass the same content
 scanning and policy gates as shared writes, and private operations are
-audited with the full scope when memory auditing is enabled. On memory
-backends without principal support
-(markdown, lucid, postgres, qdrant today) private memory fails closed with a
+audited with the full scope when memory auditing is enabled. The audit log
+and events record session and namespace purges as `purge` and single-key
+deletions as `forget`. On memory backends without principal support
+(markdown, postgres, qdrant today) private memory fails closed with a
 clear denial rather than silently un-scoping, which for a scoped session
 means its memory tools refuse.
 
@@ -998,3 +1168,16 @@ A principal without operator grants may list it only through an enabled
 agent whose policy lets it read `/`, such as one that is not workspace-only.
 For any other such principal the picker reports a refusal there until it
 opens inside an allowed root instead.
+
+### Keycloak access-token client attribution
+
+With the default claim names, JWKS verification accepts a signed `azp` as the
+OAuth client identifier when a typed access token has no `client_id` and the
+configured client declaration or `actor_claim` establishes a human actor.
+The issuer, signature, token purpose,
+audience, lifetime and actor-classification checks still apply. An `azp`-only
+token cannot authenticate a service, including one classified by `actor_claim`;
+service actors still require `client_id`. A blank `client_id`, contradictory
+`client_id` and `azp`, or a client with no declaration or configured actor-claim
+evidence fails closed. Introspection still requires its `client_id` response
+field.
