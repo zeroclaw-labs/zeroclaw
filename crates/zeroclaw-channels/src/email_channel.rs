@@ -2192,7 +2192,6 @@ mod tests {
     /// Dispatches `raw` with the given allowlist and returns whether a
     /// message reached the agent plus the first log record whose message
     /// contains `log_needle`.
-    #[allow(clippy::await_holding_lock)]
     async fn dispatch_and_capture(
         raw: &'static [u8],
         peers: Vec<String>,
