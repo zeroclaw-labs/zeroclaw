@@ -3203,6 +3203,7 @@ async fn assert_matrix_goal_failed_predecessor_control(replace: bool, exhausted_
 #[derive(Default)]
 struct GoalIngressBoundaryProvider {
     requests: std::sync::Mutex<Vec<Vec<zeroclaw_api::model_provider::ChatMessage>>>,
+    precheck_requests: std::sync::atomic::AtomicUsize,
     ordinary_release: tokio::sync::Notify,
     goal_release: tokio::sync::Notify,
     resumed_release: tokio::sync::Notify,
@@ -3242,9 +3243,17 @@ impl ModelProvider for GoalIngressBoundaryProvider {
     async fn chat(
         &self,
         request: zeroclaw_api::model_provider::ChatRequest<'_>,
-        _: &str,
-        _: Option<f64>,
+        model: &str,
+        temperature: Option<f64>,
     ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+        // Keep classifier requests out of the scripted worker hold points.
+        if let Some(response) =
+            answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+        {
+            self.precheck_requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return response;
+        }
         let call = {
             let mut requests = self.requests.lock().unwrap();
             requests.push(request.messages.to_vec());
@@ -6981,6 +6990,13 @@ async fn assert_matrix_goal_deferred_ingress(
         })
         .await
         .expect("ordinary turn must enter before the Goal control");
+        assert_eq!(
+            provider
+                .precheck_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the ordinary reply-intent precheck must not consume a worker hold point"
+        );
         let held_history = backend.load(&key);
         if matches!(ending, GoalIngressEnding::IdleRetire) {
             message.content = "/goal pause now".into();
