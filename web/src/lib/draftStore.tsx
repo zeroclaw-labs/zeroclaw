@@ -79,9 +79,9 @@ type ConfigDraftCtx = ConfigDraftState & {
   isSavingPath: (path: string) => boolean;
   /** Refresh the saved baseline of mounted forms before acknowledging submitted drafts. */
   subscribeToSave: (listener: SaveListener) => () => void;
-  /** Order save feedback against submissions, even when responses arrive out of order. */
+  /** Order save outcomes by submission, even when responses arrive out of order. */
   nextSaveSequence: () => number;
-  saveOps: (ops: PatchOp[]) => Promise<PatchResponse>;
+  saveOps: (ops: PatchOp[], submittedAt?: number) => Promise<PatchResponse>;
   /** Commit every staged edit as a single PATCH. */
   saveAll: () => Promise<PatchResponse>;
 };
@@ -195,10 +195,12 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
     return () => { saveListeners.current.delete(listener); };
   }, []);
 
-  const saveOps = useCallback(async (ops: PatchOp[]): Promise<PatchResponse> => {
+  const saveOps = useCallback(async (
+    ops: PatchOp[],
+    submittedAt = nextSaveSequence(),
+  ): Promise<PatchResponse> => {
     if (ops.length === 0) return { saved: true, results: [], warnings: [] };
     const paths = new Set(ops.map(({ path }) => path));
-    const submittedAt = nextSaveSequence();
     submitting.current.add(paths);
     try {
       const response = await patchConfig(ops);
