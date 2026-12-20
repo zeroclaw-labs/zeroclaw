@@ -319,8 +319,20 @@ impl KnowledgeGraph {
         query: &str,
         limit: usize,
     ) -> anyhow::Result<Vec<SearchResult>> {
+        self.query_by_similarity_filtered(query, limit, None, None, &[])
+    }
+
+    /// Return up to `limit` ranked matches satisfying the project, type and all tags.
+    pub fn query_by_similarity_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        node_type: Option<&NodeType>,
+        project: Option<&str>,
+        tags: &[String],
+    ) -> anyhow::Result<Vec<SearchResult>> {
         let conn = self.conn.lock();
-        let limit = sql_limit(limit)?;
+        let row_limit = sql_limit(limit)?;
 
         // Sanitize FTS query: escape double quotes, wrap tokens in quotes.
         let sanitized: String = query
@@ -340,14 +352,28 @@ impl KnowledgeGraph {
              FROM nodes_fts f
              JOIN nodes n ON n.rowid = f.rowid
              WHERE nodes_fts MATCH ?1
+               AND (?2 IS NULL OR n.node_type = ?2)
+               AND (?3 IS NULL OR n.source_project = ?3)
              ORDER BY rank
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
 
+        // Match tags on the decoded node, just like query_by_tags. A negative
+        // SQLite limit lets us stream past non-matches until the page is full.
+        let mut rows = stmt.query(params![
+            sanitized,
+            node_type.map(NodeType::as_str),
+            project,
+            if tags.is_empty() { row_limit } else { -1 },
+        ])?;
         let mut results = Vec::new();
-        let mut rows = stmt.query(params![sanitized, limit])?;
-        while let Some(row) = rows.next()? {
+        while results.len() < limit
+            && let Some(row) = rows.next()?
+        {
             let node = row_to_node(row)?;
+            if !tags.iter().all(|tag| node.tags.contains(tag)) {
+                continue;
+            }
             let rank: f64 = row.get(8)?;
             results.push(SearchResult {
                 node,
