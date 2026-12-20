@@ -547,27 +547,118 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
 }
 
 /// Default forbidden paths for Windows platforms.
+///
+/// System roots come from the environment (`SYSTEMROOT`, `ProgramFiles`, …)
+/// with English `C:\…` fallbacks so relocated installs stay covered. Secret
+/// trees that Unix defaults protect via `~/.gnupg` / `~/.config` are named
+/// under `%APPDATA%` / `%LOCALAPPDATA%` (or `~/AppData/…` when those vars are
+/// unset). The Unix `~/.gnupg` / `~/.config` spellings are retained as well so
+/// a Windows operator who still keeps credentials there does not lose those
+/// default denies when `workspace_only = false`.
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn windows_default_forbidden_paths_with(
+    getenv: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+
+    let push_unique = |paths: &mut Vec<String>, value: String| {
+        if !value.is_empty()
+            && !paths
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&value))
+        {
+            paths.push(value);
+        }
+    };
+
+    let env_or = |key: &str, fallback: &str| -> String {
+        getenv(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+
+    let system_root = env_or("SYSTEMROOT", r"C:\Windows");
+    push_unique(&mut paths, system_root.clone());
+    push_unique(&mut paths, format!(r"{system_root}\System32"));
+
+    for (key, fallback) in [
+        ("ProgramFiles", r"C:\Program Files"),
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ("ProgramW6432", r"C:\Program Files"),
+        ("ProgramData", r"C:\ProgramData"),
+    ] {
+        push_unique(&mut paths, env_or(key, fallback));
+    }
+    // ARM64 native Program Files directory when present.
+    if let Some(arm) = getenv("ProgramFiles(Arm)") {
+        let trimmed = arm.trim();
+        if !trimmed.is_empty() {
+            push_unique(&mut paths, trimmed.to_string());
+        }
+    } else {
+        push_unique(&mut paths, r"C:\Program Files (Arm)".into());
+    }
+
+    // Portable Unix-style homes that also exist under the Windows user profile.
+    // Keep ~/.gnupg and ~/.config: operators may still store credentials there
+    // (WSL/Git Bash layouts, relocated tools) even when AppData roots are set.
+    for homeish in [
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.config",
+        "~/.zshenv",
+        "~/.zprofile",
+        "~/.zshrc",
+        "~/.zlogin",
+        "~/.bash_profile",
+        "~/.bashrc",
+        "~/.bash_login",
+        "~/.profile",
+    ] {
+        push_unique(&mut paths, homeish.into());
+    }
+
+    let appdata = getenv("APPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let local = getenv("LOCALAPPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let appdata_base = appdata
+        .clone()
+        .unwrap_or_else(|| r"~/AppData/Roaming".into());
+    let local_base = local.clone().unwrap_or_else(|| r"~/AppData/Local".into());
+
+    for sub in [
+        "gnupg",
+        r"GitHub CLI",
+        r"Microsoft\Protect",
+        r"Microsoft\Credentials",
+    ] {
+        push_unique(&mut paths, format!(r"{appdata_base}\{sub}"));
+    }
+    // Broad config root equivalent to Unix `~/.config`.
+    push_unique(&mut paths, appdata_base);
+
+    for sub in [
+        r"Microsoft\Credentials",
+        r"Google\Chrome\User Data",
+        r"Microsoft\Edge\User Data",
+    ] {
+        push_unique(&mut paths, format!(r"{local_base}\{sub}"));
+    }
+    push_unique(&mut paths, local_base);
+
+    paths
+}
+
+/// Default forbidden paths for Windows platforms.
 #[cfg(target_os = "windows")]
 pub(crate) fn default_forbidden_paths() -> Vec<String> {
-    vec![
-        "C:\\Windows".into(),
-        "C:\\Windows\\System32".into(),
-        "C:\\Program Files".into(),
-        "C:\\Program Files (x86)".into(),
-        "C:\\ProgramData".into(),
-        "~/.ssh".into(),
-        "~/.gnupg".into(),
-        "~/.aws".into(),
-        "~/.config".into(),
-        "~/.zshenv".into(),
-        "~/.zprofile".into(),
-        "~/.zshrc".into(),
-        "~/.zlogin".into(),
-        "~/.bash_profile".into(),
-        "~/.bashrc".into(),
-        "~/.bash_login".into(),
-        "~/.profile".into(),
-    ]
+    windows_default_forbidden_paths_with(&|key| std::env::var(key).ok())
 }
 
 fn roots_contain(roots: &[PathBuf], expanded: &Path) -> bool {
@@ -1927,6 +2018,26 @@ fn split_unquoted_segments_with_heredocs(
 /// forbidden path, and parsing them lets a quote in the body swallow the next
 /// command. Either guess is a bypass, so the command is refused.
 struct UnreadableHeredoc;
+
+/// Remediation hint appended to allowlist refusals for compound commands
+/// (unquoted `&&`, `||`, `;`, or `|` chaining several commands). A lone `&`
+/// is not a splitter separator: it stays inside its segment, and such commands
+/// are refused by the background-chaining guard instead.
+fn compound_command_hint() -> String {
+    "reason: compound command; hint: one command per invocation - run them \
+     separately (e.g. 'git -C <path> <subcmd>' instead of 'cd <path> && git ...')"
+        .to_string()
+}
+
+/// Remediation hint for refusals caused by read-only autonomy: the command
+/// itself may be allowlisted, only the autonomy level forbids execution.
+const READ_ONLY_REFUSAL_HINT: &str =
+    "reason: read-only autonomy; hint: raise autonomy level or use a read tool";
+
+/// Remediation hint for PowerShell refusals of `.bat`/`.cmd` invocations,
+/// which policy blocks even when the file name matches the allowlist.
+const BATCH_FILE_REFUSAL_HINT: &str =
+    "reason: batch files are blocked by policy; hint: invoke the underlying tool directly";
 
 fn split_unquoted_segments(command: &str, shell: impl Into<ShellGrammar>) -> Vec<String> {
     split_unquoted_segments_checked(command, shell).unwrap_or_default()
@@ -5022,7 +5133,13 @@ impl SecurityPolicy {
         }
 
         if !self.is_command_allowed_for_grammar(command, shell) {
-            return Err(format!("Command not allowed by security policy: {command}"));
+            let hint_suffix = self
+                .refusal_reason_hint(command, shell)
+                .map(|hint| format!(" | {hint}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "Command not allowed by security policy: {command}{hint_suffix}"
+            ));
         }
 
         let risk = self.command_risk_level_for_grammar(command, shell);
@@ -5077,6 +5194,140 @@ impl SecurityPolicy {
             AllowlistEntry::Command(command) => Some(command),
             AllowlistEntry::Wildcard => None,
         })
+    }
+
+    /// Explain an allowlist refusal with a classification and remediation
+    /// hint so the caller can correct course instead of retrying reworded
+    /// variants of the blocked command.
+    ///
+    /// Returns `None` when no confident classification applies (for example
+    /// when every segment base is allowlisted and the refusal came from
+    /// argument-safety rules instead).
+    fn refusal_reason_hint(&self, command: &str, shell: ShellGrammar) -> Option<String> {
+        let dialect = shell.dialect;
+        if self.autonomy == AutonomyLevel::ReadOnly {
+            return Some(READ_ONLY_REFUSAL_HINT.to_string());
+        }
+
+        let unknown_base_hint = |base: &str| {
+            format!(
+                "reason: '{base}' is not in the allowed command list; \
+                 hint: use an allowed tool (file_read/glob_search/content_search) \
+                 or ask the operator to allowlist '{base}'"
+            )
+        };
+
+        match dialect {
+            ShellDialect::Posix | ShellDialect::WindowsCmd => {
+                // `tee`, unsafe redirection, and command substitution refuse
+                // segments regardless of the allowlist, so running the parts
+                // separately does not remediate anything.
+                if command.contains('`')
+                    || contains_unquoted_shell_variable_expansion(command)
+                    || contains_unsafe_output_redirect_for_shell(command, dialect)
+                    || contains_unquoted_input_redirect(command, dialect)
+                    || command
+                        .split_whitespace()
+                        .any(|w| w == "tee" || w.ends_with("/tee"))
+                {
+                    return None;
+                }
+                let segments = split_unquoted_segments(command, shell);
+                if segments.len() > 1 {
+                    let mut hint = compound_command_hint();
+                    if let Some(base) = self.first_unknown_segment_base(&segments, shell) {
+                        hint.push_str(&format!("; note: '{base}' is not allowlisted"));
+                    }
+                    return Some(hint);
+                }
+                let base = self.first_unknown_segment_base(&segments, shell)?;
+                Some(unknown_base_hint(&base))
+            }
+            ShellDialect::PowerShell => {
+                let segments = split_simple_powershell_pipeline(command)?;
+                let unknown_base = self.first_unknown_segment_base(&segments, shell);
+                if segments.len() > 1 {
+                    let mut hint = compound_command_hint();
+                    if let Some(base) = unknown_base {
+                        hint.push_str(&format!("; note: '{base}' is not allowlisted"));
+                    }
+                    return Some(hint);
+                }
+                let segment = segments.first()?;
+                let raw_executable =
+                    strip_wrapping_quotes(segment.split_whitespace().next().unwrap_or("")).trim();
+                let base_owned =
+                    command_basename_for_shell(raw_executable, ShellDialect::PowerShell)
+                        .to_ascii_lowercase();
+                if is_powershell_batch_file(&base_owned) {
+                    return Some(BATCH_FILE_REFUSAL_HINT.to_string());
+                }
+                Some(unknown_base_hint(&unknown_base?))
+            }
+            ShellDialect::None => None,
+        }
+    }
+
+    /// Return the base name of the first command segment whose executable is
+    /// not matched by any allowlist entry, reusing the same per-segment
+    /// normalization as the allowlist check.
+    fn first_unknown_segment_base(
+        &self,
+        segments: &[String],
+        shell: ShellGrammar,
+    ) -> Option<String> {
+        let dialect = shell.dialect;
+        for segment in segments {
+            match dialect {
+                ShellDialect::Posix | ShellDialect::WindowsCmd => {
+                    let normalized = normalized_shell_command(segment, dialect);
+                    let executable = normalized
+                        .words
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    let base_owned =
+                        command_basename_for_shell(executable, dialect).to_ascii_lowercase();
+                    let base = strip_windows_exe_suffix_for_shell(&base_owned, dialect);
+                    if base.is_empty() {
+                        continue;
+                    }
+                    if !self
+                        .allowlist_entries()
+                        .any(|entry| is_allowlist_entry_match(entry, executable, base, dialect))
+                    {
+                        return Some(base.to_string());
+                    }
+                }
+                ShellDialect::PowerShell => {
+                    let mut words = segment.split_whitespace();
+                    let raw_executable = strip_wrapping_quotes(words.next().unwrap_or("")).trim();
+                    // Variable and quoted-command executables are refused by the
+                    // bounded grammar, not the allowlist, so they must not be
+                    // named as unknown allowlist bases.
+                    if raw_executable.is_empty()
+                        || raw_executable.starts_with('$')
+                        || raw_executable.starts_with(['\'', '"'])
+                    {
+                        continue;
+                    }
+                    let base_owned =
+                        command_basename_for_shell(raw_executable, ShellDialect::PowerShell)
+                            .to_ascii_lowercase();
+                    let base = strip_powershell_executable_suffix(&base_owned);
+                    if base.is_empty() {
+                        continue;
+                    }
+                    if !self.allowlist_entries().any(|entry| {
+                        is_powershell_allowlist_entry_match(entry, raw_executable, base)
+                    }) {
+                        return Some(base.to_string());
+                    }
+                }
+                ShellDialect::None => return None,
+            }
+        }
+        None
     }
 
     fn is_command_explicitly_allowed_for_shell(&self, command: &str, shell: ShellGrammar) -> bool {
@@ -8734,6 +8985,176 @@ mod tests {
             err.contains("Command not allowed by security policy"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn refusal_hint_explains_compound_commands() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for command in [
+            "cd /tmp && ls",
+            "frobnicator x | wc -l",
+            "cd /tmp; ls /var",
+            "cd /tmp || ls",
+        ] {
+            let err = p
+                .validate_command_execution(command, false)
+                .expect_err("compound commands must stay blocked");
+            assert!(
+                err.contains("Command not allowed by security policy"),
+                "{command}: {err}"
+            );
+            assert!(err.contains("compound"), "{command}: {err}");
+            assert!(err.contains("one command"), "{command}: {err}");
+        }
+    }
+
+    #[test]
+    fn refusal_hint_names_unknown_command() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("frobnicator -x", false)
+            .expect_err("unknown commands must stay blocked");
+        assert!(
+            err.contains("Command not allowed by security policy"),
+            "{err}"
+        );
+        assert!(err.contains("frobnicator"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_skipped_when_all_bases_allowlisted() {
+        // `git -c alias.zcprobe=... zcprobe` is refused by argument-safety
+        // rules, not the allowlist, so no misleading command name is hinted.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["git".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("git -c alias.zcprobe=x zcprobe", false)
+            .expect_err("unsafe git arguments must stay blocked");
+        assert!(
+            err.contains("Command not allowed by security policy"),
+            "{err}"
+        );
+        assert!(!err.contains("reason:"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_compound_names_unknown_segment() {
+        // `ls` is allowlisted, but the compound hint must still name the
+        // actually unknown segment instead of implying both parts only need
+        // to be run separately.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("ls && frobnicator", false)
+            .expect_err("compound commands with an unknown segment must stay blocked");
+        assert!(err.contains("compound"), "{err}");
+        assert!(err.contains("'frobnicator' is not allowlisted"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_skipped_for_early_safety_gates() {
+        // `tee`, unsafe redirection, and command substitution refuse segments
+        // regardless of the allowlist, so "run them separately" does not
+        // remediate anything and no hint is attached.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["echo".into(), "ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for command in [
+            "echo secret | tee /etc/crontab",
+            "ls > /tmp/evil && ls",
+            "ls && echo `whoami`",
+            "ls && echo $(whoami)",
+        ] {
+            let err = p
+                .validate_command_execution(command, false)
+                .expect_err("safety-gated commands must stay blocked");
+            assert!(
+                err.contains("Command not allowed by security policy"),
+                "{command}: {err}"
+            );
+            assert!(!err.contains("reason:"), "{command}: {err}");
+        }
+    }
+
+    #[test]
+    fn refusal_hint_read_only_autonomy() {
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("ls", false)
+            .expect_err("read-only autonomy must refuse even allowlisted commands");
+        assert!(err.contains("read-only autonomy"), "{err}");
+        assert!(err.contains("raise autonomy level"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_powershell_compound_and_unknown_base() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["Get-ChildItem".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution_for_shell(
+                "Get-ChildItem | frobnicate",
+                false,
+                ShellDialect::PowerShell,
+            )
+            .expect_err("compound PowerShell pipelines must stay blocked");
+        assert!(err.contains("compound"), "{err}");
+        assert!(err.contains("one command"), "{err}");
+        assert!(err.contains("'frobnicate' is not allowlisted"), "{err}");
+
+        let err = p
+            .validate_command_execution_for_shell("frobnicate -x", false, ShellDialect::PowerShell)
+            .expect_err("unknown PowerShell commands must stay blocked");
+        assert!(err.contains("frobnicate"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+
+        let err = p
+            .validate_command_execution_for_shell("deploy.bat", false, ShellDialect::PowerShell)
+            .expect_err("batch files must stay blocked");
+        assert!(err.contains("batch files are blocked by policy"), "{err}");
+        assert!(err.contains("underlying tool"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_windows_cmd_names_unknown_exe_base() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["dir".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution_for_shell(
+                "frobnicator.exe -x",
+                false,
+                ShellDialect::WindowsCmd,
+            )
+            .expect_err("unknown commands must stay blocked");
+        assert!(err.contains("frobnicator"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
     }
 
     #[cfg(target_os = "windows")]
@@ -12760,22 +13181,40 @@ mod tests {
         }
         #[cfg(target_os = "windows")]
         {
+            let system_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            let program_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
             for dir in [
-                "C:\\Windows",
-                "C:\\Windows\\System32",
-                "C:\\Program Files",
-                "C:\\ProgramData",
+                system_root.clone(),
+                format!(r"{system_root}\System32"),
+                program_files,
+                program_data,
             ] {
                 assert!(
-                    p.forbidden_paths.iter().any(|f| f == dir),
+                    p.forbidden_paths
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&dir)),
                     "Default forbidden_paths must include {dir} on Windows"
                 );
                 assert!(
-                    !p.is_path_allowed(dir),
+                    !p.is_path_allowed(&dir),
                     "System dir should be blocked: {dir}"
                 );
             }
+            for dot in &["~/.ssh", "~/.aws", "~/.gnupg", "~/.config"] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == *dot),
+                    "Default forbidden_paths must include {dot}"
+                );
+                assert!(
+                    !p.is_path_allowed(dot),
+                    "Sensitive dotfile dir should be blocked: {dot}"
+                );
+            }
         }
+        #[cfg(not(target_os = "windows"))]
         for dot in &["~/.ssh", "~/.gnupg", "~/.aws"] {
             assert!(
                 p.forbidden_paths.iter().any(|f| f == dot),
@@ -12794,6 +13233,7 @@ mod tests {
             workspace_only: false,
             ..SecurityPolicy::default()
         };
+        #[cfg(not(target_os = "windows"))]
         for path in [
             "~/.ssh/id_rsa",
             "~/.gnupg/secring.gpg",
@@ -12804,6 +13244,32 @@ mod tests {
                 !p.is_path_allowed(path),
                 "Sensitive dotfile should be blocked: {path}"
             );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for path in [
+                "~/.ssh/id_rsa",
+                "~/.aws/credentials",
+                "~/.gnupg/secring.gpg",
+                "~/.config/secrets",
+            ] {
+                assert!(
+                    !p.is_path_allowed(path),
+                    "Sensitive dotfile should be blocked: {path}"
+                );
+            }
+            let appdata = std::env::var("APPDATA").unwrap_or_else(|_| r"~/AppData/Roaming".into());
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"~/AppData/Local".into());
+            for path in [
+                format!(r"{appdata}\gnupg\secring.gpg"),
+                format!(r"{appdata}\secrets.toml"),
+                format!(r"{local}\Microsoft\Credentials\cred"),
+            ] {
+                assert!(
+                    !p.is_path_allowed(&path),
+                    "Sensitive profile path should be blocked: {path}"
+                );
+            }
         }
     }
 
@@ -12892,22 +13358,42 @@ mod tests {
         }
         #[cfg(target_os = "windows")]
         {
+            // Prefer env-derived roots (relocated installs); English C:\… fallbacks
+            // still appear when the corresponding variable is unset.
+            let system_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            let program_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
             for dir in [
-                "C:\\Windows",
-                "C:\\Windows\\System32",
-                "C:\\Program Files",
-                "C:\\ProgramData",
+                system_root.clone(),
+                format!(r"{system_root}\System32"),
+                program_files,
+                program_data,
             ] {
                 assert!(
-                    p.forbidden_paths.iter().any(|f| f == dir),
+                    p.forbidden_paths
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&dir)),
                     "Default forbidden_paths must include {dir} on Windows"
                 );
             }
-        }
-        for dot in &["~/.ssh", "~/.gnupg", "~/.aws", "~/.config"] {
+            // The %APPDATA% / %LOCALAPPDATA% trees are added alongside the Unix
+            // spellings; ~/.gnupg and ~/.config stay protected on Windows too.
+            for dot in &["~/.ssh", "~/.gnupg", "~/.aws", "~/.config"] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == *dot),
+                    "Default forbidden_paths must include {dot}"
+                );
+            }
             assert!(
-                p.forbidden_paths.iter().any(|f| f == dot),
-                "Default forbidden_paths must include {dot}"
+                p.forbidden_paths.iter().any(|f| {
+                    f.ends_with(r"\gnupg")
+                        || f.ends_with("/gnupg")
+                        || f.ends_with(r"\Roaming\gnupg")
+                }),
+                "Windows defaults must forbid a gnupg profile tree, got {:?}",
+                p.forbidden_paths
             );
         }
     }
@@ -14490,6 +14976,68 @@ mod tests {
         );
         assert_eq!(attached_short_option_value("-f"), None);
         assert_eq!(attached_short_option_value("--long"), None);
+    }
+
+    #[test]
+    fn windows_default_forbidden_paths_cover_relocated_system_and_profile_secrets() {
+        let paths = windows_default_forbidden_paths_with(&|key| match key {
+            "SYSTEMROOT" => Some(r"D:\Win".into()),
+            "ProgramFiles" => Some(r"E:\Apps".into()),
+            "ProgramFiles(x86)" => Some(r"E:\Apps (x86)".into()),
+            "ProgramW6432" => Some(r"E:\Apps".into()),
+            "ProgramData" => Some(r"E:\ProgramData".into()),
+            "ProgramFiles(Arm)" => Some(r"E:\Apps (Arm)".into()),
+            "APPDATA" => Some(r"D:\Users\alice\AppData\Roaming".into()),
+            "LOCALAPPDATA" => Some(r"D:\Users\alice\AppData\Local".into()),
+            _ => None,
+        });
+
+        for expected in [
+            r"D:\Win",
+            r"D:\Win\System32",
+            r"E:\Apps",
+            r"E:\Apps (x86)",
+            r"E:\ProgramData",
+            r"E:\Apps (Arm)",
+            r"D:\Users\alice\AppData\Roaming\gnupg",
+            r"D:\Users\alice\AppData\Roaming\GitHub CLI",
+            r"D:\Users\alice\AppData\Roaming\Microsoft\Protect",
+            r"D:\Users\alice\AppData\Roaming\Microsoft\Credentials",
+            r"D:\Users\alice\AppData\Local\Microsoft\Credentials",
+            r"D:\Users\alice\AppData\Local\Google\Chrome\User Data",
+            r"D:\Users\alice\AppData\Local\Microsoft\Edge\User Data",
+            r"D:\Users\alice\AppData\Roaming",
+            r"D:\Users\alice\AppData\Local",
+            "~/.ssh",
+            "~/.aws",
+            "~/.gnupg",
+            "~/.config",
+        ] {
+            assert!(
+                paths.iter().any(|p| p == expected),
+                "missing {expected:?} in {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_default_forbidden_paths_fall_back_when_profile_env_missing() {
+        let paths = windows_default_forbidden_paths_with(&|_| None);
+        assert!(paths.iter().any(|p| p == r"C:\Windows"));
+        assert!(paths.iter().any(|p| p == r"C:\Windows\System32"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files (x86)"));
+        assert!(paths.iter().any(|p| p == r"C:\ProgramData"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files (Arm)"));
+        // format!(r"{base}\{sub}") with base "~/AppData/Roaming" yields a mixed separator.
+        assert!(
+            paths.iter().any(|p| p == r"~/AppData/Roaming\gnupg"),
+            "expected ~/AppData/Roaming\\gnupg fallback, got {paths:?}"
+        );
+        assert!(paths.iter().any(|p| p == "~/AppData/Roaming"));
+        assert!(paths.iter().any(|p| p == "~/AppData/Local"));
+        assert!(paths.iter().any(|p| p == "~/.gnupg"));
+        assert!(paths.iter().any(|p| p == "~/.config"));
     }
 
     // ── is_file_read_pattern_allowed ────────────────────────────────
