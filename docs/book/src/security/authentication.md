@@ -75,12 +75,16 @@ Authorization is **live** for edits the running daemon commits: the daemon's
 RPC config methods, which is what zerocode's config editor uses, the web
 dashboard's config API when the gateway runs under the daemon, and
 `zeroclaw config set` or `zeroclaw config patch` when the daemon accepts the
-edit from the CLI. Editing `[permission_profiles]`, `[users]`, `[oidc]`, or
-`security.trust_daemon_uid` that way re-compiles the policy at save time.
-Established native-token and local connections re-resolve at their next
-operation, with no reconnect or restart, and an OIDC connection must
-initialize again. The dashboard’s pending-reload flag covers subsystems that
-need rebuilding. It does not delay authorization publication.
+edit from the CLI. The RPC methods and the supervised gateway share the
+daemon generation's live configuration, config write lock, and accepted
+authorization authority. Editing `[permission_profiles]`, `[users]`,
+`[oidc]`, or `security.trust_daemon_uid` that way compiles and publishes the
+policy at save time, before the write returns success. Established
+native-token and local connections re-resolve at their next operation, with
+no reconnect or restart, and an OIDC connection must initialize again. The
+dashboard's pending-reload flag still covers daemon-owned subsystems that
+need rebuilding; it does not delay this authorization publication. Edits
+made directly in `config.toml` apply at the next daemon reload or restart.
 
 For `zeroclaw config`, an authorization edit is one that writes or changes
 `[permission_profiles]`, `[users]`, `[oidc]`, or
@@ -106,10 +110,11 @@ it as `config/set`, or `config/set-many` for a patch. The
 daemon validates and saves the edit, swaps it into its live configuration
 and publishes the policy before the CLI reports it applied. It commits a
 patch that also writes other paths as one batch. A patch the daemon would
-commit fails whole if it has a `test` op on an authorization path, before
+commit fails whole if it has any `test` op, whatever path it checks, before
 the daemon is contacted and with nothing saved: the CLI would check that
-`test` against its on-disk copy while the writes land on the daemon's live
-configuration. With no daemon, `test` ops keep their usual meaning.
+`test` against its on-disk copy while every write in the patch lands on the
+daemon's live configuration. A patch the CLI saves itself, as with no
+daemon, keeps the usual meaning of its `test` ops.
 
 With the daemon running, the CLI instead saves `config.toml` itself and
 reports the edit as pending reload, naming the reason, when the daemon
@@ -133,7 +138,15 @@ It refuses, saving nothing, only an edit that would turn a policy that
 compiles into one that does not, so with `config set` and `config init` a
 file whose policy already fails to compile can still be repaired one field
 at a time; `config patch` validates the whole resulting configuration
-first, as it always has. So while a daemon runs or another process holds
+first, as it always has. A save writes back the value each `ZEROCLAW_*`
+override replaced, so while such overrides set authorization inputs, the
+policy config.toml holds after the save is checked the same way as the one
+the CLI sees: a daemon started without the overrides compiles that one. The
+file check uses the actual persisted baseline and candidate after environment
+masking and incremental merging, including unrelated file edits made while
+the CLI waited for the daemon. Both policies keep the same repair allowance;
+CLI environment overrides are not reapplied when parsing the persisted file.
+So while a daemon runs or another process holds
 the ownership lock, `config init users.<name>` and
 `config init oidc.<alias>` fail, since their entries cannot compile until
 filled in, and `config init permission_profiles.<name>` is saved and
@@ -170,9 +183,9 @@ these codes.
 A `config patch --json` that fails uses the command's JSON error envelope:
 `validation_failed` for an edit the daemon rejects as invalid, refuses for
 the principal it identified, or one that would break a compiling policy;
-`op_not_supported`, with `path` naming it, for a `test` op on an
-authorization path; and `internal_error` otherwise, with `path` naming the
-property to check when the outcome is unknown.
+`op_not_supported`, with `path` naming the tested property, for a `test` op
+in a patch the daemon would commit; and `internal_error` otherwise, with
+`path` naming the property to check when the outcome is unknown.
 
 Revoking a gateway pairing token through the gateway's pairing controls
 invalidates connections authenticated with it before their next operation.
@@ -270,9 +283,11 @@ handshake, so its edit is saved and pending); the change is compiled and
 published at save time. Editing
 `config.toml` by hand also repairs it, but only once the daemon reloads or
 restarts, and so does a `zeroclaw config set` that the CLI reports as
-pending. A roster principal without the config-write grant cannot repair
-it with `zeroclaw config set`: the daemon identifies it and refuses the
-edit, so the command fails and nothing is saved.
+pending. When a roster principal without the config-write grant runs
+`zeroclaw config set`, the daemon identifies it and refuses the edit, so
+the command fails and saves nothing. The refusal does not guard the file:
+the file's owner can still change `config.toml` directly, and that takes
+effect at the next reload or restart.
 
 **Locked out by a deny-all accepted state.** The policy did not compile,
 so the accepted state refuses every principal before resolution runs, the

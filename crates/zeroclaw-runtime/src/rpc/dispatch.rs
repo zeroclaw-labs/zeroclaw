@@ -719,7 +719,8 @@ fn memory_embeddings_use_provider(
             .any(|route| route.model_provider.trim() == model_provider_ref)
 }
 
-/// The CLI checks the same refusal before asking the daemon to replay a write.
+/// Shared by the RPC writer and CLI replay check so they agree on which
+/// secret values the daemon will accept.
 pub fn secret_write_refusal(
     info: Option<&zeroclaw_config::traits::PropFieldInfo>,
     prop: &str,
@@ -16277,7 +16278,7 @@ mod tests {
             .expect("gateway.host is a field");
         let mut derived = plain.clone();
         derived.derived_from_secret = true;
-        let placeholders = [MASKED_SECRET, "****", ""];
+        let placeholders = [MASKED_SECRET, "****", "[****, ****]", ""];
 
         for (info, prop, what) in [
             (Some(secret), secret.name.as_str(), "a field marked secret"),

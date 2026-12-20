@@ -898,7 +898,7 @@ fn keyed_list_rows(config: &Config) -> usize {
 
 /// Whether the daemon's config methods take the write of `value` to `path`
 /// that the CLI staged on `config`. They refuse to overwrite a secret with an
-/// empty or masked value, which the CLI's own write allows; the field info is
+/// empty or masked value. The field info is
 /// looked up the way the daemon looks it up.
 #[cfg(feature = "agent-runtime")]
 fn daemon_replays_write(config: &Config, path: &str, value: &str) -> bool {
@@ -13860,18 +13860,14 @@ Add pricing to the active provider profile or supply a catalog entry."
                         holds_config_ownership,
                     )?
                 };
-                if !matches!(publication, config_publication::Publication::Applied) {
-                    // The comment is written by the value save itself, so it is
-                    // serialized exactly as the save is: a second write after it
-                    // would re-read the file and could overwrite a save another
-                    // process made in between.
-                    let annotations: Vec<(String, String)> = comment
-                        .iter()
-                        .filter(|c| !c.is_empty())
-                        .map(|c| (path.clone(), c.clone()))
-                        .collect();
-                    Box::pin(config.save_dirty_with_comments(&annotations)).await?;
-                }
+                // The daemon-applied path is already saved. Pending local
+                // writes validate the final persisted policy at the writer.
+                let annotations: Vec<(String, String)> = comment
+                    .iter()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| (path.clone(), c.clone()))
+                    .collect();
+                Box::pin(publication.save_local(&mut config, true, &annotations)).await?;
                 publication.report(json);
                 if json {
                     let envelope = if Config::prop_is_secret(&path) {
@@ -13966,10 +13962,9 @@ Add pricing to the active provider profile or supply a catalog entry."
                 }
                 // `config init` has no daemon path for a roster, profile or
                 // OIDC entry: one it creates waits for the running daemon's
-                // next reload. It is classified before the save, so while a
-                // daemon runs an entry that breaks a policy that compiles
-                // saves nothing. An offline agent route already holds the
-                // configuration's ownership lock.
+                // next reload. Check its effective policy here and the final
+                // persisted policy at the local save. An offline agent route
+                // already holds the configuration's ownership lock.
                 let publication = config_publication::classify_local_save(
                     &before,
                     &config,
@@ -13979,7 +13974,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     offline_ownership.is_some(),
                 )?;
                 if !initialized.is_empty() {
-                    Box::pin(config.save_dirty()).await?;
+                    Box::pin(publication.save_local(&mut config, true, &[])).await?;
                 }
                 publication.report(json);
                 if json {
@@ -14518,7 +14513,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // ownership lock, which no daemon can hold meanwhile.
                 let holds_config_ownership = offline_ownership.is_some();
                 let publication = if patch_batch_is_delegatable(sets.len(), replayable) {
-                    let publication = match Box::pin(config_publication::commit_set_many(
+                    match Box::pin(config_publication::commit_set_many(
                         &before,
                         &config,
                         &sets,
@@ -14537,19 +14532,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                             daemon_commit_api_error(&err),
                             err.to_string(),
                         )?,
-                    };
-                    // A daemon that applied the batch has already saved
-                    // config.toml.
-                    if !matches!(publication, config_publication::Publication::Applied) {
-                        Box::pin(config.save_dirty()).await?;
                     }
-                    publication
                 } else {
                     let touched: Vec<String> = sets.iter().map(|(path, _)| path.clone()).collect();
-                    // Classified before the save: while a daemon runs, a patch
-                    // that breaks a policy that compiles fails whole, in the
-                    // envelope the delegated branch's verdict uses.
-                    let publication = match config_publication::classify_local_save(
+                    match config_publication::classify_local_save(
                         &before,
                         &config,
                         &touched,
@@ -14563,10 +14549,21 @@ Add pricing to the active provider profile or supply a catalog entry."
                             daemon_commit_api_error(&err),
                             err.to_string(),
                         )?,
-                    };
-                    Box::pin(config.save_dirty()).await?;
-                    publication
+                    }
                 };
+                if let Err(err) = Box::pin(publication.save_local(&mut config, false, &[])).await {
+                    if err
+                        .downcast_ref::<config_publication::CommitFailure>()
+                        .is_some()
+                    {
+                        config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?;
+                    }
+                    return Err(err);
+                }
 
                 // Report only a new enable transition: startup already recorded
                 // an enabled section. Drain this post-save notice before the
