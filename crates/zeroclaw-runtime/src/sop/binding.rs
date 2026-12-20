@@ -102,18 +102,17 @@ fn collect(value: &Value, out: &mut Vec<ExtractedBinding>) {
 
 fn scan_string(s: &str, out: &mut Vec<ExtractedBinding>) {
     let mut rest = s;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
+    while let Some((_, after)) = rest.split_once("{{") {
+        let Some((body, after_close)) = after.split_once("}}") else {
             out.push(ExtractedBinding::Malformed {
                 raw: after.trim().to_string(),
                 reason: "unclosed '{{'".into(),
             });
             return;
         };
-        let body = after[..end].trim().to_string();
+        let body = body.trim().to_string();
         out.push(parse_binding(&body));
-        rest = &after[end + 2..];
+        rest = after_close;
     }
 }
 
@@ -184,18 +183,17 @@ fn resolve_string(s: &str, ctx: &BindingContext) -> Result<Value, String> {
 
     let mut out = String::new();
     let mut rest = s;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
+    while let Some((before, after)) = rest.split_once("{{") {
+        out.push_str(before);
+        let Some((body, after_close)) = after.split_once("}}") else {
             return Err(format!("unclosed '{{{{' in '{s}'"));
         };
-        let resolved = resolve_ref(after[..end].trim(), ctx)?;
+        let resolved = resolve_ref(body.trim(), ctx)?;
         match resolved {
             Value::String(text) => out.push_str(&text),
             other => out.push_str(&other.to_string()),
         }
-        rest = &after[end + 2..];
+        rest = after_close;
     }
     out.push_str(rest);
     Ok(Value::String(out))
@@ -265,13 +263,12 @@ fn remap_string(s: &str, remap: &HashMap<u32, u32>) -> Option<String> {
     let mut out = String::new();
     let mut rest = s;
     let mut changed = false;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
+    while let Some((before, after)) = rest.split_once("{{") {
+        let Some((body, after_close)) = after.split_once("}}") else {
             break;
         };
-        out.push_str(&rest[..start]);
-        let body = after[..end].trim();
+        out.push_str(before);
+        let body = body.trim();
         match parse_binding(body) {
             ExtractedBinding::Valid(BindingRef {
                 scope: BindingScope::Step(n),
@@ -290,7 +287,7 @@ fn remap_string(s: &str, remap: &HashMap<u32, u32>) -> Option<String> {
                 out.push_str(&format!("{{{{{body}}}}}"));
             }
         }
-        rest = &after[end + 2..];
+        rest = after_close;
     }
     if !changed {
         return None;

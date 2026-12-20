@@ -55,7 +55,7 @@ fn migrated_workspace_packages_reach_recovery_without_clobber_or_admission() {
     assert_eq!(recovery, vec![source.clone()]);
     let moved: usize = recovery
         .iter()
-        .map(|dir| migrate_plugins_dir(dir, &target).unwrap())
+        .map(|dir| migrate_plugins_dir(dir, &target).unwrap().moved)
         .sum();
     assert_eq!(moved, 1);
     assert_eq!(
@@ -80,7 +80,7 @@ fn migrated_workspace_packages_reach_recovery_without_clobber_or_admission() {
             .list_plugins()
             .is_empty()
     );
-    assert_eq!(migrate_plugins_dir(&source, &target).unwrap(), 0);
+    assert_eq!(migrate_plugins_dir(&source, &target).unwrap().moved, 0);
 }
 
 fn historical_config(install: &std::path::Path, target: &std::path::Path) -> Config {
@@ -127,7 +127,7 @@ fn historical_agent_workspace_is_not_a_directory_wide_migration_source() {
     let inserted = skill_package(&live, "inserted");
     let moved: usize = recovery
         .iter()
-        .map(|source| migrate_plugins_dir(source, &target).unwrap())
+        .map(|source| migrate_plugins_dir(source, &target).unwrap().moved)
         .sum();
     assert!(recovery.is_empty());
     assert_eq!(moved, 0);
@@ -285,7 +285,7 @@ fn linked_producer_root_recovers_bytes_without_clobber_or_config_changes() {
     assert_eq!(recovery, vec![produced.clone()]);
     let moved: usize = recovery
         .iter()
-        .map(|source| migrate_plugins_dir(source, &target).unwrap())
+        .map(|source| migrate_plugins_dir(source, &target).unwrap().moved)
         .sum();
     assert_eq!(moved, 1);
     assert_eq!(
@@ -304,7 +304,7 @@ fn linked_producer_root_recovers_bytes_without_clobber_or_config_changes() {
     assert!(std::fs::symlink_metadata(&produced).unwrap().is_symlink());
     assert!(std::fs::symlink_metadata(&legacy).unwrap().is_symlink());
     assert_eq!(serde_json::to_value(&config.plugins).unwrap(), authority);
-    assert_eq!(migrate_plugins_dir(&produced, &target).unwrap(), 0);
+    assert_eq!(migrate_plugins_dir(&produced, &target).unwrap().moved, 0);
     assert!(
         !workspace.exists(),
         "selection must not create an absent workspace"
@@ -357,7 +357,7 @@ fn aliases_into_known_agent_workspaces_are_not_automatically_promoted() {
         let recovery = legacy_plugin_dirs_with_entries(&config);
         let moved: usize = recovery
             .iter()
-            .map(|source| migrate_plugins_dir(source, &target).unwrap())
+            .map(|source| migrate_plugins_dir(source, &target).unwrap().moved)
             .sum();
         assert!(recovery.is_empty(), "{kind}: workspace alias selected");
         assert_eq!(moved, 0);
@@ -403,7 +403,7 @@ fn roots_containing_known_or_absent_agent_workspaces_are_not_promoted() {
         let recovery = legacy_plugin_dirs_with_entries(&config);
         let moved: usize = recovery
             .iter()
-            .map(|source| migrate_plugins_dir(source, &target).unwrap())
+            .map(|source| migrate_plugins_dir(source, &target).unwrap().moved)
             .sum();
         assert!(
             recovery.is_empty(),
@@ -453,7 +453,7 @@ fn absent_workspace_under_existing_parent_alias_is_not_promoted() {
     let recovery = legacy_plugin_dirs_with_entries(&config);
     let moved: usize = recovery
         .iter()
-        .map(|source| migrate_plugins_dir(source, &target).unwrap())
+        .map(|source| migrate_plugins_dir(source, &target).unwrap().moved)
         .sum();
     assert!(recovery.is_empty());
     assert_eq!(moved, 0);
@@ -499,7 +499,7 @@ fn linked_child_package_is_left_at_source_without_a_recovery_hint() {
 
     assert!(legacy_plugin_dirs_with_entries(&config).is_empty());
     // Call the actual mover independently of the hint: mixed roots also reach it.
-    assert_eq!(migrate_plugins_dir(&source, &target).unwrap(), 0);
+    assert_eq!(migrate_plugins_dir(&source, &target).unwrap().moved, 0);
     assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
     assert_eq!(std::fs::read_link(&link).unwrap(), canonical);
     assert_eq!(skill_bytes(&canonical), before);
@@ -511,7 +511,7 @@ fn linked_child_package_is_left_at_source_without_a_recovery_hint() {
             .is_empty()
     );
     assert_eq!(serde_json::to_value(&config.plugins).unwrap(), authority);
-    assert_eq!(migrate_plugins_dir(&source, &target).unwrap(), 0);
+    assert_eq!(migrate_plugins_dir(&source, &target).unwrap().moved, 0);
     assert!(!target.exists());
 }
 
@@ -548,7 +548,7 @@ fn mixed_root_alias_moves_only_ordinary_packages_and_preserves_retry() {
     assert_eq!(recovery, vec![root_alias.clone()]);
     let moved: usize = recovery
         .iter()
-        .map(|dir| migrate_plugins_dir(dir, &resolved_target).unwrap())
+        .map(|dir| migrate_plugins_dir(dir, &resolved_target).unwrap().moved)
         .sum();
     assert_eq!(moved, 1);
     assert_eq!(skill_bytes(&target.join("regular")), regular_before);
@@ -577,7 +577,9 @@ fn mixed_root_alias_moves_only_ordinary_packages_and_preserves_retry() {
         .collect();
     assert_eq!(names, vec!["collision", "regular"]);
     assert_eq!(
-        migrate_plugins_dir(&root_alias, &resolved_target).unwrap(),
+        migrate_plugins_dir(&root_alias, &resolved_target)
+            .unwrap()
+            .moved,
         0
     );
     assert_eq!(legacy_plugin_dirs_with_entries(&config), vec![root_alias]);
@@ -606,7 +608,7 @@ fn ordinary_child_with_manifest_alias_remains_discoverable_after_migration() {
         legacy_plugin_dirs_with_entries(&config),
         vec![source.clone()]
     );
-    assert_eq!(migrate_plugins_dir(&source, &target).unwrap(), 1);
+    assert_eq!(migrate_plugins_dir(&source, &target).unwrap().moved, 1);
     let moved = target.join("manifest-alias");
     assert_eq!(skill_bytes(&moved), before);
     assert_eq!(
@@ -622,7 +624,7 @@ fn ordinary_child_with_manifest_alias_remains_discoverable_after_migration() {
         .collect();
     assert_eq!(names, vec!["manifest-alias"]);
     assert_eq!(serde_json::to_value(&config.plugins).unwrap(), authority);
-    assert_eq!(migrate_plugins_dir(&source, &target).unwrap(), 0);
+    assert_eq!(migrate_plugins_dir(&source, &target).unwrap().moved, 0);
     assert!(legacy_plugin_dirs_with_entries(&config).is_empty());
     assert_eq!(std::fs::read(&canonical_manifest).unwrap(), before.0);
 }

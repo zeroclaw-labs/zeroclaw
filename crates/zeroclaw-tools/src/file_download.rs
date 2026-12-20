@@ -674,11 +674,8 @@ impl Tool for FileDownloadTool {
                 while cut > 0 && !raw_body.is_char_boundary(cut) {
                     cut -= 1;
                 }
-                format!(
-                    "{}... [truncated {} bytes]",
-                    &raw_body[..cut],
-                    raw_body.len() - cut
-                )
+                let head = raw_body.split_at_checked(cut).map_or("", |(head, _)| head);
+                format!("{head}... [truncated {} bytes]", raw_body.len() - cut)
             } else {
                 raw_body
             };
