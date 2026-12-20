@@ -199,6 +199,31 @@
         "id": 3,
         "jsonrpc": "2.0",
         "result": {
+          "_meta": {
+            "zeroclaw": {
+              "costUsd": null,
+              "inputTokens": 10,
+              "lastInputTokens": 10,
+              "lastServingModel": "fixture-model",
+              "lastServingProviderRef": "custom.fixture",
+              "maxContextTokens": 32000,
+              "model": "fixture-model",
+              "outputTokens": 5,
+              "provider": "custom.fixture",
+              "providerRef": "custom.fixture",
+              "tokensUsed": 15,
+              "usageByProvider": [
+                {
+                  "cachedInputTokens": 0,
+                  "costUsd": 0.0,
+                  "inputTokens": 10,
+                  "model": "fixture-model",
+                  "outputTokens": 5,
+                  "providerRef": "custom.fixture"
+                }
+              ]
+            }
+          },
           "content": "ACP reply from the fixture.",
           "sessionId": "<uuid:1>",
           "stopReason": "end_turn"

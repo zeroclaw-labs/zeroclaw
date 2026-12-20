@@ -1,0 +1,114 @@
+[package]
+name = "zeroclaw-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core ZeroClaw agent loop, runtime composition, control plane, hooks, live config authority, and core tools."
+repository.workspace = true
+homepage.workspace = true
+publish = true
+
+[dependencies]
+zeroclaw-api.workspace = true
+zeroclaw-spawn.workspace = true
+zeroclaw-infra.workspace = true
+zeroclaw-i18n.workspace = true
+zeroclaw-observability.workspace = true
+zeroclaw-security.workspace = true
+zeroclaw-service.workspace = true
+zeroclaw-config.workspace = true
+zeroclaw-rpc-proto.workspace = true
+zeroclaw-log.workspace = true
+zeroclaw-providers.workspace = true
+zeroclaw-memory.workspace = true
+zeroclaw-tools.workspace = true
+zeroclaw-plugins = { workspace = true, optional = true }
+zeroclaw-tool-call-parser.workspace = true
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+cap-std = "4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+directories = "6.0"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+glob = "0.3"
+hex = "0.4"
+hmac = "0.12"
+hostname = "0.4.2"
+mime_guess = "2"
+parking_lot = "0.12"
+rand = "0.10"
+regex = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "__rustls-ring", "blocking", "multipart", "stream", "socks"] }
+ring = "0.17"
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+schemars = { version = "1.2", optional = true }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+sha2 = "0.10"
+sysinfo = { version = "0.36", default-features = false, features = ["system"] }
+tempfile = "3.26"
+thiserror = "2.0"
+tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "process", "io-std", "fs", "signal"] }
+tokio-util = { version = "0.7", default-features = false }
+toml = "1.0"
+uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+which = "8.0"
+zeroize = { version = "1.8", features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Console", "Win32_Globalization"] }
+process-wrap = { version = "=9.0.0", default-features = false, features = ["job-object", "kill-on-drop", "tokio1"] }
+
+[features]
+default = ["observability-prometheus", "schema-export"]
+observability-prometheus = ["zeroclaw-observability/observability-prometheus"]
+observability-otel = ["zeroclaw-observability/observability-otel"]
+sandbox-landlock = ["zeroclaw-security/sandbox-landlock"]
+schema-export = [
+    "dep:schemars",
+    "zeroclaw-config/schema-export",
+    "zeroclaw-i18n/schema-export",
+    "zeroclaw-infra/schema-export",
+    "zeroclaw-observability/schema-export",
+    "zeroclaw-rpc-proto/schema-export",
+]
+browser-native = []
+plugins-wasm = ["dep:zeroclaw-plugins", "zeroclaw-plugins/plugins-wasmtime"]
+plugins-wasm-cranelift = ["plugins-wasm", "zeroclaw-plugins/plugins-wasm-cranelift"]
+webauthn = ["zeroclaw-security/webauthn"]
+tools-external = ["zeroclaw-tools/tools-external"]
+tool-jira = ["zeroclaw-tools/tool-jira"]
+tool-notion = ["zeroclaw-tools/tool-notion"]
+tool-linkedin = ["zeroclaw-tools/tool-linkedin"]
+tool-composio = ["zeroclaw-tools/tool-composio"]
+tool-google-workspace = ["zeroclaw-tools/tool-google-workspace"]
+tool-microsoft365 = ["zeroclaw-tools/tool-microsoft365"]
+tool-project-intel = ["zeroclaw-tools/tool-project-intel"]
+tool-claude-code = ["zeroclaw-tools/tool-claude-code"]
+tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
+tool-codex-cli = ["zeroclaw-tools/tool-codex-cli"]
+tool-opencode-cli = ["zeroclaw-tools/tool-opencode-cli"]
+sandbox-bubblewrap = ["zeroclaw-security/sandbox-bubblewrap"]
+test-util = []
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
+futures-util = "0.3"
+tempfile = "3.26"
+tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "test-util"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["logging", "tls12", "ring"] }
+scopeguard = "1.2"
+wiremock = "0.6"
+zeroclaw-tools = { workspace = true, features = ["test-helpers"] }
+zeroclaw-config = { workspace = true, features = ["test-helpers"] }
+zeroclaw-security = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zeroclaw_root_crate)'] }

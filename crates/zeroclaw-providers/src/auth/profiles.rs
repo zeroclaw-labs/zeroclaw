@@ -23,7 +23,7 @@ pub enum AuthProfileKind {
     Token,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TokenSet {
     pub access_token: String,
     #[serde(default)]
@@ -36,6 +36,38 @@ pub struct TokenSet {
     pub token_type: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
+    /// Base64url-encoded ES256 PKCS#8 DER private key for RFC 9449 DPoP
+    /// token binding (e.g. Google `generative-language.peruserquota`).
+    /// Encrypted at rest via [`SecretStore`] alongside `access_token` and
+    /// `refresh_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpop_private_key_pkcs8: Option<String>,
+    /// Optional issuing OAuth client ID persisted with imported credentials
+    /// so refreshes always target the issuing client. Encrypted at rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    /// Optional issuing OAuth client secret persisted with imported
+    /// confidential-client credentials. Encrypted at rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("expires_at", &self.expires_at)
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("has_id_token", &self.id_token.is_some())
+            .field("has_dpop_key", &self.dpop_private_key_pkcs8.is_some())
+            .field("has_oauth_client_id", &self.oauth_client_id.is_some())
+            .field(
+                "has_oauth_client_secret",
+                &self.oauth_client_secret.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl TokenSet {
@@ -143,6 +175,16 @@ impl Default for AuthProfilesData {
     }
 }
 
+/// Result of checking the selected profile without decoding other credentials.
+pub(crate) enum OAuthAccessSnapshot {
+    NotOAuth,
+    MissingAccessToken,
+    Access {
+        account_id: Option<String>,
+        tokens: Box<TokenSet>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthProfilesStore {
     path: PathBuf,
@@ -168,9 +210,64 @@ impl AuthProfilesStore {
         self.load_locked().await
     }
 
+    /// Select and read one OAuth profile from the same on-disk snapshot.
+    /// Writers replace the file atomically. No lock, secret migration, or
+    /// decoding of refresh, ID, generic, or unrelated credentials is needed.
+    pub(super) async fn read_oauth_access_only(
+        &self,
+        model_provider: &str,
+        profile_override: Option<&str>,
+    ) -> Result<Option<OAuthAccessSnapshot>> {
+        let persisted = self.read_persisted_snapshot().await?;
+        let Some(profile_id) = super::select_profile_id_from(
+            &persisted.active_profiles,
+            &persisted.profiles,
+            |profile| &profile.model_provider,
+            model_provider,
+            profile_override,
+        ) else {
+            return Ok(None);
+        };
+        let Some(p) = persisted.profiles.get(&profile_id) else {
+            return Ok(None);
+        };
+        if p.model_provider != model_provider {
+            return Ok(None);
+        }
+        if parse_profile_kind(&p.kind)? != AuthProfileKind::OAuth {
+            return Ok(Some(OAuthAccessSnapshot::NotOAuth));
+        }
+        let Some(stored_access) = p.access_token.as_deref().filter(|v| !v.trim().is_empty()) else {
+            return Ok(Some(OAuthAccessSnapshot::MissingAccessToken));
+        };
+        let access_token = self
+            .secret_store
+            .decrypt(stored_access)
+            .map_err(|_| anyhow::Error::msg("failed to decode the selected access credential"))?;
+        if access_token.trim().is_empty() {
+            return Ok(Some(OAuthAccessSnapshot::MissingAccessToken));
+        }
+        let expires_at = parse_optional_datetime(p.expires_at.as_deref())
+            .map_err(|_| anyhow::Error::msg("invalid expiry on the selected profile"))?;
+        Ok(Some(OAuthAccessSnapshot::Access {
+            account_id: p.account_id.clone(),
+            tokens: Box::new(TokenSet {
+                access_token,
+                refresh_token: None,
+                id_token: None,
+                expires_at,
+                token_type: p.token_type.clone(),
+                scope: p.scope.clone(),
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+            }),
+        }))
+    }
+
     pub async fn list_profile_ids(&self) -> Result<Vec<String>> {
         let _lock = self.acquire_lock().await?;
-        let persisted = self.read_persisted_locked().await?;
+        let persisted = self.read_persisted_snapshot().await?;
         Ok(persisted.profiles.into_keys().collect())
     }
 
@@ -259,7 +356,7 @@ impl AuthProfilesStore {
     }
 
     async fn load_locked(&self) -> Result<AuthProfilesData> {
-        let mut persisted = self.read_persisted_locked().await?;
+        let mut persisted = self.read_persisted_snapshot().await?;
         let mut migrated = false;
 
         let mut profiles = BTreeMap::new();
@@ -270,6 +367,12 @@ impl AuthProfilesStore {
                 self.decrypt_optional(p.refresh_token.as_deref())?;
             let (id_token, id_migrated) = self.decrypt_optional(p.id_token.as_deref())?;
             let (token, token_migrated) = self.decrypt_optional(p.token.as_deref())?;
+            let (dpop_private_key_pkcs8, dpop_migrated) =
+                self.decrypt_optional(p.dpop_private_key_pkcs8.as_deref())?;
+            let (oauth_client_id, client_id_migrated) =
+                self.decrypt_optional(p.oauth_client_id.as_deref())?;
+            let (oauth_client_secret, client_secret_migrated) =
+                self.decrypt_optional(p.oauth_client_secret.as_deref())?;
 
             if let Some(value) = access_migrated {
                 p.access_token = Some(value);
@@ -285,6 +388,18 @@ impl AuthProfilesStore {
             }
             if let Some(value) = token_migrated {
                 p.token = Some(value);
+                migrated = true;
+            }
+            if let Some(value) = dpop_migrated {
+                p.dpop_private_key_pkcs8 = Some(value);
+                migrated = true;
+            }
+            if let Some(value) = client_id_migrated {
+                p.oauth_client_id = Some(value);
+                migrated = true;
+            }
+            if let Some(value) = client_secret_migrated {
+                p.oauth_client_secret = Some(value);
                 migrated = true;
             }
 
@@ -314,6 +429,9 @@ impl AuthProfilesStore {
                         expires_at: parse_optional_datetime(p.expires_at.as_deref())?,
                         token_type: p.token_type.clone(),
                         scope: p.scope.clone(),
+                        dpop_private_key_pkcs8,
+                        oauth_client_id,
+                        oauth_client_secret,
                     })
                 }
                 AuthProfileKind::Token => None,
@@ -358,18 +476,30 @@ impl AuthProfilesStore {
         };
 
         for (id, profile) in &data.profiles {
-            let (access_token, refresh_token, id_token, expires_at, token_type, scope) =
-                match (&profile.kind, &profile.token_set) {
-                    (AuthProfileKind::OAuth, Some(token_set)) => (
-                        self.encrypt_optional(Some(&token_set.access_token))?,
-                        self.encrypt_optional(token_set.refresh_token.as_deref())?,
-                        self.encrypt_optional(token_set.id_token.as_deref())?,
-                        token_set.expires_at.as_ref().map(DateTime::to_rfc3339),
-                        token_set.token_type.clone(),
-                        token_set.scope.clone(),
-                    ),
-                    _ => (None, None, None, None, None, None),
-                };
+            let (
+                access_token,
+                refresh_token,
+                id_token,
+                expires_at,
+                token_type,
+                scope,
+                dpop_private_key_pkcs8,
+                oauth_client_id,
+                oauth_client_secret,
+            ) = match (&profile.kind, &profile.token_set) {
+                (AuthProfileKind::OAuth, Some(token_set)) => (
+                    self.encrypt_optional(Some(&token_set.access_token))?,
+                    self.encrypt_optional(token_set.refresh_token.as_deref())?,
+                    self.encrypt_optional(token_set.id_token.as_deref())?,
+                    token_set.expires_at.as_ref().map(DateTime::to_rfc3339),
+                    token_set.token_type.clone(),
+                    token_set.scope.clone(),
+                    self.encrypt_optional(token_set.dpop_private_key_pkcs8.as_deref())?,
+                    self.encrypt_optional(token_set.oauth_client_id.as_deref())?,
+                    self.encrypt_optional(token_set.oauth_client_secret.as_deref())?,
+                ),
+                _ => (None, None, None, None, None, None, None, None, None),
+            };
 
             let token = self.encrypt_optional(profile.token.as_deref())?;
 
@@ -388,6 +518,9 @@ impl AuthProfilesStore {
                     expires_at,
                     token_type,
                     scope,
+                    dpop_private_key_pkcs8,
+                    oauth_client_id,
+                    oauth_client_secret,
                     metadata: profile.metadata.clone(),
                     created_at: profile.created_at.to_rfc3339(),
                     updated_at: profile.updated_at.to_rfc3339(),
@@ -398,7 +531,7 @@ impl AuthProfilesStore {
         self.write_persisted_locked(&persisted).await
     }
 
-    async fn read_persisted_locked(&self) -> Result<PersistedAuthProfiles> {
+    async fn read_persisted_snapshot(&self) -> Result<PersistedAuthProfiles> {
         if !self.path.exists() {
             return Ok(PersistedAuthProfiles::default());
         }
@@ -457,19 +590,43 @@ impl AuthProfilesStore {
         );
         let tmp_path = self.path.with_file_name(tmp_name);
 
-        fs::write(&tmp_path, &json).await.with_context(|| {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut tmp_file = opts.open(&tmp_path).await.with_context(|| {
             format!(
-                "Failed to write temporary auth profile file at {}",
+                "Failed to create temporary auth profile file at {}",
                 tmp_path.display()
             )
         })?;
+        let write_result = async {
+            tmp_file.write_all(&json).await.with_context(|| {
+                format!(
+                    "Failed to write temporary auth profile file at {}",
+                    tmp_path.display()
+                )
+            })?;
+            tmp_file.sync_all().await.with_context(|| {
+                format!(
+                    "Failed to sync temporary auth profile file at {}",
+                    tmp_path.display()
+                )
+            })?;
+            drop(tmp_file);
 
-        fs::rename(&tmp_path, &self.path).await.with_context(|| {
-            format!(
-                "Failed to replace auth profile store at {}",
-                self.path.display()
-            )
-        })?;
+            fs::rename(&tmp_path, &self.path).await.with_context(|| {
+                format!(
+                    "Failed to replace auth profile store at {}",
+                    self.path.display()
+                )
+            })
+        }
+        .await;
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(err);
+        }
 
         Ok(())
     }
@@ -494,10 +651,7 @@ impl AuthProfilesStore {
     async fn acquire_lock(&self) -> Result<AuthProfileLockGuard> {
         if let Some(parent) = self.lock_path.parent() {
             fs::create_dir_all(parent).await.with_context(|| {
-                format!(
-                    "Failed to create lock directory at {}",
-                    parent.display().to_string()
-                )
+                format!("Failed to create lock directory at {}", parent.display())
             })?;
         }
 
@@ -515,7 +669,7 @@ impl AuthProfilesStore {
                     if let Err(e) = file.write_all(&buffer).await {
                         fs::remove_file(&self.lock_path)
                             .await
-                            .inspect(|e| {
+                            .inspect_err(|e| {
                                 ::zeroclaw_log::record!(
                                     ERROR,
                                     ::zeroclaw_log::Event::new(
@@ -619,6 +773,12 @@ struct PersistedAuthProfile {
     token_type: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dpop_private_key_pkcs8: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_client_secret: Option<String>,
     #[serde(default = "default_now_rfc3339")]
     created_at: String,
     #[serde(default = "default_now_rfc3339")]
@@ -715,6 +875,9 @@ mod tests {
             expires_at: Some(Utc::now() + chrono::Duration::seconds(10)),
             token_type: Some("Bearer".into()),
             scope: None,
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
         };
 
         assert!(token_set.is_expiring_within(Duration::from_secs(15)));
@@ -736,6 +899,9 @@ mod tests {
                 expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
                 token_type: Some("Bearer".into()),
                 scope: Some("openid offline_access".into()),
+                dpop_private_key_pkcs8: Some("dpop-secret-key-material".into()),
+                oauth_client_id: Some("client-id-secret".into()),
+                oauth_client_secret: Some("client-secret-value".into()),
             },
         );
         profile.account_id = Some("acct_123".into());
@@ -760,6 +926,74 @@ mod tests {
         assert!(raw.contains("enc2:"));
         assert!(!raw.contains("refresh-123"));
         assert!(!raw.contains("access-123"));
+        assert!(!raw.contains("dpop-secret-key-material"));
+        assert!(!raw.contains("client-id-secret"));
+        assert!(!raw.contains("client-secret-value"));
+        let dbg = format!("{:?}", loaded.token_set.as_ref().unwrap());
+        assert!(!dbg.contains("access-123"));
+        assert!(!dbg.contains("refresh-123"));
+        assert!(!dbg.contains("dpop-secret-key-material"));
+        assert!(!dbg.contains("client-id-secret"));
+        assert!(!dbg.contains("client-secret-value"));
+        assert_eq!(
+            loaded
+                .token_set
+                .as_ref()
+                .and_then(|t| t.dpop_private_key_pkcs8.as_deref()),
+            Some("dpop-secret-key-material")
+        );
+        assert_eq!(
+            loaded
+                .token_set
+                .as_ref()
+                .and_then(|t| t.oauth_client_id.as_deref()),
+            Some("client-id-secret")
+        );
+        assert_eq!(
+            loaded
+                .token_set
+                .as_ref()
+                .and_then(|t| t.oauth_client_secret.as_deref()),
+            Some("client-secret-value")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_oauth_access_only_leaves_encrypted_store_unchanged() {
+        let tmp = TempDir::new().unwrap();
+        let store = AuthProfilesStore::new(tmp.path(), true);
+        let profile = AuthProfile::new_oauth(
+            "openai-codex",
+            "default",
+            TokenSet {
+                access_token: "fake-access".into(),
+                refresh_token: Some("fake-refresh".into()),
+                id_token: Some("fake-id-token".into()),
+                expires_at: None,
+                token_type: None,
+                scope: None,
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+            },
+        );
+        store.upsert_profile(profile, true).await.unwrap();
+        let before = tokio::fs::read(store.path()).await.unwrap();
+
+        // A writer holding the lock must not block this read-only path.
+        let _lock = store.acquire_lock().await.unwrap();
+        let loaded = store
+            .read_oauth_access_only("openai-codex", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let OAuthAccessSnapshot::Access { tokens, .. } = loaded else {
+            panic!("expected selected OAuth access token");
+        };
+        assert_eq!(tokens.access_token, "fake-access");
+        assert!(tokens.refresh_token.is_none());
+        assert!(tokens.id_token.is_none());
+        assert_eq!(tokio::fs::read(store.path()).await.unwrap(), before);
     }
 
     #[tokio::test]
@@ -792,6 +1026,9 @@ mod tests {
                 expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
                 token_type: Some("Bearer".into()),
                 scope: None,
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
             },
         );
         let anthropic = AuthProfile::new_token("anthropic", "default", "token-abc".into());

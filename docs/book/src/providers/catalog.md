@@ -485,6 +485,13 @@ Voice-oriented AI endpoint. Pair with the `clawdtalk` channel for real-time SIP 
 
 Local inference via KiloCLI.
 
+ZeroClaw starts `kilo` with a limited environment. It forwards `KILO_*`
+variables and standard process settings. Provider keys such as `OPENAI_API_KEY`
+in the ZeroClaw service environment are excluded. If your installation relied
+on an inherited key, run `kilo auth login` as the same OS account that runs
+ZeroClaw and configure the provider in Kilo before upgrading.
+See the [Kilo CLI credential commands](https://kilo.ai/docs/code-with-ai/platforms/cli-reference).
+
 ### Kilo AI Gateway: slot `kilo`
 
 ```toml
@@ -512,7 +519,7 @@ api_key = "..."   # a ZeroRouter key (prefix `zcr_`); or inject from the env
 ```
 
 OpenAI-compatible LLM gateway; Bearer-token auth. ZeroRouter is currently in
-beta. The slot defaults to the public hosted deployment at
+beta. [Create a hosted ZeroRouter account](https://zerorouter.ai/?utm_source=zeroclaw&utm_medium=docs&utm_campaign=provider-catalog) to get an API key. The slot defaults to the public hosted deployment at
 `https://zerorouter.ai/v1`, so model discovery works with no configuration at
 all. ZeroRouter is also self-hostable (AGPL); to reach your own router,
 locally at `http://localhost:8080/v1` or anywhere else, set `uri` explicitly.
@@ -601,6 +608,56 @@ model = "..."
 api_key = "..."
 ```
 
+**bf16.ai**: slot `bf16`. An OpenAI-compatible uncensored LLM API serving
+open-weight models (refusal behavior removed from the weights rather than
+papered over with system prompts) with 1M context windows, vision, structured
+tool calling, and ultra-low false-positive refusal rates, suited for
+autonomous SOP and multi-step tool workflows governed by ZeroClaw's own OS
+sandboxes and risk profiles. Current models and prices are on
+[bf16.ai/models](https://bf16.ai/models). The endpoint is
+`https://api.bf16.ai/v1` with bearer-token auth (`sk-bf16-v1-...`). Model IDs
+include `deepseek/deepseek-v4.1-flash-uncensored`,
+`zai-org/glm-5.3-uncensored`, `zai-org/glm-5.3-flash-uncensored`,
+`moonshotai/kimi-k3.1-pro-uncensored`, and smart routers such as `bf16/auto`.
+The `/v1/models` endpoint is public (no key required to list models). Create a
+key at [bf16.ai/dashboard/keys](https://bf16.ai/dashboard/keys). Use the
+canonical `bf16` slot only. Set `vision = true` on aliases using multimodal
+models (`deepseek/deepseek-v4.1-flash-uncensored`,
+`zai-org/glm-5.3-flash-uncensored`, `moonshotai/kimi-k3.1-pro-uncensored`);
+omit it for text-only models like `zai-org/glm-5.3-uncensored`.
+
+```toml
+[providers.models.bf16.default]
+model = "deepseek/deepseek-v4.1-flash-uncensored"
+api_key = "..."
+vision = true
+```
+
+To bridge an existing `BF16_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__bf16__default__api_key="$BF16_API_KEY"`.
+
+**LowRefusal** uses the `lowrefusal` slot for OpenAI Chat Completions.
+Browse the public [model catalog](https://lowrefusal.com/models), then create
+an [API key](https://lowrefusal.com/dashboard/keys) to make inference requests.
+The default API base is `https://lowrefusal.com/v1`.
+
+```toml
+schema_version = 4
+
+[providers.models.lowrefusal.default]
+model = "lowrefusal/deepseek-v4.1-flash"
+
+[agents.main]
+model_provider = "lowrefusal.default"
+```
+
+Set the key through the typed profile's environment override:
+
+```sh
+export ZEROCLAW_providers__models__lowrefusal__default__api_key="$LOWREFUSAL_API_KEY"
+```
+
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
 gateway with one endpoint for models from several labs. Current models and
 prices are on [cheaperinference.com](https://cheaperinference.com/#models). The
@@ -621,6 +678,29 @@ api_key = "..."
 To bridge an existing `CHEAPER_INFERENCE_API_KEY` shell variable into
 ZeroClaw's schema-mirror env surface, set
 `ZEROCLAW_providers__models__cheaperinference__default__api_key="$CHEAPER_INFERENCE_API_KEY"`.
+
+**Obscurify.ai**: slot `obscurify`. OpenAI-compatible endpoint
+`https://obscurify.ai/v1` with bearer-token auth.
+`GET https://obscurify.ai/v1/models` lists model IDs with context lengths
+without a key. Key from the account page at
+[obscurify.ai](https://obscurify.ai).
+
+```toml
+[providers.models.obscurify.default]
+model = "z-ai/glm-5.3"
+api_key = "..."
+```
+
+**Inference.net**: slot `inference_net`. OpenAI-compatible endpoint
+`https://api.inference.net/v1` with bearer-token auth.
+`GET https://api.inference.net/v1/models` lists available model IDs without a
+key. Create a key at [inference.net/dashboard](https://inference.net/dashboard).
+
+```toml
+[providers.models.inference_net.default]
+model = "deepseek-v4.1-flash-1017"
+api_key = "..."
+```
 
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
@@ -662,16 +742,56 @@ Variants: `cn`, `intl`, `code`.
 
 OAuth-backed Qwen accounts use the same slot with `auth_mode = "o_auth"`.
 
+Qwen video-file input uses the Chat Completions wire. For a video-capable model
+such as `qwen3.8-flash`, supply an explicit `[VIDEO:/absolute/path/clip.mp4]`
+reference or `[VIDEO:data:video/mp4;base64,...]` in the user message. ZeroClaw
+reads the MP4 under the current turn's agent filesystem policy using a bounded
+loader and sends a `video_url` content
+part containing the full Base64 Data URL. Frame sampling uses Qwen's service
+default. Existing image inputs can accompany the video.
+
+The supported IDs and dated snapshots are defined by `qwen_video::supports_model`
+in `zeroclaw-providers`. The request-wide raw-video budget is strictly below
+7,000,000 bytes, including videos retained in history. Container checks validate
+the MP4 signature; the service validates codec decodability. References that
+cannot be loaded, unsupported models, invalid Base64 and
+exhausted budgets retain their literal video-marker text so the request can
+continue. Video history is processed newest-first, with successful loads alone
+spending the request budget. Older references that no longer load remain text.
+Files remain in their original location. Low-level provider callers must scope
+local reads with `with_video_read_policy`; an unscoped caller can supply inline
+video bytes. Video reference syntax in tool-result
+body text, system messages and assistant messages remains literal text.
+
+For an explicit live smoke test with a public MP4 fixture, set
+`ZEROCLAW_TEST_QWEN_API_KEY`, `ZEROCLAW_TEST_QWEN_ENDPOINT`,
+`ZEROCLAW_TEST_QWEN_VIDEO` and optionally `ZEROCLAW_TEST_QWEN_MODEL`, then run:
+
+```sh
+cargo test --locked -p zeroclaw-providers --test live \
+  qwen_video_file_factory_to_real_provider -- --ignored --nocapture
+```
+
+This test makes a paid provider request. Credentials are read only from the
+explicit test environment. See [Qwen's visual input documentation](https://platform.qianwenai.com/docs/developer-guides/multimodal/vision)
+for the service's video-file format and size requirements.
+
 ### GLM: slot `glm`
 
 ### MiniMax: slot `minimax`
 
 ```toml
 [providers.models.minimax.intl]
-model    = "MiniMax-M3"                       # or MiniMax-M2.7, MiniMax-M2.7-highspeed
+model    = "MiniMax-M3.1-Flash"               # or MiniMax-M3
 api_key  = "..."
 endpoint = "intl"                            # variants: cn, intl
 ```
+
+The direct MiniMax fallback catalog recommends `MiniMax-M3.1-Flash` first, then
+`MiniMax-M3`. Discovered MiniMax text choices put the same pair first when they
+are returned, while retaining every other catalog ID, including gateway and
+`:free` routes. Existing saved or explicitly entered model IDs remain valid
+configuration choices.
 
 For MiniMax's Anthropic-compatible API, use `[providers.models.anthropic.minimax]` with `uri = "https://api.minimax.io/anthropic"` (Global) or `uri = "https://api.minimaxi.com/anthropic"` (China) instead.
 

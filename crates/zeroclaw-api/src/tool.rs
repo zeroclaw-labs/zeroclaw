@@ -9,12 +9,15 @@ tokio::task_local! {
 
 /// Per-call execution inputs supplied by the turn owner.
 ///
-/// The token is a handle to the owner's cancellation state. Spawned tasks do
-/// not inherit the task-local scope; capture the context or a child token
-/// before spawning work that should stop with the call.
+/// The token is a handle to the owner's cancellation state. The optional
+/// agent alias identifies the agent executing this call, not the agent that
+/// constructed the tool or the principal that initiated the turn. Spawned
+/// tasks do not inherit the task-local scope; pass the context explicitly
+/// when continuing the same call.
 #[derive(Debug, Clone, Default)]
 pub struct ToolExecutionContext {
     cancellation_token: Option<CancellationToken>,
+    agent_alias: Option<std::sync::Arc<str>>,
 }
 
 /// The execution future was dropped because its owner cancelled the call.
@@ -24,7 +27,24 @@ pub struct ToolExecutionCancelled;
 
 impl ToolExecutionContext {
     pub fn new(cancellation_token: Option<CancellationToken>) -> Self {
-        Self { cancellation_token }
+        Self {
+            cancellation_token,
+            agent_alias: None,
+        }
+    }
+
+    /// Bind the effective agent selected by the host for this call. An
+    /// unscoped turn supplies `None`; never derive this from tool arguments.
+    #[must_use]
+    pub fn with_agent_alias(mut self, alias: Option<&str>) -> Self {
+        self.agent_alias = alias
+            .filter(|alias| !alias.trim().is_empty())
+            .map(Into::into);
+        self
+    }
+
+    pub fn agent_alias(&self) -> Option<&str> {
+        self.agent_alias.as_deref()
     }
 
     pub fn cancellation_token(&self) -> Option<&CancellationToken> {
@@ -38,8 +58,9 @@ impl ToolExecutionContext {
 
     /// Scope the future and drop it when the token is cancelled.
     ///
-    /// An empty context masks any outer token. Cancellation wins when both
-    /// branches are ready, and a pre-cancelled token never polls the future.
+    /// An empty context masks any outer token and agent. Cancellation wins
+    /// when both branches are ready, and a pre-cancelled token never polls
+    /// the future.
     /// Dropping a future does not undo side effects or await child cleanup.
     pub async fn run<T>(
         &self,
@@ -349,6 +370,70 @@ impl ToolResult {
     }
 }
 
+/// The top-level argument names a call carries that its closed schema does
+/// not declare, as found by [`find_undeclared_arguments`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UndeclaredArguments {
+    /// The names the schema does not declare, sorted, each cut to 64
+    /// characters. Never empty. Argument values are not kept.
+    pub undeclared: Vec<String>,
+    /// The names the schema declares, sorted. Empty when it declares none.
+    pub declared: Vec<String>,
+}
+
+/// The top-level arguments in `args` that a closed `schema` does not declare,
+/// or `None` when there is nothing to refuse.
+///
+/// Checks top-level names on closed object schemas whose allowed names are
+/// enumerated in `properties`. Schemas with pattern-defined names require
+/// their own validation, so one with a non-empty `patternProperties` is left
+/// alone, as is one that does not set `additionalProperties: false`. A call
+/// whose arguments are not an object is left to the tool's own handling.
+///
+/// Call this first in `execute` with the tool's own `parameters_schema()`, so a
+/// caller learns that an option it sent was not applied. It returns names
+/// rather than a message so the refusal can be worded in the user's language.
+pub fn find_undeclared_arguments(
+    schema: &serde_json::Value,
+    args: &serde_json::Value,
+) -> Option<UndeclaredArguments> {
+    const MAX_KEY_CHARS: usize = 64;
+    if schema.get("additionalProperties") != Some(&serde_json::Value::Bool(false)) {
+        return None;
+    }
+    let has_pattern_defined_names = schema
+        .get("patternProperties")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|patterns| !patterns.is_empty());
+    if has_pattern_defined_names {
+        return None;
+    }
+    let given = args.as_object()?;
+    let mut declared: Vec<&str> = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .map(|properties| properties.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    declared.sort_unstable();
+    let mut undeclared: Vec<&str> = given
+        .keys()
+        .map(String::as_str)
+        .filter(|key| declared.binary_search(key).is_err())
+        .collect();
+    if undeclared.is_empty() {
+        return None;
+    }
+    undeclared.sort_unstable();
+    Some(UndeclaredArguments {
+        undeclared: undeclared
+            .iter()
+            .map(|key| key.chars().take(MAX_KEY_CHARS).collect())
+            .collect(),
+        declared: declared.iter().map(|name| (*name).to_string()).collect(),
+    })
+}
+
 /// Loud, actionable banner that filesystem-touching tools surface when the
 /// active runtime uses an **ephemeral workspace** — e.g. a Docker container
 /// with no host volume mount, where the workspace is a private tmpfs. In that
@@ -478,27 +563,32 @@ pub fn invocation_trigger_matches(haystack_lower: &str, trigger_lower: &str) -> 
         return false;
     }
     // `find` returns a byte offset of a valid substring, so `start` and
-    // `start + trigger.len()` are always char boundaries — the surrounding
-    // slices below are safe to index.
+    // `start + trigger.len()` are always char boundaries and every split below
+    // succeeds; a failed split would end the search as "no match".
     let mut search_start = 0;
-    while let Some(rel) = haystack_lower[search_start..].find(trigger_lower) {
+    while let Some(rel) = haystack_lower
+        .split_at_checked(search_start)
+        .and_then(|(_, rest)| rest.find(trigger_lower))
+    {
         let start = search_start + rel;
-        let end = start + trigger_lower.len();
-        let left_ok = haystack_lower[..start]
+        let Some((before, from_start)) = haystack_lower.split_at_checked(start) else {
+            break;
+        };
+        let Some(after) = from_start.strip_prefix(trigger_lower) else {
+            break;
+        };
+        let left_ok = before
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric());
-        let right_ok = haystack_lower[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = after.chars().next().is_none_or(|c| !c.is_alphanumeric());
         if left_ok && right_ok {
             return true;
         }
         // Advance one whole character past this occurrence's start so the next
-        // slice index stays on a boundary (byte + 1 could split a multibyte
-        // character and panic).
-        match haystack_lower[start..].chars().next() {
+        // search starts on a boundary (byte + 1 could split a multibyte
+        // character).
+        match from_start.chars().next() {
             Some(c) => search_start = start + c.len_utf8(),
             None => break,
         }
@@ -540,6 +630,14 @@ pub trait Tool: Send + Sync + crate::attribution::Attributable {
     /// describes implementation support, not a stored authorization decision.
     fn requires_unrestricted_principal(&self) -> bool {
         false
+    }
+
+    /// The tool this one runs on the caller's behalf, when it is a wrapper
+    /// under another name, such as a skill's builtin tool. Excluding that
+    /// tool excludes the wrapper too. Delegating wrappers forward the inner
+    /// tool's value, as with `requires_unrestricted_principal`.
+    fn wrapped_tool_name(&self) -> Option<&str> {
+        None
     }
 
     /// Tool name (used in LLM function calling)
@@ -634,7 +732,8 @@ mod tests {
     async fn tool_context_masks_and_restores_nested_scopes() {
         assert!(ToolExecutionContext::current().is_none());
         let token = CancellationToken::new();
-        let context = ToolExecutionContext::new(Some(token.clone()));
+        let context =
+            ToolExecutionContext::new(Some(token.clone())).with_agent_alias(Some("Parent"));
         let observed = context
             .run(async {
                 assert!(
@@ -643,8 +742,13 @@ mod tests {
                         .cancellation_token()
                         .is_some()
                 );
+                assert_eq!(
+                    ToolExecutionContext::current().unwrap().agent_alias(),
+                    Some("Parent")
+                );
                 let error = ToolExecutionContext::default()
                     .run::<()>(async {
+                        assert_eq!(ToolExecutionContext::current().unwrap().agent_alias(), None);
                         assert!(
                             ToolExecutionContext::current()
                                 .unwrap()
@@ -659,6 +763,10 @@ mod tests {
                     .await
                     .unwrap_err();
                 assert_eq!(error.to_string(), "inner failure");
+                assert_eq!(
+                    ToolExecutionContext::current().unwrap().agent_alias(),
+                    Some("Parent")
+                );
                 Ok(ToolExecutionContext::current()
                     .unwrap()
                     .cancellation_token()
@@ -1075,5 +1183,85 @@ mod tests {
         let out = with_ephemeral_workspace_warning("body");
         assert!(out.starts_with(EPHEMERAL_WORKSPACE_WARNING));
         assert!(out.ends_with("\n\nbody"));
+    }
+
+    fn closed_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "prompt": {"type": "string"}, "agent": {"type": "string"} }
+        })
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn declared_arguments_are_not_reported() {
+        let args = serde_json::json!({"agent": "a", "prompt": "p"});
+        assert!(find_undeclared_arguments(&closed_schema(), &args).is_none());
+        assert!(find_undeclared_arguments(&closed_schema(), &serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn undeclared_arguments_are_named_sorted_without_values() {
+        let args = serde_json::json!({"prompt": "p", "zeta": "secret-one", "model": "secret-two"});
+        let found = find_undeclared_arguments(&closed_schema(), &args).unwrap();
+        // Whole-value equality: the names, sorted, and nothing that holds a value.
+        assert_eq!(
+            found,
+            UndeclaredArguments {
+                undeclared: names(&["model", "zeta"]),
+                declared: names(&["agent", "prompt"]),
+            }
+        );
+    }
+
+    #[test]
+    fn a_single_undeclared_argument_is_reported_alone() {
+        let args = serde_json::json!({"model": 1});
+        let found = find_undeclared_arguments(&closed_schema(), &args).unwrap();
+        assert_eq!(found.undeclared, names(&["model"]));
+        assert_eq!(found.declared, names(&["agent", "prompt"]));
+    }
+
+    #[test]
+    fn an_open_schema_is_not_enforced() {
+        let mut open = closed_schema();
+        open.as_object_mut().unwrap().remove("additionalProperties");
+        let args = serde_json::json!({"model": 1});
+        assert!(find_undeclared_arguments(&open, &args).is_none());
+        open["additionalProperties"] = serde_json::json!(true);
+        assert!(find_undeclared_arguments(&open, &args).is_none());
+    }
+
+    #[test]
+    fn a_closed_schema_without_properties_takes_no_arguments() {
+        let schema = serde_json::json!({"type": "object", "additionalProperties": false});
+        let found = find_undeclared_arguments(&schema, &serde_json::json!({"x": 1})).unwrap();
+        assert_eq!(found.undeclared, names(&["x"]));
+        assert!(found.declared.is_empty());
+    }
+
+    #[test]
+    fn pattern_defined_names_are_left_to_their_own_validation() {
+        let mut schema = closed_schema();
+        schema["patternProperties"] = serde_json::json!({ "^x-": {"type": "string"} });
+        let args = serde_json::json!({"prompt": "p", "x-trace": "abc"});
+        assert!(find_undeclared_arguments(&schema, &args).is_none());
+
+        // An empty pattern map declares no extra names, so the schema is still enforced.
+        schema["patternProperties"] = serde_json::json!({});
+        assert!(find_undeclared_arguments(&schema, &args).is_some());
+    }
+
+    #[test]
+    fn a_long_key_is_cut_and_non_object_arguments_are_left_alone() {
+        let long_key = "k".repeat(200);
+        let args = serde_json::json!({ long_key.clone(): 1 });
+        let found = find_undeclared_arguments(&closed_schema(), &args).unwrap();
+        assert_eq!(found.undeclared, vec!["k".repeat(64)]);
+        assert!(find_undeclared_arguments(&closed_schema(), &serde_json::json!("text")).is_none());
     }
 }
