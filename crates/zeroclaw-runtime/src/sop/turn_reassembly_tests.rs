@@ -2913,6 +2913,78 @@ async fn cross_agent_step_never_sends_parent_history_to_child_provider() {
     assert_eq!(result.effective_agent.as_deref(), Some("stepper"));
 }
 
+/// The parent turn's scoped prompt variants never reach a cross-agent step.
+#[tokio::test]
+async fn cross_agent_step_ignores_parent_tool_protocol_prompts() {
+    let (engine, run_id, action) = start_single_cross_agent_step("stepper");
+    let config = zeroclaw_config::schema::Config::default();
+    let handle = SopStepReassembly {
+        config: &config,
+        live_config: None,
+        capabilities: None,
+        memory_owner: None,
+    };
+    let requests: Arc<std::sync::Mutex<Vec<CapturedRequest>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut exec_cache = std::collections::HashMap::new();
+    exec_cache.insert(
+        "stepper".to_string(),
+        seeded_owned(
+            Arc::clone(&requests),
+            Vec::new(),
+            std::collections::HashSet::new(),
+            Vec::new(),
+            None,
+        ),
+    );
+    let parent_provider = TextProvider;
+    let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+    let mut history = vec![ChatMessage::system("parent system prompt")];
+    let parent_prompt = "PARENT_IDENTITY\n\n## Tools\n\nPARENT_TOOLS\n\n## Safety\n\nrules";
+    let prompts = Arc::new(ToolProtocolPrompts::with_max_chars(
+        parent_prompt.to_string(),
+        parent_prompt.to_string(),
+        64_000,
+    ));
+
+    scope_tool_protocol_prompts(
+        prompts,
+        drive_step(
+            Arc::clone(&engine),
+            action,
+            &parent_provider,
+            &parent_tools,
+            &crate::observability::NoopObserver {},
+            &mut history,
+            None,
+            None,
+            None,
+            Some("outer"),
+            Some(handle),
+            None,
+            &mut exec_cache,
+        ),
+    )
+    .await;
+
+    let captured = requests.lock().expect("capture lock");
+    assert!(!captured.is_empty(), "the child provider must have run");
+    for (messages, _tools, _temperature, ..) in captured.iter() {
+        assert!(
+            messages
+                .iter()
+                .all(|m| !m.content.contains("PARENT_IDENTITY")
+                    && !m.content.contains("PARENT_TOOLS")),
+            "parent prompt content reached the child provider: {messages:?}"
+        );
+    }
+    drop(captured);
+    assert_eq!(
+        step1_result(&engine, &run_id).status,
+        crate::sop::types::SopStepStatus::Completed
+    );
+}
+
 /// The child registry and the child's own `tool_filter_groups` govern the
 /// tool specs the nested loop offers the child provider — through the
 /// loop's final filters, not just at assembly.
