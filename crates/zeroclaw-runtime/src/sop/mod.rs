@@ -2382,8 +2382,9 @@ pub fn validate_sop(sop: &Sop) -> Vec<String> {
                 continue;
             }
             if let Some(marker @ ('`' | '~')) = line.chars().next() {
-                let len = line.len() - line.trim_start_matches(marker).len();
-                if len >= 3 {
+                let rest = line.trim_start_matches(marker);
+                let len = line.len() - rest.len();
+                if len >= 3 && (marker != '`' || !rest.contains('`')) {
                     fence = Some((marker, len));
                 }
                 continue;
@@ -4269,6 +4270,16 @@ mod tests {
         assert!(warnings[0].contains("capability-input"), "{warnings:?}");
         assert!(warnings[1].contains("toolz"), "{warnings:?}");
         assert!(sop.steps[0].body.contains("- Note: Keep this text."));
+    }
+
+    #[test]
+    fn validate_sop_warns_on_unknown_bullet_after_inline_backticks() {
+        let mut step = titled_step(1, "Collect");
+        step.body = "```echo `pwd` ```\n- toolz: shell".into();
+
+        let warnings = validate_sop(&authoring_sop(vec![step]));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("toolz"), "{warnings:?}");
     }
 
     #[test]
