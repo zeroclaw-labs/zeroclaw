@@ -322,6 +322,7 @@ impl Tool for FileWriteTool {
             // It is not an atomic snapshot of what a concurrent writer replaces.
             let mut capture = crate::identity_history::Capture::begin(
                 &security,
+                &parent_dir,
                 &prospective_target,
                 history_read,
             )

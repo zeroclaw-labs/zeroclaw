@@ -319,6 +319,22 @@ fn read_current(handle: cap_std::fs::File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Compare directory entries without reading either file. A missing or
+// non-regular entry cannot be an alias of an existing identity file.
+fn same_entry(dir: &Dir, requested: &Path, canonical: &Path) -> Result<bool> {
+    use cap_fs_ext::MetadataExt;
+    let identity = |leaf: &Path| match dir.symlink_metadata(leaf) {
+        Ok(m) if m.is_file() && m.nlink() == 1 => Ok(Some((m.dev(), m.ino()))),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let Some(id) = identity(requested)? else {
+        return Ok(false);
+    };
+    Ok(identity(canonical)? == Some(id))
+}
+
 /// Keep the lock across read, edit and atomic replacement. No invocation
 /// scope, write-only access or outstanding read approval means no capture.
 pub(crate) struct Capture<'a> {
@@ -330,6 +346,7 @@ pub(crate) struct Capture<'a> {
 impl<'a> Capture<'a> {
     pub(crate) fn begin(
         policy: &SecurityPolicy,
+        dir: &Dir,
         target: &'a Path,
         admitted: bool,
     ) -> Result<Option<Self>> {
@@ -348,7 +365,11 @@ impl<'a> Capture<'a> {
         }
         if requested != Path::new(file.leaf()) {
             let canonical = target.with_file_name(file.leaf());
-            if !readable(policy, &canonical) || !policy.is_resolved_path_allowed(&canonical) {
+            // A distinct case variant must never touch the private store or lock.
+            if !readable(policy, &canonical)
+                || !policy.is_resolved_path_allowed(&canonical)
+                || !same_entry(dir, requested, Path::new(file.leaf()))?
+            {
                 return Ok(None);
             }
         }
@@ -363,9 +384,8 @@ impl<'a> Capture<'a> {
     }
 
     pub(crate) fn before(&mut self, dir: &Dir, expected: Option<&[u8]>, next: &[u8]) -> Result<()> {
-        // Only the bound workspace can tell whether a spelling is an alias.
-        // Compare no-follow handles under the lock before consulting the
-        // journal. A distinct lowercase file must not depend on its integrity.
+        // Either entry may have changed while acquiring the lock. Recheck
+        // the no-follow handles and read from the very handle we compared.
         let canonical = Path::new(self.file.leaf());
         let matched = if self.requested != canonical {
             use cap_fs_ext::MetadataExt;
@@ -712,6 +732,46 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn unrelated_case_variants_do_not_require_available_history_storage() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = policy(tmp.path());
+        let root = &p.workspace_dir;
+        fs::write(root.join("SOUL.md"), "first")?;
+        fs::write(root.join("AGENTS.md"), "second")?;
+        let folded = root.join("soul.md").try_exists()?;
+        if !folded {
+            fs::write(root.join("soul.md"), "separate")?;
+            fs::write(root.join("agents.md"), "separate second")?;
+        }
+        // A file where the private directory belongs fails even as root.
+        fs::write(tmp.path().join(IDENTITY_HISTORY_DIR), "unavailable")?;
+        assert!(write(&p, "SOUL.md", "blocked").await.is_err());
+        let written = write(&p, "soul.md", "replacement").await;
+        let edit = FileEditTool::new(Arc::new(p.clone()));
+        let edited =
+            ToolExecutionContext::default()
+                .with_native_file_read(true)
+                .run(edit.execute(
+                    json!({"path":"agents.md","old_string":"second","new_string":"edited"}),
+                ))
+                .await;
+        if folded {
+            assert!(written.is_err() && edited.is_err());
+        } else {
+            written?;
+            assert!(edited?.success);
+            assert_eq!(fs::read_to_string(root.join("soul.md"))?, "replacement");
+            assert_eq!(
+                fs::read_to_string(root.join("agents.md"))?,
+                "separate edited"
+            );
+        }
+        assert_eq!(fs::read_to_string(root.join("SOUL.md"))?, "first");
+        assert_eq!(fs::read_to_string(root.join("AGENTS.md"))?, "second");
+        Ok(())
+    }
+
     #[test]
     fn purge_propagates_sync_failure_and_retries_after_unlink() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -891,7 +951,7 @@ mod tests {
             let p = policy(Path::new(&base));
             let dir = open_absolute_dir_nofollow(&p.workspace_dir.canonicalize()?)?;
             let path = p.workspace_dir.join("SOUL.md").canonicalize()?;
-            let mut capture = Capture::begin(&p, &path, true)?.unwrap();
+            let mut capture = Capture::begin(&p, &dir, &path, true)?.unwrap();
             capture.before(&dir, None, b"new")?;
             if std::env::var_os("ZC_SYNTHETIC_PUBLISHED").is_some() {
                 write_file_atomic(&dir, Path::new("SOUL.md"), b"new")?;

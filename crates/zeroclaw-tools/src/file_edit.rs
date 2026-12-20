@@ -269,9 +269,13 @@ impl FileEditTool {
                 });
             }
 
-            let mut capture =
-                crate::identity_history::Capture::begin(&security, &resolved_target, history_read)
-                    .map_err(crate::identity_history::capture_error)?;
+            let mut capture = crate::identity_history::Capture::begin(
+                &security,
+                &parent_dir,
+                &resolved_target,
+                history_read,
+            )
+            .map_err(crate::identity_history::capture_error)?;
             let mut file = match open_file_nofollow(&parent_dir, Path::new(&file_name)) {
                 Ok(file) => file,
                 Err(error) if error.is_denied() => {
