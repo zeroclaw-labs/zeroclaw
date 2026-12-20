@@ -1199,14 +1199,24 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
 }
 
 /// Fit the per-turn reasoning effort (`minimal` through `xhigh`) to `model`.
-/// `gpt-5-pro` accepts only `high`; only GPT-5 base models keep `minimal`
-/// and only GPT-5.2+ or `*-codex-max` keep `xhigh`; `gpt-5.1-codex-mini`
-/// accepts only `medium` and `high`. Every other model gets the
-/// `low`/`medium`/`high` all reasoning models accept.
+/// `gpt-5-pro` accepts only `high` and GPT-5.2+ Pro models start at
+/// `medium`; only GPT-5 base models keep `minimal` and only GPT-5.2+ or
+/// `*-codex-max` keep `xhigh`; `gpt-5.1-codex-mini` accepts only `medium`
+/// and `high`. Every other model gets the `low`/`medium`/`high` all
+/// reasoning models accept.
 pub(crate) fn turn_reasoning_effort_for_model(model: &str, effort: &'static str) -> &'static str {
     let id = bare_model_id(model);
-    if id == "gpt-5-pro" || id.starts_with("gpt-5-pro-") {
-        return "high";
+    let is_pro = id
+        .strip_prefix("gpt-5")
+        .map(|rest| rest.trim_start_matches(|c: char| c == '-' || c == '.' || c.is_ascii_digit()))
+        .is_some_and(|rest| rest == "pro" || rest.starts_with("pro-"));
+    if is_pro {
+        if id.starts_with("gpt-5-pro") {
+            return "high";
+        }
+        if matches!(effort, "minimal" | "low") {
+            return "medium";
+        }
     }
     if id == "gpt-5.1-codex-mini" {
         return match effort {
@@ -2651,6 +2661,26 @@ mod tests {
                 turn_reasoning_effort_for_model("openai/gpt-5-pro-2025-10-06", effort),
                 "high"
             );
+        }
+
+        for model in [
+            "gpt-5.2-pro",
+            "openai/gpt-5.4-pro-2026-03-05",
+            "gpt-5.5-pro",
+        ] {
+            for (effort, fitted) in [
+                ("minimal", "medium"),
+                ("low", "medium"),
+                ("medium", "medium"),
+                ("high", "high"),
+                ("xhigh", "xhigh"),
+            ] {
+                assert_eq!(
+                    turn_reasoning_effort_for_model(model, effort),
+                    fitted,
+                    "{model} {effort}"
+                );
+            }
         }
     }
 
