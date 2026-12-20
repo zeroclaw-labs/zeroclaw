@@ -6681,7 +6681,7 @@ struct PrecheckUsage {
 }
 
 async fn classify_channel_reply_intent(
-    model_access: &ResolvedModelAccess<'_>,
+    model_access: &zeroclaw_runtime::agent::loop_::ResolvedModelAccess<'_>,
     system_prompt: &str,
     history: &[ChatMessage],
 ) -> anyhow::Result<(AssistantChannelOutcome, PrecheckUsage)> {
@@ -11405,7 +11405,7 @@ async fn process_channel_message_body(
                     });
 
                 let started = Instant::now();
-                let classifier_access = ResolvedModelAccess {
+                let classifier_access = zeroclaw_runtime::agent::loop_::ResolvedModelAccess {
                     model_provider: classifier_provider_arc.as_ref(),
                     provider_name: classifier_provider_name.as_str(),
                     model: classifier_model_owned.as_str(),
@@ -11422,8 +11422,10 @@ async fn process_channel_message_body(
                         attempt_allowlist.clone(),
                         precheck_future,
                     );
-                let precheck_future =
-                    scope_session_key(Some(history_key.clone()), precheck_future);
+                let precheck_future = zeroclaw_runtime::agent::loop_::scope_session_key(
+                    Some(history_key.clone()),
+                    precheck_future,
+                );
                 let precheck_future =
                     zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
                         .scope(cost_tracking_context.clone(), precheck_future);
