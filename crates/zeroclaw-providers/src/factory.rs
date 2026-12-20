@@ -236,6 +236,7 @@ impl<T: CompatFamilySpec> FamilyProviderFactory for T {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -396,12 +397,14 @@ fn build_responses_provider_if_requested(
     key: Option<&str>,
     opts: &ModelProviderRuntimeOptions,
     single_tool_rounds_supported: bool,
+    reasoning_surface: Option<crate::openai_reasoning::ReasoningSurface>,
 ) -> Option<Box<dyn ModelProvider>> {
     if wire_api != Some(zeroclaw_config::schema::WireApi::Responses) {
         return None;
     }
     let mut builder = crate::openai::OpenAiResponsesModelProvider::builder(alias)
         .credential(key)
+        .reasoning_surface(reasoning_surface)
         .single_tool_rounds_supported(single_tool_rounds_supported);
     if let Some(url) = base_url {
         builder = builder.api_url(url);
@@ -1056,6 +1059,7 @@ impl FamilyProviderFactory for XaiModelProviderConfig {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -1314,7 +1318,10 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
         // Codex variant routing: OAuth subscription auth → Codex responses protocol.
         if self.base.requires_openai_auth {
             return Ok(Box::new(
-                crate::openai_codex::OpenAiCodexModelProvider::new(alias, opts, key)?,
+                crate::openai_codex::OpenAiCodexModelProvider::new(alias, opts, key)?
+                    .with_reasoning_surface(
+                        crate::openai_reasoning::ReasoningSurface::Subscription,
+                    ),
             ));
         }
         // Responses wire protocol with standard API key — full streaming tool calls.
@@ -1334,12 +1341,14 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
                     crate::openai::BASE_URL | crate::openai::RESPONSES_URL
                 )
             }),
+            Some(crate::openai_reasoning::ReasoningSurface::PublicApi),
         ) {
             return Ok(p);
         }
         // Fallback: chat_completions wire (explicit opt-in or legacy unset configs).
         let mut b = crate::openai::OpenAiModelProvider::builder(alias)
             .credential(key)
+            .reasoning_surface(crate::openai_reasoning::ReasoningSurface::PublicApi)
             .single_tool_rounds_supported(
                 api_url.is_none_or(|url| url.trim_end_matches('/') == crate::openai::BASE_URL),
             );
@@ -2010,6 +2019,7 @@ impl FamilyProviderFactory for LlamacppModelProviderConfig {
             Some(llama_cpp_key),
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -2124,6 +2134,7 @@ impl FamilyProviderFactory for CustomModelProviderConfig {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -2171,6 +2182,7 @@ impl FamilyProviderFactory for zeroclaw_config::schema::ModelProviderConfig {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -2295,6 +2307,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test-model",
@@ -2365,6 +2378,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: Some(&tools),
+                        thinking_level: None,
                         thinking: None,
                     },
                     "claude-sonnet-4-5",
@@ -4072,6 +4086,55 @@ mod tests {
             provider.default_base_url(),
             Some("https://opencode.ai/zen/v1/responses")
         );
+    }
+
+    #[tokio::test]
+    async fn minimax_default_flash_chat_serializes_model_without_injecting_reasoning_effort() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use serde_json::Value;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_route = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    move |State(captured): State<Arc<Mutex<Vec<Value>>>>,
+                          Json(body): Json<Value>| async move {
+                        captured.lock().unwrap().push(body);
+                        Json(serde_json::json!({"choices":[{"message":{"content":"ok"}}]}))
+                    },
+                ),
+            )
+            .with_state(captured_route);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = MinimaxModelProviderConfig::default()
+            .create_provider(
+                "intl",
+                Some("test-key"),
+                Some(&format!("http://{address}")),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            provider
+                .chat_with_system(None, "hello", "MiniMax-M3.1-Flash", None)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        server.abort();
+        let body = captured.lock().unwrap().pop().unwrap();
+        assert_eq!(body["model"], "MiniMax-M3.1-Flash");
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "hello");
     }
 
     #[test]
