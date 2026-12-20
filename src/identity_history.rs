@@ -53,7 +53,7 @@ pub(super) async fn run(config: &Config, agent: &str, action: Action) -> Result<
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         anyhow::bail!(text("cli-history-terminal"));
     }
-    run_inner(config, agent, action)
+    Box::pin(run_inner(config, agent, action))
         .await
         .map_err(|_| anyhow::Error::msg(text("cli-history-error")))
 }
@@ -62,13 +62,13 @@ async fn run_inner(config: &Config, agent: &str, action: Action) -> Result<()> {
     let p = policy(config, agent)?;
     match action {
         Action::Enable => {
-            if !history::status(&p)?.enrolled {
+            if history::status(&p)?.enrolled {
+                history::enable(&p, &key()?)?;
+            } else {
                 let generated = history::generate_key();
                 eprintln!("{}\n{}", text("cli-history-save"), generated.as_str());
                 ensure!(*key()? == *generated, "recovery key mismatch");
                 history::enable(&p, &generated)?;
-            } else {
-                history::enable(&p, &key()?)?;
             }
             eprintln!("{}", text("cli-history-enabled"));
         }
@@ -113,7 +113,7 @@ async fn run_inner(config: &Config, agent: &str, action: Action) -> Result<()> {
             }
             if confirm("cli-history-restore")? {
                 // The prompt can stay open across a policy change.
-                let fresh = Config::load_or_init().await?;
+                let fresh = Box::pin(Config::load_or_init()).await?;
                 preview.restore(&policy(&fresh, agent)?)?;
                 eprintln!("{}", text("cli-history-restored"));
             }
