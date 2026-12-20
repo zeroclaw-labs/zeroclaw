@@ -45,6 +45,7 @@ async function withForm(
     releaseListResponses: (order: "oldest-first" | "newest-first") => Promise<void>;
     pendingListResponses: () => number;
     failNextListResponses: (count?: number) => void;
+    rejectNextPatch: (path: string, message: string) => void;
     setFormMounted: (mounted: boolean) => Promise<void>;
     holdEnabledPatch: () => void;
     finishEnabledPatch: () => Promise<void>;
@@ -96,6 +97,7 @@ async function withForm(
   let snapshotHeldList = false;
   let heldList: Array<() => void> = [];
   let listFailuresRemaining = 0;
+  let patchFailure: { path: string; message: string } | undefined;
   let holdEnabled = false;
   let finishEnabled: (() => void) | undefined;
   const listPayload = (source: Record<string, string>) => ({
@@ -136,6 +138,11 @@ async function withForm(
     assert.equal(init?.method, "PATCH");
     const ops = JSON.parse(String(init.body)) as PatchOp[];
     patches.push(ops);
+    if (patchFailure) {
+      const failure = patchFailure;
+      patchFailure = undefined;
+      return Response.json({ code: "invalid_value", ...failure }, { status: 422 });
+    }
     if (holdEnabled && ops.some((op) => op.path === "browser.enabled")) {
       await new Promise<void>((resolve) => {
         finishEnabled = resolve;
@@ -263,6 +270,7 @@ async function withForm(
       releaseListResponses,
       pendingListResponses,
       failNextListResponses,
+      rejectNextPatch: (path, message) => { patchFailure = { path, message }; },
       setFormMounted,
       holdEnabledPatch,
       finishEnabledPatch,
@@ -420,6 +428,64 @@ test("Discard all after Save all restores the saved values, not the earlier ones
     assert.equal(button("Save").disabled, true);
     assert.match(container.textContent ?? "", /No unsaved changes/);
     assert.equal(patches.length, 1);
+  });
+});
+
+test("A successful Save all readback clears a superseded section error", async () => {
+  await withForm(async ({
+    container, button, editField, fieldValue, rejectNextPatch,
+    holdListResponses, releaseListResponses, pendingListResponses,
+  }) => {
+    const path = "browser.session_name";
+    await editField(path, "bad");
+    rejectNextPatch(path, "Rejected section value");
+    await act(async () => {
+      button("Save").click();
+      await flushEffects();
+    });
+    assert.match(container.textContent ?? "", /Rejected section value/);
+
+    await editField(path, "accepted");
+    holdListResponses();
+    await act(async () => {
+      button("Save all").click();
+      await flushEffects();
+    });
+    assert.equal(pendingListResponses(), 1);
+    assert.match(container.textContent ?? "", /Rejected section value/);
+    await editField(path, "next unsaved edit");
+    await releaseListResponses("oldest-first");
+    assert.doesNotMatch(container.textContent ?? "", /Rejected section value/);
+    assert.equal(fieldValue(path), "next unsaved edit");
+    assert.equal(button("Save").disabled, false);
+  });
+});
+
+test("An older Save all readback does not clear a newer section error", async () => {
+  await withForm(async ({
+    container, button, editField, fieldValue, rejectNextPatch,
+    holdListResponses, releaseListResponses, pendingListResponses,
+  }) => {
+    const path = "browser.session_name";
+    await editField(path, "accepted");
+    holdListResponses();
+    await act(async () => {
+      button("Save all").click();
+      await flushEffects();
+    });
+    assert.equal(pendingListResponses(), 1);
+
+    await editField(path, "later invalid edit");
+    rejectNextPatch(path, "Rejected newer value");
+    await act(async () => {
+      button("Save").click();
+      await flushEffects();
+    });
+    assert.match(container.textContent ?? "", /Rejected newer value/);
+
+    await releaseListResponses("oldest-first");
+    assert.match(container.textContent ?? "", /Rejected newer value/);
+    assert.equal(fieldValue(path), "later invalid edit");
   });
 });
 
