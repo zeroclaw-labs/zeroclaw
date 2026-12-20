@@ -101,7 +101,7 @@ async function withForm(
   let listFailuresRemaining = 0;
   let patchFailure: { path: string; message: string } | undefined;
   let holdPatchResponse = false;
-  let finishPatchResponse: (() => void) | undefined;
+  const heldPatches: Array<() => void> = [];
   let holdEnabled = false;
   let finishEnabled: (() => void) | undefined;
   const listPayload = (source: Record<string, string>) => ({
@@ -142,22 +142,25 @@ async function withForm(
     assert.equal(init?.method, "PATCH");
     const ops = JSON.parse(String(init.body)) as PatchOp[];
     patches.push(ops);
+    let response: Response;
     if (patchFailure) {
       const failure = patchFailure;
       patchFailure = undefined;
-      return Response.json({ code: "invalid_value", ...failure }, { status: 422 });
+      response = Response.json({ code: "invalid_value", ...failure }, { status: 422 });
+    } else {
+      if (holdEnabled && ops.some((op) => op.path === "browser.enabled")) {
+        await new Promise<void>((resolve) => {
+          finishEnabled = resolve;
+        });
+      }
+      for (const op of ops) values[op.path] = String(op.value);
+      response = Response.json({ saved: true, results: ops, warnings: [] });
     }
-    if (holdEnabled && ops.some((op) => op.path === "browser.enabled")) {
-      await new Promise<void>((resolve) => {
-        finishEnabled = resolve;
-      });
-    }
-    for (const op of ops) values[op.path] = String(op.value);
     if (holdPatchResponse) {
       holdPatchResponse = false;
-      await new Promise<void>((resolve) => { finishPatchResponse = resolve; });
+      await new Promise<void>((resolve) => { heldPatches.push(resolve); });
     }
-    return Response.json({ saved: true, results: ops, warnings: [] });
+    return response;
   };
 
   let root:
@@ -281,9 +284,8 @@ async function withForm(
       rejectNextPatch: (path, message) => { patchFailure = { path, message }; },
       holdNextPatchResponse: () => { holdPatchResponse = true; },
       releasePatchResponse: async () => {
-        const finish = finishPatchResponse;
+        const finish = heldPatches.shift();
         assert.ok(finish, "expected a held PATCH response");
-        finishPatchResponse = undefined;
         await act(async () => {
           finish();
           await flushEffects();
@@ -534,6 +536,38 @@ test("An older Save all PATCH does not clear a newer section error", async () =>
     assert.match(container.textContent ?? "", /Rejected newer value/);
     assert.equal(fieldValue(path), "later invalid edit");
     assert.equal(button("Save").disabled, false);
+  });
+});
+
+test("A newer Save all clears the late rejection of an older section Save", async () => {
+  await withForm(async ({
+    container, patches, button, editField, fieldValue, rejectNextPatch,
+    holdNextPatchResponse, releasePatchResponse,
+  }) => {
+    const path = "browser.session_name";
+    await editField(path, "rejected");
+    rejectNextPatch(path, "Rejected older value");
+    holdNextPatchResponse();
+    await act(async () => {
+      button("Save").click();
+      await flushEffects();
+    });
+    assert.equal(patches.length, 1);
+
+    await editField(path, "accepted later");
+    holdNextPatchResponse();
+    await act(async () => {
+      button("Save all").click();
+      await flushEffects();
+    });
+    assert.equal(patches.length, 2);
+
+    await releasePatchResponse();
+    assert.match(container.textContent ?? "", /Rejected older value/);
+    await releasePatchResponse();
+    assert.doesNotMatch(container.textContent ?? "", /Rejected older value/);
+    assert.equal(fieldValue(path), "accepted later");
+    assert.equal(button("Save").disabled, true);
   });
 });
 

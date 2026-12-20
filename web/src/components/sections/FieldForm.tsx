@@ -882,7 +882,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       message: string;
       field?: ConfigApiError;
       paths: string[];
-      reportedAt: number;
+      submittedAt: number;
     } | null>(null);
     const [refreshError, setRefreshError] = useState<string | null>(null);
     const topError = saveFailure?.message ?? refreshError;
@@ -990,9 +990,9 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           setLoadError(null);
           baselineCurrent.current = true;
           if (save) {
-            // The PATCH may have been submitted before more recent feedback.
+            // Both outcomes are ordered by their PATCH submissions, not their responses.
             setSaveFailure((failure) =>
-              failure && failure.reportedAt < save.submittedAt &&
+              failure && failure.submittedAt < save.submittedAt &&
                 failure.paths.every((path) => save.paths.has(path))
                 ? null
                 : failure,
@@ -1134,10 +1134,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       }
 
       const authority = captureConfigWarningAuthority();
+      const submittedAt = configDraft.nextSaveSequence();
       try {
         const resp = await configDraft.saveOps(ops, (committed) => {
           setSaveWarnings(authority.isCurrent() ? (committed.warnings ?? []) : []);
-        });
+        }, submittedAt);
         if (!resp.saved) return false;
         setSavedAt(`${t("fieldform.saved_prefix")}${resp.results.length}${t("fieldform.saved_suffix")}`);
         onSaved?.();
@@ -1150,13 +1151,13 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
             message: `${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message}${detail}`,
             field: env.path ? env : undefined,
             paths: env.path ? [env.path] : ops.map(({ path }) => path),
-            reportedAt: configDraft.nextSaveSequence(),
+            submittedAt,
           });
         } else {
           setSaveFailure({
             message: `${t("fieldform.save_failed_prefix")}${e instanceof Error ? e.message : String(e)}`,
             paths: ops.map(({ path }) => path),
-            reportedAt: configDraft.nextSaveSequence(),
+            submittedAt,
           });
         }
         return false;
