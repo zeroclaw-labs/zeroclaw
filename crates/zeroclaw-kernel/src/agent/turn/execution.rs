@@ -2129,8 +2129,8 @@ mod run_model_query_tests {
                     thinking: None,
                 },
                 &mut summaries,
-                ModelQueryControl {
-                    deadline: controlled.then(|| Instant::now() + timeout),
+                super::ModelQueryControl {
+                    deadline: controlled.then(|| tokio::time::Instant::now() + timeout),
                     cancellation_token: None,
                 },
             )
@@ -2142,8 +2142,8 @@ mod run_model_query_tests {
         if controlled {
             let error = outcome.expect("outer watchdog must not fire").unwrap_err();
             assert!(matches!(
-                error.downcast_ref::<ModelQueryInterruption>(),
-                Some(ModelQueryInterruption::TimedOut)
+                error.downcast_ref::<super::ModelQueryInterruption>(),
+                Some(super::ModelQueryInterruption::TimedOut)
             ));
         } else {
             assert!(outcome.is_err(), "the caller times out and drops the query");
