@@ -14089,6 +14089,27 @@ fn one_shot_channel_workspace_dir(config: &Config, channel_type: &str, alias: &s
     config.channel_workspace_dir(&format!("{channel_type}.{alias}"))
 }
 
+/// `html_image_domains` of `[channels.email.<alias>]`, read from the live
+/// config at each send. An alias that is no longer configured allows no
+/// remote images.
+#[cfg(feature = "channel-email")]
+fn live_email_image_domains(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    alias: &str,
+) -> Arc<dyn Fn() -> Vec<String> + Send + Sync> {
+    let cfg_arc = config_arc.clone();
+    let alias = alias.to_string();
+    Arc::new(move || {
+        cfg_arc
+            .read()
+            .channels
+            .email
+            .get(&alias)
+            .map(|email| email.html_image_domains.clone())
+            .unwrap_or_default()
+    })
+}
+
 #[cfg(feature = "channel-slack")]
 fn slack_thread_context_max_messages_resolver(
     config_arc: &zeroclaw_config::live::LiveConfigHandle,
@@ -14809,11 +14830,11 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("email", &alias))
             };
-            Ok(Arc::new(EmailChannel::new(
-                em.clone(),
-                alias,
-                peer_resolver,
-            )))
+            let image_domains = live_email_image_domains(config_arc, &alias);
+            Ok(Arc::new(
+                EmailChannel::new(em.clone(), alias, peer_resolver)
+                    .with_html_image_domains_resolver(image_domains),
+            ))
         }
         #[cfg(not(feature = "channel-email"))]
         "email" => {
@@ -16477,6 +16498,7 @@ fn collect_configured_channels_with_authority(
                 Arc::new(move || cfg_arc.read().channel_external_peers("email", &alias))
             };
             let mut channel = EmailChannel::new(email_cfg.clone(), alias.clone(), peer_resolver)
+                .with_html_image_domains_resolver(live_email_image_domains(config_arc, alias))
                 .with_workspace_dir(config.channel_workspace_dir(&format!("email.{alias}")));
             if email_cfg.oauth2.is_some() {
                 channel = channel.with_auth_service(auth_service.clone());

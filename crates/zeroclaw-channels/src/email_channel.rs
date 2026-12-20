@@ -39,6 +39,11 @@ pub struct EmailChannel {
     /// Resolves inbound external peers from canonical state at message-time.
     /// No cache (see AGENTS.md "Single Source Of Truth").
     pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Resolves the hosts whose remote images the HTML part may keep
+    /// (`html_image_domains`) at send time, so a host removed from the live
+    /// config is refused from the next message on. Defaults to the list this
+    /// handle was built with, which suits a one-shot send.
+    html_image_domains: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     seen_messages: Arc<Mutex<HashSet<String>>>,
     /// Messages received since start, kept so a reply can quote the one it
     /// answers (`quote_original`). Bounded; the oldest is dropped first.
@@ -55,15 +60,28 @@ impl EmailChannel {
         alias: impl Into<String>,
         peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Self {
+        let built_image_domains = config.html_image_domains.clone();
         Self {
             config,
             alias: alias.into(),
             peer_resolver,
+            html_image_domains: Arc::new(move || built_image_domains.clone()),
             seen_messages: Arc::new(Mutex::new(HashSet::new())),
             recent_inbound: Arc::new(StdMutex::new(RecentInbound::default())),
             auth_service: None,
             workspace_dir: None,
         }
+    }
+
+    /// Resolve `html_image_domains` from canonical config at send time
+    /// instead of the copy taken at construction. Long-lived channels use
+    /// this; see AGENTS.md "Single Source Of Truth".
+    pub fn with_html_image_domains_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.html_image_domains = resolver;
+        self
     }
 
     pub fn with_workspace_dir(mut self, dir: PathBuf) -> Self {
@@ -1062,8 +1080,8 @@ impl EmailChannel {
         let plain_body = Self::compose_plain(body, original.as_ref());
 
         let email = if self.config.html_body {
-            let html_body =
-                Self::compose_html(body, original.as_ref(), &self.config.html_image_domains);
+            let image_domains = (self.html_image_domains)();
+            let html_body = Self::compose_html(body, original.as_ref(), &image_domains);
             let alt = MultiPart::alternative()
                 .singlepart(SinglePart::plain(plain_body))
                 .singlepart(SinglePart::html(html_body));
@@ -3291,6 +3309,39 @@ mod tests {
         // fetches nothing from it. The HTML part must carry no image element.
         assert!(wire.contains("text/html"), "{wire}");
         assert!(!wire.contains("<img"), "{wire}");
+    }
+
+    #[test]
+    fn a_host_removed_from_live_config_loses_its_images_on_the_next_send() {
+        let live = Arc::new(StdMutex::new(vec!["oxfirst.example".to_string()]));
+        let resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let live = Arc::clone(&live);
+            Arc::new(move || live.lock().unwrap().clone())
+        };
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        )
+        .with_html_image_domains_resolver(resolver);
+        let message = SendMessage::new(
+            "Logo ![logo](https://oxfirst.example/logo.png)",
+            "user@example.invalid",
+        );
+        let wire = |channel: &EmailChannel| {
+            let email = channel.build_email_message(&message).unwrap();
+            String::from_utf8_lossy(&email.formatted()).into_owned()
+        };
+
+        assert!(
+            wire(&channel).contains("<img"),
+            "a listed host keeps its image"
+        );
+        live.lock().unwrap().clear();
+        assert!(
+            !wire(&channel).contains("<img"),
+            "the next send must read the list without the removed host"
+        );
     }
 
     /// Fake IMAP server over an in-memory stream. It answers LOGIN,
