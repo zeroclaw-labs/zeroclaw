@@ -41,6 +41,16 @@ impl WebSearchTool {
                     json!({"objective": query, "search_queries": [query]}),
                 )
                 .await
+                .map_err(|err| match err.downcast_ref::<McpHttpStatus>() {
+                    // MCP refuses to follow POST redirects, but the tool may already have run.
+                    Some(status) if status.0.is_redirection() => anyhow::Error::msg(format!(
+                        "parallel search failed (search_status={}, transport=redirect, stage=request). \
+                         HTTP {}: outcome unknown and request was not replayed",
+                        super::SearchStatus::Unavailable.as_str(),
+                        status.0
+                    )),
+                    _ => err,
+                })
         };
         let result = tokio::time::timeout(Duration::from_secs(self.timeout_secs), call)
             .await
@@ -237,7 +247,7 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("search_status=unavailable, transport=redirect, stage=request"),
+                .contains("search_status=client_error, http=307"),
             "{err}"
         );
         let err = tool
@@ -246,9 +256,11 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("outcome unknown and request was not replayed"),
+                .contains("search_status=unavailable, transport=redirect, stage=request"),
             "{err}"
         );
+        // Neither 307 was followed: the second server saw only the first initialize.
+        assert_eq!(redirects.received_requests().await.unwrap().len(), 1);
 
         let tool = WebSearchTool::new("parallel".into(), None, None, 1, 1);
         let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -37,7 +37,6 @@ memory-postgres = ["dep:postgres", "zeroclaw-config/memory-postgres", "tokio/rt"
 memory-mariadb = ["dep:mysql", "tokio/rt"]
 
 [dev-dependencies]
-filetime = "0.2"
 tempfile = "3.26"
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 toml = "1.0"
