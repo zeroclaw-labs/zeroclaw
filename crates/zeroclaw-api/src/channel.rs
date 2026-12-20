@@ -150,6 +150,15 @@ pub enum ChannelApprovalResponse {
     DenyWithEdit { replacement: String },
 }
 
+/// How a person closed a question shown by [`Channel::request_answer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// The reply text, or the chosen option.
+    Answered(String),
+    /// The question was closed without an answer.
+    Dismissed,
+}
+
 /// An approval response together with the back-channel that produced it.
 ///
 /// When a channel fans one approval request out to several back-channels,
@@ -928,6 +937,39 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Human-readable channel name
     fn name(&self) -> &str;
 
+    /// Atomically admit durable ingress before runtime work. False suppresses a replay.
+    /// Default channels keep their existing behavior. An admitted unknown outcome
+    /// must never be blindly replayed after a crash.
+    async fn admit_inbound(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    /// Records only that shared processing returned, not action or delivery success.
+    async fn inbound_returned(&self, _message: &ChannelMessage) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Record a returned dispatcher control path, independently of agent history.
+    async fn inbound_control_returned(
+        &self,
+        _message: &ChannelMessage,
+        _control: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Durable per-message receipts must not be merged into another message's turn.
+    fn requires_individual_ingress(&self) -> bool {
+        false
+    }
+
+    /// Bind original ingress to the canonical runtime history; no execution status copy.
+    async fn inbound_runtime_bound(
+        &self,
+        _message: &ChannelMessage,
+        _agent: &str,
+        _history_key: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Send a message through this channel
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()>;
 
@@ -1213,6 +1255,42 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Prepare audio for the current assistant text phase without delivering it.
+    /// The caller supplies sanitized, leak-checked text and skips this hook when
+    /// outbound hooks still need to approve or rewrite the completed response.
+    /// Finalization remains authoritative: adapters must discard speculative
+    /// audio that does not match the approved final text. Draft cancellation
+    /// must also cancel preparation. Status, reasoning and tool events never
+    /// enter this method. A forced voice turn bypasses the adapter's ordinary
+    /// chat preference. Default: no audio preparation.
+    async fn prepare_voice_draft(
+        &self,
+        _recipient: &str,
+        _message_id: &str,
+        _text: &str,
+        _force_voice: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Update a previously sent draft message with the in-progress answer plus
+    /// the model's reasoning, rendered in this channel's own markup.
+    ///
+    /// Only channels that opted into reasoning disclosure are called with a
+    /// non-empty `reasoning`. Reasoning is draft-only chrome: it must never
+    /// reach the finalized message, which is written by [`Self::finalize_draft`]
+    /// from the answer alone. The default ignores the reasoning and edits the
+    /// draft with the plain answer, exactly like [`Self::update_draft`].
+    async fn update_draft_with_reasoning(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        answer: &str,
+        _reasoning: &str,
+    ) -> anyhow::Result<()> {
+        self.update_draft(recipient, message_id, answer).await
+    }
+
     /// Show a progress/status update (e.g. tool execution status).
     async fn update_draft_progress(
         &self,
@@ -1314,6 +1392,25 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         _suppress_voice: bool,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Whether force-voice routing can retain this adapter's prepared draft.
+    fn supports_voice_draft_finalization(&self) -> bool {
+        false
+    }
+
+    /// Finalize with an explicit voice request, retaining speculative audio.
+    /// Adapters opting in must honor both flags; suppression takes precedence.
+    async fn finalize_draft_with_modality(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        suppress_voice: bool,
+        _force_voice: bool,
+    ) -> anyhow::Result<()> {
+        self.finalize_draft(recipient, message_id, text, suppress_voice)
+            .await
     }
 
     /// Cancel and remove a previously sent draft message if the channel supports it.
@@ -1528,6 +1625,30 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// show a choice prompt at all.
     fn supports_free_form_ask(&self) -> bool {
         true
+    }
+
+    /// Whether this channel handles questions through
+    /// [`Self::request_answer`]. Callers then use it instead of
+    /// [`Self::request_choice`] and the `send` + `listen` flow.
+    fn supports_request_answer(&self) -> bool {
+        false
+    }
+
+    /// Show a question and wait for the reply. Empty `choices` means
+    /// free-form. Only called when [`Self::supports_request_answer`] is true.
+    ///
+    /// Unlike `send` + `listen`, the implementation ties each reply to its own
+    /// question, so concurrent questions cannot swap answers.
+    ///
+    /// When `timeout` elapses without a reply, return an error that downcasts
+    /// to `tokio::time::error::Elapsed`, so callers can report a timeout.
+    async fn request_answer(
+        &self,
+        _question: &str,
+        _choices: &[String],
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<AskOutcome> {
+        anyhow::bail!("channel does not support request_answer")
     }
 }
 

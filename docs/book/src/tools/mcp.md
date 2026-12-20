@@ -47,16 +47,23 @@ A server is reached over one of three transports (the `transport` field):
 | `sse` | A remote server speaking MCP over HTTP + Server-Sent Events | `url`, optional `headers` |
 
 `env` (stdio) and `headers` (http/sse) are stored as secrets; `headers` commonly carries the `Authorization: Bearer …` token for the upstream server.
+For stdio, ZeroClaw copies only daemon variables on the shell tool's built-in allowlist (including `PATH`, home, locale, and temporary-directory variables), then applies the server's `env` entries.
+Nothing else in the daemon's environment reaches the server. A server that relied on an inherited proxy or certificate setting (`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`), on `DOCKER_HOST` or `XDG_RUNTIME_DIR`, or on a credential the daemon holds needs that variable listed in its `env`.
 
-For `sse`, advertised message endpoints and HTTP redirects must stay on the
-configured URL's origin: the same scheme, host and effective port. Relative
-endpoints and same-origin absolute endpoints are supported. Cross-origin
-endpoints, HTTPS downgrades and URLs containing credentials are refused before
-headers or request content reach that destination. Configure authentication in
+For `sse`, advertised message endpoints and redirects on the stream's GET
+request must stay on the configured URL's origin: the same scheme, host and
+effective port. Relative endpoints and same-origin absolute endpoints are
+supported. Cross-origin endpoints, HTTPS downgrades and URLs containing
+credentials are refused before headers or request content reach that
+destination. Configure authentication in
 `headers`, not URL userinfo. If a server uses a separate origin for messages,
 serve that endpoint through the configured origin instead. This check binds a
 destination to the configured origin; it does not restrict the operator's
 initial URL or pin DNS addresses.
+
+MCP POST requests for both `http` and `sse` return redirect responses without
+following them. Configure the server URL and advertised message endpoint to
+point directly to their final destinations.
 
 Add a server through the gateway, zerocode, or `zeroclaw config set` (for example `zeroclaw config set mcp.servers.filesystem.command npx`). A stdio server needs `command` plus optional `args`/`env`; an http/sse server needs `url` plus optional `headers`. The per-field commands are in the field table below.
 
@@ -198,7 +205,7 @@ default trust store. Stdio servers ignore it.
 
 ## Deferred loading
 
-`mcp.deferred_loading` is `false` by default, so configured MCP tools are included in the model context eagerly. Set it to `true` to place only MCP tool **names** in the system prompt; the LLM calls the built-in `tool_search` tool to fetch a tool's full schema before invoking it. This keeps the initial context window small when a server exposes many tools.
+`mcp.deferred_loading` is `false` by default, so configured MCP tools are included in the model context eagerly. Set it to `true` to place only MCP tool **names** in the system prompt; the LLM calls the built-in `tool_search` tool to fetch a tool's full schema before invoking it. This keeps the initial context window small when a server exposes many tools. Activated tools stay in that list, so activating a tool does not change the system prompt; the list changes only when the admitted tool catalog or access policy changes.
 
 ## Security and approval
 
