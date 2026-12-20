@@ -386,6 +386,25 @@ thinking level. A turn that would otherwise hit the response cache can make
 an extra provider request, increasing latency and potentially incurring
 additional token charges.
 
+For RPC and gateway WebSocket sessions, native Anthropic Messages requests
+to Claude Sonnet 5.5 and Opus 5.5 also use the opted-in profile level.
+ZeroClaw sends it as `output_config.effort`. The `off`, `minimal`, and
+`low` levels use `low`, the lowest effort for these models. The
+`medium`, `high`, and `max` levels map directly. These models do not
+accept disabled thinking. See [Anthropic's effort guide](https://platform.claude.com/docs/en/build-with-claude/effort).
+
+This mapping leaves the prompt prefix, sampling temperature, and thinking
+block settings in their existing paths. Models outside this set retain
+their existing request settings. When a buffered request includes a
+server-side fallback outside this set, ZeroClaw leaves effort selection
+to the existing provider policy because the request has one effort value
+for all its candidates. Other routes, including gateway HTTP/SSE, ACP,
+Matrix, CLI, cron, and delegation, keep their existing behavior.
+
+Adding or changing top-level effort can invalidate existing Anthropic
+prompt-cache entries even when the system prefix stays byte-identical.
+Keep the level stable across cached turns where possible.
+
 To roll back per-profile effort, set `native_thinking = false` on the affected
 profile. This restores the global/default wire behavior without changing the
 profile's configured level. Apply the change through the runtime's existing

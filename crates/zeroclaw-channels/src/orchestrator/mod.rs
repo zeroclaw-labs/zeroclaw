@@ -130,8 +130,8 @@ use zeroclaw_providers::{
 use zeroclaw_runtime::agent::execution_tree_budget::ExecutionTreeBudget;
 use zeroclaw_runtime::agent::loop_::{
     LoopKnobs, ToolLoop, append_pinned_mcp_section, apply_text_tool_prompt_policy,
-    build_tool_instructions_from_specs, is_model_switch_requested, run_tool_call_loop,
-    scope_session_key, scope_thread_id, scrub_credentials,
+    build_tool_instructions_from_specs, is_model_switch_requested, is_thinking_status_text,
+    run_tool_call_loop, scope_session_key, scope_thread_id, scrub_credentials,
 };
 use zeroclaw_runtime::agent::system_prompt::build_skills_prompt_with_effective_tools;
 use zeroclaw_runtime::approval::ApprovalManager;
@@ -1657,7 +1657,7 @@ async fn route_inbound_slot(
     };
     turn.msg = hooked;
 
-    let routed_key = conversation_history_key(&turn.msg);
+    let routed_key = routed_conversation_key(&ctx, &turn.msg);
     // Hooks run concurrently, but final route admission is an ordered commit
     // within the source conversation. Waiting here holds neither an execution
     // permit nor a conversation lane, and never waits on another conversation.
@@ -1980,11 +1980,19 @@ fn channel_scope(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
 fn conversation_history_key_in_scope(
     msg: &zeroclaw_api::channel::ChannelMessage,
     channel_scope: &str,
+    matrix_thread_scoped: bool,
 ) -> String {
+    if matrix_thread_scoped
+        && msg.conversation_scope == zeroclaw_api::channel::ChannelConversationScope::Sender
+        && let Some(root) = msg.thread_ts.as_deref()
+    {
+        return matrix_thread_history_key(msg, channel_scope, root);
+    }
     let thread_scope = match msg.thread_ts.as_deref() {
         // Matrix thread_ts is a delivery anchor, not a topic boundary: root
-        // and follow-ups must share one sender+room session.
-        Some(_) if is_matrix_channel_name(&msg.channel) => None,
+        // and follow-ups share one sender+room session unless the alias opted
+        // into `session_scope = "room_sender_thread"`.
+        Some(_) if is_matrix_channel_name(&msg.channel) && !matrix_thread_scoped => None,
         other => other,
     };
     let raw = match (msg.conversation_scope, thread_scope) {
@@ -2001,8 +2009,64 @@ fn conversation_history_key_in_scope(
     sanitize_session_key(&raw)
 }
 
+/// History key for a `room_sender_thread` Matrix session.
+///
+/// The default `_`-joined, sanitized shape is not injective: sanitizing maps
+/// every Matrix sigil, `:` and `.` to `_`, so `($root_, @alice)` and
+/// `($root, @_alice)` would share one transcript. The thread root is
+/// sender-controlled (`m.relates_to.event_id`), so this namespace hashes the
+/// length-prefixed raw components instead. The digest also keeps the key a
+/// fixed, filename-safe length; the readable thread root and sender live in
+/// the session metadata stamped by `stamp_session_routing_context`.
+fn matrix_thread_history_key(
+    msg: &zeroclaw_api::channel::ChannelMessage,
+    channel_scope: &str,
+    thread_root: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let target = &msg.reply_target;
+    let sender = &msg.sender;
+    let identity = format!(
+        "{}:{channel_scope}:{}:{target}:{}:{thread_root}:{}:{sender}",
+        channel_scope.len(),
+        target.len(),
+        thread_root.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
+}
+
+/// History key with every channel's default thread semantics. Runtime paths
+/// use `runtime_conversation_history_key` or `routed_conversation_key`,
+/// which also honor Matrix `session_scope` from live config.
 pub fn conversation_history_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
-    conversation_history_key_in_scope(msg, &channel_scope(msg))
+    conversation_history_key_in_scope(msg, &channel_scope(msg), false)
+}
+
+/// Whether this Matrix message belongs to a thread-scoped session: its alias
+/// sets `session_scope = "room_sender_thread"` in the live config and the
+/// message carries a thread anchor. The Matrix thread anchor is the thread
+/// root shared by the root message and its follow-ups (see
+/// `matrix::inbound::resolve_outbound_anchor`), never a follow-up's own id.
+fn matrix_thread_scoped(
+    ctx: &ChannelRuntimeContext,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> bool {
+    msg.thread_ts.as_deref().is_some_and(|t| !t.is_empty())
+        && matrix_config_for_message(&ctx.live_config.read(), msg).is_some_and(|mx| {
+            mx.session_scope == zeroclaw_config::schema::MatrixSessionScope::RoomSenderThread
+        })
+}
+
+/// Conversation lane key used for receive ordering and execution lanes: the
+/// alias-scoped key shape plus the live Matrix `session_scope`, so separate
+/// Matrix thread sessions do not serialize behind each other.
+fn routed_conversation_key(
+    ctx: &ChannelRuntimeContext,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> String {
+    conversation_history_key_in_scope(msg, &channel_scope(msg), matrix_thread_scoped(ctx, msg))
 }
 
 /// Resolve the history namespace from the live channel registry.
@@ -2015,10 +2079,11 @@ fn runtime_conversation_history_key(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> String {
+    let matrix_thread_scoped = matrix_thread_scoped(ctx, msg);
     if msg.channel == "webhook" && ctx.channels_by_name.contains_key("webhook") {
-        conversation_history_key_in_scope(msg, &msg.channel)
+        conversation_history_key_in_scope(msg, &msg.channel, matrix_thread_scoped)
     } else {
-        conversation_history_key(msg)
+        conversation_history_key_in_scope(msg, &channel_scope(msg), matrix_thread_scoped)
     }
 }
 
@@ -2079,6 +2144,28 @@ fn followup_thread_id(msg: &zeroclaw_api::channel::ChannelMessage) -> Option<Str
     }
 }
 
+/// Interruption key from the channel-stamped `interruption_scope_id` alone,
+/// without the live Matrix `session_scope`; tests pin the established shape.
+#[cfg(test)]
+fn interruption_scope_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
+    interruption_scope_key_for(msg, msg.interruption_scope_id.as_deref())
+}
+
+/// Interruption key honoring the live Matrix `session_scope`: a thread-scoped
+/// Matrix session is interrupted and `/stop`ped per thread root, the same
+/// boundary its history uses, including the root message itself.
+fn runtime_interruption_scope_key(
+    ctx: &ChannelRuntimeContext,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> String {
+    let scope = if matrix_thread_scoped(ctx, msg) {
+        msg.thread_ts.as_deref()
+    } else {
+        msg.interruption_scope_id.as_deref()
+    };
+    interruption_scope_key_for(msg, scope)
+}
+
 /// Interruption/cancellation is always personal: a newer message or `/stop`
 /// may only target the in-flight request of the member who sent it, so the
 /// key retains `msg.sender` even when conversation history is shared
@@ -2088,7 +2175,10 @@ fn followup_thread_id(msg: &zeroclaw_api::channel::ChannelMessage) -> Option<Str
 /// components to prevent boundary collisions between adjacent components
 /// (e.g., `#room_` + `alice` vs `#room` + `_alice`). Both `Sender` and
 /// `ReplyTarget` variants use the same injective representation.
-fn interruption_scope_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
+fn interruption_scope_key_for(
+    msg: &zeroclaw_api::channel::ChannelMessage,
+    scope_id: Option<&str>,
+) -> String {
     let tag = match msg.conversation_scope {
         zeroclaw_api::channel::ChannelConversationScope::Sender => "sender",
         zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => "reply_target",
@@ -2096,7 +2186,7 @@ fn interruption_scope_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String
     let ch = channel_scope(msg);
     let target = &msg.reply_target;
     let sender = &msg.sender;
-    match msg.interruption_scope_id.as_deref() {
+    match scope_id {
         Some(scope) => format!(
             "{tag}:{}:{ch}:{}:{target}:{}:{sender}:{}:{scope}",
             ch.len(),
@@ -2745,18 +2835,21 @@ fn build_channel_turn_context_preamble(
     let sender = msg.sender.as_str();
     let message_id = msg.id.as_str();
 
+    // The bare type in the turn metadata can be ambiguous in the cron registry.
+    let delivery_channel = composite_channel_key(channel_name, msg.channel_alias.as_deref());
+
     // Webhook contract: downstream services expect the *sender* as the
     // recipient and the thread/conversation identifier in `thread_id`.
     // Reusing `reply_target` as `to` for webhook would strip the thread
     // context and the receiver would discard the reply.
     let delivery_hint = if channel_name.eq_ignore_ascii_case("webhook") {
         format!(
-            "delivery={{\"mode\":\"announce\",\"channel\":\"{channel_name}\",\
+            "delivery={{\"mode\":\"announce\",\"channel\":\"{delivery_channel}\",\
              \"to\":\"{sender}\",\"thread_id\":\"{reply_target}\"}}"
         )
     } else {
         format!(
-            "delivery={{\"mode\":\"announce\",\"channel\":\"{channel_name}\",\
+            "delivery={{\"mode\":\"announce\",\"channel\":\"{delivery_channel}\",\
              \"to\":\"{reply_target}\"}}"
         )
     };
@@ -3137,6 +3230,23 @@ fn resolve_channel_thinking(
         params,
         effective_temperature,
     }
+}
+
+/// Byte offset where a channel may insert contextual text into inbound
+/// `content` without changing how the runtime interprets it: just after a
+/// leading `/think:` directive, otherwise at the start. `None` when the rest
+/// is empty (a bare `/think:<level>`) or a slash command the runtime
+/// intercepts before the model (`/stop`, or a runtime command such as `/new`),
+/// which must reach it verbatim.
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn context_insertion_point(channel_name: &str, content: &str) -> Option<usize> {
+    let at = zeroclaw_runtime::agent::thinking::parse_thinking_directive(content)
+        .map_or(0, |(_, rest)| content.len() - rest.len());
+    let rest = content.get(at..)?;
+    let control = rest.trim().is_empty()
+        || is_stop_command(rest)
+        || parse_runtime_command(channel_name, rest).is_some();
+    (!control).then_some(at)
 }
 
 fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRuntimeCommand> {
@@ -7116,6 +7226,38 @@ pub(crate) fn remap_confirmed_offset(confirmed_prefix: &str, frame: &str) -> usi
         .map_or(0, |i| i + 2)
 }
 
+/// Edit a streaming draft with the current answer plus the model's reasoning.
+///
+/// A failed edit is logged, never propagated: the draft is best-effort chrome
+/// and the final reply is delivered by `finalize_draft` regardless.
+///
+/// The reasoning is scanned with the configured outbound detector here, on the
+/// joined buffer rather than per delta: a credential split across deltas
+/// matches nothing on its own and only reconstructs once concatenated, so the
+/// complete text must cross the detector before it is rendered.
+async fn edit_draft_with_reasoning(
+    channel: &Arc<dyn Channel>,
+    reply_target: &str,
+    draft_id: &str,
+    answer: &str,
+    reasoning: &str,
+    leak_detection: &zeroclaw_config::schema::LeakDetectionConfig,
+    content_format: OutboundContentFormat,
+) {
+    let reasoning = redact_channel_outbound_leaks(reasoning, leak_detection, content_format);
+    if let Err(e) = channel
+        .update_draft_with_reasoning(reply_target, draft_id, answer, &reasoning)
+        .await
+    {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+            "Draft update failed"
+        );
+    }
+}
+
 /// Pump draft deltas to the channel transport, sanitizing every partial on the
 /// way out.
 ///
@@ -7176,6 +7318,7 @@ async fn run_draft_updater(
         turn_flush_narration,
         outbound_hooks,
         outbound_channel,
+        zeroclaw_config::schema::StreamReasoningMode::Off,
         rx,
     )
     .await;
@@ -7198,6 +7341,7 @@ async fn run_draft_updater_with_leak_detection(
     turn_flush_narration: bool,
     outbound_hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     outbound_channel: String,
+    reasoning_mode: zeroclaw_config::schema::StreamReasoningMode,
     mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
     use zeroclaw_runtime::agent::loop_::StreamDelta;
@@ -7211,6 +7355,9 @@ async fn run_draft_updater_with_leak_detection(
     // the raw accumulation) so a later turn cannot re-guard or rewrite an earlier
     // one.
     let mut owned_guarded = String::new();
+    // Model reasoning surfaced in the draft when the channel opted in. It is
+    // display-only and never enters the finalized reply.
+    let mut reasoning_buf = String::new();
     while let Some(event) = rx.recv().await {
         match event {
             // A lifecycle event is a typed signal, not assistant text, so it
@@ -7227,6 +7374,32 @@ async fn run_draft_updater_with_leak_detection(
                         "Draft lifecycle update failed"
                     );
                 }
+            }
+            // Reasoning-derived liveness tick. When the channel opted into
+            // reasoning it is rendered in the draft's reasoning slot instead of
+            // the generic legacy tool-status path.
+            StreamDelta::Status(text)
+                if reasoning_mode != zeroclaw_config::schema::StreamReasoningMode::Off
+                    && is_thinking_status_text(&text) =>
+            {
+                reasoning_buf.clear();
+                reasoning_buf.push_str(&text);
+                let leak_detection = live_config.read().security.leak_detection.clone();
+                let visible = redact_channel_outbound_leaks(
+                    &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
+                    &leak_detection,
+                    content_format,
+                );
+                edit_draft_with_reasoning(
+                    &channel,
+                    &reply_target,
+                    &draft_id,
+                    &visible,
+                    &reasoning_buf,
+                    &leak_detection,
+                    content_format,
+                )
+                .await;
             }
             StreamDelta::Status(text) => {
                 // Publish the completed narration turn through outbound policy
@@ -7298,22 +7471,60 @@ async fn run_draft_updater_with_leak_detection(
                     }
                 }
             }
-            // Provider reasoning is opt-in at each channel surface. The
-            // generic draft path has no such presentation policy, so it must
-            // not disclose it merely because the runtime now carries it.
-            StreamDelta::Reasoning(_) => {}
+            // Provider reasoning is opt-in at each channel surface. When the
+            // channel resolved a non-`off` mode the runtime only emits these
+            // deltas for it, and the channel renders them via
+            // `update_draft_with_reasoning`; the default implementation drops
+            // them and re-edits the plain answer.
+            StreamDelta::Reasoning(text) => {
+                if reasoning_mode != zeroclaw_config::schema::StreamReasoningMode::Off {
+                    reasoning_buf.push_str(&scrub_credentials(&zeroclaw_runtime::security::scrub(
+                        &text,
+                    )));
+                    let leak_detection = live_config.read().security.leak_detection.clone();
+                    let visible = redact_channel_outbound_leaks(
+                        &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
+                        &leak_detection,
+                        content_format,
+                    );
+                    edit_draft_with_reasoning(
+                        &channel,
+                        &reply_target,
+                        &draft_id,
+                        &visible,
+                        &reasoning_buf,
+                        &leak_detection,
+                        content_format,
+                    )
+                    .await;
+                }
+            }
             StreamDelta::Text(text) => {
                 accumulated.push_str(&text);
+                let leak_detection = live_config.read().security.leak_detection.clone();
                 let visible = redact_channel_outbound_leaks(
                     &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
-                    &live_config.read().security.leak_detection,
+                    &leak_detection,
                     content_format,
                 );
                 // Keep the exact visible frame used for MultiMessage offsets;
                 // retaining the raw accumulation here could reintroduce a
                 // protocol payload during finalization.
                 *streamed_text.lock().unwrap_or_else(|e| e.into_inner()) = visible.clone();
-                if let Err(e) = channel
+                if reasoning_mode != zeroclaw_config::schema::StreamReasoningMode::Off
+                    && !reasoning_buf.is_empty()
+                {
+                    edit_draft_with_reasoning(
+                        &channel,
+                        &reply_target,
+                        &draft_id,
+                        &visible,
+                        &reasoning_buf,
+                        &leak_detection,
+                        content_format,
+                    )
+                    .await;
+                } else if let Err(e) = channel
                     .update_draft(&reply_target, &draft_id, &visible)
                     .await
                 {
@@ -9219,6 +9430,48 @@ fn matrix_single_message_streaming_enabled(
     matrix_single_message_streaming_enabled_for_config(ctx.prompt_config.as_ref(), msg)
 }
 
+/// Effective reasoning visibility for a message's channel.
+///
+/// Matrix keeps its historical `single_message` gate, which the caller applies.
+/// Telegram and Slack opt in through their per-alias `stream_reasoning` field,
+/// which is only effective while that alias actually streams an editable draft
+/// (`stream_mode = "partial"` / `stream_drafts = true`); with any other mode the
+/// setting is inert. Every other channel is `Off`.
+fn stream_reasoning_for_config(
+    config: &zeroclaw_config::schema::Config,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> zeroclaw_config::schema::StreamReasoningMode {
+    use zeroclaw_config::schema::{StreamMode, StreamReasoningMode};
+    let Some(alias) = msg.channel_alias.as_deref() else {
+        return StreamReasoningMode::Off;
+    };
+    match msg.channel.as_str() {
+        "telegram" => config
+            .channels
+            .telegram
+            .get(alias)
+            .map_or(StreamReasoningMode::Off, |cfg| {
+                if cfg.stream_mode == StreamMode::Partial {
+                    cfg.stream_reasoning
+                } else {
+                    StreamReasoningMode::Off
+                }
+            }),
+        "slack" => config
+            .channels
+            .slack
+            .get(alias)
+            .map_or(StreamReasoningMode::Off, |cfg| {
+                if cfg.stream_drafts {
+                    cfg.stream_reasoning
+                } else {
+                    StreamReasoningMode::Off
+                }
+            }),
+        _ => StreamReasoningMode::Off,
+    }
+}
+
 fn matrix_stream_reasoning_for_config(
     config: &zeroclaw_config::schema::Config,
     msg: &zeroclaw_api::channel::ChannelMessage,
@@ -10036,6 +10289,14 @@ fn resolve_channel_ack_reactions(
             .get(alias)
             .and_then(|c| c.ack_reactions)
             .unwrap_or(ctx.ack_reactions),
+        // Nostr acks are opt-in per channel and do not inherit the global
+        // default; see `NostrConfig::ack_reactions`.
+        "nostr" => ctx
+            .prompt_config
+            .channels
+            .nostr
+            .get(alias)
+            .is_some_and(|c| c.effective_ack_reactions()),
         _ => ctx.ack_reactions,
     }
 }
@@ -10873,6 +11134,11 @@ async fn process_channel_message_body(
 
     let matrix_single_message_streaming =
         matrix_single_message_streaming_enabled(ctx.as_ref(), &msg);
+    // Resolve reasoning visibility from the canonical live config, not the
+    // startup snapshot, so a published change reaches the next message without
+    // rebuilding the channels. The channels resolve it live as well; this read
+    // only decides whether the runtime emits reasoning deltas for the turn.
+    let stream_reasoning = stream_reasoning_for_config(&ctx.live_config.read(), &msg);
     let mut matrix_single_message_typing_scope = if matrix_single_message_streaming {
         target_channel.as_ref().map(|channel| {
             start_matrix_single_message_typing_scope(Arc::clone(channel), msg.reply_target.clone())
@@ -11263,6 +11529,7 @@ async fn process_channel_message_body(
                         turn_flush_narration,
                         outbound_hooks,
                         outbound_channel,
+                        stream_reasoning,
                         rx,
                     )
                     .await;
@@ -11428,6 +11695,11 @@ async fn process_channel_message_body(
     let mut loop_knobs = LoopKnobs::default();
     if matrix_single_message_streaming {
         loop_knobs.draft_reasoning = matrix_stream_reasoning(ctx.as_ref(), &msg);
+    } else if stream_reasoning != zeroclaw_config::schema::StreamReasoningMode::Off {
+        // `full` needs the runtime to emit raw reasoning deltas; `status`
+        // already rides the default liveness tick, and `off` is enforced by
+        // the channel's own render gate.
+        loop_knobs.draft_reasoning = stream_reasoning;
     }
     let turn_id = uuid::Uuid::new_v4().to_string();
     // This frame owns the turn id and the model-switch retry below, so it
@@ -12873,7 +13145,7 @@ async fn register_inbound_turn(
     }
 
     let interrupt_enabled = interrupt_on_new_message_enabled(ctx, msg);
-    let scope_key = interruption_scope_key(msg);
+    let scope_key = runtime_interruption_scope_key(ctx.as_ref(), msg);
     // The payload this turn is waiting with lives in its debounce bucket until
     // the window fires. Recording the key here is what lets `/stop` reach that
     // bucket from the turn it is cancelling, even when the stop message itself
@@ -13829,7 +14101,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         // A passive observation carries no turn of its own and must not cancel
         // the sender's live turns or answer in the room.
         if msg.channel != "cli" && !msg.passive_context && is_stop_command(&msg.content) {
-            let scope_key = interruption_scope_key(&msg);
+            let scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
             let states = {
                 let active = in_flight_by_sender
                     .lock()
@@ -13899,7 +14171,7 @@ async fn run_message_dispatch_loop_until_cancelled(
             // folded into that turn while the turn was still debouncing.
             // Answering "no in-flight task" would hide that the payload is on
             // its way, so the folded case gets its own wording.
-            let stop_scope_key = interruption_scope_key(&msg);
+            let stop_scope_key = runtime_interruption_scope_key(ctx.as_ref(), &msg);
             let folded_into_another_scope = !had_registered_turn
                 && debounce_bucket_owners
                     .get(&own_debounce_key)
@@ -14145,7 +14417,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                             .await;
                         }
                     }
-                    let source_key = conversation_history_key(&msg);
+                    let source_key = routed_conversation_key(ctx.as_ref(), &msg);
                     let inbound = InboundTurn {
                         turn: Box::new(PendingTurn {
                             matrix_goal_reset: None,
@@ -14214,7 +14486,7 @@ async fn run_message_dispatch_loop_until_cancelled(
             )
             .await;
         }
-        let source_key = conversation_history_key(&msg);
+        let source_key = routed_conversation_key(ctx.as_ref(), &msg);
         spawn_inbound_routing(
             Arc::clone(&lanes),
             &ingress_tasks,
@@ -14606,6 +14878,24 @@ fn slack_thread_context_max_messages_resolver(
     })
 }
 
+#[cfg(feature = "channel-slack")]
+fn slack_stream_reasoning_resolver(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    alias: &str,
+) -> Arc<dyn Fn() -> zeroclaw_config::schema::StreamReasoningMode + Send + Sync> {
+    let cfg_arc = config_arc.clone();
+    let alias = alias.to_string();
+    Arc::new(move || {
+        cfg_arc
+            .read()
+            .channels
+            .slack
+            .get(&alias)
+            .map(|sl| sl.stream_reasoning)
+            .unwrap_or(zeroclaw_config::schema::StreamReasoningMode::Off)
+    })
+}
+
 /// Returned by [`build_channel_by_id`] when no arm claims `channel_id`.
 ///
 /// One-off callers match on this sentinel instead of the error text so the
@@ -14837,6 +15127,7 @@ fn build_channel_by_id(
                     resolved_transcription_manager(&config, &format!("slack.{alias}")),
                 )
                 .with_streaming(sl.stream_drafts, sl.draft_update_interval_ms)
+                .with_stream_reasoning_resolver(slack_stream_reasoning_resolver(config_arc, &alias))
                 .with_cancel_reaction(sl.cancel_reaction.clone())
                 .with_approval_timeout_secs(sl.approval_timeout_secs),
             ))
@@ -16503,6 +16794,9 @@ fn collect_configured_channels_with_authority(
                         resolved_transcription_manager(&config, &format!("slack.{alias}")),
                     )
                     .with_streaming(sl.stream_drafts, sl.draft_update_interval_ms)
+                    .with_stream_reasoning_resolver(slack_stream_reasoning_resolver(
+                        config_arc, alias,
+                    ))
                     .with_cancel_reaction(sl.cancel_reaction.clone())
                     .with_approval_timeout_secs(sl.approval_timeout_secs),
                 ),
@@ -16975,7 +17269,8 @@ fn collect_configured_channels_with_authority(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("email", &alias))
             };
-            let mut channel = EmailChannel::new(email_cfg.clone(), alias.clone(), peer_resolver);
+            let mut channel = EmailChannel::new(email_cfg.clone(), alias.clone(), peer_resolver)
+                .with_workspace_dir(config.channel_workspace_dir(&format!("email.{alias}")));
             if email_cfg.oauth2.is_some() {
                 channel = channel.with_auth_service(auth_service.clone());
             }
@@ -17883,11 +18178,25 @@ pub async fn doctor_channels(config: Config) -> Result<()> {
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("nostr", &alias))
             };
+            let ack_reactions: Arc<dyn Fn() -> bool + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || {
+                    cfg_arc
+                        .read()
+                        .channels
+                        .nostr
+                        .get(&alias)
+                        .is_some_and(|ns| ns.effective_ack_reactions())
+                })
+            };
             channels.push(ConfiguredChannel {
                 display_name: "Nostr",
                 alias: Some(alias.clone()),
                 channel: Arc::new(
-                    NostrChannel::new(&private_key, relays, alias, peer_resolver).await?,
+                    NostrChannel::new(&private_key, relays, alias, peer_resolver)
+                        .await?
+                        .with_ack_reactions(ack_reactions),
                 ),
             });
         }
@@ -19055,12 +19364,25 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                         let alias = alias.clone();
                         Arc::new(move || cfg_arc.read().channel_external_peers("nostr", &alias))
                     };
+                    let ack_reactions: Arc<dyn Fn() -> bool + Send + Sync> = {
+                        let cfg_arc = config_arc.clone();
+                        let alias = alias.clone();
+                        Arc::new(move || {
+                            cfg_arc
+                                .read()
+                                .channels
+                                .nostr
+                                .get(&alias)
+                                .is_some_and(|ns| ns.effective_ack_reactions())
+                        })
+                    };
                     configured_channels.push(ConfiguredChannel {
                         display_name: "Nostr",
                         alias: Some(alias.clone()),
                         channel: Arc::new(
                             NostrChannel::new(&private_key, relays, alias, peer_resolver)
                                 .await?
+                                .with_ack_reactions(ack_reactions)
                                 .with_data_dir(nostr_data_dir.clone()),
                         ),
                     });
@@ -23384,6 +23706,74 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stream_reasoning_resolves_per_channel_and_respects_the_streaming_gate() {
+        use zeroclaw_config::schema::{
+            SlackConfig, StreamMode, StreamReasoningMode, TelegramConfig,
+        };
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        let mut telegram = TelegramConfig {
+            stream_mode: StreamMode::Partial,
+            stream_reasoning: StreamReasoningMode::Full,
+            ..Default::default()
+        };
+        config
+            .channels
+            .telegram
+            .insert("streaming".to_string(), telegram.clone());
+        telegram.stream_mode = StreamMode::Off;
+        config
+            .channels
+            .telegram
+            .insert("silent".to_string(), telegram);
+
+        let mut slack = SlackConfig {
+            stream_drafts: true,
+            stream_reasoning: StreamReasoningMode::Status,
+            ..Default::default()
+        };
+        config
+            .channels
+            .slack
+            .insert("streaming".to_string(), slack.clone());
+        slack.stream_drafts = false;
+        config.channels.slack.insert("silent".to_string(), slack);
+
+        let msg = |channel: &str, alias: &str| zeroclaw_api::channel::ChannelMessage {
+            channel: channel.to_string(),
+            channel_alias: Some(alias.to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("telegram", "streaming")),
+            StreamReasoningMode::Full
+        );
+        // Without an editable draft the setting is inert.
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("telegram", "silent")),
+            StreamReasoningMode::Off
+        );
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("slack", "streaming")),
+            StreamReasoningMode::Status
+        );
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("slack", "silent")),
+            StreamReasoningMode::Off
+        );
+        // Matrix keeps its own `single_message` gate, applied by the caller.
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("matrix", "single")),
+            StreamReasoningMode::Off
+        );
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("discord", "default")),
+            StreamReasoningMode::Off
+        );
+    }
+
+    #[test]
     fn matrix_single_message_streaming_resolves_from_matrix_alias_only() {
         let mut config = zeroclaw_config::schema::Config::default();
         config.channels.matrix.insert(
@@ -27474,19 +27864,24 @@ api_key = "anthropic-key"
         let crumb = ChatMessage::user(breadcrumb_text());
         let question = ChatMessage::assistant("Please choose an option.");
         let answer = ChatMessage::user("Choose the first option.");
-        for (label, initial, flag, cap, expected_flag) in [
+        // Own the breadcrumb while the cache can hold it alongside a turn.
+        // Eviction at cap one lowers only the in-memory record; matching
+        // text never establishes ownership.
+        for (label, initial, flag, cap, expected, expected_flag) in [
             (
-                "owned eviction",
+                "owned breadcrumb pinned at cap 2",
                 vec![crumb.clone(), question.clone()],
                 Some(true),
                 2,
-                Some(false),
+                vec![crumb.clone(), answer.clone()],
+                Some(true),
             ),
             (
                 "owned retention",
                 vec![crumb.clone(), question.clone()],
                 Some(true),
                 3,
+                vec![crumb.clone(), question.clone(), answer.clone()],
                 Some(true),
             ),
             (
@@ -27494,21 +27889,32 @@ api_key = "anthropic-key"
                 vec![crumb.clone(), question.clone()],
                 Some(false),
                 2,
+                vec![question.clone(), answer.clone()],
                 Some(false),
             ),
             (
-                "identical genuine successor",
+                "identical genuine successor evicted behind owned breadcrumb",
                 vec![crumb.clone(), crumb.clone()],
                 Some(true),
                 2,
-                Some(false),
+                vec![crumb.clone(), answer.clone()],
+                Some(true),
             ),
             (
                 "absent provenance",
                 vec![crumb.clone(), question.clone()],
                 None,
                 2,
+                vec![question.clone(), answer.clone()],
                 None,
+            ),
+            (
+                "cap 1 evicts owned breadcrumb",
+                vec![crumb.clone(), question.clone()],
+                Some(true),
+                1,
+                vec![answer.clone()],
+                Some(false),
             ),
         ] {
             let tmp = TempDir::new().unwrap();
@@ -27544,7 +27950,6 @@ api_key = "anthropic-key"
             .expect("authorized append must succeed");
             let mut durable = initial;
             durable.push(answer.clone());
-            let expected = durable[durable.len().saturating_sub(cap)..].to_vec();
             assert_eq!(
                 serde_json::to_value(&returned).unwrap(),
                 serde_json::to_value(&expected).unwrap(),
@@ -27558,7 +27963,7 @@ api_key = "anthropic-key"
             assert_eq!(
                 ctx.history_crumb_flags.lock().unwrap().peek(key).copied(),
                 expected_flag,
-                "{label}: ownership must follow eviction, not matching text"
+                "{label}: ownership must follow the retained owned row, not matching text"
             );
             assert_eq!(
                 serde_json::to_value(store.try_load(key).unwrap()).unwrap(),
@@ -29043,6 +29448,9 @@ api_key = "anthropic-key"
         /// what the transport actually received rather than on a sanitizer it
         /// called itself. Progress text lands in `progress_messages`.
         draft_updates: tokio::sync::Mutex<Vec<String>>,
+        /// `(answer, reasoning)` pairs handed to
+        /// `update_draft_with_reasoning`, in order.
+        reasoning_updates: tokio::sync::Mutex<Vec<(String, String)>>,
         /// When set, `update_draft`/`finalize_draft` faithfully model the real
         /// Discord/Matrix MultiMessage confirmed-prefix bookkeeping: each
         /// `\n\n`-bounded paragraph is emitted as its own message, a frame that
@@ -29095,6 +29503,7 @@ api_key = "anthropic-key"
                 stall_start_typing: false,
                 stall_stop_typing: false,
                 draft_updates: tokio::sync::Mutex::new(Vec::new()),
+                reasoning_updates: tokio::sync::Mutex::new(Vec::new()),
                 cumulative_offset: false,
                 multi_confirmed_prefix: std::sync::Mutex::new(String::new()),
                 emitted_paragraphs: tokio::sync::Mutex::new(Vec::new()),
@@ -29586,6 +29995,21 @@ api_key = "anthropic-key"
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len()
+        }
+
+        async fn update_draft_with_reasoning(
+            &self,
+            _recipient: &str,
+            _message_id: &str,
+            answer: &str,
+            reasoning: &str,
+        ) -> anyhow::Result<()> {
+            self.reasoning_updates
+                .lock()
+                .await
+                .push((answer.to_string(), reasoning.to_string()));
+            self.draft_updates.lock().await.push(answer.to_string());
+            Ok(())
         }
 
         async fn update_draft(
@@ -44208,6 +44632,7 @@ api_key = "other-key"
             false,
             None,
             "matrix".into(),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -44592,6 +45017,532 @@ api_key = "other-key"
         assert_eq!(root_key, conversation_history_key(&follow_up));
         assert!(!root_key.contains("$root:server"));
         assert!(!root_key.contains("$reply:server"));
+    }
+
+    /// A Matrix inbound message shaped the way `matrix::inbound` stamps it:
+    /// `thread_ts` is the outbound anchor (the thread root), and
+    /// `interruption_scope_id` is the root only for a real thread reply.
+    fn matrix_message(id: &str, thread_root: Option<&str>, content: &str) -> ChannelMessage {
+        ChannelMessage {
+            id: id.into(),
+            sender: "@alice:server".into(),
+            reply_target: "!room:server".into(),
+            content: content.into(),
+            channel: "matrix".into(),
+            channel_alias: Some("home".into()),
+            timestamp: 1,
+            thread_ts: thread_root.map(Into::into),
+            interruption_scope_id: thread_root.filter(|root| *root != id).map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    fn matrix_scope_config(scope: zeroclaw_config::schema::MatrixSessionScope) -> Config {
+        let mut config = Config::default();
+        config.channels.matrix.insert(
+            "home".into(),
+            zeroclaw_config::schema::MatrixConfig {
+                session_scope: scope,
+                ..zeroclaw_config::schema::MatrixConfig::default()
+            },
+        );
+        config
+    }
+
+    fn matrix_scope_ctx(
+        live: &zeroclaw_config::live::LiveConfig,
+        session_store: Option<Arc<dyn SessionBackend>>,
+    ) -> Arc<ChannelRuntimeContext> {
+        Arc::new(ChannelRuntimeContext {
+            live_config: live.handle(),
+            session_store,
+            ..(*router_test_ctx()).clone()
+        })
+    }
+
+    fn publish_matrix_scope(
+        live: &zeroclaw_config::live::LiveConfig,
+        scope: zeroclaw_config::schema::MatrixSessionScope,
+    ) {
+        let revision = live.next_revision().unwrap();
+        live.publish(revision, matrix_scope_config(scope)).unwrap();
+    }
+
+    #[test]
+    fn matrix_thread_scope_keys_history_lanes_and_interruption_by_thread_root() {
+        let live = zeroclaw_config::live::LiveConfig::new(matrix_scope_config(
+            zeroclaw_config::schema::MatrixSessionScope::RoomSenderThread,
+        ));
+        let ctx = matrix_scope_ctx(&live, None);
+        let root_a = matrix_message("$a:server", Some("$a:server"), "open A");
+        let follow_a = matrix_message("$a2:server", Some("$a:server"), "more A");
+        let root_b = matrix_message("$b:server", Some("$b:server"), "open B");
+
+        let key_a = runtime_conversation_history_key(&ctx, &root_a);
+        assert_eq!(key_a, runtime_conversation_history_key(&ctx, &follow_a));
+        assert_ne!(key_a, runtime_conversation_history_key(&ctx, &root_b));
+        // Pinned: changing the encoding orphans stored thread sessions.
+        assert_eq!(
+            key_a,
+            "matrix_home_thread_13b14e1d6fbb85afb71cbf0411b72ed389f3d866641c166515282c83e2ca0d13"
+        );
+        assert!(
+            !key_a.contains("a2"),
+            "a follow-up's own event id must never enter the session key"
+        );
+        assert_eq!(
+            routed_conversation_key(&ctx, &root_a),
+            routed_conversation_key(&ctx, &follow_a)
+        );
+        assert_ne!(
+            routed_conversation_key(&ctx, &root_a),
+            routed_conversation_key(&ctx, &root_b),
+            "separate thread sessions must not share an execution lane"
+        );
+        assert_eq!(
+            runtime_interruption_scope_key(&ctx, &root_a),
+            runtime_interruption_scope_key(&ctx, &follow_a),
+            "the root and its follow-ups share one interruption scope"
+        );
+        assert_ne!(
+            runtime_interruption_scope_key(&ctx, &root_a),
+            runtime_interruption_scope_key(&ctx, &root_b),
+            "a message in one thread must not interrupt another thread"
+        );
+    }
+
+    #[test]
+    fn matrix_thread_scope_top_level_without_thread_keeps_room_sender_session() {
+        let live = zeroclaw_config::live::LiveConfig::new(matrix_scope_config(
+            zeroclaw_config::schema::MatrixSessionScope::RoomSenderThread,
+        ));
+        let ctx = matrix_scope_ctx(&live, None);
+        // `reply_in_thread = false`: top-level messages carry no anchor.
+        let first = matrix_message("$first:server", None, "one");
+        let second = matrix_message("$second:server", None, "two");
+
+        let key = runtime_conversation_history_key(&ctx, &first);
+        assert_eq!(key, runtime_conversation_history_key(&ctx, &second));
+        assert_eq!(key, conversation_history_key(&first));
+        assert_eq!(key, "matrix_home__room_server__alice_server");
+        assert_eq!(
+            runtime_interruption_scope_key(&ctx, &first),
+            interruption_scope_key(&first)
+        );
+    }
+
+    #[test]
+    fn matrix_default_scope_runtime_keys_match_established_keys() {
+        for config in [
+            matrix_scope_config(zeroclaw_config::schema::MatrixSessionScope::RoomSender),
+            Config::default(),
+        ] {
+            let live = zeroclaw_config::live::LiveConfig::new(config);
+            let ctx = matrix_scope_ctx(&live, None);
+            for msg in [
+                matrix_message("$a:server", Some("$a:server"), "self-anchored root"),
+                matrix_message("$a2:server", Some("$a:server"), "thread reply"),
+                matrix_message("$b2:server", Some("$b:server"), "other thread"),
+                matrix_message("$top:server", None, "unanchored"),
+            ] {
+                assert_eq!(
+                    runtime_conversation_history_key(&ctx, &msg),
+                    "matrix_home__room_server__alice_server",
+                    "room_sender keeps one history across threads: {}",
+                    msg.content
+                );
+                assert_eq!(
+                    routed_conversation_key(&ctx, &msg),
+                    conversation_history_key(&msg)
+                );
+                assert_eq!(
+                    runtime_interruption_scope_key(&ctx, &msg),
+                    interruption_scope_key(&msg),
+                    "room_sender interruption keys must stay byte-for-byte: {}",
+                    msg.content
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn matrix_goal_command_snapshot_follows_session_scope() {
+        use zeroclaw_config::schema::MatrixSessionScope;
+
+        let room = zeroclaw_config::live::LiveConfig::new(matrix_scope_config(
+            MatrixSessionScope::RoomSender,
+        ));
+        let room_ctx = matrix_scope_ctx(&room, None);
+        let thread = zeroclaw_config::live::LiveConfig::new(matrix_scope_config(
+            MatrixSessionScope::RoomSenderThread,
+        ));
+        let thread_ctx = matrix_scope_ctx(&thread, None);
+        let root_a = matrix_message("$a:server", Some("$a:server"), "/goal status");
+        let follow_a = matrix_message("$a2:server", Some("$a:server"), "/goal status");
+        let follow_b = matrix_message("$b2:server", Some("$b:server"), "/goal status");
+        let unanchored = matrix_message("$top:server", None, "/goal status");
+        let key = |ctx: &ChannelRuntimeContext, msg: &ChannelMessage| {
+            let (key, _, parsed) = goal_control::matrix_goal_command_snapshot(ctx, msg).unwrap();
+            assert!(parsed.is_ok());
+            key
+        };
+        for message in [&root_a, &follow_a, &follow_b, &unanchored] {
+            assert_eq!(
+                key(room_ctx.as_ref(), message),
+                "matrix_home__room_server__alice_server"
+            );
+        }
+
+        let a_key = key(thread_ctx.as_ref(), &follow_a);
+        assert_eq!(a_key, key(thread_ctx.as_ref(), &root_a));
+        assert_ne!(a_key, key(thread_ctx.as_ref(), &follow_b));
+        assert!(zeroclaw_goal::GoalSessionKey::matrix(a_key).is_ok());
+        assert_eq!(
+            key(thread_ctx.as_ref(), &unanchored),
+            "matrix_home__room_server__alice_server"
+        );
+    }
+
+    async fn record_passive(ctx: &Arc<ChannelRuntimeContext>, msg: &ChannelMessage) {
+        let mut passive = msg.clone();
+        passive.passive_context = true;
+        process_channel_message(Arc::clone(ctx), passive, CancellationToken::new()).await;
+    }
+
+    #[tokio::test]
+    async fn matrix_session_scope_follows_live_config_and_preserves_stored_histories() {
+        let live = zeroclaw_config::live::LiveConfig::new(matrix_scope_config(
+            zeroclaw_config::schema::MatrixSessionScope::RoomSender,
+        ));
+        let store_dir = TempDir::new().unwrap();
+        let store: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(store_dir.path()).unwrap());
+        let ctx = matrix_scope_ctx(&live, Some(Arc::clone(&store)));
+        let room_sender_key = "matrix_home__room_server__alice_server";
+        let thread_key = matrix_thread_history_key(
+            &matrix_message("$a2:server", None, ""),
+            "matrix.home",
+            "$a:server",
+        );
+        let thread_key = thread_key.as_str();
+
+        // An existing installation: history already lives under room+sender.
+        record_passive(
+            &ctx,
+            &matrix_message("$a2:server", Some("$a:server"), "before opt-in"),
+        )
+        .await;
+        assert_eq!(store.load(room_sender_key).len(), 1);
+
+        publish_matrix_scope(
+            &live,
+            zeroclaw_config::schema::MatrixSessionScope::RoomSenderThread,
+        );
+        record_passive(
+            &ctx,
+            &matrix_message("$a3:server", Some("$a:server"), "after opt-in"),
+        )
+        .await;
+        record_passive(&ctx, &matrix_message("$top:server", None, "unthreaded")).await;
+        assert_eq!(
+            store.load(thread_key).len(),
+            1,
+            "the opt-in applies to the next message without a restart"
+        );
+        assert_eq!(
+            store.load(room_sender_key).len(),
+            2,
+            "opting in keeps the existing room+sender history and its unthreaded traffic"
+        );
+
+        publish_matrix_scope(
+            &live,
+            zeroclaw_config::schema::MatrixSessionScope::RoomSender,
+        );
+        record_passive(
+            &ctx,
+            &matrix_message("$a4:server", Some("$a:server"), "rolled back"),
+        )
+        .await;
+        assert_eq!(
+            store.load(room_sender_key).len(),
+            3,
+            "rolling back returns thread messages to the room+sender history"
+        );
+        assert_eq!(
+            store.load(thread_key).len(),
+            1,
+            "rolling back leaves the thread-scoped history in the store"
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_thread_scoped_history_persists_per_thread_and_hydrates_after_restart() {
+        let config =
+            matrix_scope_config(zeroclaw_config::schema::MatrixSessionScope::RoomSenderThread);
+        let store_dir = TempDir::new().unwrap();
+        let runtime = |provider: Arc<HistoryCaptureModelProvider>| {
+            let channel: Arc<dyn Channel> = Arc::new(RecordingChannel::default());
+            let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+                Arc::clone(&channel),
+                provider,
+                config.clone(),
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
+                "test-provider",
+                None,
+            );
+            let store: Arc<dyn SessionBackend> =
+                Arc::new(SqliteSessionBackend::new(store_dir.path()).unwrap());
+            let ctx = Arc::new(ChannelRuntimeContext {
+                channels_by_name: Arc::new(HashMap::from([("matrix".to_string(), channel)])),
+                session_store: Some(Arc::clone(&store)),
+                ..(*base).clone()
+            });
+            (ctx, store)
+        };
+
+        let root_a = matrix_message("$a:server", Some("$a:server"), "alpha codename is quartz");
+        let root_b = matrix_message("$b:server", Some("$b:server"), "bravo codename is onyx");
+        {
+            let (before_restart, _) = runtime(Arc::new(HistoryCaptureModelProvider::default()));
+            for msg in [&root_a, &root_b] {
+                process_channel_message(
+                    Arc::clone(&before_restart),
+                    msg.clone(),
+                    CancellationToken::new(),
+                )
+                .await;
+            }
+        }
+
+        // A fresh runtime over the store reopened from disk: a daemon restart.
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let (after_restart, store) = runtime(Arc::clone(&provider));
+        let key_a = runtime_conversation_history_key(&after_restart, &root_a);
+        let key_b = runtime_conversation_history_key(&after_restart, &root_b);
+        assert_ne!(key_a, key_b);
+        let metadata = store.list_sessions_with_metadata();
+        for key in [&key_a, &key_b] {
+            let session = metadata
+                .iter()
+                .find(|m| &m.key == key)
+                .unwrap_or_else(|| panic!("no persisted session {key}: {metadata:?}"));
+            assert_eq!(session.channel_id.as_deref(), Some("matrix.home"));
+        }
+        assert!(
+            !metadata
+                .iter()
+                .any(|m| m.key == "matrix_home__room_server__alice_server"),
+            "thread-scoped turns must not also land in the room+sender session"
+        );
+
+        process_channel_message(
+            Arc::clone(&after_restart),
+            matrix_message("$a2:server", Some("$a:server"), "what was the codename?"),
+            CancellationToken::new(),
+        )
+        .await;
+        let calls = provider.calls.lock().unwrap_or_else(|e| e.into_inner());
+        let request = calls.last().expect("the follow-up reaches the model");
+        let transcript: Vec<&str> = request.iter().map(|(_, c)| c.as_str()).collect();
+        assert!(
+            transcript
+                .iter()
+                .any(|c| c.contains("alpha codename is quartz")),
+            "thread A's follow-up must see thread A's history after restart: {transcript:?}"
+        );
+        assert!(
+            !transcript
+                .iter()
+                .any(|c| c.contains("bravo codename is onyx")),
+            "thread B's history must not leak into thread A: {transcript:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_thread_scope_new_resets_only_its_thread() {
+        let live = zeroclaw_config::live::LiveConfig::new(matrix_scope_config(
+            zeroclaw_config::schema::MatrixSessionScope::RoomSenderThread,
+        ));
+        let store_dir = TempDir::new().unwrap();
+        let store: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(store_dir.path()).unwrap());
+        let ctx = matrix_scope_ctx(&live, Some(Arc::clone(&store)));
+        let root_a = matrix_message("$a:server", Some("$a:server"), "thread A root");
+        let root_b = matrix_message("$b:server", Some("$b:server"), "thread B root");
+        record_passive(&ctx, &root_a).await;
+        record_passive(&ctx, &root_b).await;
+        let key_a = runtime_conversation_history_key(&ctx, &root_a);
+        let key_b = runtime_conversation_history_key(&ctx, &root_b);
+
+        let reset_a = matrix_message("$new:server", Some("$a:server"), "/new");
+        let channel: Arc<dyn Channel> = Arc::new(RecordingChannel::default());
+        assert!(handle_runtime_command_if_needed(&ctx, &reset_a, Some(&channel)).await);
+
+        {
+            let histories = ctx
+                .conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(histories.peek(&key_a).is_none_or(Vec::is_empty));
+            assert!(
+                histories
+                    .peek(&key_b)
+                    .is_some_and(|turns| !turns.is_empty())
+            );
+        }
+        let reopened = SqliteSessionBackend::new(store_dir.path()).unwrap();
+        assert!(
+            reopened.load(&key_a).is_empty(),
+            "/new inside thread A must delete thread A's durable transcript"
+        );
+        assert_eq!(
+            reopened.load(&key_b).len(),
+            1,
+            "/new inside thread A must keep thread B's durable transcript"
+        );
+    }
+
+    /// Sanitizing the `_`-joined room/root/sender shape maps both of these
+    /// (root, sender) pairs to one string; the thread key must keep them apart
+    /// for hydration, persistence and `/new`.
+    #[tokio::test]
+    async fn matrix_thread_scope_keys_do_not_collide_across_component_boundaries() {
+        let live = zeroclaw_config::live::LiveConfig::new(matrix_scope_config(
+            zeroclaw_config::schema::MatrixSessionScope::RoomSenderThread,
+        ));
+        let store_dir = TempDir::new().unwrap();
+        let store: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(store_dir.path()).unwrap());
+        let ctx = matrix_scope_ctx(&live, Some(Arc::clone(&store)));
+        let victim = ChannelMessage {
+            sender: "@_alice:example.org".into(),
+            ..matrix_message("$v:server", Some("$actualRoot"), "victim turn")
+        };
+        let other = ChannelMessage {
+            sender: "@alice:example.org".into(),
+            ..matrix_message("$o:server", Some("$actualRoot_"), "other turn")
+        };
+        assert_eq!(
+            sanitize_session_key(&format!(
+                "matrix.home_{}_{}_{}",
+                victim.reply_target, "$actualRoot", victim.sender
+            )),
+            sanitize_session_key(&format!(
+                "matrix.home_{}_{}_{}",
+                other.reply_target, "$actualRoot_", other.sender
+            )),
+            "precondition: the naive joined shape collides"
+        );
+        let victim_key = runtime_conversation_history_key(&ctx, &victim);
+        let other_key = runtime_conversation_history_key(&ctx, &other);
+        assert_ne!(victim_key, other_key);
+
+        record_passive(&ctx, &victim).await;
+        record_passive(&ctx, &other).await;
+        assert_eq!(store.load(&victim_key).len(), 1);
+        assert_eq!(store.load(&other_key).len(), 1);
+
+        let reset = ChannelMessage {
+            content: "/new".into(),
+            id: "$reset:server".into(),
+            ..other.clone()
+        };
+        let channel: Arc<dyn Channel> = Arc::new(RecordingChannel::default());
+        assert!(handle_runtime_command_if_needed(&ctx, &reset, Some(&channel)).await);
+        let reopened = SqliteSessionBackend::new(store_dir.path()).unwrap();
+        assert!(reopened.load(&other_key).is_empty());
+        assert_eq!(
+            reopened.load(&victim_key).len(),
+            1,
+            "another sender's /new must not reset the victim's thread history"
+        );
+    }
+
+    /// `/stop` sent inside one thread cancels that thread's in-flight turn,
+    /// including a turn started by the thread's root message, and leaves a
+    /// parallel thread of the same sender running.
+    #[tokio::test]
+    async fn matrix_thread_scope_stop_cancels_only_its_thread() {
+        let channel_impl = Arc::new(TelegramRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let provider = Arc::new(GatedProbeModelProvider::default());
+        provider.hold("m1");
+        provider.hold("m2");
+        let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+            Arc::clone(&channel),
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            matrix_scope_config(zeroclaw_config::schema::MatrixSessionScope::RoomSenderThread),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let ctx = Arc::new(ChannelRuntimeContext {
+            channels_by_name: Arc::new(HashMap::from([("matrix".to_string(), channel)])),
+            ..(*base).clone()
+        });
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_api::channel::ChannelMessage>(8);
+        let probe = Arc::clone(&provider);
+        let sent_probe = Arc::clone(&channel_impl);
+        let send_task = zeroclaw_spawn::spawn!(async move {
+            // Thread ids double as the provider's turn markers.
+            tx.send(matrix_message("m1", Some("m1"), "thread A"))
+                .await
+                .unwrap();
+            tx.send(matrix_message("m2", Some("m2"), "thread B"))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !(probe.entered_ids().contains(&"m1".to_string())
+                    && probe.entered_ids().contains(&"m2".to_string()))
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("both thread turns must be in flight at once");
+            tx.send(matrix_message("s1", Some("m1"), "/stop"))
+                .await
+                .unwrap();
+            let stop_sent =
+                zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-stop-sent");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !sent_probe
+                    .sent_messages
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|m| m.ends_with(&stop_sent))
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("/stop in thread A must report a cancellation");
+            // Released after the cancellation: a turn that was not cancelled
+            // would now deliver its reply.
+            probe.release("m1");
+            probe.release("m2");
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_message_dispatch_loop(rx, AgentRouter::single(ctx), 4),
+        )
+        .await
+        .expect("dispatch loop drains");
+        send_task.await.unwrap();
+
+        let sent = channel_impl.sent_messages.lock().await;
+        assert!(
+            !sent.iter().any(|m| m.contains("done for message_id=m1")),
+            "/stop in thread A must cancel thread A's root turn: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|m| m.contains("done for message_id=m2")),
+            "/stop in thread A must leave thread B running: {sent:?}"
+        );
     }
 
     #[test]
@@ -47457,6 +48408,46 @@ api_key = "other-key"
                 .all(|message| message.starts_with("-1001234:77:")),
             "the busy notice must follow the hook-rewritten route: {busy_messages:?}"
         );
+    }
+
+    #[test]
+    fn context_insertion_point_keeps_control_messages_verbatim() {
+        for control in [
+            "/new",
+            "/NEW@bot",
+            "/stop",
+            "/stop@bot",
+            "/clear",
+            "/thinking high",
+            "/think:off /new",
+            "/think:off",
+            "/think:high  ",
+        ] {
+            assert_eq!(
+                context_insertion_point("matrix", control),
+                None,
+                "{control}"
+            );
+        }
+        assert_eq!(
+            context_insertion_point("matrix", "/think:off explain briefly"),
+            Some("/think:off ".len()),
+            "context goes after a leading thinking directive"
+        );
+        for text in [
+            "hello",
+            "/clear this up",
+            "/new-session",
+            "/help",
+            "/goal ship it",
+            "/etc/hosts is the file",
+            "approve this plan please",
+            // Gate-shaped text is only a gate answer when a run is parked on
+            // it, which ingress cannot know, so it keeps its context.
+            "approve it",
+        ] {
+            assert_eq!(context_insertion_point("matrix", text), Some(0), "{text}");
+        }
     }
 
     #[test]
@@ -55083,6 +56074,39 @@ This is an example JSON object for profile settings."#;
         );
     }
 
+    #[test]
+    fn nostr_ack_reactions_are_opt_in_and_ignore_global_default() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        for (alias, ack_reactions) in [("unset", None), ("on", Some(true)), ("off", Some(false))] {
+            config.channels.nostr.insert(
+                alias.to_string(),
+                zeroclaw_config::schema::NostrConfig {
+                    enabled: true,
+                    ack_reactions,
+                    ..Default::default()
+                },
+            );
+        }
+        let ctx = ChannelRuntimeContext {
+            ack_reactions: true,
+            prompt_config: Arc::new(config),
+            ..(*router_test_ctx()).clone()
+        };
+        let resolve = |alias: &str| {
+            let msg = zeroclaw_api::channel::ChannelMessage {
+                channel: "nostr".to_string(),
+                channel_alias: Some(alias.to_string()),
+                ..Default::default()
+            };
+            resolve_channel_ack_reactions(&ctx, &msg)
+        };
+        // `[channels].ack_reactions = true` must not switch Nostr acks on.
+        assert!(!resolve("unset"));
+        assert!(!resolve("missing"));
+        assert!(resolve("on"));
+        assert!(!resolve("off"));
+    }
+
     #[cfg(feature = "channel-nostr")]
     #[test]
     fn start_channels_legacy_includes_nostr_when_no_bindings_declared() {
@@ -58388,6 +59412,35 @@ This is an example JSON object for profile settings."#;
         assert_eq!(resolver(), 8);
     }
 
+    #[cfg(feature = "channel-slack")]
+    #[test]
+    fn slack_stream_reasoning_resolver_tracks_live_alias_config() {
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let mut config = Config::default();
+        config.channels.slack.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::SlackConfig {
+                stream_reasoning: StreamReasoningMode::Status,
+                ..Default::default()
+            },
+        );
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let resolver = slack_stream_reasoning_resolver(&live.handle(), "default");
+
+        assert_eq!(resolver(), StreamReasoningMode::Status);
+        let mut updated = live.snapshot();
+        updated
+            .channels
+            .slack
+            .get_mut("default")
+            .unwrap()
+            .stream_reasoning = StreamReasoningMode::Full;
+        live.publish(live.next_revision().unwrap(), updated)
+            .unwrap();
+        assert_eq!(resolver(), StreamReasoningMode::Full);
+    }
+
     // ── Query classification in channel message processing ─────────
 
     #[tokio::test]
@@ -59086,6 +60139,7 @@ This is an example JSON object for profile settings."#;
                 api_base_url: zeroclaw_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
                 stream_mode: zeroclaw_config::schema::StreamMode::Off,
                 draft_update_interval_ms: 1000,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
@@ -59123,6 +60177,7 @@ This is an example JSON object for profile settings."#;
                 api_base_url: zeroclaw_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
                 stream_mode: zeroclaw_config::schema::StreamMode::Off,
                 draft_update_interval_ms: 1000,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
@@ -61811,6 +62866,7 @@ Done."#;
             false,
             None,
             String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -61891,6 +62947,7 @@ Done."#;
             false,
             None,
             String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -61981,6 +63038,7 @@ Done."#;
             false,
             None,
             String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -62052,6 +63110,7 @@ Done."#;
             false,
             None,
             String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -62123,6 +63182,7 @@ Done."#;
                 false,
                 None,
                 String::new(),
+                zeroclaw_config::schema::StreamReasoningMode::Off,
                 rx,
             )
             .await;
@@ -62235,6 +63295,7 @@ Done."#;
                 false,
                 None,
                 String::new(),
+                zeroclaw_config::schema::StreamReasoningMode::Off,
                 rx,
             )
             .await;
@@ -62351,6 +63412,7 @@ Done."#;
             false,
             None,
             String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -62502,6 +63564,7 @@ Done."#;
             false,
             None,
             String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -62589,6 +63652,7 @@ Done."#;
             false,
             None,
             String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -62684,6 +63748,159 @@ Done."#;
             channel_impl.progress_messages.lock().await.as_slice(),
             ["⏳ shell: pwd".to_string(), "✅ shell (2s)".to_string()],
             "ordinary draft channels preserve the established structured-tool presentation"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_updater_renders_reasoning_only_when_the_channel_opted_in() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("partial answer".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning("step one".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning(" step two".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            test_live_config(zeroclaw_config::schema::LeakDetectionConfig::default()),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Full,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            channel_impl.reasoning_updates.lock().await.as_slice(),
+            [
+                ("partial answer".to_string(), "step one".to_string()),
+                (
+                    "partial answer".to_string(),
+                    "step one step two".to_string()
+                ),
+            ],
+            "reasoning accumulates in the draft without rewriting the answer"
+        );
+        // The frame the answer is finalized from never carries reasoning.
+        assert!(
+            channel_impl
+                .draft_updates
+                .lock()
+                .await
+                .iter()
+                .all(|frame| !frame.contains("step one")),
+            "reasoning must never enter the answer frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_updater_keeps_reasoning_private_without_an_opt_in() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("partial answer".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning("private".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            test_live_config(zeroclaw_config::schema::LeakDetectionConfig::default()),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert!(
+            channel_impl.reasoning_updates.lock().await.is_empty(),
+            "reasoning stays private until the channel opts in"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_updater_redacts_a_secret_split_across_reasoning_deltas() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("partial answer".to_string()))
+            .await
+            .unwrap();
+        // An AWS key split so that no single delta matches the detector: each
+        // fragment passes the per-delta scrub and only the joined buffer
+        // reconstructs `AKIA` + 16 characters.
+        tx.send(StreamDelta::Reasoning("AKIA".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning("12345678".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning("90123456".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            test_live_config(zeroclaw_config::schema::LeakDetectionConfig::default()),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            zeroclaw_config::schema::StreamReasoningMode::Full,
+            rx,
+        )
+        .await;
+
+        let updates = channel_impl.reasoning_updates.lock().await.clone();
+        assert!(
+            !updates.is_empty(),
+            "reasoning edits must reach the channel"
+        );
+        assert!(
+            updates
+                .iter()
+                .all(|(_, reasoning)| !reasoning.contains("AKIA1234567890123456")),
+            "a credential split across reasoning deltas must not reach the draft intact: {updates:?}"
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|(_, reasoning)| reasoning.contains("[REDACTED_AWS_CREDENTIAL]")),
+            "the joined reasoning buffer must be scanned by the outbound detector: {updates:?}"
         );
     }
 
@@ -63377,15 +64594,48 @@ Done."#;
     }
 
     #[test]
+    fn build_channel_turn_context_preamble_cron_hint_resolves_the_sending_instance() {
+        let configured = ["home", "work"].map(|alias| ConfiguredChannel {
+            display_name: "Signal",
+            alias: Some(alias.into()),
+            channel: mock_channel("signal"),
+        });
+        let channels = configured_channel_map(&configured);
+        assert!(!channels.contains_key("signal"));
+
+        for instance in &configured {
+            let msg = channel_message("signal", instance.alias.as_deref());
+            let preamble = build_channel_turn_context_preamble(&msg, Some(&instance.channel));
+            assert!(preamble.contains(" channel=signal reply_target=r1"));
+            let (_, hint) = preamble.split_once("delivery=").unwrap();
+            let delivery: serde_json::Value = serde_json::Deserializer::from_str(hint)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(delivery["to"], msg.reply_target);
+            let key = delivery["channel"].as_str().unwrap();
+            assert!(
+                channels
+                    .get(key)
+                    .is_some_and(|ch| Arc::ptr_eq(ch, &instance.channel)),
+                "cron hint did not resolve to the sending instance: {key}"
+            );
+        }
+    }
+
+    #[test]
     fn build_channel_turn_context_preamble_webhook_cron_hint_carries_thread_id() {
         let msg = zeroclaw_api::channel::ChannelMessage {
             channel: "webhook".into(),
+            channel_alias: Some("work".into()),
             reply_target: "agent-chat:agent-1:thread-7".into(),
             sender: "user:abc".into(),
             id: "msg-1".into(),
             ..Default::default()
         };
         let preamble = build_channel_turn_context_preamble(&msg, None);
+        assert!(preamble.contains("\"channel\":\"webhook.work\""));
         assert!(
             preamble.contains("\"to\":\"user:abc\""),
             "webhook cron hint must use sender as `to`: {preamble}"
@@ -63410,6 +64660,7 @@ Done."#;
             ..Default::default()
         };
         let preamble = build_channel_turn_context_preamble(&msg, None);
+        assert!(preamble.contains("\"channel\":\"slack\""));
         assert!(
             preamble.contains("\"to\":\"C12345\""),
             "non-webhook cron hint should keep reply_target as `to`: {preamble}"

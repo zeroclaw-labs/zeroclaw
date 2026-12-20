@@ -1903,6 +1903,7 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     subject: InitialIngressSubject<'a>,
     reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    bridge_profile_effort: bool,
     native_replies: Option<&'a mut NativeReplyTrace>,
 ) -> impl std::future::Future<Output = Result<String>> + Send + 'a {
     zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(run_tool_call_loop_impl(
@@ -1910,6 +1911,7 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
         Some(subject),
         reported_usage,
         repetition_guard,
+        bridge_profile_effort,
         native_replies,
     )))
 }
@@ -1926,6 +1928,7 @@ pub(crate) fn run_tool_call_loop_with_guard<'a>(
         None,
         None,
         repetition_guard,
+        false,
         native_replies,
     )))
 }
@@ -1934,7 +1937,7 @@ pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
-        Box::pin(run_tool_call_loop_impl(p, None, None, None, None)),
+        Box::pin(run_tool_call_loop_impl(p, None, None, None, false, None)),
     ))
 }
 
@@ -2117,6 +2120,7 @@ fn run_tool_call_loop_impl<'a>(
     initial_ingress: Option<InitialIngressSubject<'a>>,
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    bridge_profile_effort: bool,
     native_replies: Option<&'a mut NativeReplyTrace>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     // A concrete Send return breaks the live-SOP recursive opaque-future
@@ -2141,6 +2145,7 @@ fn run_tool_call_loop_impl<'a>(
                         initial_ingress,
                         seed_reported_usage,
                         repetition_guard,
+                        bridge_profile_effort,
                         &mut phase,
                         native_replies,
                     )),
@@ -2461,6 +2466,7 @@ async fn run_tool_call_loop_body<'a>(
     initial_ingress: Option<InitialIngressSubject<'a>>,
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    bridge_profile_effort: bool,
     goal_phase: &mut Option<GoalToolPhase>,
     mut native_replies: Option<&mut NativeReplyTrace>,
 ) -> Result<String> {
@@ -2942,7 +2948,7 @@ async fn run_tool_call_loop_body<'a>(
                         Some(state) => (Some(&mut *state.cache), Some(&mut *state.provider_state)),
                         None => (None, None),
                     };
-                    let summary_result = finish_after_max_iterations(
+                    let summary_call = finish_after_max_iterations(
                         injected_memory_preamble,
                         model_provider,
                         turn_state.history,
@@ -2984,6 +2990,10 @@ async fn run_tool_call_loop_body<'a>(
                             known_tools: &known_tool_names,
                         },
                         native_replies.as_deref_mut(),
+                    );
+                    let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
+                        bridge_profile_effort,
+                        Box::pin(summary_call),
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -3770,16 +3780,7 @@ async fn run_tool_call_loop_body<'a>(
         };
         // The provider call retains the guard through dispatch entry, even if
         // an outer cancellation select yields before polling its provider arm.
-        let ProviderCallOutcome {
-            chat_result,
-            attempts,
-            accepted_route,
-            streamed_live_deltas,
-            streamed_protocol_suppressed,
-            streamed_visible_text,
-            live_reply_occurrence,
-            image_recovery_succeeded,
-        } = call_provider_with_live_reply(
+        let provider_call = call_provider_with_live_reply(
             &ctx,
             active_model_provider,
             active_model_provider_name,
@@ -3807,6 +3808,19 @@ async fn run_tool_call_loop_body<'a>(
             } else {
                 None
             },
+        );
+        let ProviderCallOutcome {
+            chat_result,
+            attempts,
+            accepted_route,
+            streamed_live_deltas,
+            streamed_protocol_suppressed,
+            streamed_visible_text,
+            live_reply_occurrence,
+            image_recovery_succeeded,
+        } = zeroclaw_providers::dispatch::scope_profile_effort(
+            bridge_profile_effort,
+            Box::pin(provider_call),
         )
         .await?;
         let accepted_request_messages = if image_recovery_succeeded {
@@ -5127,7 +5141,7 @@ async fn run_tool_call_loop_body<'a>(
         Some(state) => (Some(&mut *state.cache), Some(&mut *state.provider_state)),
         None => (None, None),
     };
-    let summary_result = finish_after_max_iterations(
+    let summary_call = finish_after_max_iterations(
         injected_memory_preamble,
         model_provider,
         turn_state.history,
@@ -5169,6 +5183,10 @@ async fn run_tool_call_loop_body<'a>(
             known_tools: &known_tool_names,
         },
         native_replies,
+    );
+    let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
+        bridge_profile_effort,
+        Box::pin(summary_call),
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;

@@ -54,7 +54,7 @@ type ConfigDraftState = {
   tombstones: Map<string, symbol>;
 };
 
-type SaveListener = (paths: ReadonlySet<string>) => Promise<void>;
+type SaveListener = (paths: ReadonlySet<string>, submittedAt: number) => Promise<void>;
 type CommitListener = (response: PatchResponse) => void;
 
 type ConfigDraftCtx = ConfigDraftState & {
@@ -80,6 +80,8 @@ type ConfigDraftCtx = ConfigDraftState & {
   isSavingPath: (path: string) => boolean;
   /** Refresh the saved baseline of mounted forms before acknowledging submitted drafts. */
   subscribeToSave: (listener: SaveListener) => () => void;
+  /** Order save feedback against submissions, even when responses arrive out of order. */
+  nextSaveSequence: () => number;
   /** Report the committed outcome before refreshing mounted forms. */
   saveOps: (ops: PatchOp[], onCommitted?: CommitListener) => Promise<PatchResponse>;
   /** Commit every staged edit as a single PATCH. */
@@ -95,6 +97,8 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
   const [discardGeneration, setDiscardGeneration] = useState(0);
   const saveListeners = useRef(new Set<SaveListener>());
   const submitting = useRef(new Set<ReadonlySet<string>>());
+  const saveSequence = useRef(0);
+  const nextSaveSequence = useCallback(() => ++saveSequence.current, []);
 
   const setDraft = useCallback((path: string, input: string, value?: unknown) => {
     setDrafts((prev) => ({ ...prev, [path]: { input, value } }));
@@ -196,6 +200,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
   const saveOps = useCallback(async (ops: PatchOp[], onCommitted?: CommitListener): Promise<PatchResponse> => {
     if (ops.length === 0) return { saved: true, results: [], warnings: [] };
     const paths = new Set(ops.map(({ path }) => path));
+    const submittedAt = nextSaveSequence();
     submitting.current.add(paths);
     try {
       const response = await patchConfig(ops, { warningsHandledLocally: true });
@@ -204,7 +209,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
 
       // Refresh before exposing the clean value. Reloading reads only saved
       // entries; it cannot reseed the form from this request's older drafts.
-      await Promise.all([...saveListeners.current].map((listener) => listener(paths)));
+      await Promise.all([...saveListeners.current].map((listener) => listener(paths, submittedAt)));
 
       // The closure is the submitted snapshot. Identity (not input equality)
       // distinguishes a later edit, including a comment retyped verbatim or
@@ -237,7 +242,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
     } finally {
       submitting.current.delete(paths);
     }
-  }, [drafts, comments, tombstones]);
+  }, [drafts, comments, tombstones, nextSaveSequence]);
 
   const saveAll = useCallback(async (onCommitted?: CommitListener): Promise<PatchResponse> => {
     const ops: PatchOp[] = [];
@@ -293,6 +298,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       reconcileSavedInputs,
       isSavingPath,
       subscribeToSave,
+      nextSaveSequence,
       saveOps,
       saveAll,
     }),
@@ -312,6 +318,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       reconcileSavedInputs,
       isSavingPath,
       subscribeToSave,
+      nextSaveSequence,
       saveOps,
       saveAll,
     ],
