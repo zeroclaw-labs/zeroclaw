@@ -150,9 +150,25 @@ fn check_datetime_columns(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UniqueIndex {
+    name: String,
+    columns: Vec<String>,
+    full_columns: bool,
+}
+
+fn columns_are(index: &UniqueIndex, expected: &[&str]) -> bool {
+    let mut columns = index.columns.iter();
+    expected.iter().all(|want| {
+        columns
+            .next()
+            .is_some_and(|have| have.eq_ignore_ascii_case(want))
+    }) && columns.next().is_none()
+}
+
 fn check_memory_schema(
     existing: &HashSet<String>,
-    unique_indexes: &[Vec<String>],
+    unique_indexes: &[UniqueIndex],
     qualified_table: &str,
 ) -> Result<()> {
     let missing: Vec<&str> = MEMORY_SCHEMA_COLUMNS
@@ -167,23 +183,111 @@ fn check_memory_schema(
         ));
     }
 
-    if unique_indexes
+    let has_primary = unique_indexes
         .iter()
-        .any(|columns| columns.len() == 1 && columns[0] == "key")
-    {
+        .any(|index| index.name == "primary" && index.full_columns && columns_are(index, &["id"]));
+    if !has_primary {
         return Err(incompatible_schema_error(
             qualified_table,
-            "the old unique index on `key` is still present",
+            "the primary key on `id` is missing or uses prefix columns",
         ));
     }
 
-    if !unique_indexes
+    let required = ["agent_id", "key"];
+    let has_required = unique_indexes
         .iter()
-        .any(|columns| columns.len() == 2 && columns[0] == "agent_id" && columns[1] == "key")
-    {
+        .any(|index| index.full_columns && columns_are(index, &required));
+    if !has_required {
+        if unique_indexes
+            .iter()
+            .any(|index| columns_are(index, &required))
+        {
+            return Err(incompatible_schema_error(
+                qualified_table,
+                "the unique index on (agent_id, `key`) must use full columns",
+            ));
+        }
+        if unique_indexes
+            .iter()
+            .any(|index| columns_are(index, &["key"]))
+        {
+            return Err(incompatible_schema_error(
+                qualified_table,
+                "the old unique index on `key` is still present",
+            ));
+        }
         return Err(incompatible_schema_error(
             qualified_table,
             "the unique index on (agent_id, `key`) is missing",
+        ));
+    }
+
+    if let Some(extra) = unique_indexes.iter().find(|index| {
+        let primary = index.name == "primary" && columns_are(index, &["id"]);
+        let required = columns_are(index, &required);
+        !(primary || required)
+    }) {
+        if columns_are(extra, &["key"]) {
+            return Err(incompatible_schema_error(
+                qualified_table,
+                "the old unique index on `key` is still present",
+            ));
+        }
+        return Err(incompatible_schema_error(
+            qualified_table,
+            &format!(
+                "unexpected unique index `{}` on ({})",
+                extra.name,
+                extra.columns.join(", ")
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+fn check_agents_schema(unique_indexes: &[UniqueIndex], qualified_agents: &str) -> Result<()> {
+    let has_primary = unique_indexes
+        .iter()
+        .any(|index| index.name == "primary" && index.full_columns && columns_are(index, &["id"]));
+    if !has_primary {
+        return Err(incompatible_schema_error(
+            qualified_agents,
+            "the primary key on `id` is missing or uses prefix columns",
+        ));
+    }
+
+    let has_alias = unique_indexes
+        .iter()
+        .any(|index| index.full_columns && columns_are(index, &["alias"]));
+    if !has_alias {
+        if unique_indexes
+            .iter()
+            .any(|index| columns_are(index, &["alias"]))
+        {
+            return Err(incompatible_schema_error(
+                qualified_agents,
+                "the unique index on `alias` must use full columns",
+            ));
+        }
+        return Err(incompatible_schema_error(
+            qualified_agents,
+            "the unique index on `alias` is missing",
+        ));
+    }
+
+    if let Some(extra) = unique_indexes.iter().find(|index| {
+        let primary = index.name == "primary" && columns_are(index, &["id"]);
+        let alias = columns_are(index, &["alias"]);
+        !(primary || alias)
+    }) {
+        return Err(incompatible_schema_error(
+            qualified_agents,
+            &format!(
+                "unexpected unique index `{}` on ({})",
+                extra.name,
+                extra.columns.join(", ")
+            ),
         ));
     }
 
@@ -402,6 +506,38 @@ impl MariadbMemory {
         Ok(())
     }
 
+    fn unique_indexes(
+        conn: &mut mysql::PooledConn,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<Vec<UniqueIndex>> {
+        let rows: Vec<(String, String, Option<u64>)> = conn.exec(
+            "SELECT index_name, column_name, sub_part FROM information_schema.statistics \
+             WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ? \
+               AND non_unique = 0 \
+             ORDER BY index_name, seq_in_index",
+            (schema, table),
+        )?;
+        let mut indexes: HashMap<String, (Vec<String>, bool)> = HashMap::new();
+        for (index, column, sub_part) in rows {
+            let entry = indexes
+                .entry(index.to_ascii_lowercase())
+                .or_insert_with(|| (Vec::new(), true));
+            entry.0.push(column.to_ascii_lowercase());
+            if sub_part.is_some() {
+                entry.1 = false;
+            }
+        }
+        Ok(indexes
+            .into_iter()
+            .map(|(name, (columns, full_columns))| UniqueIndex {
+                name,
+                columns,
+                full_columns,
+            })
+            .collect())
+    }
+
     fn table_exists(
         conn: &mut mysql::PooledConn,
         schema: Option<&str>,
@@ -439,22 +575,7 @@ impl MariadbMemory {
             .map(|(name, _, data_type)| (name.to_ascii_lowercase(), data_type))
             .collect();
 
-        let unique_rows: Vec<(String, String)> = conn.exec(
-            "SELECT index_name, column_name FROM information_schema.statistics \
-             WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ? \
-               AND non_unique = 0 \
-             ORDER BY index_name, seq_in_index",
-            (schema, table),
-        )?;
-        let mut unique: HashMap<String, Vec<String>> = HashMap::new();
-        for (index, column) in unique_rows {
-            unique
-                .entry(index.to_ascii_lowercase())
-                .or_default()
-                .push(column.to_ascii_lowercase());
-        }
-        let unique: Vec<Vec<String>> = unique.into_values().collect();
-
+        let unique = Self::unique_indexes(conn, schema, table)?;
         check_memory_schema(&existing, &unique, qualified_table)?;
         check_binary_column_collations(&collations, BINARY_COLLATION_COLUMNS, qualified_table)?;
         check_datetime_columns(&data_types, TIMESTAMP_COLUMNS, qualified_table)
@@ -491,7 +612,9 @@ impl MariadbMemory {
             .map(|(name, _, data_type)| (name.to_ascii_lowercase(), data_type))
             .collect();
         check_binary_column_collations(&collations, &["id", "alias"], qualified_agents)?;
-        check_datetime_columns(&data_types, &["created_at"], qualified_agents)
+        check_datetime_columns(&data_types, &["created_at"], qualified_agents)?;
+        let unique = Self::unique_indexes(conn, schema, "agents")?;
+        check_agents_schema(&unique, qualified_agents)
     }
 
     fn category_to_str(category: &MemoryCategory) -> String {
@@ -602,7 +725,7 @@ impl MariadbMemory {
                 "CAST(
                   CASE WHEN :query = '' THEN 0.0 ELSE
                     (CASE WHEN LOWER(m.`key`) LIKE :pattern {like_escape} THEN 2.0 ELSE 0.0 END +
-                     CASE WHEN LOWER(m.content) LIKE :pattern {like_escape} THEN 1.0 ELSE 0.0 END)
+                     CASE WHEN LOWER(m.content) LIKE :pattern {like_escape} THEN 1.0 ELSE 0.0 END) / 3.0
                   END
                 AS DOUBLE)"
             );
@@ -644,7 +767,10 @@ impl MariadbMemory {
                 sql.push_str(&format!(" AND m.agent_id IN ({placeholders})"));
             }
 
-            #[allow(clippy::cast_possible_wrap)]
+            #[expect(
+                clippy::cast_possible_wrap,
+                reason = "MySQL LIMIT is bound as a signed 64-bit integer"
+            )]
             let limit_i64 = limit as i64;
             sql.push_str(" ORDER BY score DESC, m.updated_at DESC LIMIT :limit");
             values.insert(b"limit".to_vec(), Value::from(limit_i64));
@@ -709,6 +835,21 @@ impl Memory for MariadbMemory {
     ) -> Result<()> {
         self.store_with_agent(key, content, category, session_id, None, None, None)
             .await
+    }
+
+    async fn store_with_metadata(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+        namespace: Option<&str>,
+        importance: Option<f64>,
+    ) -> Result<()> {
+        self.store_with_agent(
+            key, content, category, session_id, namespace, importance, None,
+        )
+        .await
     }
 
     async fn recall(
@@ -938,7 +1079,6 @@ impl Memory for MariadbMemory {
 
     async fn rename_agent(&self, from: &str, to: &str) -> Result<usize> {
         let pool = self.pool.clone();
-        let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let from = from.to_string();
         let to = to.to_string();
@@ -946,24 +1086,16 @@ impl Memory for MariadbMemory {
         tokio::task::spawn_blocking(move || -> Result<usize> {
             let mut conn = pool.get_conn()?;
             let mut tx = conn.start_transaction(TxOpts::default())?;
-            let to_rows: Option<i64> = tx.exec_first(
-                format!(
-                    "SELECT COUNT(*) FROM {qualified_table} \
-                 WHERE agent_id = (SELECT id FROM {qualified_agents} WHERE alias = :to)"
-                ),
+            let existing_alias: Option<String> = tx.exec_first(
+                format!("SELECT id FROM {qualified_agents} WHERE alias = :to LIMIT 1"),
                 params! { "to" => to.clone() },
             )?;
-            if to_rows.unwrap_or(0) > 0 {
+            if existing_alias.is_some() {
                 anyhow::bail!(
-                    "cannot rename agent memory to `{to}`: an existing memory store under that \
-                     alias has {} row(s); refusing to merge",
-                    to_rows.unwrap_or(0)
+                    "cannot rename agent memory to `{to}`: that alias already exists; refusing to \
+                     replace its identity"
                 );
             }
-            tx.exec_drop(
-                format!("DELETE FROM {qualified_agents} WHERE alias = :to"),
-                params! { "to" => to.clone() },
-            )?;
             tx.exec_drop(
                 format!("UPDATE {qualified_agents} SET alias = :to WHERE alias = :from"),
                 params! { "from" => from, "to" => to },
@@ -1142,6 +1274,7 @@ impl ::zeroclaw_api::attribution::Attributable for MariadbMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::traits::StoreOptions;
     use chrono::{Duration, FixedOffset, SecondsFormat};
 
     #[test]
@@ -1305,10 +1438,18 @@ mod tests {
             .collect()
     }
 
-    fn fresh_unique_indexes() -> Vec<Vec<String>> {
+    fn unique_index(name: &str, columns: &[&str], full_columns: bool) -> UniqueIndex {
+        UniqueIndex {
+            name: name.to_string(),
+            columns: columns.iter().map(|column| (*column).to_string()).collect(),
+            full_columns,
+        }
+    }
+
+    fn fresh_unique_indexes() -> Vec<UniqueIndex> {
         vec![
-            vec!["id".to_string()],
-            vec!["agent_id".to_string(), "key".to_string()],
+            unique_index("primary", &["id"], true),
+            unique_index("uq_memories_agent_key", &["agent_id", "key"], true),
         ]
     }
 
@@ -1339,18 +1480,70 @@ mod tests {
     #[test]
     fn old_global_key_index_is_rejected() {
         let mut indexes = fresh_unique_indexes();
-        indexes.push(vec!["key".to_string()]);
+        indexes.push(unique_index("key", &["key"], true));
         let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
             .expect_err("the old unique key index must be rejected");
         assert!(error.to_string().contains("old unique index"), "{error}");
     }
 
     #[test]
+    fn conflicting_unique_index_is_rejected() {
+        let mut indexes = fresh_unique_indexes();
+        indexes.push(unique_index(
+            "uq_namespace_key",
+            &["namespace", "key"],
+            true,
+        ));
+        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
+            .expect_err("an extra unique index must be rejected");
+        assert!(
+            error.to_string().contains("unexpected unique index"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn prefix_composite_index_is_rejected() {
+        let indexes = vec![
+            unique_index("primary", &["id"], true),
+            unique_index("uq_memories_agent_key", &["agent_id", "key"], false),
+        ];
+        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
+            .expect_err("a prefix composite index must be rejected");
+        assert!(error.to_string().contains("full columns"), "{error}");
+    }
+
+    #[test]
     fn missing_composite_index_is_rejected() {
-        let indexes = vec![vec!["id".to_string()]];
+        let indexes = vec![unique_index("primary", &["id"], true)];
         let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
             .expect_err("the composite unique index must be required");
         assert!(error.to_string().contains("(agent_id"), "{error}");
+    }
+
+    #[test]
+    fn agents_schema_requires_primary_and_unique_alias() {
+        let fresh = vec![
+            unique_index("primary", &["id"], true),
+            unique_index("uq_agents_alias", &["alias"], true),
+        ];
+        assert!(check_agents_schema(&fresh, "`db`.`agents`").is_ok());
+
+        let no_alias = vec![unique_index("primary", &["id"], true)];
+        let error = check_agents_schema(&no_alias, "`db`.`agents`")
+            .expect_err("missing unique alias index must be rejected");
+        assert!(
+            error.to_string().contains("unique index on `alias`"),
+            "{error}"
+        );
+
+        let prefix_alias = vec![
+            unique_index("primary", &["id"], true),
+            unique_index("uq_agents_alias", &["alias"], false),
+        ];
+        let error = check_agents_schema(&prefix_alias, "`db`.`agents`")
+            .expect_err("prefix alias index must be rejected");
+        assert!(error.to_string().contains("full columns"), "{error}");
     }
 
     #[test]
@@ -1494,6 +1687,16 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(scored[0].key, "scoringtoken");
+            assert!(
+                scored.iter().all(|entry| entry
+                    .score
+                    .is_some_and(|score| (0.0..=1.0).contains(&score))),
+                "MariaDB keyword scores must stay in the normalized 0..=1 range"
+            );
+            assert!(
+                scored[0].score.unwrap() > scored[1].score.unwrap(),
+                "key matches must outrank content-only matches"
+            );
 
             // Agent attribution: two agents may own the same key.
             let alpha = memory.ensure_agent_uuid("alpha").await.unwrap();
@@ -1928,6 +2131,168 @@ mod tests {
             let bang = memory.recall("!", 20, None, None, None).await.unwrap();
             assert!(bang.iter().any(|entry| entry.key == "bang_key"));
             assert!(!bang.iter().any(|entry| entry.key == "plain_key"));
+
+            memory
+                .store_with_metadata(
+                    "meta_key",
+                    "metadata row",
+                    MemoryCategory::Core,
+                    None,
+                    Some("meta_ns"),
+                    Some(0.75),
+                )
+                .await
+                .unwrap();
+            let meta = memory.get("meta_key").await.unwrap().unwrap();
+            assert_eq!(meta.namespace, "meta_ns");
+            assert_eq!(meta.importance, Some(0.75));
+
+            memory
+                .store_with_options(
+                    "options_key",
+                    "options row",
+                    MemoryCategory::Core,
+                    None,
+                    StoreOptions {
+                        namespace: Some("options_ns".to_string()),
+                        importance: Some(0.4),
+                        ..StoreOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let options = memory.get("options_key").await.unwrap().unwrap();
+            assert_eq!(options.namespace, "options_ns");
+            assert_eq!(options.importance, Some(0.4));
+        });
+
+        drop(runtime);
+
+        if let Ok(opts) = Opts::from_url(&db_url) {
+            let builder = OptsBuilder::from_opts(opts);
+            let pool = match Pool::new(builder) {
+                Ok(pool) => pool,
+                Err(_) => return,
+            };
+            if let Ok(mut conn) = pool.get_conn() {
+                let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn mariadb_existing_index_validation_rejects_bad_indexes() {
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let schema = format!("zc_mem_indexes_{}", Uuid::new_v4().simple());
+
+        let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+            .expect("should initialize MariaDB schema");
+        let table = memory.qualified_table.clone();
+        let agents = memory.qualified_agents.clone();
+        let mut conn = memory.pool.get_conn().expect("connect");
+
+        conn.query_drop(format!(
+            "ALTER TABLE {table} DROP INDEX uq_memories_agent_key, \
+             ADD UNIQUE KEY uq_memories_agent_key (agent_id, `key`(100))"
+        ))
+        .expect("replace composite index with prefix index");
+        let error = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+            .err()
+            .expect("prefix index must be rejected");
+        assert!(error.to_string().contains("full columns"), "{error}");
+
+        conn.query_drop(format!(
+            "ALTER TABLE {table} DROP INDEX uq_memories_agent_key, \
+             ADD UNIQUE KEY uq_memories_agent_key (agent_id, `key`)"
+        ))
+        .expect("restore full composite index");
+        conn.query_drop(format!(
+            "ALTER TABLE {table} ADD UNIQUE KEY uq_namespace_key (namespace, `key`)"
+        ))
+        .expect("add conflicting unique index");
+        let error = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+            .err()
+            .expect("extra unique index must be rejected");
+        assert!(
+            error.to_string().contains("unexpected unique index"),
+            "{error}"
+        );
+        conn.query_drop(format!("ALTER TABLE {table} DROP INDEX uq_namespace_key"))
+            .expect("drop conflicting unique index");
+
+        conn.query_drop(format!("ALTER TABLE {agents} DROP INDEX uq_agents_alias"))
+            .expect("drop unique alias index");
+        let error = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+            .err()
+            .expect("missing unique alias index must be rejected");
+        assert!(
+            error.to_string().contains("unique index on `alias`"),
+            "{error}"
+        );
+
+        let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn mariadb_rename_refuses_existing_alias_in_shared_agents() {
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let schema = format!("zc_mem_rename_{}", Uuid::new_v4().simple());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("should initialize primary MariaDB table");
+            let other = MariadbMemory::new(
+                "ci-other",
+                &db_url,
+                &schema,
+                "other_memories",
+                Some(5),
+                false,
+            )
+            .expect("should initialize second MariaDB table in the same database");
+
+            let _source = memory.ensure_agent_uuid("source").await.unwrap();
+            let destination = memory.ensure_agent_uuid("destination").await.unwrap();
+            other
+                .store_with_agent(
+                    "dest_key",
+                    "dest value",
+                    MemoryCategory::Core,
+                    None,
+                    None,
+                    None,
+                    Some(&destination),
+                )
+                .await
+                .unwrap();
+
+            let error = memory
+                .rename_agent("source", "destination")
+                .await
+                .expect_err("rename must refuse an alias that already has an identity");
+            assert!(error.to_string().contains("already exists"), "{error}");
+            assert_eq!(
+                memory.ensure_agent_uuid("destination").await.unwrap(),
+                destination
+            );
+            let entry = other
+                .get_for_agent("dest_key", &destination)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.agent_alias.as_deref(), Some("destination"));
+
+            assert_eq!(memory.rename_agent("source", "renamed").await.unwrap(), 1);
         });
 
         drop(runtime);
