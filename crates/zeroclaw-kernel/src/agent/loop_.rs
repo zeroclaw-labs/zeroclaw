@@ -1358,10 +1358,10 @@ pub use super::turn::{
     MemoryPreamble, ModelSwitchCallback, ModelSwitchRequested, PROGRESS_MIN_INTERVAL_MS,
     ProgressEvent, REASONING_FULL_PREFIX, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess,
     ResolvedRuntimeKnobs, ServedRoute, ServedRouteSink, SopStepReassembly, StreamDelta,
-    SummaryCompaction, THINKING_STATUS_PREFIX, ToolLoop, ToolLoopCancelled,
+    SummaryCompaction, THINKING_STATUS_PREFIX, ToolLoop, ToolLoopCancelled, ToolLoopRecovery,
     drain_steering_messages, is_model_switch_requested, is_thinking_status_text,
-    is_tool_loop_cancelled, run_tool_call_loop, scrub_credentials, thinking_status_label_round,
-    thinking_status_round, thinking_status_text,
+    is_tool_loop_cancelled, run_tool_call_loop, run_tool_call_loop_with_recovery,
+    scrub_credentials, thinking_status_label_round, thinking_status_round, thinking_status_text,
 };
 #[cfg(test)]
 pub(crate) use super::turn::{
@@ -1549,8 +1549,12 @@ static AGENT_TURN_SOP_REASSEMBLY_TEST_HOOK: LazyLock<
 /// The typed error's `Display` remains the stable diagnostic used by provider
 /// and runtime telemetry. CLI delivery is the presentation boundary, where the
 /// corresponding Fluent message is required instead.
-fn project_cli_terminal_completion_error(error: anyhow::Error) -> anyhow::Error {
-    let Some(user_message) = crate::agent::terminal_completion_error_message(&error, None) else {
+fn project_cli_terminal_completion_error(
+    error: anyhow::Error,
+    leak_detection: &zeroclaw_config::schema::LeakDetectionConfig,
+) -> anyhow::Error {
+    let Some(mut user_message) = crate::agent::terminal_completion_error_message(&error, None)
+    else {
         return error;
     };
     let diagnostic = error.to_string();
@@ -1565,6 +1569,15 @@ fn project_cli_terminal_completion_error(error: anyhow::Error) -> anyhow::Error 
             })),
         "CLI agent turn failed"
     );
+    if let Some(preview) = error.downcast_ref::<super::turn::outcome::NativeIncompletePreview>() {
+        let text = crate::security::scrub_with_config(&preview.0, leak_detection);
+        user_message.push('\n');
+        user_message.push_str(&crate::i18n::get_required_cli_string(
+            "cli-agent-error-provider-partial-response",
+        ));
+        user_message.push('\n');
+        user_message.push_str(&text);
+    }
     anyhow::Error::msg(user_message)
 }
 
@@ -2695,7 +2708,7 @@ async fn run_inner(
                         return Err(if origin == TurnOrigin::Cron {
                             e
                         } else {
-                            project_cli_terminal_completion_error(e)
+                            project_cli_terminal_completion_error(e, &config.security.leak_detection)
                         });
                     }
                 }
@@ -3431,7 +3444,7 @@ async fn run_inner(
                                 }
                             }
 
-                            let error = project_cli_terminal_completion_error(e);
+                            let error = project_cli_terminal_completion_error(e, &config.security.leak_detection);
                             eprintln!("\nError: {error}\n");
                             break String::new();
                         }
@@ -5479,7 +5492,7 @@ mod tests {
         let diagnostic = error.to_string();
         let expected = crate::agent::semantic_empty_terminal_completion_message(None);
 
-        let projected = super::project_cli_terminal_completion_error(error);
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
         let rendered = projected.to_string();
 
         assert_eq!(
@@ -5508,7 +5521,7 @@ mod tests {
         let expected = crate::agent::terminal_completion_error_message(&error, None)
             .expect("provider failures have a canonical localized projection");
 
-        let projected = super::project_cli_terminal_completion_error(error);
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
         let rendered = projected.to_string();
 
         assert_eq!(rendered, expected);
@@ -16749,7 +16762,9 @@ This is an example, not an invocation."#;
             .lock()
             .unwrap()
             .set_deferred_builtin_specs(vec![tools[1].spec()]);
-        let build = |excluded: &[String]| {
+        let native_provider =
+            ScriptedModelProvider::from_text_responses(vec!["ok"]).with_native_tool_support();
+        let build_with = |provider: &dyn ModelProvider, excluded: &[String]| {
             super::build_system_prompt_for_turn(
                 workspace.path(),
                 "test-model",
@@ -16759,7 +16774,7 @@ This is an example, not an invocation."#;
                 None,
                 None,
                 &RiskProfileConfig::default(),
-                &provider,
+                provider,
                 &tools,
                 excluded,
                 Some(&activated),
@@ -16774,6 +16789,8 @@ This is an example, not an invocation."#;
             )
             .unwrap()
         };
+        let build = |excluded: &[String]| build_with(&provider, excluded);
+        let native_initial = build_with(&native_provider, &[]);
         let initial = build(&[]);
         assert!(initial.contains("catalog_probe - "));
         assert!(!initial.contains("**catalog_probe**"));
@@ -16800,7 +16817,8 @@ This is an example, not an invocation."#;
             tools[1].description(),
             tools[1].parameters_schema()
         )));
-        assert!(!selected.contains("catalog_probe - "));
+        assert!(selected.contains("catalog_probe - "));
+        assert_eq!(build_with(&native_provider, &[]), native_initial);
     }
 
     #[test]
@@ -19954,7 +19972,7 @@ This is an example, not an invocation."#;
             AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
         };
 
-        let mut config = zeroclaw_config::schema::Config::default();
+        let (_tmp, mut config) = isolated_run_test_config();
         config.providers.models.ollama.insert(
             "default".to_string(),
             OllamaModelProviderConfig {
@@ -20351,7 +20369,7 @@ This is an example, not an invocation."#;
 
     #[tokio::test]
     async fn process_message_seam_narrows_safe_defaults_outside_allowed_tools() {
-        let mut config = zeroclaw_config::schema::Config::default();
+        let (_tmp, mut config) = isolated_run_test_config();
         config.tools.optional = vec!["calculator".into()];
         let security = Arc::new(TestPolicy {
             workspace_dir: std::env::temp_dir(),
@@ -22973,14 +22991,15 @@ This is an example, not an invocation."#;
 
     /// A `Config::default()` rooted under a fresh temp dir instead of the
     /// real `$HOME/.zeroclaw`. `Config::default()` points `data_dir` (the
-    /// sqlite memory db, `{data_dir}/memory/brain.db`) and `config_path`
-    /// (whose parent `install_root_dir()` backs `agent_workspace_dir`, i.e.
-    /// `{install_root}/agents/<alias>/workspace`) at the real home
-    /// directory, so a `run()`-driving test that doesn't override them
-    /// creates/writes real files on every dev and CI machine and, under the
-    /// crate's parallel test gate, has every such test contend on the same
-    /// `brain.db`. The returned `TempDir` must be kept alive for the
-    /// duration of the test — it deletes the directory on drop.
+    /// sqlite memory and session dbs, e.g. `{data_dir}/memory/brain.db`)
+    /// and `config_path` (whose parent `install_root_dir()` backs
+    /// `agent_workspace_dir`, i.e. `{install_root}/agents/<alias>/workspace`)
+    /// at the real home directory, so a test that drives `run()` or
+    /// `process_message()`, or builds the tool registry, without overriding
+    /// them creates/writes real files on every dev and CI machine and,
+    /// under the crate's parallel test gate, has every such test contend on
+    /// the same `brain.db`. The returned `TempDir` must be kept alive for
+    /// the duration of the test — it deletes the directory on drop.
     fn isolated_run_test_config() -> (tempfile::TempDir, Config) {
         let tmp = tempdir().expect("temp dir for isolated run() test config should create");
         let config = Config {
