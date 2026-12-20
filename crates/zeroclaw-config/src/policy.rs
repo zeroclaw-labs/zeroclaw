@@ -7834,7 +7834,7 @@ mod tests {
             autonomy: AutonomyLevel::Supervised,
             allowed_commands: vec!["himalaya".into()],
             require_approval_for_medium_risk: true,
-            block_high_risk_commands: true,
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
         let plain = "himalaya message compose --body test";
