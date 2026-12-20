@@ -1,4 +1,4 @@
-//! WHO resolved a SOP approval gate, and from WHERE (EPIC C).
+//! WHO resolved a SOP approval gate, and from WHERE.
 
 use serde::{Deserialize, Serialize};
 

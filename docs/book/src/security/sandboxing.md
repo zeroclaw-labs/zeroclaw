@@ -36,7 +36,7 @@ for how a risk profile slots into the rest of the config.
 
 Bubblewrap is not in the Linux auto-detection chain; it is only reachable by naming it explicitly. Landlock and Bubblewrap are compile-time features, and a build that does not enable one skips that backend entirely. Neither feature is in the `default` feature set or in the `dist` set the release build uses, so a stock build starts the Linux list at Firejail and the macOS list at Seatbelt.
 
-After the platform list, `auto` tries Docker only when the runtime kind is neither `native` nor `docker`. Docker is not part of the native runtime's automatic fallback: with `[runtime] kind = "native"` (the default), `auto` never selects Docker even when the daemon is reachable. Docker is also skipped when the runtime is already `docker`, because the runtime container is the boundary. The only other runtime kind, `cloudflare`, is rejected by `create_runtime` in `crates/zeroclaw-config/src/platform/mod.rs` as not implemented, so on a runnable configuration `auto` never reaches the Docker backend.
+`auto` never selects the Docker sandbox backend. With `[runtime] kind = "native"` (the default), Docker is not part of the automatic fallback even when the daemon is reachable; set `sandbox_backend = "docker"` to use it. With `kind = "docker"`, the runtime container is already the boundary.
 
 When nothing on the list is available, selection ends at `none` on the native runtime: no OS-level sandbox wraps tool calls, and only the application-layer security described above applies. On the Docker runtime it ends at `docker-runtime` instead, keeping the container boundary with no second sandbox wrapper.
 
@@ -68,6 +68,14 @@ Network access is per backend, and most of them leave it alone:
 Tool-specific network gates (browser, HTTP, web_fetch) live on those tools' own config blocks (`[browser].allowed_domains`, `[http_request].allowed_domains`, `[web_fetch].allowed_domains`).
 
 For `http_request`, private/local targets remain blocked by default. Use `[http_request].allowed_private_hosts` to allow only named private/local hosts such as `localhost` or `10.0.0.1` while keeping `[http_request].allowed_domains` non-empty; `allowed_domains = []` still disables requests. The existing `[http_request].allow_private_hosts = true` setting remains a broader compatibility opt-in.
+
+`[web_fetch].allowed_domains = ["*"]` lets the model build any public address, and a model-built path or query can carry conversation data out without a click. `[web_fetch].provenance` adds a rule keyed on who pointed at the address. In `enforce` mode a URL is fetched only when one of these holds:
+
+1. It is an exact link that reached the conversation from outside the model: in an operator or channel message (a message sent while a turn is running included), a `web_search_tool` result, or a page `web_fetch` returned. The comparison drops the scheme, a leading `www.`, the default port, a trailing slash and the fragment, but keeps the path and query.
+2. Its host was named by the trusted principal in this conversation. Hosts in untrusted input don't count: a channel message, a message through the gateway's `/webhook`, channel webhook or A2A routes (authenticating the caller doesn't show who wrote the text), or a message that steers a running turn. The message that opens a CLI, WebSocket, ACP or RPC turn counts as the trusted principal's, including the text of resources attached to it.
+3. Its host, or a parent domain of it, is listed in `[web_fetch].known_hosts_file` (one host per line, `#` comments). The file is read on each checked fetch.
+
+Otherwise the fetch is refused before any DNS lookup or request, with an error that tells the model to search and open a result link. A redirect to a different host has to pass the same rule before it is followed (`example.com` to `www.example.com` doesn't count as different), and links on a redirected page belong to the host that served it. Redirects that the optional Firecrawl fallback follows on its own servers are not checked. Hosts never join rule 2 or 3 automatically. Links on hosts that the model's own search query or fetch URL names are not recorded, so a page that repeats its query does not make an address count as seen. The comparison ignores spelling and punctuation, so a very short host can be skipped by chance; another wording of the search gets round that. Links to an IP address in a search result or on another site's page are never recorded. Not covered: a site that stores the text it is sent and shows it on a later page, and a site that reads a non-ASCII query in a legacy character set or converts an internationalised host by older rules (`ß` to `ss`). `record` mode logs each would-be refusal (host only) and fetches anyway; `off`, the default, skips the rule. The record of links is kept in memory per conversation: a chat session, a channel or webhook room, a `/webhook` session id, or one run of the interactive CLI, up to its next `/clear`. A `/webhook` caller that sends the `X-Session-Id` of a gateway chat shares that chat's record, the hosts its operator named included. An A2A task has a record of its own. After a restart earlier links must be seen again. Leave hosts that pass data on off the list: archivers, translation proxies, URL shorteners, form and paste services, and request catchers.
 
 ### Environment
 
@@ -202,6 +210,6 @@ No sandboxing. Tools run with the full privileges of the ZeroClaw service user. 
 
 ## Code reference
 
-- Detection: `crates/zeroclaw-runtime/src/security/detect.rs`
-- Backends: `crates/zeroclaw-runtime/src/security/` (`landlock.rs`, `firejail.rs`, `bubblewrap.rs`, `docker.rs`, `seatbelt.rs`)
+- Detection: `crates/zeroclaw-security/src/security/detect.rs`
+- Backends: `crates/zeroclaw-security/src/security/` (`landlock.rs`, `firejail.rs`, `bubblewrap.rs`, `docker.rs`, `seatbelt.rs`)
 - Schema: `RiskProfileConfig` and `DockerRuntimeConfig` in `crates/zeroclaw-config/src/schema.rs`

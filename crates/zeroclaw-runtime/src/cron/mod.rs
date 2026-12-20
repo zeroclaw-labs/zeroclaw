@@ -4,19 +4,21 @@ use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_config::policy::{CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
+mod port;
 mod schedule;
 mod store;
+pub mod tools;
 mod types;
+
+pub(crate) use port::default_cron_runtime_port;
 
 #[cfg(feature = "plugins-wasm")]
 pub mod outbox;
 pub mod scheduler;
 
-#[allow(unused_imports)]
 pub use schedule::{
     next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
 };
-#[allow(unused_imports)]
 pub use store::{
     RunOutcomes, RunProvenance, add_agent_job, all_overdue_jobs, claim_job, claim_job_for_agent,
     claim_job_for_agent_with_token, clear_stale_locks, due_jobs, get_job, get_job_for_agent,
@@ -24,7 +26,7 @@ pub use store::{
     record_last_run_with_status, record_run, release_job, release_job_for_token, remove_job,
     remove_job_for_agent, remove_jobs_by_agent, rename_jobs_by_agent, reschedule_after_run,
     reschedule_after_run_with_status, resolve_job_id_or_name, skip_missed_run,
-    sync_declarative_jobs, update_job, update_job_for_agent,
+    sync_declarative_jobs, update_job, update_job_for_agent, update_job_reassigning_owner,
 };
 pub(crate) use store::{finish_agent_claim, update_job_authorized};
 #[cfg(test)]
@@ -288,27 +290,47 @@ pub fn update_shell_job_with_approval(
     patch: CronJobPatch,
     approved: bool,
 ) -> Result<CronJob> {
-    let patch = remap_agent_command_patch(config, job_id, patch)?;
-    if patch.command.is_none() {
-        return update_job(config, job_id, patch);
-    }
+    update_shell_job_with_approval_inner(config, agent_alias, job_id, patch, approved, false)
+}
 
-    let security = SecurityPolicy::for_agent(config, agent_alias)?;
-    let runtime = crate::platform::create_runtime(&config.runtime)?;
+/// Operator entry point for `zeroclaw cron update --agent`: like
+/// [`update_shell_job_with_approval`], and additionally makes `agent_alias`
+/// the job's owning agent (see [`update_job_reassigning_owner`]). Agent-facing
+/// tools must not call this; `cron_update` cannot change ownership.
+pub fn update_shell_job_with_approval_reassigning(
+    config: &Config,
+    agent_alias: &str,
+    job_id: &str,
+    patch: CronJobPatch,
+    approved: bool,
+) -> Result<CronJob> {
+    update_shell_job_with_approval_inner(config, agent_alias, job_id, patch, approved, true)
+}
+
+fn update_shell_job_with_approval_inner(
+    config: &Config,
+    agent_alias: &str,
+    job_id: &str,
+    patch: CronJobPatch,
+    approved: bool,
+    reassign: bool,
+) -> Result<CronJob> {
+    let patch = remap_agent_command_patch(config, job_id, patch)?;
+    if let Some(command) = patch.command.as_deref() {
+        let security = SecurityPolicy::for_agent(config, agent_alias)?;
+        let runtime = crate::platform::create_runtime(&config.runtime)?;
+        validate_shell_command_with_security(runtime.as_ref(), &security, command, approved)?;
+    }
     // `owner: None` — this is the OPERATOR entry point, used by the gateway API
     // and the CLI. Its `agent_alias` names whose risk profile validates the
     // command, which is not necessarily the job's owner: patching an agent-type
     // job's prompt is not agent-gated at all and may omit the agent entirely.
     // Scoping here would stop an operator patching a job.
-    update_shell_job_with_runtime(
-        config,
-        runtime.as_ref(),
-        &security,
-        None,
-        job_id,
-        patch,
-        approved,
-    )
+    if reassign {
+        update_job_reassigning_owner(config, job_id, patch, agent_alias)
+    } else {
+        update_job(config, job_id, patch)
+    }
 }
 
 pub(crate) fn update_shell_job_with_runtime(
@@ -368,7 +390,9 @@ pub(crate) fn add_once_validated_with_runtime(
     approved: bool,
 ) -> Result<CronJob> {
     let duration = parse_delay(delay)?;
-    let at = chrono::Utc::now() + duration;
+    let Some(at) = chrono::Utc::now().checked_add_signed(duration) else {
+        anyhow::bail!("delay '{}' is too large", delay.trim());
+    };
     add_once_at_validated_with_runtime(
         config,
         runtime,
@@ -544,11 +568,14 @@ pub fn parse_delay(input: &str) -> Result<chrono::Duration> {
     let amount: i64 = num.parse()?;
     let unit = if unit.is_empty() { "m" } else { unit };
     let duration = match unit {
-        "s" => chrono::Duration::seconds(amount),
-        "m" => chrono::Duration::minutes(amount),
-        "h" => chrono::Duration::hours(amount),
-        "d" => chrono::Duration::days(amount),
+        "s" => chrono::Duration::try_seconds(amount),
+        "m" => chrono::Duration::try_minutes(amount),
+        "h" => chrono::Duration::try_hours(amount),
+        "d" => chrono::Duration::try_days(amount),
         _ => anyhow::bail!("unsupported delay unit '{unit}', use s/m/h/d"),
+    };
+    let Some(duration) = duration else {
+        anyhow::bail!("delay '{input}' is too large");
     };
     Ok(duration)
 }
@@ -614,6 +641,120 @@ mod security_validation_tests {
                 .to_string()
                 .contains("blocked by security policy")
         );
+    }
+}
+
+#[cfg(test)]
+mod delay_range_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_delay_accepts_ordinary_delays() {
+        assert_eq!(parse_delay("30s").unwrap(), chrono::Duration::seconds(30));
+        assert_eq!(parse_delay("5").unwrap(), chrono::Duration::minutes(5));
+        assert_eq!(parse_delay("2h").unwrap(), chrono::Duration::hours(2));
+        assert_eq!(parse_delay("1d").unwrap(), chrono::Duration::days(1));
+    }
+
+    #[test]
+    fn parse_delay_rejects_amounts_a_duration_cannot_hold() {
+        for delay in [
+            "9223372036854775807s",
+            "9223372036854775807",
+            "9223372036854775807m",
+            "9223372036854775807h",
+            "9223372036854775807d",
+            "9223372036854776s",
+        ] {
+            let error = parse_delay(delay).expect_err(delay);
+            assert!(
+                error.to_string().contains("too large"),
+                "{delay}: unexpected error {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn once_job_whose_fire_time_is_past_the_calendar_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let security = SecurityPolicy::from_risk_profile(
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            &config.data_dir,
+        );
+        let runtime = crate::platform::create_runtime(&config.runtime).unwrap();
+
+        // 100,000,000 days parses, but now + 273,785 years is past chrono's
+        // last representable date.
+        let error = add_once_validated_with_runtime(
+            &config,
+            runtime.as_ref(),
+            &security,
+            "default",
+            "100000000d",
+            "echo hi",
+            None,
+            false,
+        )
+        .expect_err("a fire time past the calendar must be rejected");
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error {error}"
+        );
+    }
+
+    #[test]
+    fn once_job_must_fire_at_a_time_the_store_can_read_back() {
+        use chrono::{Datelike, TimeZone, Utc};
+
+        let tmp = TempDir::new().unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let security = SecurityPolicy::from_risk_profile(
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            &config.data_dir,
+        );
+        let runtime = crate::platform::create_runtime(&config.runtime).unwrap();
+        let add = |delay: &str| {
+            add_once_validated_with_runtime(
+                &config,
+                runtime.as_ref(),
+                &security,
+                "default",
+                delay,
+                "echo hi",
+                None,
+                false,
+            )
+        };
+
+        // The store's RFC 3339 text reads back up to the end of year 9999.
+        // Whole days rounded up land on 1 or 2 January 10000.
+        let first_unreadable = Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap();
+        let days = (first_unreadable - Utc::now()).num_days() + 1;
+        let error = add(&format!("{days}d"))
+            .expect_err("a fire time the store cannot read back must be rejected");
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error {error}"
+        );
+        assert!(list_jobs(&config).unwrap().is_empty());
+
+        // An hour before the last readable second is stored and reads back.
+        let seconds = (first_unreadable - Utc::now()).num_seconds() - 3600;
+        let job = add(&format!("{seconds}s")).unwrap();
+        assert_eq!(job.next_run.year(), 9999);
+        assert_eq!(list_jobs(&config).unwrap().len(), 1);
     }
 }
 
