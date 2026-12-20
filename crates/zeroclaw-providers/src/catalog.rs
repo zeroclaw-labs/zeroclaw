@@ -74,6 +74,7 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "nvidia" => (Some("nvidia"), Some("nvidia")),
         "vercel" => (Some("vercel"), None),
         "cloudflare" => (Some("cloudflare-ai-gateway"), None),
+        "standardcompute" => (Some("standardcompute"), None),
         // These families publish their own OpenAI-compatible model catalogs.
         "atlascloud" | "lowrefusal" => (None, None),
         // Obscurify.ai also serves a no-auth OpenAI-compatible `/models`
@@ -580,6 +581,13 @@ mod tests {
     fn nearai_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("nearai").expect("nearai is canonical");
         assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn standardcompute_family_uses_models_dev_catalog_source() {
+        let (md, or) = catalog_source_for("standardcompute").expect("standardcompute is canonical");
+        assert_eq!(md, Some("standardcompute"));
         assert_eq!(or, None);
     }
 
