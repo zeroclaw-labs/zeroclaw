@@ -288,16 +288,21 @@ impl Publication {
         &self,
         config: &mut Config,
         suggest_patch: bool,
+        annotations: &[(String, String)],
     ) -> anyhow::Result<()> {
         match self {
             Self::Applied => Ok(()),
             Self::Pending { .. } => {
-                Box::pin(config.save_dirty_with_validation(|before, candidate| {
-                    refuse_breaking_persisted(before, candidate, suggest_patch)
-                }))
+                Box::pin(
+                    config.save_dirty_with_validation(annotations, |before, candidate| {
+                        refuse_breaking_persisted(before, candidate, suggest_patch)
+                    }),
+                )
                 .await
             }
-            Self::NotAuthorizationEdit | Self::NoDaemon => Box::pin(config.save_dirty()).await,
+            Self::NotAuthorizationEdit | Self::NoDaemon => {
+                Box::pin(config.save_dirty_with_comments(annotations)).await
+            }
         }
     }
 
@@ -1427,7 +1432,7 @@ mod tests {
         let mut invalid = with_profileless_user(&config);
         invalid.mark_dirty("users");
         let failure = publication
-            .save_local(&mut invalid, true)
+            .save_local(&mut invalid, true, &[])
             .await
             .expect_err("absence is not an already-invalid policy");
         assert_would_not_compile(&failure, true);
@@ -1436,7 +1441,7 @@ mod tests {
         let mut valid = with_trust_flipped(&config);
         valid.mark_dirty("security.trust_daemon_uid");
         publication
-            .save_local(&mut valid, true)
+            .save_local(&mut valid, true, &[])
             .await
             .expect("valid file creation");
         validate_persisted_auth(Some(&std::fs::read_to_string(&config.config_path).unwrap()))
@@ -1903,7 +1908,7 @@ mod tests {
         .expect("the effective policy still compiles");
         let original = std::fs::read_to_string(&loaded.config_path).unwrap();
         let failure = publication
-            .save_local(&mut colliding, true)
+            .save_local(&mut colliding, true, &[])
             .await
             .expect_err("the file would map uid 1000 to both alice and bob");
         assert_would_not_compile(&failure, true);
@@ -1945,7 +1950,7 @@ mod tests {
         )
         .expect("both policies still compile");
         publication
-            .save_local(&mut renumbered, true)
+            .save_local(&mut renumbered, true, &[])
             .await
             .expect("save valid policy");
         let saved: Config =

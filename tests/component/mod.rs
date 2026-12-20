@@ -4,6 +4,8 @@ mod acp_cli;
 mod acp_retry_stop_notice_stdio;
 #[cfg(feature = "channel-acp-server")]
 mod acp_session_cwd_stdio;
+#[cfg(feature = "agent-runtime")]
+mod agent_memory_auto_recall;
 mod agents_export_cli;
 #[cfg(feature = "agent-runtime")]
 mod auth_usage_cli;
@@ -36,6 +38,10 @@ mod gateway;
 mod gateway_get_paircode_cli;
 mod gemini_capabilities;
 mod hardware_probe_feature_graph;
+#[cfg(feature = "agent-runtime")]
+mod interactive_memory_recall_limit;
+#[cfg(feature = "agent-runtime")]
+mod memory_reindex_cli;
 mod oidc_enrollment_cli;
 mod otel_dependency_feature_regression;
 mod plugin_feature_graph;
