@@ -295,33 +295,36 @@ pub fn delete_with_cascade(
     policy: CascadePolicy,
 ) -> Result<CascadeReport, CascadeError> {
     match kind {
-        AliasKind::Provider {
-            category: ProviderCategory::Models,
-            family,
-        } => delete_model_provider(cfg, family, alias, policy),
-        AliasKind::Provider { .. } => Err(CascadeError::NotImplemented(
-            "TTS/transcription provider delete-with-cascade is not yet implemented".to_string(),
-        )),
+        AliasKind::Provider { category, family } => {
+            delete_provider(cfg, *category, family, alias, policy)
+        }
         AliasKind::Agent => delete_agent(cfg, alias, policy),
         AliasKind::Channel { channel_type } => delete_channel(cfg, channel_type, alias, policy),
     }
 }
 
-fn delete_model_provider(
+fn delete_provider(
     cfg: &mut Config,
+    category: ProviderCategory,
     family: &str,
     alias: &str,
     policy: CascadePolicy,
 ) -> Result<CascadeReport, CascadeError> {
-    let entry_path = format!("providers.models.{family}.{alias}");
-    if cfg.providers.models.find(family, alias).is_none() {
-        return Err(CascadeError::NotFound(entry_path));
-    }
-
     let kind = AliasKind::Provider {
-        category: ProviderCategory::Models,
+        category,
         family: family.to_string(),
     };
+    let section = section_path(&kind);
+    let entry_path = format!("{section}.{alias}");
+    let exists = match category {
+        ProviderCategory::Models => cfg.providers.models.find(family, alias).is_some(),
+        ProviderCategory::Tts | ProviderCategory::Transcription => cfg
+            .get_map_keys(&section)
+            .is_some_and(|keys| keys.iter().any(|k| k == alias)),
+    };
+    if !exists {
+        return Err(CascadeError::NotFound(entry_path));
+    }
     let report = plan_delete(cfg, &kind, alias);
 
     if policy == CascadePolicy::DryRun {
@@ -337,9 +340,32 @@ fn delete_model_provider(
 
     let applied = report.scrubs.clone();
     let target = format!("{family}.{alias}");
-    scrub_model_provider_refs(cfg, &target);
-    let removed = cfg.providers.models.remove_alias(family, alias);
-    debug_assert!(removed, "existence was checked above");
+    match category {
+        ProviderCategory::Models => {
+            scrub_model_provider_refs(cfg, &target);
+            let removed = cfg.providers.models.remove_alias(family, alias);
+            debug_assert!(removed, "existence was checked above");
+        }
+        ProviderCategory::Tts | ProviderCategory::Transcription => {
+            if !cfg
+                .delete_map_key(&section, alias)
+                .map_err(CascadeError::PostCondition)?
+            {
+                return Err(CascadeError::NotFound(entry_path));
+            }
+            // Speech selections are optional. Clear only the selected category,
+            // even when both use the same family and alias.
+            for agent in cfg.agents.values_mut() {
+                if category == ProviderCategory::Tts && agent.tts_provider.trim() == target {
+                    agent.tts_provider = Default::default();
+                } else if category == ProviderCategory::Transcription
+                    && agent.transcription_provider.trim() == target
+                {
+                    agent.transcription_provider = Default::default();
+                }
+            }
+        }
+    }
 
     let remaining = find_all_references(cfg, &kind, alias);
     if !remaining.is_empty() {
@@ -452,6 +478,11 @@ fn scrub_agent_refs(cfg: &mut Config, alias: &str) {
     for group in cfg.peer_groups.values_mut() {
         group.agents.retain(|m| m.as_str() != alias); // raw
     }
+    for entry in cfg.plugins.entries.iter_mut() {
+        entry
+            .dispatch_agents
+            .retain(|grant| !dispatch_grant_names_agent(grant, alias));
+    }
 }
 
 fn delete_channel(
@@ -521,6 +552,7 @@ fn delete_channel(
 /// is never scrubbed (a delete carrying one is refused before reaching here).
 /// Comparisons `.trim()` to mirror `find_all_references` and `validate()`.
 fn scrub_channel_refs(cfg: &mut Config, target: &str) {
+    cfg.channels.debounce_ms_by_alias.remove(target);
     for agent in cfg.agents.values_mut() {
         agent.channels.retain(|ch| ch.trim() != target);
     }
@@ -775,6 +807,22 @@ fn rewrite_agent_refs(cfg: &mut Config, old: &str, new: &str) -> Vec<String> {
             dirty.push(format!("permission_profiles.{pname}"));
         }
     }
+    // plugins.entries.<key>.dispatch_agents[] — written as the canonical
+    // alias; the wildcard and unrelated grants are left as they are. Only the
+    // grant field is marked dirty, so the save does not rewrite the rest of
+    // the row.
+    for entry in cfg.plugins.entries.iter_mut() {
+        let mut touched = false;
+        for grant in entry.dispatch_agents.iter_mut() {
+            if dispatch_grant_names_agent(grant, old) {
+                *grant = new.to_string();
+                touched = true;
+            }
+        }
+        if touched {
+            dirty.push(format!("plugins.entries.{}.dispatch_agents", entry.name));
+        }
+    }
     dirty
 }
 
@@ -908,6 +956,13 @@ fn rewrite_channel_refs(cfg: &mut Config, channel_type: &str, old: &str, new: &s
     let old_target = format!("{channel_type}.{old}");
     let new_target = format!("{channel_type}.{new}");
     let mut dirty = Vec::new();
+    if let Some(ms) = cfg.channels.debounce_ms_by_alias.remove(&old_target) {
+        cfg.channels
+            .debounce_ms_by_alias
+            .entry(new_target.clone())
+            .or_insert(ms);
+        dirty.push("channels.debounce_ms_by_alias".to_string());
+    }
     for (name, agent) in cfg.agents.iter_mut() {
         let mut touched = false;
         for ch in agent.channels.iter_mut() {
@@ -1128,6 +1183,15 @@ fn collect_provider_refs(
 
 fn collect_channel_refs(cfg: &Config, channel_type: &str, alias: &str, sites: &mut Vec<RefSite>) {
     let target = format!("{channel_type}.{alias}");
+    if cfg.channels.debounce_ms_by_alias.contains_key(&target) {
+        sites.push(RefSite::soft(
+            format!("channels.debounce_ms_by_alias[{target}]"),
+            ScrubAction::RemoveMapKey {
+                key: target.clone(),
+            },
+            &target,
+        ));
+    }
     // validate() trims channel refs before resolving (agent channels
     // schema.rs:17183, peer-group channel :17418); trim the stored value before
     // matching, mirror the dotted-vs-bare rule, and keep the raw text.
@@ -1224,6 +1288,15 @@ fn profile_selector_names_agent(selector: &str, alias: &str) -> bool {
     !trimmed.is_empty() && trimmed != zeroclaw_api::grants::WILDCARD && trimmed == alias
 }
 
+/// Whether a `plugins.entries.<key>.dispatch_agents` grant names agent
+/// `alias`, by the rule the plugin wake backend applies when it admits a wake:
+/// the grant is compared ASCII case-insensitively and is not trimmed
+/// (`Config::validate` rejects padding), and the `"*"` wildcard names no
+/// particular agent.
+fn dispatch_grant_names_agent(grant: &str, alias: &str) -> bool {
+    grant != zeroclaw_api::grants::WILDCARD && grant.eq_ignore_ascii_case(alias)
+}
+
 fn collect_agent_refs(cfg: &Config, alias: &str, sites: &mut Vec<RefSite>) {
     if cfg.heartbeat.agent.trim() == alias {
         let raw = cfg.heartbeat.agent.as_str();
@@ -1308,6 +1381,21 @@ fn collect_agent_refs(cfg: &Config, alias: &str, sites: &mut Vec<RefSite>) {
             }
         }
     }
+    // plugins.entries.<key>.dispatch_agents[] — validate() checks a grant's
+    // grammar, not that the agent it names exists, so deletion drops the grant
+    // rather than refusing. Left behind, it would attach to any later agent
+    // created under the same alias.
+    for entry in &cfg.plugins.entries {
+        for (i, grant) in entry.dispatch_agents.iter().enumerate() {
+            if dispatch_grant_names_agent(grant, alias) {
+                sites.push(RefSite::soft(
+                    format!("plugins.entries.{}.dispatch_agents[{i}]", entry.name),
+                    ScrubAction::DropFromVec { index: i },
+                    grant,
+                ));
+            }
+        }
+    }
     if let Some(target) = cfg.agents.get(alias)
         && target.enabled
     {
@@ -1349,7 +1437,7 @@ mod tests {
     use crate::multi_agent::{AccessMode, AgentAlias, PeerGroupConfig};
     use crate::schema::{
         AliasedAgentConfig, Config, DelegateTargetConfig, EmbeddingRouteConfig, ModelRouteConfig,
-        PermissionProfileConfig,
+        PermissionProfileConfig, PluginEntryConfig,
     };
 
     /// Empty config with the alias-keyed containers cleared so Config::default
@@ -2033,19 +2121,29 @@ mod tests {
     }
 
     #[test]
-    fn cascade_not_implemented_for_other_kinds() {
-        // Only TTS/transcription providers remain unimplemented now (model
-        // providers, agents, and channels are all wired).
-        let mut cfg = empty_config();
-        for category in [ProviderCategory::Tts, ProviderCategory::Transcription] {
-            let kind = AliasKind::Provider {
-                category,
-                family: "x".to_string(),
-            };
+    fn cascade_speech_provider_dry_run_and_missing_alias_leave_config_unchanged() {
+        for section in ["providers.tts.openai", "providers.transcription.openai"] {
+            let mut cfg = empty_config();
+            cfg.create_map_key(section, "default").unwrap();
+            cfg.agents.insert(
+                "voice".into(),
+                AliasedAgentConfig {
+                    tts_provider: " openai.default ".into(),
+                    transcription_provider: " openai.default ".into(),
+                    ..Default::default()
+                },
+            );
+            let kind = alias_kind_for_map_path(section).unwrap();
+            let before = serde_json::to_value(&cfg).unwrap();
+            let report =
+                delete_with_cascade(&mut cfg, &kind, "default", CascadePolicy::DryRun).unwrap();
+            assert_eq!(report.plan.scrubs.len(), 1);
+            assert!(report.dirty_paths().is_empty());
             assert!(matches!(
-                delete_with_cascade(&mut cfg, &kind, "x", CascadePolicy::RefuseOnHard),
-                Err(CascadeError::NotImplemented(_))
+                delete_with_cascade(&mut cfg, &kind, "missing", CascadePolicy::RefuseOnHard),
+                Err(CascadeError::NotFound(_))
             ));
+            assert_eq!(serde_json::to_value(&cfg).unwrap(), before);
         }
     }
 
@@ -2349,6 +2447,47 @@ mod tests {
             .unwrap_or_default()
             .iter()
             .any(|k| k == alias)
+    }
+
+    #[test]
+    fn debounce_override_follows_channel_rename_and_delete() {
+        let mut cfg = empty_config();
+        cfg.create_map_key("channels.discord", "main").unwrap();
+        cfg.channels
+            .debounce_ms_by_alias
+            .insert("discord.main".into(), 250);
+        cfg.channels
+            .debounce_ms_by_alias
+            .insert("signal.main".into(), 800);
+        let kind = channel_kind();
+        let rename = rename_with_cascade(&mut cfg, &kind, "main", "primary").unwrap();
+        assert_eq!(cfg.channels.debounce_ms_by_alias["discord.primary"], 250);
+        assert!(
+            !cfg.channels
+                .debounce_ms_by_alias
+                .contains_key("discord.main")
+        );
+        assert!(
+            rename
+                .dirty_paths
+                .iter()
+                .any(|path| path == "channels.debounce_ms_by_alias")
+        );
+
+        let delete =
+            delete_with_cascade(&mut cfg, &kind, "primary", CascadePolicy::RefuseOnHard).unwrap();
+        assert!(
+            delete
+                .dirty_paths()
+                .iter()
+                .any(|path| path == "channels.debounce_ms_by_alias")
+        );
+        assert!(
+            !cfg.channels
+                .debounce_ms_by_alias
+                .contains_key("discord.primary")
+        );
+        assert_eq!(cfg.channels.debounce_ms_by_alias["signal.main"], 800);
     }
 
     #[test]
@@ -2701,6 +2840,225 @@ mod tests {
             .expect("no selector names the old alias, so auth validation accepts the result");
     }
 
+    fn plugin_entry(name: &str, dispatch_agents: &[&str]) -> PluginEntryConfig {
+        PluginEntryConfig {
+            name: name.to_string(),
+            dispatch_agents: dispatch_agents.iter().map(|a| (*a).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rename_agent_rewrites_plugin_dispatch_grants_and_keeps_wildcards() {
+        let mut cfg = empty_config();
+        cfg.agents
+            .insert("bot".to_string(), AliasedAgentConfig::default());
+        cfg.agents
+            .insert("other".to_string(), AliasedAgentConfig::default());
+        cfg.plugins.entries = vec![
+            // `Bot` names `bot` too: the wake backend matches a grant ASCII
+            // case-insensitively.
+            plugin_entry("zpi1_wake", &["bot", "Bot", "*", "other"]),
+            plugin_entry("zpi1_other", &["other"]),
+            plugin_entry("zpi1_ungranted", &[]),
+        ];
+
+        let report = rename_with_cascade(&mut cfg, &AliasKind::Agent, "bot", "bot2")
+            .expect("renaming a plugin-wakeable agent succeeds");
+        // The grant follows the rename; the wildcard and the unrelated grant
+        // keep their text and position.
+        assert_eq!(
+            cfg.plugins.entries[0].dispatch_agents,
+            vec!["bot2", "bot2", "*", "other"]
+        );
+        assert_eq!(cfg.plugins.entries[1].dispatch_agents, vec!["other"]);
+        assert!(cfg.plugins.entries[2].dispatch_agents.is_empty());
+        assert!(
+            report
+                .dirty_paths
+                .iter()
+                .any(|p| p == "plugins.entries.zpi1_wake.dispatch_agents"),
+            "{:?}",
+            report.dirty_paths
+        );
+        assert!(
+            !report
+                .dirty_paths
+                .iter()
+                .any(|p| p.starts_with("plugins.entries.zpi1_other")
+                    || p.starts_with("plugins.entries.zpi1_ungranted")),
+            "an untouched plugin row is not rewritten: {:?}",
+            report.dirty_paths
+        );
+        assert!(find_all_references(&cfg, &AliasKind::Agent, "bot").is_empty());
+    }
+
+    #[test]
+    fn agent_delete_scrubs_plugin_dispatch_grants_and_keeps_wildcards() {
+        let mut cfg = empty_config();
+        cfg.agents
+            .insert("bot".to_string(), AliasedAgentConfig::default());
+        cfg.agents
+            .insert("other".to_string(), AliasedAgentConfig::default());
+        cfg.plugins.entries = vec![
+            plugin_entry("zpi1_wake", &["other", "Bot", "*", "bot"]),
+            plugin_entry("zpi1_only", &["bot"]),
+            plugin_entry("zpi1_other", &["other"]),
+        ];
+
+        // A wake grant is not load-validated against the roster, so it never
+        // blocks the delete: it is listed as a scrub.
+        let plan = plan_delete(&cfg, &AliasKind::Agent, "bot");
+        assert!(plan.allowed, "{:?}", plan.blockers);
+        let scrubbed: Vec<_> = plan
+            .scrubs
+            .iter()
+            .map(|site| (site.path.as_str(), &site.action, site.raw_value.as_str()))
+            .collect();
+        assert_eq!(
+            scrubbed,
+            vec![
+                (
+                    "plugins.entries.zpi1_wake.dispatch_agents[1]",
+                    &ScrubAction::DropFromVec { index: 1 },
+                    "Bot"
+                ),
+                (
+                    "plugins.entries.zpi1_wake.dispatch_agents[3]",
+                    &ScrubAction::DropFromVec { index: 3 },
+                    "bot"
+                ),
+                (
+                    "plugins.entries.zpi1_only.dispatch_agents[0]",
+                    &ScrubAction::DropFromVec { index: 0 },
+                    "bot"
+                ),
+            ]
+        );
+        // The wildcard names no particular agent.
+        assert!(find_all_references(&cfg, &AliasKind::Agent, "*").is_empty());
+
+        let report = delete_with_cascade(
+            &mut cfg,
+            &AliasKind::Agent,
+            "bot",
+            CascadePolicy::RefuseOnHard,
+        )
+        .expect("a wake grant does not block the delete");
+        // No grant survives to attach to a later agent created as `bot`.
+        assert_eq!(cfg.plugins.entries[0].dispatch_agents, vec!["other", "*"]);
+        assert!(cfg.plugins.entries[1].dispatch_agents.is_empty());
+        assert_eq!(cfg.plugins.entries[2].dispatch_agents, vec!["other"]);
+        let dirty = report.dirty_paths();
+        for expected in [
+            "plugins.entries.zpi1_wake.dispatch_agents",
+            "plugins.entries.zpi1_only.dispatch_agents",
+        ] {
+            assert!(
+                dirty.iter().any(|p| p == expected),
+                "missing dirty path {expected:?} in {dirty:?}"
+            );
+        }
+        assert!(
+            !dirty
+                .iter()
+                .any(|p| p.starts_with("plugins.entries.zpi1_other")),
+            "an untouched plugin row is not rewritten: {dirty:?}"
+        );
+    }
+
+    /// The dirty paths the cascade reports must be ones the incremental save
+    /// can address, or the grant is rewritten in memory and left stale on disk.
+    #[tokio::test]
+    async fn plugin_dispatch_grant_cascade_persists_through_save_dirty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let seed = format!(
+            "schema_version = {}\n\n\
+             [agents.alpha]\n\
+             enabled = true\n\n\
+             [[plugins.entries]]\n\
+             name = \"zpi1_wake\"\n\
+             egress_hosts = [\"api.example.com\"]\n\
+             dispatch_agents = [\"alpha\", \"*\"]\n\n\
+             [[plugins.entries]]\n\
+             name = \"zpi1_only\"\n\
+             dispatch_agents = [\"alpha\"]\n\
+             dispatch_rate_per_min = 5\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        std::fs::write(&config_path, &seed).unwrap();
+
+        let mut cfg = Config {
+            config_path: config_path.clone(),
+            ..Default::default()
+        };
+        cfg.agents
+            .insert("alpha".to_string(), AliasedAgentConfig::default());
+        let mut wake = plugin_entry("zpi1_wake", &["alpha", "*"]);
+        wake.egress_hosts = vec!["api.example.com".to_string()];
+        let mut only = plugin_entry("zpi1_only", &["alpha"]);
+        only.dispatch_rate_per_min = Some(5);
+        cfg.plugins.entries = vec![wake, only];
+
+        let report = rename_with_cascade(&mut cfg, &AliasKind::Agent, "alpha", "beta")
+            .expect("rename succeeds");
+        for path in &report.dirty_paths {
+            cfg.mark_dirty(path);
+        }
+        cfg.save_dirty().await.unwrap();
+
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        let disk = crate::migration::migrate_to_current(&saved).unwrap();
+        assert_eq!(
+            disk.plugins.entries[0].dispatch_agents,
+            vec!["beta", "*"],
+            "{saved}"
+        );
+        assert_eq!(
+            disk.plugins.entries[0].egress_hosts,
+            vec!["api.example.com"],
+            "the rest of the row is left as the operator wrote it: {saved}"
+        );
+        assert_eq!(
+            disk.plugins.entries[1].dispatch_agents,
+            vec!["beta"],
+            "{saved}"
+        );
+        assert!(!saved.contains("alpha"), "{saved}");
+
+        let report = delete_with_cascade(
+            &mut cfg,
+            &AliasKind::Agent,
+            "beta",
+            CascadePolicy::RefuseOnHard,
+        )
+        .expect("delete succeeds");
+        for path in report.dirty_paths() {
+            cfg.mark_dirty(&path);
+        }
+        cfg.save_dirty().await.unwrap();
+
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        let disk = crate::migration::migrate_to_current(&saved).unwrap();
+        assert_eq!(disk.plugins.entries.len(), 2, "{saved}");
+        assert_eq!(
+            disk.plugins.entries[0].dispatch_agents,
+            vec!["*"],
+            "{saved}"
+        );
+        assert!(
+            disk.plugins.entries[1].dispatch_agents.is_empty(),
+            "a row whose only grant named the agent is back to deny-all: {saved}"
+        );
+        assert_eq!(
+            disk.plugins.entries[1].dispatch_rate_per_min,
+            Some(5),
+            "{saved}"
+        );
+        assert!(!saved.contains("beta"), "{saved}");
+    }
+
     #[test]
     fn rename_agent_not_found() {
         let mut cfg = empty_config();
@@ -2990,6 +3348,12 @@ mod tests {
         assert_eq!(
             dirty_entry_for("model_routes[0].model_provider"),
             "model_routes"
+        );
+        // A plugin wake grant → the row's own grant field, so the save leaves
+        // the rest of the row (its secret `config` map included) untouched.
+        assert_eq!(
+            dirty_entry_for("plugins.entries.zpi1_wake.dispatch_agents[2]"),
+            "plugins.entries.zpi1_wake.dispatch_agents"
         );
         // provider entry → the 4-segment entry path.
         assert_eq!(

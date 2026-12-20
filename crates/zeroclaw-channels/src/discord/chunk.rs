@@ -17,24 +17,25 @@ pub(crate) fn split_message_for_discord(message: &str) -> Vec<String> {
     let mut remaining = message;
 
     while !remaining.is_empty() {
-        // Find the byte offset for the 2000th character boundary.
-        // If there are fewer than 2000 chars left, we can emit the tail directly.
-        let hard_split = remaining
+        // Split at the 2000th character boundary. If there are fewer than
+        // 2000 chars left, `after_limit` is empty and the tail is emitted
+        // directly.
+        let (search_area, after_limit) = remaining
             .char_indices()
             .nth(DISCORD_MAX_MESSAGE_LENGTH)
-            .map_or(remaining.len(), |(idx, _)| idx);
+            .and_then(|(idx, _)| remaining.split_at_checked(idx))
+            .unwrap_or((remaining, ""));
+        let hard_split = search_area.len();
 
-        let chunk_end = if hard_split == remaining.len() {
+        let chunk_end = if after_limit.is_empty() {
             hard_split
         } else {
-            // Try to find a good break point (newline, then space)
-            let search_area = &remaining[..hard_split];
-
+            // Try to find a good break point (newline, then space).
             // Prefer splitting at newline
-            if let Some(pos) = search_area.rfind('\n') {
+            if let Some((before_newline, _)) = search_area.rsplit_once('\n') {
                 // Don't split if the newline is too close to the end
-                if search_area[..pos].chars().count() >= DISCORD_MAX_MESSAGE_LENGTH / 2 {
-                    pos + 1
+                if before_newline.chars().count() >= DISCORD_MAX_MESSAGE_LENGTH / 2 {
+                    before_newline.len() + 1
                 } else {
                     // Try space as fallback
                     search_area.rfind(' ').map_or(hard_split, |space| space + 1)
@@ -47,8 +48,14 @@ pub(crate) fn split_message_for_discord(message: &str) -> Vec<String> {
             }
         };
 
-        chunks.push(remaining[..chunk_end].to_string());
-        remaining = &remaining[chunk_end..];
+        // Every candidate end is a char boundary: the 2000th char's offset or
+        // one byte past an ASCII `\n` or ` `.
+        let Some((chunk, rest)) = remaining.split_at_checked(chunk_end) else {
+            chunks.push(remaining.to_string());
+            break;
+        };
+        chunks.push(chunk.to_string());
+        remaining = rest;
     }
 
     chunks
