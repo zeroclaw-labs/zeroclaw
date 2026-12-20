@@ -206,6 +206,21 @@ With `separate`, the notice is sent only after the reply was delivered, is never
 
 This setting affects channel delivery only: agent turns (gateway web chat, ZeroCode, RPC sessions, scheduled jobs) are unchanged, as are `channels.model_fallback_notice` (same-family fallback, above) and the safeguard notices. Like `model_fallback_notice`, it is global, has no per-channel override, and is read from the live config when the reply is delivered.
 
+## Recovery when session persistence fails
+
+The shared orchestrator checkpoints completed tool exchanges before publishing
+a final answer. If that write fails, it sends the incomplete-operation notice
+instead of the model's final answer and suppresses the terminal recovery marker.
+The in-memory history is reconciled with the accepted persisted rows, so a
+restart does not imply that an unrecorded tool result was saved.
+
+A superseded or cancelled turn also sends this notice if its checkpoint fails.
+A timed-out turn whose checkpoint fails sends the incomplete-operation notice
+instead of the timeout message. Ordinary cancellation without a checkpoint
+failure keeps its existing behavior.
+Operators should verify completed external effects before retrying an incomplete
+operation. The notice does not mean those effects were rolled back.
+
 ## Streaming capability
 
 Channels declare what kind of streaming they support: see [Providers → Streaming](../providers/streaming.md) for the capability matrix and what `supports_draft_updates` / `supports_multi_message_streaming` mean.
