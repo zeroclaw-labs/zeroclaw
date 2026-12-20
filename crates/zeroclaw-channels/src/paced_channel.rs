@@ -738,6 +738,21 @@ impl Channel for PacedChannel {
             .await
     }
 
+    /// Must be forwarded explicitly: the trait default returns `false`, so
+    /// without this a paced channel would fall back to the plain-text gate
+    /// notice and lose its native prompt and in-place finalization.
+    async fn send_gate_prompt(
+        &self,
+        recipient: &str,
+        prompt: &zeroclaw_api::channel::ChannelGatePrompt,
+    ) -> Result<bool> {
+        self.inner.send_gate_prompt(recipient, prompt).await
+    }
+
+    async fn finalize_gate_prompt(&self, reference: &str, outcome: &str) -> Result<bool> {
+        self.inner.finalize_gate_prompt(reference, outcome).await
+    }
+
     async fn request_choice(
         &self,
         question: &str,
@@ -2082,7 +2097,7 @@ mod tests {
 mod forwarding_tests {
     use super::tests::PacingFixture;
     use super::*;
-    use zeroclaw_api::channel::{AskOutcome, ChannelRoomContext};
+    use zeroclaw_api::channel::{AskOutcome, ChannelGatePrompt, ChannelRoomContext};
 
     struct ContextChannel;
 
@@ -2125,6 +2140,16 @@ mod forwarding_tests {
                 choices.join(","),
                 timeout.as_secs()
             )))
+        }
+        async fn send_gate_prompt(
+            &self,
+            recipient: &str,
+            prompt: &ChannelGatePrompt,
+        ) -> Result<bool> {
+            Ok(recipient == "room1" && prompt.reference == "run-1")
+        }
+        async fn finalize_gate_prompt(&self, reference: &str, outcome: &str) -> Result<bool> {
+            Ok(reference == "run-1" && outcome == "Approved")
         }
     }
 
@@ -2169,5 +2194,26 @@ mod forwarding_tests {
             .await
             .expect("the inner channel answers");
         assert_eq!(outcome, AskOutcome::Answered("Pick|A|7".to_string()));
+    }
+
+    /// Without forwarding, the defaults answer `false` and a paced channel
+    /// loses its native SOP gate prompt.
+    #[tokio::test]
+    async fn gate_prompts_are_forwarded_to_the_inner_channel() {
+        let wrapped = paced(ContextChannel);
+        let prompt = ChannelGatePrompt {
+            title: "SOP approval needed".to_string(),
+            description: "Approve?".to_string(),
+            reference: "run-1".to_string(),
+            choices: Vec::new(),
+            resolved_description: None,
+        };
+        assert!(wrapped.send_gate_prompt("room1", &prompt).await.unwrap());
+        assert!(
+            wrapped
+                .finalize_gate_prompt("run-1", "Approved")
+                .await
+                .unwrap()
+        );
     }
 }
