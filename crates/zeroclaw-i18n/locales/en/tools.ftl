@@ -367,6 +367,7 @@ tool-native-ssh-denied = Task SSH could not authorize or open the requested tran
 tool-ssh-task-unsupported = The task SSH broker requires Linux.
 tool-native-ssh-credential = The SSH credential or destination grant is unavailable.
 tool-native-ssh-connection = The managed SSH connection could not be established.
+tool-native-ssh-exit-255 = SSH returned status 255; this may be a remote command status or a transport failure. Verify the remote result before retrying.
 tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
 tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
 tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
