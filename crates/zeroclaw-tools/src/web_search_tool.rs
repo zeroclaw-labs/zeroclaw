@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::tool::{Tool, ToolResult};
-use zeroclaw_config::schema::{Config, WebSearchConfig};
+use zeroclaw_config::schema::Config;
 use zeroclaw_config::secrets::SecretStore;
 
 // AnySearch skill protocol identifier. Keep this synchronized with the
@@ -58,12 +58,8 @@ fn read_deepseek_api_key(
             "tool-web-search-tool-error-deepseek-config-parse",
         ))
     };
-    let mut config: toml::Table = toml::from_str(&contents).map_err(parse_error)?;
-    let Some(section) = config.remove("web_search") else {
-        return Ok(None);
-    };
-    let config: WebSearchConfig = section.try_into().map_err(parse_error)?;
-    let Some(key) = config.deepseek_api_key else {
+    let config = config_file::parse_for_section(&contents, "web_search").map_err(parse_error)?;
+    let Some(key) = config.web_search.deepseek_api_key else {
         return Ok(None);
     };
     if !SecretStore::is_encrypted(&key) {
