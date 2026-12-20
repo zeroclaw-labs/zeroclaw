@@ -10,13 +10,13 @@ curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/insta
 
 This route is noninteractive and does not open a picker.
 
-It prefers a matching prebuilt binary and falls back to a source build when needed.
+The installer downloads and verifies the latest stable release. If it cannot install a matching archive, it stops. To compile locally, use the advanced source path below.
 
-A prebuilt archive may contain zerocode; a noninteractive source fallback installs the default app without opening a picker.
+The archive may also contain zerocode; availability depends on the release asset.
 
 The command uses a fixed feature set.
 
-If a source build is needed, the installer can bootstrap Rust when it is missing.
+This prebuilt route does not require a Rust toolchain.
 
 On Unix, the installer updates the shell profile when allowed; reload the parent shell before relying on the new PATH.
 
@@ -34,7 +34,7 @@ cd zeroclaw
 
 This route is guided and may offer supported choices.
 
-On supported targets, it offers prebuilt or source installation.
+The default choice downloads a prebuilt release. Choose source to compile locally.
 
 A prebuilt archive may contain zerocode; a source choice selects it by default and allows app selection.
 

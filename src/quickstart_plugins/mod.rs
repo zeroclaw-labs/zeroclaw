@@ -615,8 +615,11 @@ impl CreatePhase {
 async fn load_failure_line(config: &Config, host: &PluginHost, name: &str) -> Option<String> {
     let info = host.get_plugin(name)?;
     let limits = zeroclaw_runtime::plugin_runtime::plugin_limits(config);
-    match crate::installed_plugin_load_status(host, &info, limits).await {
+    match crate::installed_plugin_load_status(host, &info, limits, config).await {
         Ok(status) if !status.is_load_failure() => None,
+        // The readiness lines report a refused configuration themselves: the
+        // resolver's reason, then any required settings the row lacks.
+        Ok(crate::PluginLoadStatus::ConfigRefused { .. }) => None,
         // An installed package name is lowercase letters, digits, `.`, `-`
         // and `_`, which every supported shell passes as written.
         Ok(_) => Some(qta(
@@ -3441,7 +3444,8 @@ permissions = ["http_client"]
                 name: FIXTURE_NAME.to_string()
             }]
         );
-        assert!(workspace.installed_packages().is_empty());
+        let installed = workspace.installed_packages();
+        assert!(installed.is_empty(), "{installed:?}");
         assert!(workspace.config.plugins.entries.is_empty());
         assert_eq!(workspace.config_bytes(), before);
         assert_eq!(
@@ -3702,7 +3706,8 @@ permissions = ["http_client"]
             prompter.confirm_prompts.is_empty(),
             "refused before the summary, so nothing is asked"
         );
-        assert!(workspace.installed_packages().is_empty());
+        let installed = workspace.installed_packages();
+        assert!(installed.is_empty(), "{installed:?}");
         assert_eq!(workspace.config_bytes(), before);
         server.verify().await;
     }
@@ -3913,7 +3918,8 @@ permissions = ["http_client"]
                 reason: Refusal::NoIntegrityHash,
             }]
         );
-        assert!(workspace.installed_packages().is_empty());
+        let installed = workspace.installed_packages();
+        assert!(installed.is_empty(), "{installed:?}");
         assert_eq!(workspace.config_bytes(), before);
         assert!(
             server
@@ -4033,7 +4039,8 @@ permissions = ["http_client"]
             "the refusal names the install that accepts the package anyway, addressed to \
              this configuration: {output}"
         );
-        assert!(workspace.installed_packages().is_empty());
+        let installed = workspace.installed_packages();
+        assert!(installed.is_empty(), "{installed:?}");
         assert!(workspace.config.plugins.entries.is_empty());
         assert_eq!(workspace.config_bytes(), before);
         server.verify().await;
@@ -4127,6 +4134,52 @@ permissions = ["http_client"]
         assert!(
             row_on_disk(&workspace.config_on_disk(), name).is_some(),
             "the legacy row is on disk"
+        );
+    }
+
+    /// A package whose row the runtime refuses is reported once, by the
+    /// readiness lines with the resolver's reason, and not also as a package
+    /// that does not load, so `load_failure_line` stays silent for it.
+    #[tokio::test]
+    async fn a_refused_configuration_is_not_reported_as_a_load_failure() {
+        let mut workspace = Workspace::new();
+        let manifest = "name = \"tool-fixture\"\nversion = \"0.1.0\"\n\
+                        wasm_path = \"tool-fixture.wasm\"\ncapabilities = [\"tool\"]\n\
+                        permissions = []\n";
+        install_with_manifest(&workspace, FIXTURE_NAME, manifest);
+        workspace
+            .config
+            .plugins
+            .entries
+            .push(crate::config::schema::PluginEntryConfig {
+                name: instance_key_of(manifest),
+                config: HashMap::from([("label".to_string(), "masked".to_string())]),
+                ..Default::default()
+            });
+        let host =
+            crate::plugin_host_with_configured_security(&workspace.config).expect("plugin host");
+        let info = host
+            .get_plugin(FIXTURE_NAME)
+            .expect("the package is installed");
+        let limits = zeroclaw_runtime::plugin_runtime::plugin_limits(&workspace.config);
+
+        let status = crate::installed_plugin_load_status(&host, &info, limits, &workspace.config)
+            .await
+            .expect("the verdict is reported");
+        assert!(
+            matches!(status, crate::PluginLoadStatus::ConfigRefused { .. }),
+            "{status:?}"
+        );
+        assert_eq!(
+            Box::pin(load_failure_line(&workspace.config, &host, FIXTURE_NAME)).await,
+            None
+        );
+        let lines = package_readiness(&workspace.config, &host, FIXTURE_NAME, None);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("has configured values but declares no config_schema")),
+            "the readiness lines report the refusal: {lines:#?}"
         );
     }
 
@@ -4614,7 +4667,8 @@ type = "string"
         );
         assert_eq!(workspace.config_bytes(), before);
         assert_eq!(phase.apply_failed_headline(&workspace.config), None);
-        assert!(phase.readiness_lines(&workspace.config).await.is_empty());
+        let readiness = phase.readiness_lines(&workspace.config).await;
+        assert!(readiness.is_empty(), "{readiness:?}");
         server.verify().await;
     }
 
@@ -5043,7 +5097,8 @@ capabilities = ["tool"]
             );
             assert!(workspace.config.plugins.entries.is_empty());
             assert_eq!(workspace.config_bytes(), before);
-            assert!(phase.readiness_lines(&workspace.config).await.is_empty());
+            let readiness = phase.readiness_lines(&workspace.config).await;
+            assert!(readiness.is_empty(), "{readiness:?}");
             assert!(
                 server
                     .received_requests()
@@ -6788,7 +6843,7 @@ enum = ["", "auto"]
         prompter.assert_done();
         assert_eq!(exit, RowExit::Done);
         assert!(row.visited(), "continuing without plugins is a choice");
-        assert!(row.selected.is_empty());
+        assert!(row.selected.is_empty(), "{:?}", row.selected);
         assert!(prompter.output().contains("HTTP 500"));
         server.verify().await;
     }
@@ -6865,7 +6920,7 @@ enum = ["", "auto"]
     fn every_plugins_step_string_formats_with_its_placeables() {
         let english = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                .join("crates/zeroclaw-i18n/locales/en/cli.ftl"),
         )
         .expect("read the English CLI catalogue");
         let english = english.as_str();

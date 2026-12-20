@@ -9,49 +9,20 @@ use zeroclaw_macros::Configurable;
 
 // ── Agent config types ──────────────────────────────────────────
 
-/// How deeply the model should reason for a given message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
-pub enum ThinkingLevel {
-    Off,
-    Minimal,
-    Low,
-    #[default]
-    Medium,
-    High,
-    Max,
-}
+pub use zeroclaw_api::model_provider::ThinkingLevel;
 
 impl HasPropKind for ThinkingLevel {
     const PROP_KIND: PropKind = PropKind::Enum;
 }
 
-impl ThinkingLevel {
-    pub fn from_str_insensitive(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "off" | "none" => Some(Self::Off),
-            "minimal" | "min" => Some(Self::Minimal),
-            "low" => Some(Self::Low),
-            "medium" | "med" | "default" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "max" | "maximum" => Some(Self::Max),
-            _ => None,
-        }
-    }
+/// Configuration-owned token-budget policy for a neutral thinking level.
+pub trait ThinkingLevelBudget {
+    /// Default native token budget, when the level has a budget policy.
+    fn default_budget_tokens(&self) -> Option<u32>;
+}
 
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Max => "max",
-        }
-    }
-
-    pub fn default_budget_tokens(&self) -> Option<u32> {
+impl ThinkingLevelBudget for ThinkingLevel {
+    fn default_budget_tokens(&self) -> Option<u32> {
         match self {
             Self::Off | Self::Minimal | Self::Low | Self::Medium => None,
             Self::High => Some(10_000),
@@ -103,7 +74,8 @@ impl ThinkingDisplayMode {
 pub struct ThinkingConfig {
     #[serde(default)]
     pub default_level: ThinkingLevel,
-    /// Enables provider-native thinking parameters when the selected level has a budget.
+    /// Enables provider-native thinking. Budgeted levels retain their token
+    /// budgets; supported OpenAI models receive reasoning effort for every level.
     #[serde(default)]
     pub native_thinking: bool,
     #[serde(default)]
@@ -127,7 +99,7 @@ impl Default for ThinkingConfig {
 
 impl ThinkingConfig {
     pub fn budget_tokens_for(&self, level: ThinkingLevel) -> Option<u32> {
-        // Guard: only levels that have a built-in budget can use native thinking.
+        // Only budgeted levels can use the token-budget payload.
         let default = level.default_budget_tokens()?;
         Some(
             self.budget_tokens
@@ -172,8 +144,18 @@ pub struct HistoryPrunerConfig {
     pub enabled: bool,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: usize,
+    /// No effect; nothing reads it. Use `max_history_messages` to keep recent turns.
+    ///
+    /// The key is still accepted so existing configs keep loading. To bound
+    /// context by size instead, use `max_context_tokens` or
+    /// `context_compact_ratio`.
     #[serde(default = "default_keep_recent")]
     pub keep_recent: usize,
+    /// No effect; nothing reads it. Use `keep_tool_context_turns` instead.
+    ///
+    /// The key is still accepted so existing configs keep loading.
+    /// `keep_tool_context_turns` sets how many earlier turns keep their tool
+    /// calls and results.
     #[serde(default = "default_collapse")]
     pub collapse_tool_results: bool,
 }
@@ -263,6 +245,7 @@ fn default_eval_max_retries() -> u32 {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent.eval"]
 pub struct EvalConfig {
+    /// Reserved for in-loop response scoring. Only false is supported.
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_min_quality_score")]
@@ -288,9 +271,7 @@ fn default_eval_mode() -> String {
     "replay".to_string()
 }
 
-/// Configuration for the agent evaluation harness (`[eval]`), surfaced via the
-/// `zeroclaw eval` command. Distinct from `[agent.eval]`, which is the in-loop
-/// response-quality scorer.
+/// Suite and mode defaults for `zeroclaw eval run`.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "eval"]
@@ -350,13 +331,16 @@ fn default_tool_result_retrim_chars() -> usize {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent.context_compression"]
 pub struct ContextCompressionConfig {
-    /// The runtime context compressor was removed; no runtime execution path
-    /// consumes this flag, so setting it to `true` currently has no effect.
-    /// Defaults to `false` to match actual runtime behavior;
-    /// `Config::collect_warnings` reads an explicit `true` only to report
-    /// `context_compression_unsupported`.
+    /// Turn-end summary compaction: once a turn's input reaches
+    /// `threshold_ratio` of the context budget, older whole turns are replaced
+    /// by one model-written summary instead of being dropped. Applies to agent
+    /// sessions and the interactive CLI; channel conversations still trim
+    /// without summarizing. Uses the agent's own model. A failed summary
+    /// leaves history to the regular budget trim. Default: `false`.
     #[serde(default = "default_cc_enabled")]
     pub enabled: bool,
+    /// Fraction of the context budget (`(0, 1]`) at which summary compaction
+    /// fires. Falls back to the model window when the budget is `0`.
     #[serde(default = "default_threshold_ratio")]
     pub threshold_ratio: f64,
     #[serde(default = "default_protect_first_n")]
@@ -365,20 +349,22 @@ pub struct ContextCompressionConfig {
     pub protect_last_n: usize,
     #[serde(default = "default_cc_max_passes")]
     pub max_passes: u32,
+    /// Upper bound on the summary text kept in history.
     #[serde(default = "default_summary_max_chars")]
     pub summary_max_chars: usize,
+    /// Upper bound on the transcript sent to the summarizer; the oldest text
+    /// is cut first.
     #[serde(default = "default_source_max_chars")]
     pub source_max_chars: usize,
+    /// Deadline for the summarizer call; `0` disables it.
     #[serde(default = "default_cc_timeout_secs")]
     pub timeout_secs: u64,
     /// Summarizer provider as a `<type>.<alias>` reference into `providers.models`.
     #[serde(default)]
     pub summary_provider: crate::providers::ModelProviderRef,
-    /// DEPRECATED bare model id retained as a compatibility fallback.
-    #[serde(default)]
-    pub summary_model: Option<String>,
     #[serde(default = "default_identifier_policy")]
     pub identifier_policy: String,
+    /// Per-tool-result cap inside the summarizer transcript.
     #[serde(default = "default_tool_result_retrim_chars")]
     pub tool_result_retrim_chars: usize,
     #[serde(default)]
@@ -397,7 +383,6 @@ impl Default for ContextCompressionConfig {
             source_max_chars: default_source_max_chars(),
             timeout_secs: default_cc_timeout_secs(),
             summary_provider: crate::providers::ModelProviderRef::default(),
-            summary_model: None,
             identifier_policy: default_identifier_policy(),
             tool_result_retrim_chars: default_tool_result_retrim_chars(),
             tool_result_trim_exempt: Vec::new(),
@@ -582,7 +567,11 @@ pub struct EmailConfig {
     pub imap_port: u16,
     #[serde(default = "default_imap_folder")]
     pub imap_folder: String,
-    pub smtp_host: String,
+    /// SMTP relay host. Optional: when omitted (or blank) the channel stays
+    /// read-write on IMAP (inbound processing, flag updates) but refuses to
+    /// send, so an operator can grant mailbox access without outbound email.
+    #[serde(default)]
+    pub smtp_host: Option<String>,
     #[serde(default = "default_smtp_port")]
     pub smtp_port: u16,
     #[serde(default = "default_true")]
@@ -590,12 +579,18 @@ pub struct EmailConfig {
     #[serde(default)]
     pub smtp_username: Option<String>,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     #[serde(default)]
     pub smtp_password: Option<String>,
     pub username: String,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub password: String,
-    pub from_address: String,
+    /// From identity for outbound mail. Optional for the same reason as
+    /// `smtp_host`: outbound sending requires both, and inbound-only channels
+    /// never build an outbound message.
+    #[serde(default)]
+    pub from_address: Option<String>,
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_secs: u64,
     /// Polling interval used when the IMAP server does not advertise the IDLE
@@ -623,6 +618,14 @@ pub struct EmailConfig {
     /// When true, the daemon observes new mail but never modifies any IMAP flag.
     #[serde(default)]
     pub observer_mode: bool,
+    /// When true, a reply quotes the message it answers below the agent's
+    /// text, the way mail clients do: an `On <date>, <sender> wrote:` line,
+    /// then the original as `>` lines in the plain-text part and as a
+    /// blockquote in the HTML part. Only messages this channel has received
+    /// since it started can be quoted; a reply to anything else goes out
+    /// without a quote.
+    #[serde(default)]
+    pub quote_original: bool,
 }
 
 impl ChannelConfig for EmailConfig {
@@ -641,14 +644,14 @@ impl Default for EmailConfig {
             imap_host: String::new(),
             imap_port: default_imap_port(),
             imap_folder: default_imap_folder(),
-            smtp_host: String::new(),
+            smtp_host: None,
             smtp_port: default_smtp_port(),
             smtp_tls: true,
             smtp_username: None,
             smtp_password: None,
             username: String::new(),
             password: String::new(),
-            from_address: String::new(),
+            from_address: None,
             idle_timeout_secs: default_idle_timeout(),
             poll_interval_secs: default_poll_interval_secs(),
             default_subject: default_subject(),
@@ -657,6 +660,67 @@ impl Default for EmailConfig {
             html_body: true,
             oauth2: None,
             observer_mode: false,
+            quote_original: false,
+        }
+    }
+}
+
+/// Configuration state of the outbound SMTP pair on an [`EmailConfig`].
+///
+/// `smtp_host` and `from_address` are both optional so an IMAP-only mailbox
+/// can be read without granting send access, and sending needs BOTH. This is
+/// the single definition of that rule: the channel gate (`send`, `listen`'s
+/// inbound-only notice, `supports_outbound_send`) and the
+/// `email_smtp_partially_configured` warning both classify through it, so
+/// `config validate` and the runtime cannot drift into disagreeing about
+/// whether an alias can send. Blank values count as unset so a legacy
+/// `field = ""` stays inbound-only instead of pointing SMTP at an empty host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundSmtp {
+    /// Both halves are set: the channel can send.
+    Configured,
+    /// Neither half is set: the supported inbound-only mode.
+    InboundOnly,
+    /// Exactly one half is set, so the operator configured sending that the
+    /// channel cannot perform. Values are the TOML keys under the alias.
+    Partial {
+        /// The half that is set.
+        set: &'static str,
+        /// The half that is missing.
+        missing: &'static str,
+    },
+}
+
+impl EmailConfig {
+    /// Whether this alias can send mail.
+    ///
+    /// The canonical answer to "is outbound configured": `EmailChannel` gates
+    /// `send`, its startup notice and `supports_outbound_send` on this, and
+    /// `validate_email_smtp_semantics` reads the same classification, so the
+    /// warning cannot claim sending is disabled for an alias that can send.
+    #[must_use]
+    pub fn outbound_smtp_configured(&self) -> bool {
+        matches!(self.outbound_smtp(), OutboundSmtp::Configured)
+    }
+
+    /// Classify the outbound SMTP pair. See [`OutboundSmtp`].
+    #[must_use]
+    pub(crate) fn outbound_smtp(&self) -> OutboundSmtp {
+        let set = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
+        match (
+            set(self.smtp_host.as_deref()),
+            set(self.from_address.as_deref()),
+        ) {
+            (true, true) => OutboundSmtp::Configured,
+            (false, false) => OutboundSmtp::InboundOnly,
+            (true, false) => OutboundSmtp::Partial {
+                set: "smtp_host",
+                missing: "from_address",
+            },
+            (false, true) => OutboundSmtp::Partial {
+                set: "from_address",
+                missing: "smtp_host",
+            },
         }
     }
 }
@@ -680,10 +744,13 @@ pub struct GmailPushConfig {
     pub label_filter: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_token: String,
     #[serde(default)]
     pub webhook_url: String,
     #[serde(default)]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_secret: String,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
@@ -726,6 +793,7 @@ pub struct ClawdTalkConfig {
     #[serde(default)]
     pub enabled: bool,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub api_key: String,
     pub connection_id: String,
     pub from_number: String,
@@ -733,6 +801,7 @@ pub struct ClawdTalkConfig {
     pub allowed_destinations: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_secret: Option<String>,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
@@ -795,6 +864,8 @@ pub struct VoiceCallConfig {
     #[serde(default)]
     pub model_provider: VoiceProvider,
     pub account_id: String,
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub auth_token: String,
     pub from_number: String,
     #[serde(default = "default_webhook_port")]
@@ -907,6 +978,44 @@ mod tests {
     }
 
     #[test]
+    fn email_outbound_smtp_classification_is_single_source() {
+        let cfg = |host: Option<&str>, from: Option<&str>| EmailConfig {
+            smtp_host: host.map(str::to_string),
+            from_address: from.map(str::to_string),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            cfg(Some("smtp.example.com"), Some("bot@example.com")).outbound_smtp(),
+            OutboundSmtp::Configured
+        );
+        assert_eq!(cfg(None, None).outbound_smtp(), OutboundSmtp::InboundOnly);
+        assert_eq!(
+            cfg(Some("smtp.example.com"), None).outbound_smtp(),
+            OutboundSmtp::Partial {
+                set: "smtp_host",
+                missing: "from_address"
+            }
+        );
+        assert_eq!(
+            cfg(None, Some("bot@example.com")).outbound_smtp(),
+            OutboundSmtp::Partial {
+                set: "from_address",
+                missing: "smtp_host"
+            }
+        );
+
+        // Blank counts as unset, matching the legacy `field = ""` handling that
+        // keeps such configs inbound-only rather than relaying to an empty host.
+        assert_eq!(
+            cfg(Some("   "), Some("")).outbound_smtp(),
+            OutboundSmtp::InboundOnly
+        );
+        assert!(!cfg(Some("   "), Some("bot@example.com")).outbound_smtp_configured());
+        assert!(cfg(Some("smtp.example.com"), Some("bot@example.com")).outbound_smtp_configured());
+    }
+
+    #[test]
     fn thinking_level_from_str_canonical_aliases() {
         let cases = [
             ("off", ThinkingLevel::Off),
@@ -987,11 +1096,7 @@ mod tests {
         assert_eq!(ThinkingLevel::Max.default_budget_tokens(), Some(50_000));
     }
 
-    // The runtime context compressor was removed; nothing reads
-    // `context_compression` at runtime anymore, so the default must be
-    // `false` (a `true` default would mislead users into thinking the
-    // knob does something). See `context_compression_unsupported` in
-    // `schema.rs` for the companion validation warning.
+    // Summary compaction spends extra model calls, so it stays opt-in.
     #[test]
     fn context_compression_config_defaults_to_disabled() {
         assert!(!ContextCompressionConfig::default().enabled);
@@ -1000,5 +1105,75 @@ mod tests {
     #[test]
     fn thinking_level_default_is_medium() {
         assert_eq!(ThinkingLevel::default(), ThinkingLevel::Medium);
+    }
+
+    #[test]
+    fn thinking_profiles_save_and_reload_every_native_level_without_changing_budgets() {
+        use crate::schema::{Config, RuntimeProfileConfig};
+        let mut config = Config::default();
+        for level in [
+            ThinkingLevel::Off,
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Max,
+        ] {
+            config.runtime_profiles.insert(
+                level.as_str().into(),
+                RuntimeProfileConfig {
+                    thinking: ThinkingConfig {
+                        default_level: level,
+                        native_thinking: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let reloaded: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for (name, profile) in config.runtime_profiles {
+            let actual = &reloaded.runtime_profiles[&name].thinking;
+            assert_eq!(actual.default_level, profile.thinking.default_level);
+            assert_eq!(actual.native_thinking, profile.thinking.native_thinking);
+            assert_eq!(
+                actual.budget_tokens_for(actual.default_level),
+                profile
+                    .thinking
+                    .budget_tokens_for(profile.thinking.default_level)
+            );
+        }
+    }
+
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn thinking_level_schema_variants_retain_the_existing_values() {
+        assert_eq!(
+            crate::helpers::enum_variants::<ThinkingLevel>(),
+            "off, minimal, low, medium, high, max"
+        );
+        let _: zeroclaw_api::model_provider::ThinkingLevel = ThinkingLevel::Low;
+    }
+
+    /// The exported schema marks these `#[secret]` fields `x-secret`, which the
+    /// generated config reference reads to show them as secrets.
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn voice_call_and_gmail_push_credentials_are_x_secret_in_the_schema() {
+        let voice = schemars::schema_for!(VoiceCallConfig).to_value();
+        assert_eq!(
+            voice["properties"]["auth_token"]["x-secret"],
+            serde_json::json!(true),
+            "channels.voice_call.<alias>.auth_token"
+        );
+        let gmail = schemars::schema_for!(GmailPushConfig).to_value();
+        assert_eq!(
+            gmail["properties"]["webhook_secret"]["x-secret"],
+            serde_json::json!(true),
+            "channels.gmail_push.<alias>.webhook_secret"
+        );
     }
 }

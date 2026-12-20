@@ -133,6 +133,21 @@ because verifying compiles and instantiates every component. A skill bundle
 ships no component, so it is reported as not applicable rather than as a
 failure.
 
+A package that signature policy refuses at discovery is still installed, and
+both commands say so instead of reporting it as missing. `plugin list --verify`
+annotates its row with `not loaded:` and admission's refusal reason, and
+`plugin info` prints the refusal, names `signature_mode = strict` as the
+setting behind it, and exits non-zero, because the package is present but the
+agent cannot call it.
+
+For a tool plugin whose component instantiates, both commands also apply the
+check the runtime makes on the tool's configuration before it registers the
+tool. `plugin remove` keeps the package's `[[plugins.entries]]` row and its
+values, so a reinstall can meet values its manifest does not accept: any value
+at all when the new package declares no `config_schema`. The runtime skips such
+a tool, so the verdict is that it does not load, with the runtime's reason and
+the row that holds the values.
+
 ### Recovering an incomplete installation
 
 `zeroclaw plugin install` builds a package in a unique hidden transaction
@@ -155,9 +170,11 @@ unlink, or the transaction entry if its package is absent or was already removed
 The message does not claim the original payload is still intact. Cleanup checks
 treat a replaced or removed plugins root or coordination lock as a namespace
 refusal before continuing. The reported hidden transaction belongs to this failed
-install and does not block a later one: `plugin remove` does not sweep it while no
-package of that name exists, so once no install is running you may inspect and
-delete that specific transaction by hand.
+install and does not block a later one. The next `plugin install` of that name
+removes it once no process holds its lease and whatever stopped the cleanup is
+resolved. `plugin remove` does not sweep it while no package of that name exists,
+so to clear it without installing, inspect and delete that specific transaction
+by hand once no install is running.
 
 Earlier builds wrote straight into the final directory, creating it and then
 writing `manifest.toml` first, so an interrupted install could leave an empty
@@ -166,6 +183,28 @@ Discovery skips such a directory, so it is not an installed package, yet it
 still holds the name. `zeroclaw plugin install` never overwrites anything
 already at a package name: it refuses and names
 `zeroclaw plugin remove <name>` as the recovery.
+
+For a package the host has loaded, `plugin remove` deletes the directory the
+package was loaded from, which need not carry the package's name, for example
+after a manual move. It claims that directory in a hidden recovery transaction,
+checks that it still holds the manifest and component the host loaded, and
+deletes it through the claim. A directory that only sits at the package's name
+is not touched. A package replaced on disk since the host loaded it is put back
+and the remove is refused. Like recovery, this needs the atomic no-replace move
+described above, and refuses where the platform or filesystem cannot provide
+one.
+
+A remove that stops after claiming the directory but before deleting it, or
+that cannot put back a directory that changed since it was loaded (it reports
+the retained files), leaves what it claimed in a hidden recovery transaction
+that records only the package name. The next `plugin remove <name>` puts that
+back at `<plugins_dir>/<name>`, not in the directory it was loaded from, and
+refuses for as long as something else occupies `<name>`. To finish, move
+whatever is at `<name>` aside and run `zeroclaw plugin remove <name>` twice:
+the first run puts the package back at `<name>` and leaves it there, because
+the host did not load it from there, and the second run removes it. Then move
+the other directory back if you still need it. A delete that had already begun
+is finished by the next remove instead.
 
 For a name the host has not loaded, `plugin remove` claims the selected
 directory generation in a hidden recovery transaction and applies the same
@@ -192,7 +231,13 @@ retained, and the command reports their paths. A PID in a filename does not
 prove abandonment. These retained stages do not prevent a fresh install after
 the incomplete final package is recovered. If no final package exists,
 `plugin remove` does not sweep staging directories, unless it finishes a
-delete that an earlier `plugin remove` had begun.
+delete that an earlier `plugin remove` had begun. An install stopped before it
+published its package leaves only such a stage, and the next `plugin install`
+of that name clears it before staging its own. Active and legacy stages are
+left as they are. An install whose source is inside one of that name's stages,
+such as the staged copy a failed install reports keeping, is refused before
+anything is cleared, whatever path names the source. To install that copy,
+copy the package out of the stage first and install from the copy.
 
 Other occupants are refused, and the command prints why: a symlink or a
 file at the name, a directory that holds files but no `manifest.toml`, one
