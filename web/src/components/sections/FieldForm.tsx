@@ -872,7 +872,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     ref,
   ) {
     const configDraft = useConfigDraft();
-    const { reconcileSavedInputs, subscribeToSave } = configDraft;
+    const { discardGeneration, reconcileSavedInputs, subscribeToSave } = configDraft;
     const [entries, setEntries] = useState<ListResponseEntry[]>([]);
     const loadVersion = useRef(0);
     const [fieldErrors, setFieldErrors] = useState<
@@ -940,26 +940,51 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       [schema],
     );
 
-    const reload = useCallback(async (showLoading = true, refreshedBy?: ReadonlySet<string>) => {
+    // Monotonic clock so a list request that started before a successful
+    // enable-toggle can still apply, while the just-saved pill is preserved.
+    const loadClock = useRef(0);
+    const enabledOverride = useRef<{
+      path: string;
+      value: string;
+      savedAt: number;
+    } | null>(null);
+    // A failed discard refresh may keep fields usable only with a known baseline.
+    const baselineCurrent = useRef(false);
+
+    const reload = useCallback(async (
+      showLoading = true,
+      refreshedBy?: ReadonlySet<string>,
+      keepBaselineOnError = false,
+    ) => {
+      const startedAt = ++loadClock.current;
       const version = ++loadVersion.current;
+      if (!keepBaselineOnError) baselineCurrent.current = false;
       if (showLoading) setLoading(true);
       try {
         const resp = await listProps(prefix);
         if (version === loadVersion.current) {
-          setEntries(resp.entries);
+          const override = enabledOverride.current;
+          let nextEntries = resp.entries;
+          if (override && startedAt < override.savedAt) {
+            nextEntries = nextEntries.map((e) =>
+              e.path === override.path ? { ...e, populated: true, value: override.value } : e,
+            );
+          } else if (override && startedAt >= override.savedAt) {
+            enabledOverride.current = null;
+          }
+          setEntries(nextEntries);
           setLoadError(null);
+          baselineCurrent.current = true;
           // Only an applied server read can prove a staged input is already saved.
-          reconcileSavedInputs(savedDraftInputs(resp.entries), refreshedBy);
+          reconcileSavedInputs(savedDraftInputs(nextEntries), refreshedBy);
         }
       } catch (e) {
         if (version !== loadVersion.current) return;
-        if (e instanceof ApiError) {
-          setLoadError(`[${e.envelope.code}] ${e.envelope.message}`);
-        } else {
-          setLoadError(
-            `${t("fieldform.load_failed_prefix")}${prefix}: ${e instanceof Error ? e.message : String(e)}`,
-          );
-        }
+        const message = e instanceof ApiError
+          ? `[${e.envelope.code}] ${e.envelope.message}`
+          : `${t("fieldform.load_failed_prefix")}${prefix}: ${e instanceof Error ? e.message : String(e)}`;
+        if (keepBaselineOnError && baselineCurrent.current) setTopError(message);
+        else setLoadError(message);
       } finally {
         if (version === loadVersion.current) setLoading(false);
       }
@@ -989,6 +1014,18 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       }
       return inputs;
     }, [entries, configDraft.drafts]);
+
+    // Discard all empties the shared store, so the fields already show the
+    // last applied values. Refresh in the background without unmounting them.
+    const seenDiscardGeneration = useRef(discardGeneration);
+    useEffect(() => {
+      if (discardGeneration === seenDiscardGeneration.current) return;
+      seenDiscardGeneration.current = discardGeneration;
+      setTopError(null);
+      setFieldErrors({});
+      setSavedAt(null);
+      void reload(false, undefined, true);
+    }, [discardGeneration, reload]);
 
     const actionableEntries = useMemo(() => {
       if (!scopeActionsToIncludedPaths || !includePath) return entries;
@@ -1430,6 +1467,17 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                 enabled={entryValue(enabledEntry) === "true"}
                 onChange={(next) => {
                   const nextStr = next ? "true" : "false";
+                  // Do not bump loadVersion or start a new list request:
+                  // an in-flight Discard all (or section Save) GET must still
+                  // finish so other fields update and loading can clear. A
+                  // GET that started before this save would otherwise restore
+                  // the old pill; remember the saved value and re-apply it
+                  // when that response arrives.
+                  enabledOverride.current = {
+                    path: enabledEntry.path,
+                    value: nextStr,
+                    savedAt: ++loadClock.current,
+                  };
                   setEntries((prev) =>
                     prev.map((e) =>
                       e.path === enabledEntry.path
