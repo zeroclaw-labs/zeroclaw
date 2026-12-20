@@ -1,11 +1,9 @@
 //! Channel implementations and orchestration for messaging platform integrations.
 
-#![allow(
-    clippy::to_string_in_format_args,
-    clippy::useless_format,
-    clippy::explicit_auto_deref
-)]
 #![cfg_attr(feature = "channel-matrix", recursion_limit = "256")]
+// Release builds abort on panic, so a `&text[a..b]` that misses a character
+// boundary ends the daemon. Slice with `get`, `split_once` and friends.
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod allowlist;
 // Ungated: the reader-aligned paired-identity writer is now shared by every
@@ -27,8 +25,6 @@ pub mod util;
 pub mod acp_channel;
 pub mod cli;
 pub mod link_enricher;
-pub mod transcription;
-pub mod tts;
 pub mod voice;
 
 // Feature-gated channels

@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use cpal::Sample;
 use tokio::sync::mpsc;
 
-use crate::transcription::TranscriptionManager;
 use zeroclaw_config::schema::TranscriptionConfig;
 use zeroclaw_config::schema::VoiceWakeConfig;
+use zeroclaw_providers::transcription::TranscriptionManager;
 
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 
@@ -533,7 +533,6 @@ pub fn encode_wav_from_f32(samples: &[f32], sample_rate: u32, channels: u16) -> 
     let bits_per_sample: u16 = 16;
     let byte_rate = u32::from(channels) * sample_rate * u32::from(bits_per_sample) / 8;
     let block_align = channels * bits_per_sample / 8;
-    #[allow(clippy::cast_possible_truncation)]
     let data_len = (samples.len() * 2) as u32; // 16-bit = 2 bytes per sample; max ~25 MB
     let file_len = 36 + data_len;
 
@@ -560,7 +559,6 @@ pub fn encode_wav_from_f32(samples: &[f32], sample_rate: u32, channels: u16) -> 
 
     for &sample in samples {
         let clamped = sample.clamp(-1.0, 1.0);
-        #[allow(clippy::cast_possible_truncation)]
         let pcm16 = (clamped * 32767.0) as i16; // clamped to [-1,1] so fits i16
         buf.extend_from_slice(&pcm16.to_le_bytes());
     }

@@ -272,8 +272,8 @@ fn build_review_input(failed_slugs: &[String]) -> String {
 }
 
 /// `nudge_interval_iterations == 0` disables iteration-based triggering.
-/// Otherwise, count `role == "tool"` messages in history — each represents a
-/// completed tool call. Fire if we've crossed the threshold.
+/// Otherwise, count completed tool rounds in history and fire once the
+/// threshold is crossed.
 fn should_trigger(history: &[ChatMessage], threshold: u32) -> bool {
     if threshold == 0 {
         return false;
@@ -281,8 +281,20 @@ fn should_trigger(history: &[ChatMessage], threshold: u32) -> bool {
     count_tool_iterations(history) >= threshold as usize
 }
 
+/// Native tool delivery stores one `role == "tool"` message per completed
+/// call. Prompt-mode providers (XML `<tool_call>` text instead of native tool calls)
+/// have no tool role: a whole round comes back as one `user` message that
+/// starts with the `[Tool results]` carrier prefix. Count those too, or the
+/// review never fires for providers without native tool calling.
 fn count_tool_iterations(history: &[ChatMessage]) -> usize {
-    history.iter().filter(|m| m.role == "tool").count()
+    history
+        .iter()
+        .filter(|m| {
+            m.role == "tool"
+                || (m.role == "user"
+                    && zeroclaw_api::tool_carrier::is_prompt_tool_carrier(&m.content))
+        })
+        .count()
 }
 
 fn summarize_actions(
@@ -323,7 +335,7 @@ fn summarize_actions(
         // Use floor_char_boundary to avoid panicking on multi-byte chars.
         let max = 80.min(first_line.len());
         let end = first_line.floor_char_boundary(max);
-        first_line[..end].to_string()
+        first_line.get(..end).unwrap_or_default().to_string()
     }
 }
 
@@ -343,10 +355,9 @@ fn extract_action_summary(receipt: &str) -> Option<String> {
 }
 
 fn extract_quoted_slug(s: &str) -> Option<String> {
-    let start = s.find('\'')?;
-    let rest = &s[start + 1..];
-    let end = rest.find('\'')?;
-    Some(rest[..end].to_string())
+    let (_, rest) = s.split_once('\'')?;
+    let (slug, _) = rest.split_once('\'')?;
+    Some(slug.to_string())
 }
 
 #[cfg(test)]
@@ -371,6 +382,51 @@ mod tests {
             msg("tool", "ok"),
         ];
         assert_eq!(count_tool_iterations(&history), 2);
+    }
+
+    #[test]
+    fn count_tool_iterations_counts_prompt_mode_tool_result_carriers() {
+        let history = vec![
+            msg("system", "..."),
+            msg("user", "go"),
+            msg("assistant", "<tool_call>{}</tool_call>"),
+            msg(
+                "user",
+                "[Tool results]\n[Tool attachments: 0]\n<tool_result>a</tool_result>",
+            ),
+            msg("assistant", "<tool_call>{}</tool_call>"),
+            msg(
+                "user",
+                "[Tool results]\n[Tool attachments: 0]\n<tool_result>b</tool_result>",
+            ),
+            msg("user", "a plain follow-up question"),
+        ];
+        assert_eq!(count_tool_iterations(&history), 2);
+        assert!(should_trigger(&history, 2));
+        assert!(!should_trigger(&history, 3));
+    }
+
+    #[test]
+    fn count_ignores_assistant_messages_that_start_with_carrier_prefix() {
+        let history = vec![
+            msg("assistant", "[Tool results]\nquoted by the model"),
+            msg("user", "[Tool results]\nreal round"),
+        ];
+        assert_eq!(count_tool_iterations(&history), 1);
+    }
+
+    #[test]
+    fn count_mixes_native_and_prompt_mode_rounds() {
+        let history = vec![
+            msg("tool", "native result"),
+            msg("assistant", "<tool_call>{}</tool_call>"),
+            msg("user", "[Tool results]\nprompt round"),
+            msg("tool", "native result"),
+            msg("user", "plain user text"),
+        ];
+        assert_eq!(count_tool_iterations(&history), 3);
+        assert!(should_trigger(&history, 3));
+        assert!(!should_trigger(&history, 4));
     }
 
     #[test]

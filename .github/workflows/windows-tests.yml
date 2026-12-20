@@ -229,21 +229,30 @@ jobs:
             # receipt-bound late_tool_search tests ignore themselves without
             # the fixture receipt that only the Linux plugin job prepares.
             cargo nextest run --locked --no-fail-fast \
-              -p zeroclaw-runtime \
+              -p zeroclaw-kernel \
               --features plugins-wasm-cranelift \
               --lib \
               live_agent_plugin_tool_observes_config_reload_after_construction 2>&1 | tee "$plugin_runtime_config_log"
             plugin_runtime_config_status=${PIPESTATUS[0]}
             cargo nextest run --locked --no-fail-fast \
-              -p zeroclaw-runtime \
+              -p zeroclaw-kernel \
               --features plugins-wasm-cranelift \
               --lib \
               plugin_runtime:: \
+              tools::tests::colliding_plugin 2>&1 | tee "$plugin_runtime_admission_log"
+            plugin_kernel_admission_status=${PIPESTATUS[0]}
+            cargo nextest run --locked --no-fail-fast \
+              -p zeroclaw-runtime \
+              --features plugins-wasm-cranelift \
+              --lib \
               tools::tests::shared_ceiling \
               tools::tests::repeated_loader \
               tools::tests::auto_discover \
-              tools::tests::colliding_plugin 2>&1 | tee "$plugin_runtime_admission_log"
+              tools::tests::colliding_plugin 2>&1 | tee -a "$plugin_runtime_admission_log"
             plugin_runtime_admission_status=${PIPESTATUS[0]}
+            if (( plugin_kernel_admission_status != 0 )); then
+              plugin_runtime_admission_status=$plugin_kernel_admission_status
+            fi
             cargo nextest run --locked --no-fail-fast \
               -p zeroclaw-gateway \
               --features plugins-wasm \
