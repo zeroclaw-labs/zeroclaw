@@ -10383,10 +10383,31 @@ mod tests {
 
         async fn chat(
             &self,
-            _: zeroclaw_providers::ChatRequest<'_>,
+            request: zeroclaw_providers::ChatRequest<'_>,
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            // The ordinary host now checks reply intent through structured
+            // chat. The classifier must not consume the turn's switch call.
+            if request.tools.is_none()
+                && request.messages.last().is_some_and(|message| {
+                    message.role == "user"
+                        && message.content.starts_with(
+                            "Decide whether the assistant should send any visible reply",
+                        )
+                })
+            {
+                return Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("REPLY".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                        input_tokens: Some(1),
+                        output_tokens: Some(1),
+                        ..Default::default()
+                    }),
+                    reasoning_content: None,
+                });
+            }
             assert_eq!(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
             Ok(zeroclaw_providers::ChatResponse {
                 text: None,
