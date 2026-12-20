@@ -94,7 +94,7 @@ pub trait HelpContext {
 // ── CtxBar ────────────────────────────────────────────────────────────────────
 
 use ratatui::{
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -104,10 +104,14 @@ use ratatui::{
 /// Returns `None` from `widget()` when there is nothing to show.
 pub struct CtxBar {
     pub input_tokens: Option<u64>,
+    /// Provenance of `input_tokens`, using the wire values of
+    /// `zeroclaw_api::agent::TokenCountSource`. Derived counts are prefixed with
+    /// `~` so they are not presented as provider-reported usage.
+    pub input_tokens_source: Option<String>,
     /// Preemptive-trim budget: the point where history trimming triggers.
     pub max_tokens: Option<u64>,
     /// Model's full context window. When present it is the bar denominator, and
-    /// `max_tokens` is drawn as a marker (`|`) inside the bar. When absent the
+    /// `max_tokens` is drawn as a marker (`◆`) inside the bar. When absent the
     /// bar falls back to filling toward `max_tokens` (legacy behavior).
     pub model_window: Option<u64>,
 }
@@ -115,13 +119,29 @@ pub struct CtxBar {
 impl CtxBar {
     pub fn new(
         input_tokens: Option<u64>,
+        input_tokens_source: Option<String>,
         max_tokens: Option<u64>,
         model_window: Option<u64>,
     ) -> Self {
         Self {
             input_tokens,
+            input_tokens_source,
             max_tokens,
             model_window,
+        }
+    }
+
+    /// `~` when the displayed count is derived, otherwise a space.
+    ///
+    /// Both a local estimate and a calibrated mix of provider usage plus a
+    /// local estimate are derived. Rendering either unmarked would present
+    /// them with the same authority as a provider-reported count. A dedicated
+    /// marker column keeps the derived and measured forms the same width, so
+    /// turning provenance on cannot shift the rest of the status bar.
+    fn approx_marker(&self) -> &'static str {
+        match self.input_tokens_source.as_deref() {
+            Some("estimate" | "calibrated") => "~",
+            _ => " ",
         }
     }
 
@@ -151,11 +171,12 @@ impl CtxBar {
                 if let Some(pos) = marker_pos
                     && let Some(cell) = cells.get_mut(pos.min(bar_width.saturating_sub(1)))
                 {
-                    *cell = '\u{2502}'; // │ trim-budget marker
+                    *cell = '◆'; // trim-budget marker
                 }
                 let bar: String = cells.into_iter().collect();
+                let approx = self.approx_marker();
                 let label = format!(
-                    " ctx: {:>7} / {:>7}  [{}]  {:.0}%",
+                    " ctx: {approx}{:>7} / {:>7}  [{}]  {approx}{:.0}%",
                     fmt_tokens(used),
                     fmt_tokens(total),
                     bar,
@@ -164,22 +185,19 @@ impl CtxBar {
                 (label, Some(pct))
             }
             (Some(used), None) => {
-                let label = format!(" ctx: {} tokens", fmt_tokens(used));
+                let label = format!(" ctx: {}{} tokens", self.approx_marker(), fmt_tokens(used));
                 (label, None)
             }
             _ => return None,
         };
 
-        let color = match pct_opt {
-            Some(p) if p >= 90.0 => Color::Red,
-            Some(p) if p >= 75.0 => Color::Yellow,
-            _ => Color::DarkGray,
+        let style = match pct_opt {
+            Some(p) if p >= 90.0 => crate::theme::status_error_style(),
+            Some(p) if p >= 75.0 => crate::theme::warn_style(),
+            _ => crate::theme::dim_style(),
         };
 
-        Some(Paragraph::new(Line::from(Span::styled(
-            text,
-            Style::default().fg(color),
-        ))))
+        Some(Paragraph::new(Line::from(Span::styled(text, style))))
     }
 }
 
@@ -213,18 +231,103 @@ mod context_bar_tests {
 
     #[test]
     fn model_window_is_denominator_and_budget_is_marker() {
-        let rendered = render(CtxBar::new(Some(100_000), Some(180_000), Some(200_000)));
+        let rendered = render(CtxBar::new(
+            Some(100_000),
+            None,
+            Some(180_000),
+            Some(200_000),
+        ));
         assert!(rendered.contains("100,000 / 200,000"));
-        assert!(rendered.contains('│'));
+        assert!(rendered.contains('◆'));
         assert!(rendered.contains("50%"));
     }
 
     #[test]
     fn missing_model_window_keeps_legacy_budget_denominator() {
-        let rendered = render(CtxBar::new(Some(16_000), Some(32_000), None));
+        let rendered = render(CtxBar::new(Some(16_000), None, Some(32_000), None));
         assert!(rendered.contains("16,000 /  32,000"));
-        assert!(!rendered.contains('│'));
+        assert!(!rendered.contains('◆'));
         assert!(rendered.contains("50%"));
+    }
+
+    #[test]
+    fn estimated_count_renders_an_approximation_marker() {
+        let rendered = render(CtxBar::new(
+            Some(100_000),
+            Some("estimate".to_string()),
+            Some(180_000),
+            Some(200_000),
+        ));
+        assert!(
+            rendered.contains("~100,000"),
+            "estimated count must be marked approximate: {rendered}"
+        );
+        assert!(
+            rendered.contains("~50%"),
+            "estimated percentage must be marked approximate: {rendered}"
+        );
+    }
+
+    #[test]
+    fn provider_reported_count_renders_without_an_approximation_marker() {
+        let rendered = render(CtxBar::new(
+            Some(100_000),
+            Some("provider".to_string()),
+            Some(180_000),
+            Some(200_000),
+        ));
+        assert!(rendered.contains("100,000 / 200,000"));
+        assert!(
+            !rendered.contains('~'),
+            "measured usage must not be marked approximate: {rendered}"
+        );
+        assert!(
+            rendered.contains(" ctx:  100,000 / 200,000"),
+            "measured form reserves the marker column so widths stay stable: {rendered}"
+        );
+    }
+
+    #[test]
+    fn calibrated_count_renders_an_approximation_marker() {
+        let rendered = render(CtxBar::new(
+            Some(90_000),
+            Some("calibrated".to_string()),
+            Some(128_000),
+            Some(200_000),
+        ));
+        assert!(
+            rendered.contains(" ctx: ~ 90,000 / 200,000"),
+            "a calibrated post-trim count must be marked approximate: {rendered}"
+        );
+        assert!(
+            rendered.contains("~45%"),
+            "a calibrated percentage must be marked approximate: {rendered}"
+        );
+    }
+
+    #[test]
+    fn unknown_provenance_is_not_marked_approximate() {
+        let rendered = render(CtxBar::new(
+            Some(100_000),
+            None,
+            Some(180_000),
+            Some(200_000),
+        ));
+        assert!(!rendered.contains('~'));
+    }
+
+    #[test]
+    fn estimated_count_without_a_denominator_is_still_marked() {
+        let rendered = render(CtxBar::new(
+            Some(4_200),
+            Some("estimate".to_string()),
+            None,
+            None,
+        ));
+        assert!(
+            rendered.contains("~4,200 tokens"),
+            "bare-count form must also mark estimates: {rendered}"
+        );
     }
 }
 
@@ -347,14 +450,67 @@ pub(crate) fn truncate_to_width(s: &str, width: usize) -> String {
     out
 }
 
-// ── PickerModal ─────────────────────────────────────────────────────────────
+// ── Panel lists and pickers ──────────────────────────────────────────────────
 
 use ratatui::{
     Frame,
     layout::Rect,
-    widgets::{Block, Borders, Clear, List, ListItem, ListState},
+    widgets::{Clear, List, ListItem, ListState, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 use unicode_width::UnicodeWidthStr;
+
+/// One visual language for the chat track and scrollable mode lists.
+pub(crate) fn vertical_scrollbar() -> Scrollbar<'static> {
+    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("░"))
+        .track_style(crate::theme::dim_style())
+        .thumb_symbol("█")
+        .thumb_style(crate::theme::body_style())
+}
+
+/// Single-line lists have a one-row heading and bottom inset. Use the offset
+/// Ratatui actually settled on, not the selected index. No text column is lost.
+pub(crate) fn render_panel_list(
+    frame: &mut Frame,
+    list: List<'_>,
+    area: Rect,
+    state: &mut ListState,
+) {
+    let count = list.len();
+    frame.render_stateful_widget(list, area, state);
+    let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+    render_scroll_track(frame, inner, count, state.offset());
+}
+
+/// Keep the scroll state in sync with the visible rows when the selected
+/// detail changes or a terminal resize makes more content fit.
+pub(crate) fn render_scrolled_lines(
+    frame: &mut Frame,
+    inner: Rect,
+    lines: Vec<Line<'_>>,
+    scroll: &mut u16,
+) {
+    let para = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
+    let count = para.line_count(inner.width.max(1));
+    *scroll = usize::from(*scroll).min(count.saturating_sub(inner.height.into())) as u16;
+    frame.render_widget(para.scroll((*scroll, 0)), inner);
+    render_scroll_track(frame, inner, count, usize::from(*scroll));
+}
+
+/// Paint in the right inset, outside the text and its mouse targets.
+pub(crate) fn render_scroll_track(frame: &mut Frame, inner: Rect, count: usize, offset: usize) {
+    let height = usize::from(inner.height);
+    if inner.is_empty() || count <= height || inner.right() >= frame.area().right() {
+        return;
+    }
+    let track = Rect::new(inner.right(), inner.y, 1, inner.height);
+    let mut scroll = ScrollbarState::new(count - height + 1)
+        .viewport_content_length(height)
+        .position(offset.min(count - height));
+    frame.render_stateful_widget(vertical_scrollbar(), track, &mut scroll);
+}
 
 pub struct PickerModal<'a> {
     title: &'a str,
@@ -401,14 +557,7 @@ impl<'a> PickerModal<'a> {
 
         frame.render_widget(Clear, modal_rect);
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(crate::theme::overlay_border_style())
-            .style(crate::theme::fill_style())
-            .title(Span::styled(
-                format!(" {} ", self.title),
-                crate::theme::heading_style(),
-            ));
+        let block = crate::theme::outlined_popup_block(self.title);
 
         let items: Vec<ListItem> = self
             .items
