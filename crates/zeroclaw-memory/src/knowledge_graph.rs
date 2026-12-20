@@ -1000,6 +1000,19 @@ impl KnowledgeGraph {
         query: &str,
         limit: usize,
     ) -> anyhow::Result<Vec<SearchResult>> {
+        self.query_by_similarity_filtered(scope, query, limit, None, None, &[])
+    }
+
+    /// Return up to `limit` ranked matches satisfying the project, type and all tags.
+    pub fn query_by_similarity_filtered(
+        &self,
+        scope: &KnowledgeScope,
+        query: &str,
+        limit: usize,
+        node_type: Option<&NodeType>,
+        project: Option<&str>,
+        tags: &[String],
+    ) -> anyhow::Result<Vec<SearchResult>> {
         let mut connection = self.conn.lock();
         let conn = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         // Establish the SQLite snapshot before resolving policy; a busy store
@@ -1009,7 +1022,7 @@ impl KnowledgeGraph {
         })?;
         let resolved_scope = scope.resolve()?;
         let scope = &*resolved_scope;
-        let limit = sql_limit(limit)?;
+        let row_limit = sql_limit(limit)?;
 
         // Sanitize FTS query: escape double quotes, wrap tokens in quotes.
         let sanitized: String = query
@@ -1022,7 +1035,7 @@ impl KnowledgeGraph {
             return Ok(Vec::new());
         }
 
-        let (vis, vis_params) = scope.visibility_sql("n.owner_agent", 3);
+        let (vis, vis_params) = scope.visibility_sql("n.owner_agent", 5);
         let sql = format!(
             "SELECT n.id, n.node_type, n.title, n.content, n.tags,
                     n.created_at, n.updated_at, n.source_project, n.owner_agent,
@@ -1030,17 +1043,29 @@ impl KnowledgeGraph {
              FROM nodes_fts f
              JOIN nodes n ON n.rowid = f.rowid
              WHERE nodes_fts MATCH ?1 AND {vis}
+               AND (?2 IS NULL OR n.node_type = ?2)
+               AND (?3 IS NULL OR n.source_project = ?3)
              ORDER BY rank
-             LIMIT ?2"
+             LIMIT ?4"
         );
         let mut stmt = conn.prepare(&sql)?;
 
-        let mut sql_params: Vec<&dyn rusqlite::ToSql> = vec![&sanitized, &limit];
+        // Match tags on the decoded node, just like query_by_tags. A negative
+        // SQLite limit lets us stream past non-matches until the page is full.
+        let node_type = node_type.map(NodeType::as_str);
+        let row_limit = if tags.is_empty() { row_limit } else { -1 };
+        let mut sql_params: Vec<&dyn rusqlite::ToSql> =
+            vec![&sanitized, &node_type, &project, &row_limit];
         sql_params.extend(vis_params.iter().map(|owner| owner as &dyn rusqlite::ToSql));
-        let mut results = Vec::new();
         let mut rows = stmt.query(&sql_params[..])?;
-        while let Some(row) = rows.next()? {
+        let mut results = Vec::new();
+        while results.len() < limit
+            && let Some(row) = rows.next()?
+        {
             let node = row_to_node(row)?;
+            if !tags.iter().all(|tag| node.tags.contains(tag)) {
+                continue;
+            }
             let rank: f64 = row.get(9)?;
             results.push(SearchResult {
                 node,

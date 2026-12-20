@@ -73,8 +73,8 @@ async fn handle_reindex(config: &Config) -> Result<()> {
     let count = mem.reindex().await?;
     if count == 0 {
         println!(
-            "{} FTS rebuilt. No embeddings to fill in (either everything is already embedded or the backend has no embedder configured).",
-            style("✓").green()
+            "{}",
+            mt("cli-memory-reindex-zero", "Re-embedded 0 entries.")
         );
     } else {
         println!(
@@ -307,7 +307,7 @@ fn unsupported_clear_backend_message(backend: &str) -> String {
     #[cfg(not(feature = "agent-runtime"))]
     {
         format!(
-            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite, lucid, or postgres)"
+            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite or postgres)"
         )
     }
 }
