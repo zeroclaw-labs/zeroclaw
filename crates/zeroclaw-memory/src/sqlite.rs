@@ -524,10 +524,9 @@ impl SqliteMemory {
             let id = Uuid::new_v4().to_string();
 
             // Shared-plane writes never touch a private row: the reserved
-            // physical-key prefix is refused outright, and the upsert only
-            // updates a row that has no owner, so a zero-row outcome means the
-            // key is held by the private plane and is refused rather than
-            // reported as stored.
+            // physical-key prefix is refused outright. Keep superseded rows
+            // intact too: an update would rewrite history but remain hidden
+            // from recall. Check both conditions in the upsert itself.
             if key.starts_with(Self::PRIVATE_KEY_PREFIX) {
                 anyhow::bail!(
                     "memory keys beginning with {:?} are reserved for private principal memory",
@@ -559,7 +558,7 @@ impl SqliteMemory {
                     kind = excluded.kind,
                     pinned = excluded.pinned,
                     tenant_id = excluded.tenant_id
-                 WHERE memories.principal_id IS NULL",
+                 WHERE memories.principal_id IS NULL AND memories.superseded_by IS NULL",
                 params![
                     id,
                     key,
@@ -578,10 +577,7 @@ impl SqliteMemory {
                 ],
             )?;
             if changed == 0 {
-                anyhow::bail!(
-                    "memory key {key:?} is held by a private-plane row; the shared plane \
-                     cannot overwrite it"
-                );
+                anyhow::bail!("cannot overwrite a private or superseded memory; use a new key");
             }
             if let (Some(tx), Some(policy)) = (tx, policy) {
                 Self::commit_store(tx, &policy, &key, &ns, &cat)?;
@@ -6366,6 +6362,35 @@ mod tests {
         assert!(exported.iter().any(
             |entry| entry.key == "tenant_scoped" && entry.tenant_id.as_deref() == Some("acme")
         ));
+    }
+
+    #[tokio::test]
+    async fn retired_keys_reject_writes_without_losing_history() -> anyhow::Result<()> {
+        use MemoryCategory::Core;
+        let (tmp, mem) = temp_sqlite();
+        mem.store("old", "amber gate", Core, None).await?;
+        mem.store("new", "cobalt gate", Core, None).await?;
+        let old = mem.get("old").await?.unwrap();
+        let new = mem.get("new").await?.unwrap();
+        mem.supersede(std::slice::from_ref(&old.id), &new.id)
+            .await?;
+        let err = mem
+            .store("old", "violet gate", Core, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("superseded"));
+        assert_eq!(mem.get("old").await?.unwrap().content, old.content);
+        drop(mem);
+
+        let reopened = SqliteMemory::new("test", tmp.path())?;
+        let history = reopened.get("old").await?.unwrap();
+        assert_eq!(history.id, old.id);
+        assert_eq!(history.content, old.content);
+        assert_eq!(history.superseded_by.as_deref(), Some(new.id.as_str()));
+        let hits = reopened.recall("gate", 10, None, None, None).await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, new.id);
+        Ok(())
     }
 
     #[tokio::test]

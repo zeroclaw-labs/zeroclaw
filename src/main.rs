@@ -170,6 +170,28 @@ fn migration_notice_text(notice: &crate::config::migration::MigrationNotice, pat
                 format!("warning: lowered config key `{key}` in {path} to its maximum: {reason}"),
             )
         }
+        MigrationNotice::Replaced {
+            path: key,
+            replacement,
+            reason,
+        } => {
+            let reason = match crate::config::migration::retired_value_reason_id(reason) {
+                Some(id) => t(id, reason),
+                None => reason.to_string(),
+            };
+            ta(
+                "cli-config-retired-value-replaced",
+                &[
+                    ("key", key),
+                    ("path", path),
+                    ("replacement", replacement),
+                    ("reason", &reason),
+                ],
+                format!(
+                    "warning: replaced the retired value of config key `{key}` in {path} with `{replacement}`: {reason}"
+                ),
+            )
+        }
     }
 }
 
@@ -823,7 +845,8 @@ fn config_patch_map_prop_error(err: anyhow::Error, path: &str, op_index: usize) 
 #[cfg(feature = "agent-runtime")]
 fn config_patch_json_error(err: &ConfigApiError) -> Result<()> {
     eprintln!("{}", serde_json::to_string_pretty(err)?);
-    std::process::exit(1);
+    // The caller reads stderr as one JSON document.
+    exit_after_quiet_log_flush(1);
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -901,6 +924,26 @@ fn print_no_command_help(cmd: clap::Command) -> Result<()> {
     pause_after_no_command_help();
 
     Ok(())
+}
+
+/// Make a serving process the owner of every process it spawns, so that
+/// killing it, by any means, also ends its browser sessions, MCP servers and
+/// shell commands instead of leaving them holding its listening port open.
+/// Only Windows needs this: there, the kernel does it through a kill-on-close
+/// job object. A host that refuses the job leaves the process unconfined, as
+/// before, with a warning.
+#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
+fn own_process_tree() {
+    #[cfg(windows)]
+    if let Err(error) = zeroclaw_config::platform::job_object::confine_process_tree() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({ "error": error.to_string() })),
+            "the process could not take ownership of its process tree; child processes may outlive it"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -1176,7 +1219,7 @@ enum Commands {
         #[arg(long, hide = true)]
         model: Option<String>,
 
-        /// Memory backend (sqlite, lucid, markdown, none).
+        /// Memory backend (sqlite, markdown, none).
         #[arg(long, hide = true)]
         memory: Option<String>,
 
@@ -2203,7 +2246,7 @@ async fn run_quickstart_cli(
         drop(term);
         let pick = match outcome {
             QuickstartSelectorOutcome::Pick(pick) => pick,
-            QuickstartSelectorOutcome::Interrupt => std::process::exit(130),
+            QuickstartSelectorOutcome::Interrupt => exit_after_log_flush(130),
         };
         let action = quickstart_action_for_pick(&choices, pick);
 
@@ -2410,12 +2453,11 @@ async fn run_quickstart_cli(
                 }
             }
             QuickstartChecklistAction::Memory => {
-                let kinds: [MemoryChoice; 6] = [
+                let kinds: [MemoryChoice; 5] = [
                     MemoryChoice::Sqlite,
                     MemoryChoice::Markdown,
                     MemoryChoice::Postgres,
                     MemoryChoice::Qdrant,
-                    MemoryChoice::Lucid,
                     MemoryChoice::None,
                 ];
                 #[allow(clippy::no_effect_underscore_binding)]
@@ -2424,7 +2466,6 @@ async fn run_quickstart_cli(
                     | MemoryChoice::Markdown
                     | MemoryChoice::Postgres
                     | MemoryChoice::Qdrant
-                    | MemoryChoice::Lucid
                     | MemoryChoice::None => (),
                 };
                 let labels: Vec<String> = kinds
@@ -2725,7 +2766,7 @@ async fn run_quickstart_cli(
                 let exit =
                     Box::pin(crate::quickstart_plugins::open_row(&cfg, &mut form.plugins)).await?;
                 if exit == crate::quickstart_plugins::RowExit::Interrupted {
-                    std::process::exit(130);
+                    exit_after_log_flush(130);
                 }
             }
             QuickstartChecklistAction::Agent => {
@@ -3036,7 +3077,7 @@ async fn run_quickstart_cli(
         Ok(phase) => phase,
         Err(halt) => match halt.report() {
             // Ctrl+C keeps the checklist's exit semantics.
-            None => std::process::exit(130),
+            None => exit_after_log_flush(130),
             Some(error) => return Err(error),
         },
     };
@@ -9522,11 +9563,166 @@ fn main() -> Result<()> {
 /// abort the daemon. The size matches the 8 MiB main-thread stacks the
 /// workspace already requests via linker args on other targets.
 fn async_main(command: clap::Command) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)
         .build()?
-        .block_on(async_main_inner(command))
+        .block_on(async_main_inner(command));
+    // The runtime has been dropped, so nothing is still recording events.
+    flush_log_before_exit();
+    result
+}
+
+/// How long a process waits, as it exits, for the log writer to write what is
+/// still queued for it. Half of the 10 seconds the service wrapper gives a
+/// stopping daemon before it kills it (`SERVICE_STOP_TIMEOUT` in
+/// `zeroclaw-service`), so that teardown and this wait both fit in that.
+const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Set for a command that runs until it is stopped. Its last events should
+/// also survive the machine going down, so its exit syncs the log as well as
+/// writing what is queued.
+static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Give the log writer a bounded time to write what is queued for it. The
+/// writer is a detached thread: without this, a process that returns from
+/// `main` or calls `std::process::exit` ends with those events unwritten.
+/// Each way out of the process makes this one call, so `LOG_FLUSH_AT_EXIT`
+/// is all the time an exit spends on the log. The exception is a process
+/// that restarts itself, which also drains before it starts its successor
+/// (`respawn_if_requested_after_log_drain`).
+fn settle_log_before_exit() -> Result<()> {
+    if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
+        zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
+    } else {
+        // Written, not synced: that is enough to outlive the process, and a
+        // sync here would cost every short-lived command a disk flush.
+        zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT)
+    }
+}
+
+fn flush_log_before_exit() {
+    if let Err(err) = settle_log_before_exit() {
+        warn_log_incomplete(&err);
+    }
+}
+
+fn warn_log_incomplete(err: &anyhow::Error) {
+    use std::io::Write as _;
+    let error = format!("{err:#}");
+    // Best effort: `eprintln!` panics when stderr is closed, and this runs
+    // on the way to an exit whose status must stay what was asked for.
+    let _ = writeln!(
+        std::io::stderr(),
+        "{}",
+        ta(
+            "cli-log-flush-at-exit-failed",
+            &[("error", &error)],
+            "warning: the trace log may be missing events: {$error}",
+        )
+    );
+}
+
+/// `std::process::exit` for code that can run after the log writer is
+/// installed. Every such call sits in a command that needs the agent runtime.
+/// The runtime is still up here, so this covers what was recorded before the
+/// call and not what another task records after it.
+#[cfg(feature = "agent-runtime")]
+fn exit_after_log_flush(code: i32) -> ! {
+    flush_log_before_exit();
+    std::process::exit(code)
+}
+
+/// Start this process's successor, if an in-app upgrade asked for one. The
+/// successor writes to the same log, so this process's backlog goes in
+/// first, as far as `LOG_FLUSH_AT_EXIT` allows: the two are then not both
+/// appending and trimming for as long as that backlog lasts. Best effort.
+/// The successor is started whether or not the backlog got through, and
+/// before anything is said about it: a stderr that nobody reads can block.
+#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
+fn respawn_if_requested_after_log_drain() {
+    if !zeroclaw_runtime::restart::respawn_requested() {
+        return;
+    }
+    let drained = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
+    zeroclaw_runtime::restart::respawn_if_requested();
+    if let Err(err) = drained {
+        warn_log_incomplete(&err);
+    }
+}
+
+/// The message, as key and English text, for a saved config patch whose
+/// notice failed to be written or synced.
+#[cfg(feature = "agent-runtime")]
+const NOTICE_NOT_FLUSHED: (&str, &str) = (
+    "cli-config-patch-notice-flush-failed",
+    "Config patch was saved, but its notice could not be flushed",
+);
+
+/// The message for a saved config patch after which something about the log
+/// failed, when nothing says that it was the notice.
+#[cfg(feature = "agent-runtime")]
+const LOG_UNCONFIRMED: (&str, &str) = (
+    "cli-config-patch-log-unconfirmed",
+    "Config patch was saved, but the trace log could not be confirmed complete",
+);
+
+/// What the notice path of `config patch` makes of its two answers: the
+/// drain before the notice was recorded, and the flush after.
+#[cfg(feature = "agent-runtime")]
+#[derive(Debug)]
+enum NoticeOutcome {
+    /// The notice is written and synced, and nothing else needs saying.
+    Flushed,
+    /// The notice is written and synced. What was logged before it was not
+    /// written, or could not be confirmed. The command succeeds with the
+    /// warning every command gives when it cannot settle its log.
+    FlushedAfterEarlierFailure(anyhow::Error),
+    /// The command fails, with this message and cause.
+    Failed {
+        message: (&'static str, &'static str),
+        cause: anyhow::Error,
+    },
+}
+
+/// The notice is blamed (`NOTICE_NOT_FLUSHED`) only when the writer's own
+/// answer to the flush says that a write or the sync failed, and the drain
+/// before it had been answered, so that the failure is not something left
+/// over from before the notice. A flush that fails otherwise, or after a
+/// drain that went unanswered, fails the command with `LOG_UNCONFIRMED`.
+#[cfg(feature = "agent-runtime")]
+fn notice_outcome(earlier: Result<()>, notice: Result<()>) -> NoticeOutcome {
+    let is_unconfirmed =
+        |err: &anyhow::Error| err.downcast_ref::<zeroclaw_log::Unconfirmed>().is_some();
+    match (earlier, notice) {
+        (Ok(()), Ok(())) => NoticeOutcome::Flushed,
+        (Err(earlier), Ok(())) => NoticeOutcome::FlushedAfterEarlierFailure(earlier),
+        (Ok(()), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
+            } else {
+                NOTICE_NOT_FLUSHED
+            },
+            cause: notice,
+        },
+        // Both are said, the notice's own first.
+        (Err(earlier), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&earlier) || is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
+            } else {
+                NOTICE_NOT_FLUSHED
+            },
+            cause: anyhow::Error::msg(format!("{notice:#}; {earlier:#}")),
+        },
+    }
+}
+
+/// `exit_after_log_flush` for a command that has printed its error on stderr
+/// as one JSON document: no warning line follows it there.
+#[cfg(feature = "agent-runtime")]
+fn exit_after_quiet_log_flush(code: i32) -> ! {
+    let _ = settle_log_before_exit();
+    std::process::exit(code)
 }
 
 /// True when a desktop entry's `Name` deliberately identifies ZeroClaw: it is
@@ -10052,6 +10248,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         && config_dir.trim().is_empty()
     {
         bail!("--config-dir cannot be empty");
+    }
+
+    // Marked before anything can be logged, so that a daemon that fails
+    // while it is still starting up syncs its log on the way out too.
+    if matches!(&cli.command, Commands::Daemon { .. }) {
+        SYNC_LOG_AT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(target_os = "macos")]
@@ -10972,7 +11174,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             // scripts/automation can tell that no code was obtained.
                             // Exit here (instead of `return Err(e)`) so anyhow does not
                             // reprint the same error after the human-readable guidance.
-                            std::process::exit(1);
+                            exit_after_log_flush(1);
                         }
                     }
                     Ok(())
@@ -11128,6 +11330,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             // swap the binary on disk (after which `current_exe()` resolves to a
             // "(deleted)" path on Linux). Used by the post-loop self-respawn.
             zeroclaw_runtime::restart::record_launch();
+            own_process_tree();
 
             // Reload loop. `daemon::run` returns DaemonExit::Shutdown on
             // SIGINT/SIGTERM (loop ends) or DaemonExit::Reload after a
@@ -12032,19 +12235,19 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 handle.abort();
             }
             if zeroclaw_runtime::restart::desktop_restart_requested() {
-                std::process::exit(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
+                exit_after_log_flush(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
             }
             // Bare-process auto-restart: the daemon has now torn down (the
             // gateway listener is released), so launch the upgraded binary as a
             // detached child before we exit. No-op unless an in-app upgrade
             // requested a self-respawn.
-            zeroclaw_runtime::restart::respawn_if_requested();
+            respawn_if_requested_after_log_drain();
             Ok(())
         }
 
         Commands::Status { format } => {
             if format.as_deref() == Some("exit-code") {
-                std::process::exit(i32::from(!status_is_healthy(&config).await));
+                exit_after_log_flush(i32::from(!status_is_healthy(&config).await));
             }
             println!("{}", t("cli-status-title", "🦀 ZeroClaw Status"));
             println!();
@@ -13087,7 +13290,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "connects to the same gateway as the CLI."
                         )
                     );
-                    std::process::exit(1);
+                    exit_after_log_flush(1);
                 }
             }
         }
@@ -13158,7 +13361,7 @@ Add pricing to the active provider profile or supply a catalog entry."
             commands::self_test::print_results(&results);
             let failed = results.iter().filter(|r| !r.passed).count();
             if failed > 0 {
-                std::process::exit(1);
+                exit_after_log_flush(1);
             }
             Ok(())
         }
@@ -13178,7 +13381,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // status; a passing run returns normally so shutdown runs.
                 match report.exit_code() {
                     0 => Ok(()),
-                    code => std::process::exit(code),
+                    code => exit_after_log_flush(code),
                 }
             }
         },
@@ -13308,7 +13511,8 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 .with_path(&path);
                             if json {
                                 eprintln!("{}", serde_json::to_string_pretty(&api_err)?);
-                                std::process::exit(1);
+                                // The caller reads stderr as one JSON document.
+                                exit_after_quiet_log_flush(1);
                             }
                             anyhow::bail!("{e}");
                         }
@@ -13745,7 +13949,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                             if strict_error.is_some() {
-                                std::process::exit(1);
+                                exit_after_log_flush(1);
                             }
                         } else {
                             println!(
@@ -14149,11 +14353,21 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // if the persistence writer reports a failure.
                 #[cfg(feature = "agent-runtime")]
                 if !verifiable_intent_was_enabled && config.verifiable_intent.enabled {
+                    // Settle what this process logged before the notice, so
+                    // that the answer after it is about the notice.
+                    let earlier = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
                     warn_verifiable_intent_withheld(&config);
-                    zeroclaw_log::flush().context(t(
-                        "cli-config-patch-notice-flush-failed",
-                        "Config patch was saved, but its notice could not be flushed",
-                    ))?;
+                    let notice = zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT);
+                    match notice_outcome(earlier, notice) {
+                        NoticeOutcome::Flushed => {}
+                        NoticeOutcome::FlushedAfterEarlierFailure(earlier) => {
+                            warn_log_incomplete(&earlier);
+                        }
+                        NoticeOutcome::Failed {
+                            message: (key, english),
+                            cause,
+                        } => return Err(cause.context(t(key, english))),
+                    }
                 }
 
                 if json {
@@ -17108,6 +17322,7 @@ async fn run_gateway_if_enabled(
     // can self-respawn after the listener is released. Must mirror the same
     // call in the Daemon branch.
     zeroclaw_runtime::restart::record_launch();
+    own_process_tree();
     // With no daemon, this command owns what the daemon would: the
     // live-pricing refresher and the gateway-start hook, which fires once
     // the listener reports its bound address.
@@ -17130,7 +17345,7 @@ async fn run_gateway_if_enabled(
     // Self-respawn after the listener is released, if an in-app upgrade
     // requested it. No-op when no respawn was requested or on supervised
     // restart modes.
-    zeroclaw_runtime::restart::respawn_if_requested();
+    respawn_if_requested_after_log_drain();
     match result {
         Err(err) if is_addr_in_use_error(&err) => {
             let restart_port = available_gateway_restart_hint_port(host, port);
@@ -17466,6 +17681,77 @@ async fn dispatch_models_command(model_command: ModelCommands, config: &mut Conf
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "agent-runtime")]
+    #[test]
+    fn the_notice_is_blamed_only_when_the_answers_say_it_failed() {
+        // Each answer is fine, an answer from the writer that something
+        // failed, or no answer about the events at all.
+        let fine = || -> anyhow::Result<()> { Ok(()) };
+        let failed =
+            |what: &str| -> anyhow::Result<()> { Err(anyhow::Error::msg(what.to_string())) };
+        let unconfirmed = |what: &str| -> anyhow::Result<()> {
+            Err(anyhow::Error::new(zeroclaw_log::Unconfirmed(
+                what.to_string(),
+            )))
+        };
+        let failure = |outcome: NoticeOutcome| match outcome {
+            NoticeOutcome::Failed { message, cause } => (message, cause.to_string()),
+            other => panic!("the command should fail: {other:?}"),
+        };
+        let warning = |outcome: NoticeOutcome| match outcome {
+            NoticeOutcome::FlushedAfterEarlierFailure(earlier) => earlier.to_string(),
+            other => panic!("the command should succeed with a warning: {other:?}"),
+        };
+
+        // The notice is written and synced: the command succeeds, with a
+        // warning when what came before it failed or went unanswered.
+        assert!(matches!(
+            notice_outcome(fine(), fine()),
+            NoticeOutcome::Flushed
+        ));
+        assert_eq!(
+            warning(notice_outcome(failed("earlier"), fine())),
+            "earlier"
+        );
+        assert_eq!(
+            warning(notice_outcome(unconfirmed("no answer"), fine())),
+            "no answer"
+        );
+
+        // The writer says the notice failed, after answering for what came
+        // before: the notice is blamed, and both causes are given, its own
+        // first.
+        assert_eq!(
+            failure(notice_outcome(fine(), failed("notice"))),
+            (NOTICE_NOT_FLUSHED, "notice".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(failed("earlier"), failed("notice"))),
+            (NOTICE_NOT_FLUSHED, "notice; earlier".to_string())
+        );
+
+        // Nothing says it was the notice: the drain before it went
+        // unanswered, so the failure may be left over from then, or the
+        // flush itself got no answer about the events.
+        assert_eq!(
+            failure(notice_outcome(unconfirmed("no answer"), failed("leftover"))),
+            (LOG_UNCONFIRMED, "leftover; no answer".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(fine(), unconfirmed("no answer"))),
+            (LOG_UNCONFIRMED, "no answer".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(failed("earlier"), unconfirmed("no answer"))),
+            (LOG_UNCONFIRMED, "no answer; earlier".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(unconfirmed("first"), unconfirmed("second"))),
+            (LOG_UNCONFIRMED, "second; first".to_string())
+        );
+        assert_ne!(NOTICE_NOT_FLUSHED.0, LOG_UNCONFIRMED.0);
+    }
+
     use super::*;
     use clap::{CommandFactory, Parser};
     use std::net::TcpListener;
@@ -18474,11 +18760,18 @@ mod tests {
                 );
             }
         }
-        // Lowered values: each reason, and the notice line that carries it.
+        // Lowered and replaced values: each reason, and the notice line that
+        // carries it.
         let capped = crate::config::migration::CAPPED_KEYS
             .iter()
             .map(|key| key.reason_id)
-            .chain(["cli-config-capped-key-lowered"]);
+            .chain(["cli-config-capped-key-lowered"])
+            .chain(
+                crate::config::migration::RETIRED_VALUES
+                    .iter()
+                    .map(|value| value.reason_id),
+            )
+            .chain(["cli-config-retired-value-replaced"]);
         for id in capped {
             for (locale, cli_ftl) in locales {
                 let entry = format!("{id} = ");

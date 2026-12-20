@@ -95,6 +95,7 @@ impl ResolvedModelAccess<'_> {
         let ChatRequest {
             messages,
             tools,
+            thinking_level,
             thinking,
         } = request;
         let sanitized = multimodal::sanitize_audio_markers(messages);
@@ -102,10 +103,12 @@ impl ResolvedModelAccess<'_> {
         let request = ChatRequest {
             messages: &sanitized,
             tools,
+            thinking_level,
             thinking,
         };
         let dispatcher = ProviderDispatch::from_ref(self.model_provider);
         let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let mut unsettled = crate::agent::cost::SettleIfDropped::new(&scope);
         let result = scope
             // The route identity records the model that actually serves this
             // request, while the dispatch call keeps the provider-facing
@@ -117,6 +120,7 @@ impl ResolvedModelAccess<'_> {
                 dispatcher.chat(request, self.dispatch_model, self.temperature),
             ))
             .await;
+        unsettled.disarm();
         if result.is_ok() {
             scope.mark_logical_success();
         }
@@ -441,6 +445,57 @@ mod run_model_query_tests {
         }
     }
 
+    /// Answers empty once (billed, then retried by Reliable), and never
+    /// answers the retry.
+    struct EmptyThenHangProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for EmptyThenHangProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(ChatResponse {
+                text: None,
+                tool_calls: Vec::new(),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl Attributable for EmptyThenHangProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "empty-then-hang-test"
+        }
+    }
+
     struct DirectResponseProvider {
         response: ChatResponse,
     }
@@ -497,6 +552,76 @@ mod run_model_query_tests {
         }
     }
 
+    #[tokio::test]
+    async fn run_model_query_preserves_native_thinking_while_sanitizing_messages() {
+        use zeroclaw_api::model_provider::{NativeThinkingParams, ThinkingLevel};
+        struct NativeQueryProbe;
+        impl Attributable for NativeQueryProbe {
+            fn role(&self) -> Role {
+                Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+            }
+            fn alias(&self) -> &str {
+                "native-query-probe"
+            }
+        }
+        #[async_trait]
+        impl ModelProvider for NativeQueryProbe {
+            async fn chat_with_system(
+                &self,
+                _system: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("query must use ChatRequest")
+            }
+            async fn chat(
+                &self,
+                request: ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                assert_eq!(request.thinking_level, Some(ThinkingLevel::Low));
+                assert_eq!(
+                    request.thinking.map(|thinking| thinking.budget_tokens),
+                    Some(2_048)
+                );
+                assert!(!request.messages[0].content.contains("[IMAGE:"));
+                Ok(ChatResponse {
+                    text: Some("native query complete".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+        }
+        let messages = [ChatMessage::user(
+            "inspect [IMAGE:https://example.test/frame.png]",
+        )];
+        let result = ResolvedModelAccess {
+            model_provider: &NativeQueryProbe,
+            provider_name: "custom",
+            model: "test-model",
+            dispatch_model: "test-model",
+            temperature: None,
+        }
+        .run_model_query(
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: Some(NativeThinkingParams {
+                    budget_tokens: 2_048,
+                    display: None,
+                }),
+                thinking_level: Some(ThinkingLevel::Low),
+            },
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.text.as_deref(), Some("native query complete"));
+    }
+
     // Unscoped: no cost-tracking context on the task. Budget-gate allows (no-op),
     // usage recording is skipped, and the call still returns the provider's
     // response. This is the tests / CLI-without-cost shape.
@@ -509,6 +634,7 @@ mod run_model_query_tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 &mut Vec::new(),
@@ -535,6 +661,7 @@ mod run_model_query_tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         &mut Vec::new(),
@@ -583,6 +710,7 @@ mod run_model_query_tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     &mut summaries,
@@ -610,6 +738,61 @@ mod run_model_query_tests {
         assert!(summaries[1].accepted);
         assert_eq!(summaries[1].input_tokens, Some(80));
         assert_eq!(summaries[1].output_tokens, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_run_model_query_still_bills_its_finished_attempts() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reliable = ReliableModelProvider::new(
+            "reliable",
+            vec![(
+                "primary".to_string(),
+                Box::new(EmptyThenHangProvider {
+                    calls: Arc::clone(&calls),
+                }) as Box<dyn ModelProvider>,
+            )],
+            1,
+            1,
+        );
+        let messages = [ChatMessage::user("hi")];
+        let ctx = ToolLoopCostTrackingContext::usage_only();
+        let turn_usage = Arc::clone(&ctx.turn_usage);
+
+        let mut summaries = Vec::new();
+        // The timeout sits outside the cost scope, as a caller's own timeout does.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
+                ResolvedModelAccess {
+                    model_provider: &reliable,
+                    provider_name: "reliable",
+                    model: "test-model",
+                    dispatch_model: "test-model",
+                    temperature: None,
+                }
+                .run_model_query(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    &mut summaries,
+                )
+                .await
+            }),
+        )
+        .await;
+
+        assert!(
+            outcome.is_err(),
+            "the retry never answers, so the call times out"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let recorded = *turn_usage.lock();
+        assert_eq!(recorded.input_tokens, 80);
+        assert_eq!(recorded.output_tokens, 5);
+        assert_eq!(recorded.last_input_tokens, 0);
     }
 
     #[tokio::test]
@@ -644,6 +827,7 @@ mod run_model_query_tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     &mut summaries,
@@ -714,6 +898,7 @@ mod run_model_query_tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         &mut summaries,
@@ -780,6 +965,7 @@ mod run_model_query_tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             &mut Vec::new(),
@@ -832,6 +1018,7 @@ mod run_model_query_tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         &mut Vec::new(),

@@ -20,6 +20,8 @@ tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI fo
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
+
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.
 tool-channel-room-param-action = Room-management action to perform.
 tool-channel-room-param-channel = Active channel key such as 'matrix.default'.
@@ -178,6 +180,7 @@ tool-memory-forget = Remove a memory by key. Use to delete outdated facts or sen
 
 tool-memory-purge = Delete all memories in a namespace or session and report how many were deleted. If you supply both, the tool purges the namespace first. Those memories stay deleted even if the session purge fails. This operation cannot be undone.
 tool-memory-purge-namespace = Purged { $count } memories from namespace '{ $namespace }'
+tool-memory-purge-session = Purged { $count } memories from session '{ $session_id }'
 tool-memory-purge-error-session = Failed to purge session: { $error }
 
 tool-memory-recall = Search long-term memory for relevant facts, preferences, or context. Returns scored results ranked by relevance. Omit the query or pass bare * to return recent memories.
@@ -277,6 +280,11 @@ tool-web-search-tool = Search the web for information. Returns relevant search r
 tool-web-search-tool-error-duckduckgo-blocked = DuckDuckGo is rate-limiting this machine. Do not retry or rephrase the search; wait a few minutes, fetch known URLs directly with web_fetch, or configure SearXNG, Brave, or Tavily as the web_search provider.
 tool-web-search-tool-error-rate-limited = The search provider is rate-limiting these searches. Do not retry or rephrase the search in this turn; answer from the results you already have, or fetch known URLs directly with web_fetch.
 tool-web-search-tool-error-searxng-not-configured = SearXNG instance URL not configured. Set [web_search] searxng_instance_url in config.toml, or override it with the ZEROCLAW_web_search__searxng_instance_url environment variable.
+tool-web-search-tool-error-deepseek-query-length = DeepSeek search queries can contain at most { $limit } Unicode characters. Shorten the query and try again.
+tool-web-search-tool-error-deepseek-key-missing = Set [web_search] deepseek_api_key in config.toml or supply ZEROCLAW_web_search__deepseek_api_key.
+tool-web-search-tool-error-deepseek-config-read = Could not read config.toml for the DeepSeek search API key.
+tool-web-search-tool-error-deepseek-config-parse = Check the TOML syntax and field types in config.toml before retrying DeepSeek search.
+tool-web-search-tool-error-deepseek-key-resolve = Could not resolve the DeepSeek search API key. Check [web_search] deepseek_api_key in config.toml.
 tool-web-search-tool-note-truncated-results = (further results omitted)
 tool-web-search-tool-error-anysearch-config-parse = Failed to parse config file { $path } for AnySearch API key ({ $error_code }{ $location })
 tool-web-search-tool-error-anysearch-config-parse-line = , line { $line }
@@ -297,6 +305,12 @@ tool-web-search-tool-error-firecrawl-invalid-response = Invalid Firecrawl API re
 tool-web-search-tool-error-firecrawl-api = Firecrawl search returned an error: { $message }
 tool-web-search-tool-firecrawl-no-title = No title
 tool-web-search-tool-firecrawl-no-error-details = (no message)
+tool-web-search-tool-error-specstream-api-key-not-configured = SpecStream API key not configured. Set [web_search] specstream_api_key in config.toml (or ZEROCLAW_web_search__specstream_api_key). Create one at https://specstream.ai
+tool-web-search-tool-error-specstream-api-key-decrypted-empty = SpecStream API key not configured (decrypted value is empty)
+tool-web-search-tool-error-specstream-config-read = Failed to read config file { $path } for SpecStream API key: { $error }
+tool-web-search-tool-error-specstream-config-parse = Failed to parse config file { $path } for SpecStream API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-specstream-config-parse-line = , line={ $line }
+tool-web-search-tool-error-specstream-invalid-response = Invalid SpecStream API response
 tool-web-search-tool-error-autom-api-key-not-configured = Autom API key not configured. Set [web_search] autom_api_key in config.toml (or ZEROCLAW_web_search__autom_api_key). Obtain one at https://autom.dev
 tool-web-search-tool-error-autom-api-key-decrypted-empty = Autom API key not configured (decrypted value is empty)
 tool-web-search-tool-error-autom-config-read = Failed to read config file { $path } for Autom API key: { $error }

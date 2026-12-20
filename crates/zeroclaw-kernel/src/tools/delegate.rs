@@ -3571,6 +3571,24 @@ impl DelegateTool {
         );
         let system_prompt_ref = enriched_system_prompt.as_deref();
 
+        // Keep legacy single-call dispatch intact while binding the target's
+        // policy independently of auxiliary calls inside an enclosing turn.
+        let native_level = match target_mode {
+            DelegateExecutionMode::Independent => {
+                let runtime = self.resolve_loop_runtime_from_config(
+                    authoritative_config,
+                    agent_name,
+                    agent_config,
+                );
+                crate::agent::thinking::apply_thinking_level_with_config(
+                    runtime.thinking.default_level,
+                    &runtime.thinking,
+                )
+                .native_level
+            }
+            DelegateExecutionMode::Bounded => zeroclaw_api::current_native_thinking_level(),
+        };
+
         // Wrap the model_provider call in a timeout to prevent indefinite blocking
         let timeout_secs = self
             .resolve_delegation_timeout_from_config(
@@ -3591,7 +3609,10 @@ impl DelegateTool {
         }
         let result = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
-            dispatcher.chat_with_system(system_prompt_ref, &full_prompt, &model, temperature),
+            zeroclaw_api::ONE_SHOT_NATIVE_THINKING_LEVEL.scope(
+                native_level,
+                dispatcher.chat_with_system(system_prompt_ref, &full_prompt, &model, temperature),
+            ),
         )
         .await;
         if let Some(sink) = self.progress.as_deref() {
@@ -3980,6 +4001,7 @@ impl DelegateTool {
         let principal_scope = Arc::clone(&self.principal_scope);
         let unrestricted_tools = self.unrestricted_tools.for_child();
         let parent_session_key = current_tool_loop_session_key();
+        let parent_native_level = zeroclaw_api::current_native_thinking_level();
         // Receipt continuity for detached work: capture the launching turn's
         // generator so the background sub-loop signs with the same key. The
         // wrapper below pairs it with a fresh collector, never the parent's
@@ -4099,6 +4121,8 @@ impl DelegateTool {
                     DelegateAdmission::Prevalidated,
                     target_execution_admission.clone(),
                 ));
+                let worker = zeroclaw_api::NATIVE_THINKING_LEVEL
+                    .scope(parent_native_level, worker);
 
                 // Race the delegation against cancellation
                 let outcome = tokio::select! {
@@ -4338,6 +4362,7 @@ impl DelegateTool {
             .ok()
             .flatten();
         let parent_session_key = current_tool_loop_session_key();
+        let parent_native_level = zeroclaw_api::current_native_thinking_level();
         let parent_budget = ExecutionTreeBudget::current();
         // Captured once here and restored inside every worker: each fan-out
         // target runs on its own spawned task, which does not inherit the SOP
@@ -4503,7 +4528,9 @@ impl DelegateTool {
                                                             target_execution_admission,
                                                         ),
                                                     );
-                                                    worker.await
+                                                    zeroclaw_api::NATIVE_THINKING_LEVEL
+                                                        .scope(parent_native_level, worker)
+                                                        .await
                                                 })
                                                 .await
                                         }),
@@ -6030,12 +6057,15 @@ impl DelegateTool {
         );
         let execution =
             ExecutionTreeBudget::scope_optional(execution_tree_budget, Box::pin(execution));
+        // The delegate's loop has its own history; the caller's breadcrumb
+        // context must not reach it or its provider. Boxed as a trait object
+        // so callers prove `Send` here once instead of through every layer.
+        let execution: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> =
+            Box::pin(crate::agent::history_trim::without_breadcrumb_context(
+                execution,
+            ));
         let result = match thinking_params {
-            Some(params) => {
-                zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                    .scope(params.native_thinking, execution)
-                    .await
-            }
+            Some(params) => crate::agent::thinking::scope_native_thinking(&params, execution).await,
             None => execution.await,
         };
 
@@ -15073,6 +15103,7 @@ mod tests {
 
     #[derive(Debug)]
     struct RecordedThinkingRequest {
+        native_level: Option<ThinkingLevel>,
         thinking_budget: Option<u32>,
         thinking_display: Option<zeroclaw_api::model_provider::ThinkingDisplay>,
         system_prompt: Option<String>,
@@ -15119,6 +15150,7 @@ mod tests {
                 .find(|message| message.role == "system")
                 .map(|message| message.content.clone());
             self.requests.lock().unwrap().push(RecordedThinkingRequest {
+                native_level: request.thinking_level,
                 thinking_budget,
                 thinking_display,
                 system_prompt,
@@ -15209,6 +15241,300 @@ mod tests {
             .with_risk_profiles(config.risk_profiles.clone())
             .with_runtime_profiles(config.runtime_profiles.clone());
         (tool, target)
+    }
+
+    /// Runs a real independent delegation the way a caller's Agent turn does:
+    /// through tool dispatch, inside the caller's scoped prompt variants.
+    /// Returns the request body the target's provider received.
+    async fn independent_child_request_under_caller_scope(native: bool, cap: usize) -> String {
+        let temp = TempDir::new().unwrap();
+        let (server, requests) = start_final_text_chat_server("target done").await;
+        let mut config = (*bounded_subdelegation_fixture(
+            &temp,
+            &server.uri,
+            &[("caller", &[]), ("target", &[])],
+            &["caller"],
+            3,
+            true,
+            false,
+        ))
+        .clone();
+        config.agents.get_mut("caller").unwrap().delegates = vec![DelegateTargetConfig {
+            agent: "target".to_string(),
+            mode: DelegateExecutionMode::Independent,
+        }];
+        config
+            .providers
+            .models
+            .custom
+            .get_mut("local")
+            .unwrap()
+            .base
+            .native_tools = Some(native);
+        let workspace = config.agent_workspace_dir("target");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("IDENTITY.md"), "TARGET_IDENTITY").unwrap();
+        let config = Arc::new(config);
+        let tool = bounded_subdelegation_tool(&config).with_runtime(Arc::new(DelegateTestRuntime));
+        let registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(tool)]);
+        let caller_prompt = "## Interaction Context\n\nCALLER_IDENTITY\n\n## Tools\n\n\
+                             CALLER_TOOLS\n\n## Safety\n\nrules";
+        let prompts = Arc::new(crate::agent::turn::ToolProtocolPrompts::with_max_chars(
+            caller_prompt.to_string(),
+            caller_prompt.to_string(),
+            cap,
+        ));
+        let meta = crate::agent::turn::TurnMeta {
+            parent_agent_alias: None,
+            agent_alias: Some("caller"),
+            turn_id: "test-turn-id",
+            channel_name: "test",
+        };
+
+        let outcome = crate::agent::turn::scope_tool_protocol_prompts(
+            prompts,
+            crate::agent::tool_execution::execute_one_tool(
+                DelegateTool::NAME,
+                serde_json::json!({"agent": "target", "prompt": "who are you"}),
+                None,
+                crate::agent::tool_execution::ToolDispatchContext {
+                    tools_registry: &registry,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                },
+                &meta,
+                &NoopObserver,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.success, "delegation failed: {}", outcome.output);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "expected one target request");
+        requests[0].clone()
+    }
+
+    #[tokio::test]
+    async fn independent_delegate_request_carries_target_prompt_under_caller_scope() {
+        for (native, cap) in [(true, 64_000), (true, 0), (false, 64_000), (false, 0)] {
+            let body = independent_child_request_under_caller_scope(native, cap).await;
+            let case = format!("native={native} cap={cap}");
+            assert!(body.contains("TARGET_IDENTITY"), "{case}: {body}");
+            for leaked in ["CALLER_IDENTITY", "CALLER_TOOLS", "## Interaction Context"] {
+                assert!(!body.contains(leaked), "{case} leaked {leaked}: {body}");
+            }
+        }
+    }
+
+    async fn native_openai_delegate_body(
+        mode: DelegateExecutionMode,
+        native: bool,
+        agentic: bool,
+        transport: &str,
+        parent: Option<ThinkingLevel>,
+    ) -> serde_json::Value {
+        let (server, captured) = start_scripted_chat_server(&[json!({
+            "choices": [{"message": {"role": "assistant", "content": "native delegate complete"}}]
+        })])
+        .await;
+        struct StopServer(tokio::task::AbortHandle);
+        impl Drop for StopServer {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _server_guard = StopServer(server._task.abort_handle());
+        let temp = TempDir::new().unwrap();
+        let (mut tool, _) = thinking_delegate_fixture(
+            mode,
+            ThinkingConfig {
+                default_level: ThinkingLevel::Low,
+                native_thinking: native,
+                ..Default::default()
+            },
+        );
+        let mut config = tool.root_config.as_deref().unwrap().clone();
+        config.data_dir = temp.path().join("data");
+        config.config_path = temp.path().join("config.toml");
+        config.reliability.provider_retries = 0;
+        config.providers.models.openai.insert(
+            "native".into(),
+            zeroclaw_config::schema::OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(server.uri.clone()),
+                    api_key: Some("fixture-key".into()),
+                    // An agentic worker can include tools while exposing its selected effort.
+                    model: Some("gpt-5.2".into()),
+                    wire_api: Some(zeroclaw_config::schema::WireApi::ChatCompletions),
+                    timeout_secs: Some(2),
+                    ..Default::default()
+                },
+            },
+        );
+        config
+            .runtime_profiles
+            .get_mut("target-runtime")
+            .unwrap()
+            .agentic = agentic;
+        for agent in config.agents.values_mut() {
+            agent.model_provider = "openai.native".into();
+            agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::None;
+        }
+        tool.agents = Arc::new(config.agents.clone());
+        tool.runtime_profiles = Arc::new(config.runtime_profiles.clone());
+        tool = tool
+            .with_root_config(Arc::new(config))
+            .with_workspace_dir(temp.path().join("workspace"));
+        let args = match transport {
+            "sync" => json!({"agent": "target", "prompt": "inspect"}),
+            "background" => json!({"agent": "target", "prompt": "inspect", "background": true}),
+            "parallel" => json!({"parallel": ["target"], "prompt": "inspect"}),
+            _ => panic!("unsupported fixture transport"),
+        };
+        let result = zeroclaw_api::NATIVE_THINKING_LEVEL
+            .scope(parent, tool.execute(args))
+            .await
+            .unwrap();
+        assert!(result.success, "{result:?}");
+        if transport == "background" {
+            let task_id = result
+                .output
+                .lines()
+                .find_map(|line| line.strip_prefix("task_id: "))
+                .unwrap();
+            let terminal = wait_for_terminal_background_result(&tool, task_id).await;
+            assert_eq!(
+                terminal.status,
+                BackgroundTaskStatus::Completed,
+                "{terminal:?}"
+            );
+        }
+        assert_eq!(zeroclaw_api::current_native_thinking_level(), None);
+        let requests = captured.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "delegate must preserve its single-call behavior"
+        );
+        http_request_json(requests[0].as_bytes())
+    }
+
+    #[tokio::test]
+    async fn native_thinking_single_call_delegates_select_target_or_inherited_effort() {
+        for mode in [
+            DelegateExecutionMode::Independent,
+            DelegateExecutionMode::Bounded,
+        ] {
+            for native in [true, false] {
+                for parent in [Some(ThinkingLevel::High), None] {
+                    let body =
+                        native_openai_delegate_body(mode, native, false, "sync", parent).await;
+                    let expected = if mode == DelegateExecutionMode::Independent {
+                        native.then_some("low")
+                    } else {
+                        parent.map(|_| "high")
+                    };
+                    assert_eq!(body["reasoning_effort"].as_str(), expected);
+                    assert_eq!(body["model"], "gpt-5.2");
+                    assert!(body.get("thinking").is_none());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_thinking_delegate_workers_capture_context_before_spawn() {
+        for agentic in [false, true] {
+            for transport in ["background", "parallel"] {
+                for (mode, native, expected) in [
+                    (DelegateExecutionMode::Bounded, false, Some("high")),
+                    (DelegateExecutionMode::Independent, true, Some("low")),
+                    (DelegateExecutionMode::Independent, false, None),
+                ] {
+                    let body = native_openai_delegate_body(
+                        mode,
+                        native,
+                        agentic,
+                        transport,
+                        Some(ThinkingLevel::High),
+                    )
+                    .await;
+                    assert_eq!(
+                        body["reasoning_effort"].as_str(),
+                        expected,
+                        "{mode:?} {agentic} {transport}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_native_level_uses_target_or_caller_without_requiring_a_budget() {
+        for mode in [
+            DelegateExecutionMode::Independent,
+            DelegateExecutionMode::Bounded,
+        ] {
+            for native in [true, false] {
+                let (tool, target) = thinking_delegate_fixture(
+                    mode,
+                    ThinkingConfig {
+                        default_level: ThinkingLevel::Low,
+                        native_thinking: native,
+                        ..ThinkingConfig::default()
+                    },
+                );
+                let provider = ThinkingRecordingModelProvider::default();
+                let parent = crate::agent::thinking::apply_thinking_level_with_config(
+                    ThinkingLevel::High,
+                    &ThinkingConfig {
+                        native_thinking: true,
+                        ..ThinkingConfig::default()
+                    },
+                );
+                crate::agent::thinking::scope_native_thinking(&parent, async {
+                    let result = tool
+                        .execute_agentic(
+                            "target",
+                            &target,
+                            "custom",
+                            "test-model",
+                            &provider,
+                            "inspect",
+                            Some(0.2),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(result.success, "{result:?}");
+                    assert_eq!(
+                        zeroclaw_api::current_native_thinking_level(),
+                        Some(ThinkingLevel::High)
+                    );
+                    assert_eq!(
+                        zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                            .try_with(|value| *value)
+                            .unwrap(),
+                        parent.native_thinking
+                    );
+                })
+                .await;
+                let request = provider.request();
+                if mode == DelegateExecutionMode::Independent {
+                    assert_eq!(request.native_level, native.then_some(ThinkingLevel::Low));
+                    assert_eq!(request.thinking_budget, None);
+                } else {
+                    assert_eq!(request.native_level, Some(ThinkingLevel::High));
+                    assert_eq!(request.thinking_budget, Some(10_000));
+                }
+            }
+        }
     }
 
     #[tokio::test]
