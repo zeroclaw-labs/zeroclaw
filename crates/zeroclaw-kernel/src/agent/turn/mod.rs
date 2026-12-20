@@ -79,9 +79,7 @@ pub(crate) use provider_call::{
     ProviderCallOutcome, announce_budget_warning, announce_llm_request, enforce_tool_loop_budget,
 };
 pub use redact::scrub_credentials;
-pub(crate) use results_collect::{
-    CollectedResults, check_identical_output_abort, collect_tool_results,
-};
+pub(crate) use results_collect::{check_identical_output_abort, collect_tool_results};
 pub use steering::{
     SteeringAdmission, SteeringAdmit, SteeringInput, SteeringPosture, drain_steering_messages,
 };
@@ -1915,15 +1913,17 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     bridge_profile_effort: bool,
     native_replies: Option<&'a mut NativeReplyTrace>,
-) -> impl std::future::Future<Output = Result<String>> + Send + 'a {
-    zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(run_tool_call_loop_impl(
-        p,
-        Some(subject),
-        reported_usage,
-        repetition_guard,
-        bridge_profile_effort,
-        native_replies,
-    )))
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+    Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
+        Box::pin(run_tool_call_loop_impl(
+            p,
+            Some(subject),
+            reported_usage,
+            repetition_guard,
+            bridge_profile_effort,
+            native_replies,
+        )),
+    ))
 }
 
 /// Non-streamed Agent turns own the guard without steering ingress.
@@ -1932,15 +1932,17 @@ pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     native_replies: Option<&'a mut NativeReplyTrace>,
-) -> impl std::future::Future<Output = Result<String>> + Send + 'a {
-    zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(run_tool_call_loop_impl(
-        p,
-        None,
-        None,
-        repetition_guard,
-        false,
-        native_replies,
-    )))
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+    Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
+        Box::pin(run_tool_call_loop_impl(
+            p,
+            None,
+            None,
+            repetition_guard,
+            false,
+            native_replies,
+        )),
+    ))
 }
 
 pub fn run_tool_call_loop(
@@ -2102,6 +2104,19 @@ fn stop_goal_batch_with_queued_actions(
     } else {
         error
     }
+}
+
+/// Recovery evidence owned by one logical turn, including model switches.
+/// Contains only hashed completed-dispatch evidence, never tool arguments.
+#[derive(Default)]
+pub struct ToolLoopRecovery(std::sync::Mutex<repetition::RepetitionGuard>);
+
+/// Run a channel turn with the same result-aware recovery used by Agent APIs.
+pub fn run_tool_call_loop_with_recovery<'a>(
+    p: ToolLoop<'a>,
+    recovery: &'a ToolLoopRecovery,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+    run_tool_call_loop_with_guard(p, Some(&recovery.0), None)
 }
 
 /// The link provenance store to scope over a turn, or `None` when its config
@@ -2407,7 +2422,7 @@ mod goal_settlement_phase_tests {
             crate::agent::loop_detector::LoopDetectorConfig::default(),
         );
         let collection = collect_tool_results(
-            results,
+            &results,
             &calls,
             &mut history,
             &mut detector,
@@ -3693,6 +3708,14 @@ async fn run_tool_call_loop_body<'a>(
         } else {
             None
         };
+        // A channel deadline can expire while an ordinary pre-request hook
+        // is still running. The bounded drain must not start a new request.
+        if ctx
+            .cancellation_token
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(ToolLoopCancelled.into());
+        }
         // Refused Goal work must not emit a request announcement.
         provider_call::ensure_goal_foreground_active()?;
         let _goal_admission = crate::agent::cost::admit_goal_operation_if_scoped(
@@ -3782,6 +3805,20 @@ async fn run_tool_call_loop_body<'a>(
                 }
             }
         } else {
+            if ctx
+                .cancellation_token
+                .is_some_and(|token| token.is_cancelled())
+            {
+                let error = anyhow::Error::new(ToolLoopCancelled);
+                record_llm_failure(
+                    &ctx,
+                    provider_request_model,
+                    llm_started_at,
+                    iteration,
+                    &error,
+                );
+                return Err(error);
+            }
             None
         };
         // The provider call retains the guard through dispatch entry, even if
@@ -4819,28 +4856,13 @@ async fn run_tool_call_loop_body<'a>(
             }
         }
 
-        record_executed_outcomes(
-            &ctx,
+        let completed_metadata = post_exec::store_executed_outcomes(
             &executed_completed_indices,
             &executed_completed_calls,
-            &executed_completed_stream_calls,
             executed_completed_outcomes,
             &mut ordered_results,
-            iteration,
-        )
-        .await;
+        );
         if cancelled_mid_batch {
-            // Completed calls already received their after hook; every other
-            // executable context of the batch was interrupted before
-            // post-execution handling and gets exactly one abandonment.
-            call_prep::abandon_unexecuted_prepared_contexts(
-                &ctx,
-                iteration,
-                &executable_indices,
-                &executable_calls,
-                &executed_completed_indices,
-            )
-            .await;
             for (idx, call) in tool_calls.iter().enumerate() {
                 if ordered_results[idx].is_none() {
                     if let Some(phase) = goal_phase.as_mut() {
@@ -4873,6 +4895,108 @@ async fn run_tool_call_loop_body<'a>(
                     ));
                 }
             }
+        }
+
+        let collection = (|| -> Result<_> {
+            if let Some(phase) = goal_phase.as_mut() {
+                phase.validate(
+                    execution_cardinality_valid
+                        && expected_result_identities
+                            .as_ref()
+                            .is_some_and(|identities| {
+                                goal_result_identity_valid(identities, &ordered_results)
+                            }),
+                    "completed tool slots are missing, duplicated, reordered, or mismatched",
+                )?;
+            }
+
+            let collected = collect_tool_results(
+                &ordered_results,
+                &detection_calls,
+                turn_state.history,
+                &mut loop_detector,
+                &loop_ignore_tools,
+                max_tool_result_chars,
+                collected_receipts,
+                active_model,
+                iteration,
+                turn_id,
+            )?;
+            if let Some(phase) = goal_phase.as_mut() {
+                phase.validate(
+                    expected_result_identities
+                        .as_ref()
+                        .is_some_and(|identities| {
+                            collected.individual_results.len() == identities.len()
+                                && collected
+                                    .individual_results
+                                    .iter()
+                                    .zip(identities)
+                                    .all(|(result, (_, id))| result.tool_call_id == *id)
+                        }),
+                    "collected tool results lost their bound identity",
+                )?;
+            }
+
+            if !cancelled_mid_batch
+                && !preflight_loop_stopped
+                && !collected.loop_stopped
+                && child_terminal_error.is_none()
+                && repetition_guard.is_none()
+            {
+                check_identical_output_abort(
+                    &collected.detection_relevant_output,
+                    loop_started_at,
+                    pacing,
+                    &mut consecutive_identical_outputs,
+                    &mut last_tool_output_hash,
+                    active_model,
+                    iteration,
+                    turn_id,
+                )?;
+            }
+            Ok(collected)
+        })();
+
+        if let Ok(collected) = &collection {
+            turn_state.append_tool_round(
+                assistant_history_content,
+                &native_tool_calls,
+                &collected.individual_results,
+                &collected.tool_results,
+                use_native_tools,
+            );
+            if let Some(phase) = goal_phase.as_mut() {
+                phase.close();
+            }
+        }
+
+        let loop_stopped =
+            preflight_loop_stopped || collection.as_ref().is_ok_and(|result| result.loop_stopped);
+
+        // Record executed calls even when a detector stops the turn.
+        record_executed_outcomes(
+            &ctx,
+            &executed_completed_indices,
+            &executed_completed_calls,
+            &executed_completed_stream_calls,
+            &completed_metadata,
+            &ordered_results,
+            iteration,
+        )
+        .await;
+        if cancelled_mid_batch {
+            // Completed calls already received their after hook; every other
+            // executable context of the batch was interrupted before
+            // post-execution handling and gets exactly one abandonment.
+            call_prep::abandon_unexecuted_prepared_contexts(
+                &ctx,
+                iteration,
+                &executable_indices,
+                &executable_calls,
+                &executed_completed_indices,
+            )
+            .await;
             // Close pending cards only for executable calls whose terminal
             // ToolResult was never emitted by the executor. A parallel call that
             // completed before the cancellation already emitted its real result;
@@ -4902,79 +5026,7 @@ async fn run_tool_call_loop_body<'a>(
             }
         }
 
-        let result_identity_error = goal_phase.as_mut().and_then(|phase| {
-            phase
-                .validate(
-                    execution_cardinality_valid
-                        && expected_result_identities
-                            .as_ref()
-                            .is_some_and(|identities| {
-                                goal_result_identity_valid(identities, &ordered_results)
-                            }),
-                    "completed tool slots are missing, duplicated, reordered, or mismatched",
-                )
-                .err()
-        });
-        if let Some(error) = result_identity_error {
-            let error = match child_terminal_error {
-                Some(primary) => primary.context(error),
-                None => error,
-            };
-            return Err(stop_goal_batch_with_queued_actions(
-                &live_sop_queue,
-                *goal_phase,
-                error,
-            ));
-        }
-        let collection = collect_tool_results(
-            ordered_results,
-            &detection_calls,
-            turn_state.history,
-            &mut loop_detector,
-            &loop_ignore_tools,
-            max_tool_result_chars,
-            collected_receipts,
-            active_model,
-            iteration,
-            turn_id,
-        );
-        let CollectedResults {
-            individual_results,
-            tool_results,
-            detection_relevant_output,
-            loop_stopped,
-        } = match collection {
-            Ok(results) => results,
-            Err(error) => {
-                let error = match child_terminal_error {
-                    Some(primary) => primary.context(format!("{error:#}")),
-                    None => error,
-                };
-                return Err(stop_goal_batch_with_queued_actions(
-                    &live_sop_queue,
-                    *goal_phase,
-                    error,
-                ));
-            }
-        };
-
-        let collected_identity_error = goal_phase.as_mut().and_then(|phase| {
-            phase
-                .validate(
-                    expected_result_identities
-                        .as_ref()
-                        .is_some_and(|identities| {
-                            individual_results.len() == identities.len()
-                                && individual_results
-                                    .iter()
-                                    .zip(identities)
-                                    .all(|(result, (_, id))| result.tool_call_id == *id)
-                        }),
-                    "collected tool results lost their bound identity",
-                )
-                .err()
-        });
-        if let Some(error) = collected_identity_error {
+        if let Err(error) = collection {
             let error = match child_terminal_error {
                 Some(primary) => primary.context(error),
                 None => error,
@@ -4986,43 +5038,7 @@ async fn run_tool_call_loop_body<'a>(
             ));
         }
 
-        let loop_stopped = preflight_loop_stopped || loop_stopped;
-
-        if !cancelled_mid_batch
-            && !loop_stopped
-            && child_terminal_error.is_none()
-            && repetition_guard.is_none()
-            && let Err(error) = check_identical_output_abort(
-                &detection_relevant_output,
-                loop_started_at,
-                pacing,
-                &mut consecutive_identical_outputs,
-                &mut last_tool_output_hash,
-                active_model,
-                iteration,
-                turn_id,
-            )
-        {
-            return Err(stop_goal_batch_with_queued_actions(
-                &live_sop_queue,
-                *goal_phase,
-                error,
-            ));
-        }
-
-        turn_state.append_tool_round(
-            assistant_history_content,
-            &native_tool_calls,
-            &individual_results,
-            &tool_results,
-            use_native_tools,
-        );
-        if let Some(phase) = goal_phase.as_mut() {
-            phase.close();
-        }
-
-        // Pair the completed prefix and abandon only its unexecuted tail before
-        // returning the owned child failure. It cannot become a parent retry.
+        // Keep the paired completed prefix without turning a child stop into a retry.
         if let Some(error) = child_terminal_error {
             return Err(
                 if crate::goal_accounting::GoalForegroundContext::is_participating() {
@@ -5039,6 +5055,7 @@ async fn run_tool_call_loop_body<'a>(
             return Err(ToolLoopCancelled.into());
         }
 
+        let mut closeout_reply = None;
         if let Some(key) = repetition_disposition.message_key {
             if cancellation_token
                 .as_ref()
@@ -5059,11 +5076,10 @@ async fn run_tool_call_loop_body<'a>(
             }
             accumulated_display_text.push_str(&visible_reason);
             if repetition_disposition.close {
-                turn_state.push_dual(ChatMessage::assistant(reason));
-                *history_has_trim_breadcrumb = turn_state.crumb_present;
-                return Ok(accumulated_display_text);
+                closeout_reply = Some(reason);
+            } else {
+                turn_state.push_dual(ChatMessage::system(reason));
             }
-            turn_state.push_dual(ChatMessage::system(reason));
         }
 
         let queued_sop_actions = crate::ports::sop::drain_live_actions(&live_sop_queue);
@@ -5124,8 +5140,14 @@ async fn run_tool_call_loop_body<'a>(
             turn_state.mark_all_synced();
         }
 
-        // A completed tool may have queued authorized SOP work in this batch.
-        // Settle that queue before closing, rather than orphaning a started run.
+        if repetition_disposition.close {
+            if let Some(reply) = closeout_reply {
+                turn_state.push_dual(ChatMessage::assistant(reply));
+            }
+            *history_has_trim_breadcrumb = turn_state.crumb_present;
+            return Ok(accumulated_display_text);
+        }
+
         pending_reported_usage = reported_input_tokens.map(|reported| ReportedRequestUsage {
             provider_name: served_provider.clone(),
             model: served_model_key.to_string(),
@@ -5745,6 +5767,20 @@ pub fn test_attach_goal_sop_cleanup(
     attach_goal_sop_cleanup_diagnostics(error, diagnostics)
 }
 
+/// Keeps a same-agent step's completed delta when its future is cancelled.
+struct SopStepMessages<'a> {
+    messages: Vec<ChatMessage>,
+    parent: Option<&'a mut Vec<ChatMessage>>,
+}
+
+impl Drop for SopStepMessages<'_> {
+    fn drop(&mut self) {
+        if let Some(parent) = self.parent.as_deref_mut() {
+            parent.append(&mut self.messages);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn drive_live_sop_actions(
@@ -6007,10 +6043,10 @@ pub async fn drive_live_sop_actions(
 
                     let nested_turn_id = format!("sop:{run_id}:step:{step_number}");
                     let step_call_sink = crate::ports::sop::new_step_call_sink();
-                    // Empty buffer for same-agent child loops: populated by
-                    // the child's dual-write, then replayed to the parent's
-                    // new_messages_out after the child returns (§3.2.4).
-                    let mut inner_new_msgs: Vec<ChatMessage> = Vec::new();
+                    let mut inner_new_msgs = SopStepMessages {
+                        messages: Vec::new(),
+                        parent: new_messages_out.as_deref_mut(),
+                    };
                     let step_output = if let Some(err) = assembly_error {
                         // Fail closed: never run a delegated step with the parent
                         // agent's broader context when the step agent's own
@@ -6328,15 +6364,15 @@ pub async fn drive_live_sop_actions(
                                     // the child loop's one-time clone-and-append
                                     // does not sync the parent's accumulated
                                     // messages into the child's nested_history.
-                                    // After the child returns, replay its buffer
-                                    // back to the parent's new_messages_out.
+                                    // The scope guard forwards completed rows
+                                    // even if cancellation drops this future.
                                     // Cross-agent: None (child transcript does
                                     // not flow into the parent's persisted
                                     // conversation; only the final output does).
                                     new_messages_out: if owned.is_some() {
                                         None
                                     } else {
-                                        Some(&mut inner_new_msgs)
+                                        Some(&mut inner_new_msgs.messages)
                                     },
                                     image_cache: nested_image_state,
                                     memory: None,
@@ -6368,13 +6404,6 @@ pub async fn drive_live_sop_actions(
                                 )
                             )
                             .await;
-                            // Replay child loop's new messages to the parent's
-                            // new_messages_out for same-agent steps (§3.2.4).
-                            if owned.is_none()
-                                && let Some(outer) = new_messages_out.as_deref_mut()
-                            {
-                                outer.extend_from_slice(&inner_new_msgs);
-                            }
                             // A same-agent step ran over the parent
                             // transcript: adopt whatever breadcrumb state the
                             // sub-loop's trim paths left behind.
@@ -6384,6 +6413,7 @@ pub async fn drive_live_sop_actions(
                             step_result
                         }
                     };
+                    drop(inner_new_msgs);
                     // A cross-agent step's final output flows back into the
                     // parent transcript (and new-message capture) so the outer
                     // conversation stays coherent; the reverse direction — the
@@ -6476,6 +6506,46 @@ fn refresh_prompt_anchor(history: &mut [ChatMessage], use_native_tools: bool) {
 mod surface3_tests {
     use super::*;
     use crate::agent::system_prompt::{NATIVE_TOOLS_TASK_FRAMING, NO_TOOLS_TASK_FRAMING};
+
+    #[tokio::test]
+    async fn cancelled_same_agent_sop_keeps_completed_results_once() {
+        let mut retained = vec![ChatMessage::user("original inbound")];
+        let (ready, completed) = tokio::sync::oneshot::channel();
+        let mut child = Box::pin(async {
+            let mut capture = SopStepMessages {
+                messages: Vec::new(),
+                parent: Some(&mut retained),
+            };
+            // A result is recorded before completion-progress delivery waits.
+            capture
+                .messages
+                .push(ChatMessage::tool("completed operation"));
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        tokio::select! {
+            () = &mut child => panic!("completion delivery should still be blocked"),
+            result = completed => result.unwrap(),
+        }
+        drop(child);
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].content, "original inbound");
+        assert_eq!(retained[1].role, "tool");
+        assert_eq!(retained[1].content, "completed operation");
+        {
+            let mut next = SopStepMessages {
+                messages: Vec::new(),
+                parent: Some(&mut retained),
+            };
+            assert!(
+                next.messages.is_empty(),
+                "the next step must not replay the parent delta"
+            );
+            next.messages.push(ChatMessage::tool("next operation"));
+        }
+        assert_eq!(retained.len(), 3);
+        assert_eq!(retained[2].content, "next operation");
+    }
 
     #[test]
     fn single_tool_prompt_changes_only_owned_protocol_and_is_idempotent() {
@@ -15585,6 +15655,155 @@ mod tool_lifecycle_abandonment_tests {
             ],
             "every executable context of the interrupted batch gets exactly one abandonment; none reaches after"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_after_repeats_still_abandons_contexts_and_closes_cards() {
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig {
+            // Preflight now closes repeated dispatches before they run. Keep
+            // this cancellation fixture below that limit so it reaches the
+            // interrupted batch; the preflight regressions cover refusal.
+            loop_detection_max_repeats: 4,
+            ..Default::default()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let runner = lifecycle_runner(Arc::clone(&events), Vec::new());
+        let token = CancellationToken::new();
+        let response = |last: bool| ChatResponse {
+            text: None,
+            tool_calls: {
+                let mut calls = vec![tool_call(
+                    if last { "echo-3" } else { "echo-prior" },
+                    "echo_tool",
+                    serde_json::json!({"n": 1}),
+                )];
+                if last {
+                    calls.push(tool_call(
+                        "interrupted",
+                        "interrupt_tool",
+                        serde_json::json!({"n": 2}),
+                    ));
+                    calls.push(tool_call(
+                        "pending",
+                        "echo_second",
+                        serde_json::json!({"n": 3}),
+                    ));
+                }
+                calls
+            },
+            usage: None,
+            reasoning_content: None,
+        };
+        let provider = ScriptedProvider {
+            responses: Mutex::new(vec![response(false), response(false), response(true)]),
+        };
+        let tools_registry = registry_with(vec![
+            Box::new(EchoTool {
+                name: "echo_tool".into(),
+            }),
+            Box::new(InterruptingTool {
+                name: "interrupt_tool".into(),
+                token: token.clone(),
+            }),
+            Box::new(EchoTool {
+                name: "echo_second".into(),
+            }),
+        ]);
+        let mut history = vec![ChatMessage::user("repeat then cancel")];
+        let turn_id = "cancelled-detector-break";
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(128);
+        let mut crumb_present = false;
+        let mut injected_preamble = None;
+        let error = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                model_access: ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "scripted",
+                    model: "scripted-model",
+                    dispatch_model: "scripted-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 4,
+                hooks: Some(&runner),
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &pacing,
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: zeroclaw_config::schema::ResolvedContextLimits {
+                    context_token_budget: 0,
+                    ..zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0)
+                },
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut crumb_present,
+            injected_memory_preamble: &mut injected_preamble,
+            channel_name: "cli",
+            channel_reply_target: None,
+            cancellation_token: Some(token),
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: Some(event_tx),
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id,
+            served_route_sink: None,
+        })
+        .await
+        .expect_err("cancellation must stop the interrupted batch");
+
+        assert!(
+            error.is::<ToolLoopCancelled>(),
+            "must exercise cancellation: {error:#}"
+        );
+        let recorded = events.lock().unwrap();
+        for tool in ["interrupt_tool", "echo_second"] {
+            assert_eq!(
+                recorded
+                    .iter()
+                    .filter(|entry| entry.starts_with(&format!("abandoned:{tool}:")))
+                    .count(),
+                1
+            );
+            assert!(
+                !recorded
+                    .iter()
+                    .any(|entry| entry.starts_with(&format!("after:{tool}:")))
+            );
+        }
+        let mut terminal = std::collections::HashMap::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let TurnEvent::ToolResult { id, .. } = event {
+                *terminal.entry(id).or_insert(0usize) += 1;
+            }
+        }
+        for id in ["echo-3", "interrupted", "pending"] {
+            assert_eq!(terminal.get(id), Some(&1), "one terminal result for {id}");
+        }
     }
 
     /// Tool that never completes on its own: the containing wrapper decides
