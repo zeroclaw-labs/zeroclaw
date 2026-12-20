@@ -88,6 +88,9 @@ struct ChannelInstanceFactory {
     /// time, so it is never a snapshot.
     egress: Option<crate::egress::EgressHostService>,
     limits: crate::component::PluginLimits,
+    /// Raised by every store this factory builds when one of its `wasi:http`
+    /// requests is answered. The poll loop waits on it between polls.
+    responses: crate::component::ResponseSignal,
 }
 
 struct ChannelInstance {
@@ -348,11 +351,13 @@ fn new_channel_store(
     limits: crate::component::PluginLimits,
     inbound: InboundQueue,
     egress: Option<crate::egress::EgressHostService>,
+    responses: crate::component::ResponseSignal,
 ) -> Store<PluginState> {
     crate::component::new_store(
         PluginStoreSpec::new(scope, services, limits)
             .with_granted_http()
             .with_egress_policy(egress)
+            .with_response_signal(responses)
             .with_inbound(inbound),
     )
 }
@@ -384,6 +389,7 @@ impl WasmChannel {
             services: services.clone(),
             egress,
             limits,
+            responses: crate::component::ResponseSignal::default(),
         };
         let instance = factory.instantiate(&endpoint, inbound.clone()).await?;
 
@@ -617,6 +623,7 @@ pub async fn verify_channel_loads(
         limits,
         InboundQueue::default(),
         None,
+        crate::component::ResponseSignal::default(),
     );
     let imports = crate::component::OptionalImports::for_store(store.data());
     let linker = build_linker(imports)?;
@@ -651,6 +658,7 @@ impl ChannelInstanceFactory {
             self.limits,
             inbound,
             self.egress.clone(),
+            self.responses.clone(),
         );
         let imports = crate::component::OptionalImports::for_store(store.data());
         let linker = build_linker(imports)?;
@@ -1077,7 +1085,25 @@ impl Channel for WasmChannel {
         let poll_loop = async {
             const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
             const MAX_BACKOFF: Duration = Duration::from_millis(500);
+            // A poll made ahead of the pause because a request was answered
+            // may come a moment before the guest can collect that answer, so
+            // it is repeated once, this much later. The repeat is a second
+            // look, with no promise that the answer can be collected by then.
+            const EARLY_RETRY: Duration = Duration::from_millis(5);
+            // The most polls one pause is cut short for: four answered
+            // requests, each looked at twice. A message with a file takes
+            // three requests to receive, and a guest whose requests keep
+            // being answered cannot turn the signal into a busy loop. Every
+            // poll doubles the pause, so such a guest is polled no more often
+            // than the plugin contract's "~50 ms" allows.
+            const MAX_EARLY_POLLS: u8 = 8;
             let mut backoff = INITIAL_BACKOFF;
+            // Polls made ahead of the pause since the last message or the
+            // last full pause.
+            let mut early: u8 = 0;
+            // The last poll was asked for by the signal and found nothing,
+            // so the next one is its repeat.
+            let mut repeat_due = false;
             // The first ask follows the first poll that completes, so a plugin
             // that connects lazily has had one poll to start; later asks wait
             // a full interval, longer while asks keep failing. Asking on this
@@ -1105,10 +1131,13 @@ impl Channel for WasmChannel {
                     next_health_ask = Some(Instant::now() + health_ask_interval);
                 }
                 let mut pause = backoff;
+                let polled_ok = polled.is_ok();
                 match polled {
                     Ok(Some(wit_msg)) => {
                         mark_poll_healthy(&self.poll_healthy, true);
                         backoff = INITIAL_BACKOFF;
+                        early = 0;
+                        repeat_due = false;
                         let message = from_wit_inbound(wit_msg, &self.endpoint);
                         if !sender_is_authorized(
                             &self.sender_authorizer,
@@ -1147,9 +1176,32 @@ impl Channel for WasmChannel {
                     }
                 }
 
+                // A guest may leave a receive request open between polls. When
+                // it is answered there is something to collect now, so the
+                // pause ends early. After a failed poll the pause stands: it
+                // is how long the instance needs before it can be rebuilt.
+                let repeating = polled_ok && repeat_due;
+                let wait = if repeating {
+                    pause.min(EARLY_RETRY)
+                } else {
+                    pause
+                };
+                let answers_cut_the_pause = polled_ok && !repeat_due && early < MAX_EARLY_POLLS;
                 tokio::select! {
                     () = tx.closed() => return Ok(()),
-                    () = tokio::time::sleep(pause) => {}
+                    () = tokio::time::sleep(wait) => {
+                        if repeating {
+                            early += 1;
+                        } else {
+                            // A full pause passed, so the count starts over.
+                            early = 0;
+                        }
+                        repeat_due = false;
+                    }
+                    () = self.factory.responses.raised(), if answers_cut_the_pause => {
+                        early += 1;
+                        repeat_due = true;
+                    }
                 }
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
@@ -2067,6 +2119,7 @@ mod tests {
             crate::component::test_limits(0),
             InboundQueue::default(),
             None,
+            crate::component::ResponseSignal::default(),
         );
         assert!(
             granted_store.data().http_enabled(),
@@ -2091,6 +2144,7 @@ mod tests {
             crate::component::test_limits(0),
             InboundQueue::default(),
             None,
+            crate::component::ResponseSignal::default(),
         );
         assert!(
             !ungranted_store.data().http_enabled(),

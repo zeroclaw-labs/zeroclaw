@@ -16,6 +16,7 @@ import {
   isAuthenticated as checkAuth,
   getClockOffsetMs,
   getOidcSession,
+  getSignOutGeneration,
   providerAlias,
   markReauthPending,
   setOidcSession,
@@ -27,16 +28,17 @@ import { pair as apiPair, getPublicHealth } from '../lib/api';
 import {
   AUTH_CHANNEL,
   REAUTH_WARNING_MS,
-  currentReturnPath,
   expiryPhase,
   fetchAuthMethods,
   fetchAuthSession,
+  fullPageSignInUrl,
   msUntilExpiry,
   parseChannelMessage,
   postSignOut,
   refreshOidcSession,
   resolveInitialAuth,
   signInUrl,
+  takeSignInNotice,
   type AuthChannelMessage,
   type OidcMethod,
 } from '../lib/authSession';
@@ -190,6 +192,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
         cancelled = true;
       };
     }
+    let sessionGeneration: number | undefined;
     resolveInitialAuth({
       hasToken: false,
       desktop: isTauri(),
@@ -199,10 +202,17 @@ export function AuthProvider({ children }: AuthProviderProps) {
           if (methods?.via_relay) setViaRelay(true);
           return methods;
         }),
-      getSession: () => fetchAuthSession(),
+      getSession: () => {
+        sessionGeneration = getSignOutGeneration();
+        return fetchAuthSession();
+      },
     })
       .then((initial) => {
         if (cancelled) return;
+        if (initial.kind !== 'signed-in') {
+          const retry = initial.kind === 'signed-out' && (!initial.methodsKnown || initial.sessionCheckFailed);
+          takeSignInNotice(retry ? 'retry' : 'consume');
+        }
         switch (initial.kind) {
           case 'open':
             setPhase('open');
@@ -213,7 +223,12 @@ export function AuthProvider({ children }: AuthProviderProps) {
           case 'signed-in':
             setProviders(initial.providers);
             setProvidersKnown(true);
-            setOidcSession(initial.session, initial.clockOffsetMs);
+            if (sessionGeneration === getSignOutGeneration()) {
+              setOidcSession(initial.session, initial.clockOffsetMs);
+              if (takeSignInNotice()) post({ type: 'signed-in' });
+            } else if (!getOidcSession()) {
+              setPhase('signed-out');
+            }
             break;
           case 'signed-out':
             setProviders(initial.providers);
@@ -230,7 +245,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [post]);
 
   // A paired browser that lost its token never asked which providers exist,
   // and a first answer may not have come. The answer marks them known:
@@ -310,7 +325,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     const onSessionEnded = () => {
       if (phaseRef.current !== 'oidc') return;
       void refreshOidcSession().then((outcome) => {
-        if (phaseRef.current !== 'oidc') return;
+        if (phaseRef.current !== 'oidc' || outcome === 'superseded') return;
         if (outcome !== 'resumed' && outcome !== 'reloading') setReauthRequired(true);
       });
     };
@@ -337,6 +352,9 @@ export function AuthProvider({ children }: AuthProviderProps) {
     channel.onmessage = (event: MessageEvent) => {
       const message = parseChannelMessage(event.data);
       if (!message) return;
+      // Another tab has already announced its session change. A completion
+      // left here by an earlier callback must not announce again on reload.
+      takeSignInNotice('supersede');
       const current = phaseRef.current;
       if (message.type === 'signed-in') {
         if (current === 'oidc' || (current === 'signed-out' && providersRef.current.length > 0)) {
@@ -349,6 +367,9 @@ export function AuthProvider({ children }: AuthProviderProps) {
             ? { kind: 'signed-out', provider: providerAlias(held.provider) }
             : { kind: 'session-ended' },
         );
+      } else if (current === 'loading' || current === 'signed-out') {
+        // A startup probe or another tab's sign-in may still be in flight.
+        setOidcSession(null);
       }
     };
     return () => {
@@ -424,7 +445,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, []);
 
   const signIn = useCallback((alias: string) => {
-    window.location.assign(signInUrl(alias, { returnPath: currentReturnPath() }));
+    window.location.assign(fullPageSignInUrl(alias));
   }, []);
 
   const signOut = useCallback(async (): Promise<void> => {
@@ -436,6 +457,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       // A stale CSRF token (the session was replaced in another tab) is
       // refused; re-read the session and try once more with the new one.
       const outcome = await refreshOidcSession();
+      if (outcome === 'superseded') return;
       const fresh = getOidcSession();
       if (outcome === 'resumed' && fresh) {
         await postSignOut(fresh.csrf_token);
@@ -475,9 +497,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const continueReauthHere = useCallback(() => {
     const held = getOidcSession();
     if (!held) return;
-    window.location.assign(
-      signInUrl(providerAlias(held.provider), { returnPath: currentReturnPath() }),
-    );
+    window.location.assign(fullPageSignInUrl(providerAlias(held.provider)));
   }, []);
 
   const checkSession = useCallback(() => {

@@ -688,7 +688,7 @@ mod tests {
         let msgstr_line = entries[0].msgstr_line;
 
         // Blank continuation lines belonging to the leaked msgstr block so that
-        // re-parse after repair doesn't re-append them (orthogonal to
+        // re-parse after repair doesn't re-append them.
         let mut ci = msgstr_line + 1;
         while ci < lines.len() && lines[ci].trim_start().starts_with('"') {
             lines[ci].clear();

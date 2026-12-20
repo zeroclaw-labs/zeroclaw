@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, RwLock, oneshot};
 use tokio::time::{Duration, timeout};
 use tokio_stream::StreamExt;
 
+#[cfg(not(target_os = "windows"))]
+use crate::coding_cli::SAFE_ENV_VARS as STDIO_ENV_VARS;
 use crate::mcp_protocol::{JsonRpcRequest, JsonRpcResponse};
 use zeroclaw_config::schema::{McpServerConfig, McpTransport};
 
@@ -164,38 +166,34 @@ fn load_tls_ca_pem(config: &McpServerConfig, path: &str) -> Result<Vec<u8>> {
     Ok(pem)
 }
 
-/// Build the shared HTTP client for remote MCP transports.
+/// Build a remote MCP client. Only SSE GET requests can follow redirects, and
+/// only within the configured server origin.
 ///
 /// The optional server-specific CA is additive: system/default roots remain
 /// enabled, and normal chain and hostname verification stay in force.
 fn build_remote_http_client(
     config: &McpServerConfig,
+    mut builder: reqwest::ClientBuilder,
     sse_origin: Option<reqwest::Url>,
 ) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
-
-    // SSE endpoint discovery and redirects must not widen the destination to
-    // which the operator entrusted this server's headers and request bodies.
-    if sse_origin.is_some() || config.tls_ca_cert_path.is_some() {
+    if let Some(origin) = sse_origin {
         let server_name = config.name.clone();
         builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
                 attempt.error(std::io::Error::other(format!(
                     "MCP server `{server_name}`: too many redirects"
                 )))
-            } else if let Some(origin) = &sse_origin {
-                match require_sse_origin(origin, attempt.url()) {
+            } else {
+                match require_sse_origin(&origin, attempt.url()) {
                     Ok(()) => attempt.follow(),
                     Err(error) => attempt.error(std::io::Error::other(error.to_string())),
                 }
-            } else if attempt.url().scheme() == "https" {
-                attempt.follow()
-            } else {
-                attempt.error(std::io::Error::other(format!(
-                    "MCP server `{server_name}`: tls_ca_cert_path forbids redirecting to plaintext"
-                )))
             }
         }));
+    } else {
+        // A redirect response can arrive after the server executed the POST.
+        // Never resend the request body to the redirect target.
+        builder = builder.redirect(reqwest::redirect::Policy::none());
     }
 
     if let Some(path) = config.tls_ca_cert_path.as_deref() {
@@ -236,9 +234,14 @@ fn build_remote_http_client(
 
 // ── Transport Errors ───────────────────────────────────────────────────────
 
+#[derive(Debug, thiserror::Error)]
+#[error("MCP server returned HTTP {0}")]
+pub(crate) struct McpHttpStatus(pub(crate) reqwest::StatusCode);
+
 /// Transport-level failures that require reconnecting and re-running the MCP
 /// handshake. The client may retry only when the request is known not to have
-/// been written; failures after a possible write are surfaced without replay.
+/// been written or not to have been executed (a Streamable HTTP stale-session
+/// 404/410); other failures after a possible write are surfaced without replay.
 /// Distinct from a genuine tool/application error, which is always reported
 /// as-is and never retried.
 #[derive(Debug, thiserror::Error)]
@@ -265,8 +268,9 @@ const REQUEST_OUTCOME_UNKNOWN: u8 = 1;
 const REQUEST_COMPLETED: u8 = 2;
 
 /// Tracks whether a request can still be proved not to have reached the
-/// server. The client uses this state to recover cancelled post-write calls
-/// without replaying a possibly side-effecting operation.
+/// server, or to have been rejected by it unexecuted (a Streamable HTTP
+/// stale-session 404/410). The client uses this state to recover cancelled
+/// post-write calls without replaying a possibly side-effecting operation.
 pub(crate) struct McpRequestLifecycle {
     phase: AtomicU8,
     epoch: AtomicU64,
@@ -323,8 +327,22 @@ impl McpRequestLifecycle {
         self.phase.store(REQUEST_OUTCOME_UNKNOWN, Ordering::Release);
     }
 
+    /// A connect-stage error proves the server did not receive the request.
+    /// Restore the pre-write classification so the client can safely retry.
+    fn mark_connect_failed(&self) {
+        self.phase.store(REQUEST_PRE_WRITE, Ordering::Release);
+    }
+
     fn mark_completed(&self) {
         self.phase.store(REQUEST_COMPLETED, Ordering::Release);
+    }
+
+    /// The server answered with a status proving it did not execute the
+    /// request. Return to the pre-write phase so the caller may recover and
+    /// retry; the stored epoch stays the one the request was written under, so
+    /// recovery resets exactly that session.
+    fn mark_rejected_unexecuted(&self) {
+        self.phase.store(REQUEST_PRE_WRITE, Ordering::Release);
     }
 
     pub(crate) fn outcome_unknown_epoch(&self) -> Option<u64> {
@@ -470,6 +488,32 @@ pub(crate) trait SharedMcpTransportConn: Send + Sync {
 }
 
 // ── Stdio Transport ──────────────────────────────────────────────────────
+
+// Mirror the runtime shell tool's SAFE_SHELL_ENV_VARS on Windows. Coding CLIs
+// have a different allowlist for discovery of their own configuration.
+#[cfg(target_os = "windows")]
+const STDIO_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    // Per-user config/cred/cache roots used by gh, npm, and most Win32 tools.
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PSModulePath",
+    "PSModuleAnalysisCachePath",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "LANG",
+    "USERNAME",
+];
 
 type PendingMap = Arc<ParkingMutex<HashMap<(u64, u64), oneshot::Sender<JsonRpcResponse>>>>;
 
@@ -628,9 +672,23 @@ impl StdioTransport {
         active_generation: Arc<AtomicU64>,
         child_exited: Arc<AtomicBool>,
     ) -> Result<StdioConn> {
-        let mut child = Command::new(&config.command)
-            .args(&config.args)
-            .envs(&config.env)
+        let mut cmd = Command::new(&config.command);
+        cmd.env_clear();
+        for &key in STDIO_ENV_VARS {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.args(&config.args).envs(&config.env);
+        if let Some(dir) = config
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
@@ -1162,6 +1220,13 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     pub fn new(config: &McpServerConfig) -> Result<Self> {
+        Self::with_builder(config, reqwest::Client::builder())
+    }
+
+    pub(crate) fn with_builder(
+        config: &McpServerConfig,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self> {
         let url = config
             .url
             .as_ref()
@@ -1183,7 +1248,7 @@ impl HttpTransport {
         if config.tls_ca_cert_path.is_some() {
             require_https_url(&config.name, &url, "configured remote URL")?;
         }
-        let client = build_remote_http_client(config, None)?;
+        let client = build_remote_http_client(config, builder, None)?;
 
         Ok(Self {
             url,
@@ -1266,10 +1331,17 @@ impl SharedMcpTransportConn for HttpTransport {
         let epoch_guard = lifecycle.begin_write().await;
         req = self.apply_session_header(req);
         lifecycle.mark_outcome_unknown(epoch_guard.epoch());
-        let resp = req
-            .send()
-            .await
-            .context("HTTP request to MCP server failed")?;
+        let resp = req.send().await.map_err(|error| {
+            let connect_failed = error.is_connect();
+            let error = anyhow::Error::new(error);
+            let error = if connect_failed {
+                lifecycle.mark_connect_failed();
+                error.context(McpTransportError::TransportClosed)
+            } else {
+                error
+            };
+            error.context("HTTP request to MCP server failed")
+        })?;
         drop(epoch_guard);
 
         if !resp.status().is_success() {
@@ -1277,13 +1349,22 @@ impl SharedMcpTransportConn for HttpTransport {
             if self.session_id.lock().is_some()
                 && (status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE)
             {
+                // A Streamable HTTP server that has terminated a session MUST
+                // answer every request carrying that session id with 404 (MCP
+                // spec, Session Management). The spec does not define 410 Gone;
+                // it is accepted for servers that report an expired session as
+                // Gone, on the assumption that such a server, like a 404 one,
+                // rejected the request without executing it. Either way the
+                // outcome is known and the caller may replay the request after
+                // re-establishing the session.
+                lifecycle.mark_rejected_unexecuted();
                 return Err(McpTransportError::StaleSession {
                     status: status.as_u16(),
                 }
                 .into());
             }
             lifecycle.mark_completed();
-            bail!("MCP server returned HTTP {}", status);
+            return Err(McpHttpStatus(status).into());
         }
 
         self.update_session_id_from_headers(resp.headers());
@@ -1362,7 +1443,8 @@ pub struct SseTransport {
     tool_timeout_secs: Option<u64>,
     /// Per-server response-body byte cap, enforced at read time before parsing.
     max_response_bytes: u64,
-    client: reqwest::Client,
+    sse_get_client: reqwest::Client,
+    post_client: reqwest::Client,
     headers: std::collections::HashMap<String, String>,
     require_https: bool,
     conn: Mutex<SseConnState>,
@@ -1403,14 +1485,17 @@ impl SseTransport {
         }
         let origin = reqwest::Url::parse(&sse_url).context("invalid configured MCP SSE URL")?;
         require_sse_origin(&origin, &origin)?;
-        let client = build_remote_http_client(config, Some(origin))?;
+        let sse_get_client =
+            build_remote_http_client(config, reqwest::Client::builder(), Some(origin))?;
+        let post_client = build_remote_http_client(config, reqwest::Client::builder(), None)?;
 
         Ok(Self {
             sse_url,
             server_name: config.name.clone(),
             tool_timeout_secs: config.tool_timeout_secs,
             max_response_bytes: resolve_max_response_bytes(config),
-            client,
+            sse_get_client,
+            post_client,
             headers: config.headers.clone(),
             require_https,
             conn: Mutex::new(SseConnState {
@@ -1442,7 +1527,7 @@ impl SseTransport {
             .any(|k| k.eq_ignore_ascii_case("Accept"));
 
         let mut req = self
-            .client
+            .sse_get_client
             .get(&self.sse_url)
             .header("Cache-Control", "no-cache");
         for (key, value) in &self.headers {
@@ -1855,6 +1940,18 @@ fn extract_json_from_sse_text(resp_text: &str) -> Cow<'_, str> {
     Cow::Owned(joined.trim().to_string())
 }
 
+/// A JSON-RPC 2.0 response never carries a `method` field: a message with one
+/// is a notification or a server-initiated request. On HTTP/SSE streams such
+/// messages share the wire with replies, and because `JsonRpcResponse` keeps
+/// `id`/`result`/`error` optional they still deserialize into an id-less
+/// response that would steal the reply slot and fail the id check in
+/// `finish_response`. The response-reading paths must skip them, mirroring
+/// the stdio reader, which already drops them when it fails to match a
+/// pending request id.
+fn jsonrpc_message_has_method(value: &serde_json::Value) -> bool {
+    value.get("method").is_some()
+}
+
 fn parse_jsonrpc_response_text(resp_text: &str) -> Result<JsonRpcResponse> {
     let trimmed = resp_text.trim();
     if trimmed.is_empty() {
@@ -1867,7 +1964,14 @@ fn parse_jsonrpc_response_text(resp_text: &str) -> Result<JsonRpcResponse> {
         Cow::Borrowed(trimmed)
     };
 
-    let mcp_resp: JsonRpcResponse = serde_json::from_str(json_text.as_ref())
+    let value: serde_json::Value = serde_json::from_str(json_text.as_ref())
+        .with_context(|| format!("invalid JSON-RPC response: {}", resp_text))?;
+    if jsonrpc_message_has_method(&value) {
+        // A single-JSON body carrying a `method` is a notification or a
+        // server-initiated request; there is no reply to find behind it.
+        bail!("MCP server returned a JSON-RPC notification instead of a response");
+    }
+    let mcp_resp: JsonRpcResponse = serde_json::from_value(value)
         .with_context(|| format!("invalid JSON-RPC response: {}", resp_text))?;
     Ok(mcp_resp)
 }
@@ -1951,7 +2055,17 @@ async fn read_first_jsonrpc_from_sse_response(
                 continue;
             }
             let json_str = extract_json_from_sse_text(trimmed);
-            if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(json_str.as_ref()) {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str.as_ref()) else {
+                continue;
+            };
+            // Notifications and server-initiated requests are not the reply to
+            // this request: skip them and keep scanning, without disturbing
+            // the byte and time budgets that keep running while reading. If
+            // no response follows, the usual no-reply error still surfaces.
+            if jsonrpc_message_has_method(&value) {
+                continue;
+            }
+            if let Ok(resp) = serde_json::from_value::<JsonRpcResponse>(value) {
                 return Ok(Some(resp));
             }
             continue;
@@ -2057,7 +2171,7 @@ impl SharedMcpTransportConn for SseTransport {
             .keys()
             .any(|k| k.eq_ignore_ascii_case("Content-Type"));
         let mut req = apply_request_timeout(
-            self.client.post(&message_url).body(body),
+            self.post_client.post(&message_url).body(body),
             http_request_timeout_secs(request, self.tool_timeout_secs),
         );
         if !has_content_type {
@@ -2071,11 +2185,17 @@ impl SharedMcpTransportConn for SseTransport {
         }
 
         lifecycle.mark_outcome_unknown(epoch_guard.epoch());
-        let resp = req
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .context("SSE POST to MCP server failed")?;
+        let resp = req.send().await.map_err(|error| {
+            let connect_failed = error.is_connect();
+            let error = anyhow::Error::new(error.without_url());
+            let error = if connect_failed {
+                lifecycle.mark_connect_failed();
+                error.context(McpTransportError::TransportClosed)
+            } else {
+                error
+            };
+            error.context("SSE POST to MCP server failed")
+        })?;
         let status = resp.status();
         let mut got_direct = None;
 
@@ -2112,8 +2232,14 @@ impl SharedMcpTransportConn for SseTransport {
                             } else {
                                 Cow::Borrowed(trimmed)
                             };
-                        if let Ok(mcp_resp) =
-                            serde_json::from_str::<JsonRpcResponse>(json_str.as_ref())
+                        // A `method` body is not the reply to this request:
+                        // leave `got_direct` unset so the response is awaited
+                        // on the persistent SSE stream, like every other
+                        // non-response message.
+                        if let Ok(value) =
+                            serde_json::from_str::<serde_json::Value>(json_str.as_ref())
+                            && !jsonrpc_message_has_method(&value)
+                            && let Ok(mcp_resp) = serde_json::from_value::<JsonRpcResponse>(value)
                         {
                             got_direct = Some(mcp_resp);
                         }
@@ -2128,6 +2254,9 @@ impl SharedMcpTransportConn for SseTransport {
         }
 
         if !status.is_success() {
+            if status.is_redirection() {
+                lifecycle.mark_completed();
+            }
             if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
                 return Err(McpTransportError::StaleSession {
                     status: status.as_u16(),
@@ -2542,6 +2671,60 @@ mod tests {
         SharedMcpTransportConn::close(transport.as_ref())
             .await
             .expect("close transport");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_inherits_only_baseline_and_configured_env() -> Result<()> {
+        const DAEMON_KEY: &str = "ZEROCLAW_TEST_MCP_STDIO_API_KEY";
+        const TEST_PATH: &str = "/mcp-test/bin";
+
+        // Give the spawner a known environment without mutating the parallel test runner.
+        if std::env::var(DAEMON_KEY).as_deref() != Ok("test-only") {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "mcp_transport::tests::stdio_inherits_only_baseline_and_configured_env",
+                ])
+                .env_clear()
+                .env(DAEMON_KEY, "test-only")
+                .env("PATH", TEST_PATH)
+                .env("HOME", "/daemon-home")
+                .output()
+                .await?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let report = tempfile::NamedTempFile::new()?;
+        let mut transport = create_transport(&McpServerConfig {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"printf '%s\n' "${ZEROCLAW_TEST_MCP_STDIO_API_KEY+present}" \
+                    "$PATH" "$MCP_TEST_OPTION" "$HOME" > "$1""#
+                    .into(),
+                "sh".into(),
+                report.path().to_string_lossy().into_owned(),
+            ],
+            env: HashMap::from([
+                ("MCP_TEST_OPTION".into(), "from-config".into()),
+                ("HOME".into(), "/server-home".into()),
+            ]),
+            ..Default::default()
+        })?;
+        transport.close().await?;
+        let observed = std::fs::read_to_string(report.path())?;
+        assert_eq!(
+            observed.lines().collect::<Vec<_>>(),
+            ["", TEST_PATH, "from-config", "/server-home"]
+        );
+        Ok(())
     }
 
     /// `close()` must deliver stdin EOF and let a well-behaved server exit on
@@ -2984,6 +3167,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_post_redirect_is_not_followed_or_replayed() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("Location", "http://127.0.0.1:1/replay"),
+            )
+            .mount(&server)
+            .await;
+
+        let config = McpServerConfig {
+            name: "no-replay".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).unwrap();
+        let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        let error = SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle)
+            .await
+            .expect_err("redirected tool POST must not be automatically resent");
+
+        assert!(error.to_string().contains("HTTP 307"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(lifecycle.outcome_unknown_epoch().is_none());
+        assert!(lifecycle.pre_write_epoch().is_none());
+    }
+
+    #[tokio::test]
     async fn private_ca_http_fails_unset_and_succeeds_with_matching_ca() {
         let request = JsonRpcRequest::new(1, "initialize", serde_json::json!({}));
 
@@ -3100,9 +3315,8 @@ mod tests {
             .await
             .expect_err("HTTPS-to-HTTP redirect must be rejected");
         assert!(
-            error
-                .to_string()
-                .contains("HTTP request to MCP server failed")
+            error.to_string().contains("HTTP 302"),
+            "the original redirect must be rejected without resending: {error}"
         );
         server.task.await.unwrap();
         assert!(
@@ -3586,12 +3800,13 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
+                let lifecycle = McpRequestLifecycle::uncoordinated(0);
                 let error = timeout(
                     Duration::from_secs(5),
                     SharedMcpTransportConn::send_and_recv(
                         &transport,
                         &JsonRpcRequest::new(1, "initialize", serde_json::json!({})),
-                        &McpRequestLifecycle::uncoordinated(0),
+                        &lifecycle,
                     ),
                 )
                 .await
@@ -3603,7 +3818,13 @@ mod tests {
                     "foreign redirect received {} requests",
                     received.len()
                 );
-                assert!(format!("{error:#}").contains("configured server origin"));
+                if redirect_method == "GET" {
+                    assert!(format!("{error:#}").contains("configured server origin"));
+                } else {
+                    assert!(error.to_string().contains(&format!("HTTP {status}")));
+                    assert!(lifecycle.outcome_unknown_epoch().is_none());
+                    assert!(lifecycle.pre_write_epoch().is_none());
+                }
                 assert!(!format!("{error:#}").contains("synthetic"));
                 transport.close().await.unwrap();
             }
@@ -3611,29 +3832,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sse_redirect_same_origin_preserves_requests() {
+    async fn sse_get_redirect_same_origin_preserves_headers() {
         use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        for (verb, from, to) in [("GET", "/sse", "/events"), ("POST", "/messages", "/rpc")] {
-            Mock::given(method(verb))
-                .and(path(from))
-                .respond_with(ResponseTemplate::new(307).insert_header("Location", to))
-                .expect(1)
-                .mount(&server)
-                .await;
-        }
+        Mock::given(method("GET"))
+            .and(path("/sse"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", "/events"))
+            .expect(1)
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/events"))
+            .and(header("X-Api-Key", "synthetic-test-key"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_raw("event: endpoint\ndata: /messages\n\n", "text/event-stream"),
             )
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/rpc"))
+            .and(path("/messages"))
             .and(header("X-Api-Key", "synthetic-test-key"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(
@@ -3664,6 +3885,53 @@ mod tests {
         .unwrap();
         assert_eq!(response.result, Some(serde_json::json!({"ok":true})));
         transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_post_redirect_same_origin_is_not_followed_or_replayed() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [307, 308] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/sse"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw("event: endpoint\ndata: /messages\n\n", "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/messages"))
+                .respond_with(ResponseTemplate::new(status).insert_header("Location", "/rpc"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let transport = SseTransport::new(&McpServerConfig {
+                name: "no-replay".into(),
+                transport: McpTransport::Sse,
+                url: Some(format!("{}/sse", server.uri())),
+                ..Default::default()
+            })
+            .unwrap();
+            let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+            let lifecycle = McpRequestLifecycle::uncoordinated(0);
+            let error = timeout(
+                Duration::from_secs(5),
+                SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle),
+            )
+            .await
+            .unwrap()
+            .expect_err("redirected SSE POST must not be resent");
+            assert!(error.to_string().contains(&format!("HTTP {status}")));
+            assert!(lifecycle.outcome_unknown_epoch().is_none());
+            assert!(lifecycle.pre_write_epoch().is_none());
+            let received = server.received_requests().await.unwrap();
+            assert_eq!(received.iter().filter(|r| r.method == "POST").count(), 1);
+            assert!(received.iter().all(|r| r.url.path() != "/rpc"));
+            transport.close().await.unwrap();
+        }
     }
 
     #[test]
@@ -3752,6 +4020,22 @@ mod tests {
         let resp = parse_jsonrpc_response_text(json).unwrap();
         assert!(resp.error.is_some());
         assert_eq!(resp.error.unwrap().code, -32601);
+    }
+
+    #[test]
+    fn parse_jsonrpc_response_text_rejects_notification_body() {
+        // A JSON-RPC notification carries `method` and no `id`; it must never
+        // come back as the parsed reply. Regression for the reported bug: the
+        // notification deserialized into an all-None `JsonRpcResponse` and was
+        // returned, so the caller failed with an id mismatch instead of a
+        // clear no-response error.
+        let json = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#;
+        let err = parse_jsonrpc_response_text(json)
+            .expect_err("a notification body is not a response and must not parse as one");
+        assert!(
+            err.to_string().to_lowercase().contains("notification"),
+            "expected a notification-instead-of-response rejection, got: {err}"
+        );
     }
 
     // ── create_transport factory ──────────────────────────────────────────────
@@ -3898,7 +4182,9 @@ mod tests {
         // A 404 only signals a stale session when the request carried a session id.
         *transport.session_id.lock() = Some("sess-1".into());
         let req = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
-        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        // A non-zero epoch, so the assertion below proves the write epoch is
+        // kept rather than reset.
+        let lifecycle = McpRequestLifecycle::uncoordinated(7);
         let err = transport
             .send_and_recv(&req, &lifecycle)
             .await
@@ -3907,6 +4193,126 @@ mod tests {
             Some(McpTransportError::StaleSession { status }) => assert_eq!(*status, 404),
             other => panic!("expected StaleSession, got {other:?}"),
         }
+        // The server rejected the request without executing it: the outcome is
+        // known, so the request is back in the retryable pre-write phase.
+        assert_eq!(lifecycle.outcome_unknown_epoch(), None);
+        assert_eq!(lifecycle.pre_write_epoch(), Some(7));
+    }
+
+    // ── notification handling on HTTP/SSE response paths ─────────────────────
+
+    #[tokio::test]
+    async fn http_transport_sse_skips_notification_before_the_response() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A compliant Streamable HTTP server may emit `notifications/*` events
+        // on the reply stream before the response. Regression for the reported
+        // bug: the notification deserialized into an id-less `JsonRpcResponse`
+        // and was returned as the answer, so `finish_response` rejected the
+        // call with an id mismatch instead of reading the real response.
+        let body = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n",
+            "\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n",
+            "\n",
+        );
+        let server = MockServer::start().await;
+        // `set_body_raw` keeps the event-stream Content-Type; `set_body_string`
+        // would overwrite it with `application/json` and send the request down
+        // the plain-JSON path instead of the SSE reader.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let config = McpServerConfig {
+            name: "test-http".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).expect("build transport");
+        let req = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        let response = transport
+            .send_and_recv(&req, &lifecycle)
+            .await
+            .expect("the notification must be skipped and the real response returned");
+        assert_eq!(response.id, req.id);
+        assert_eq!(response.result, Some(serde_json::json!({"ok": true})));
+    }
+
+    #[tokio::test]
+    async fn http_transport_plain_notification_body_is_not_the_reply() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A single-JSON reply body that carries a `method` is a notification,
+        // not the response to this request. It must be rejected as such
+        // instead of deserializing into an id-less response and failing the
+        // id check downstream.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let config = McpServerConfig {
+            name: "test-http".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).expect("build transport");
+        let req = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        let err = transport
+            .send_and_recv(&req, &lifecycle)
+            .await
+            .expect_err("a notification-only body must not pass for the reply");
+        assert!(
+            err.to_string().to_lowercase().contains("notification"),
+            "expected the notification-instead-of-response rejection, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_transport_sse_notification_only_stream_yields_no_response() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A stream that carries only a notification has no reply in it: the
+        // notification is skipped and the transport reports the usual
+        // no-response error instead of an id mismatch.
+        let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let config = McpServerConfig {
+            name: "test-http".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).expect("build transport");
+        let req = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        let err = transport
+            .send_and_recv(&req, &lifecycle)
+            .await
+            .expect_err("a notification-only stream carries no reply");
+        assert!(
+            err.to_string().to_lowercase().contains("no response"),
+            "expected the no-response-in-stream error, got: {err}"
+        );
     }
 
     #[tokio::test]
@@ -4427,6 +4833,109 @@ data: /messages\n\n",
                 .and_then(serde_json::Value::as_str),
             Some("next-event")
         );
+        server.await.unwrap();
+        transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_failure_is_pre_write_and_retains_its_cause() {
+        // A bound, non-listening socket reserves a unique port and refuses connects.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let config = McpServerConfig {
+            name: "refused".into(),
+            transport: McpTransport::Http,
+            url: Some(format!("http://{}/mcp", socket.local_addr().unwrap())),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).unwrap();
+        let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(3);
+
+        let error = SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle)
+            .await
+            .expect_err("a refused connection must fail");
+
+        assert!(
+            matches!(
+                error.downcast_ref::<McpTransportError>(),
+                Some(McpTransportError::TransportClosed)
+            ),
+            "{error:#}"
+        );
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect)),
+            "{error:#}"
+        );
+        assert_eq!(lifecycle.pre_write_epoch(), Some(3));
+        assert!(lifecycle.outcome_unknown_epoch().is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_post_connect_failure_is_pre_write_and_retains_its_cause() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let (mut sse_socket, _) = listener.accept().await.unwrap();
+            // Close the listener so the POST's new connection is refused.
+            drop(listener);
+            let mut request = [0_u8; 4096];
+            let bytes_read = sse_socket.read(&mut request).await.unwrap();
+            assert!(request[..bytes_read].starts_with(b"GET /sse "));
+            sse_socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+Content-Type: text/event-stream\r\n\
+Connection: keep-alive\r\n\r\n\
+event: endpoint\n\
+data: /messages\n\n",
+                )
+                .await
+                .unwrap();
+            sse_socket.flush().await.unwrap();
+            let _ = released.await;
+        });
+
+        let transport = SseTransport::new(&McpServerConfig {
+            name: "refused-post".into(),
+            transport: McpTransport::Sse,
+            url: Some(format!("http://{addr}/sse")),
+            ..Default::default()
+        })
+        .unwrap();
+        let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(3);
+        let error = timeout(
+            Duration::from_secs(5),
+            SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle),
+        )
+        .await
+        .unwrap()
+        .expect_err("a refused POST connection must fail");
+
+        assert!(
+            matches!(
+                error.downcast_ref::<McpTransportError>(),
+                Some(McpTransportError::TransportClosed)
+            ),
+            "{error:#}"
+        );
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|cause| cause.is_connect() && cause.url().is_none())),
+            "{error:#}"
+        );
+        assert!(!format!("{error:#}").contains("/messages"), "{error:#}");
+        assert_eq!(lifecycle.pre_write_epoch(), Some(3));
+        assert!(lifecycle.outcome_unknown_epoch().is_none());
+        let _ = release.send(());
         server.await.unwrap();
         transport.close().await.unwrap();
     }
