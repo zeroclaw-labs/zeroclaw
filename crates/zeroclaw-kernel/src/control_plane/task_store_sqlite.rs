@@ -1640,7 +1640,7 @@ CREATE TABLE IF NOT EXISTS terminal_settlement_intents (
 
         let worker_database = database.clone();
         let worker = std::thread::spawn(move || {
-            let connection = Connection::open(worker_database).unwrap();
+            let mut connection = Connection::open(worker_database).unwrap();
             connection
                 .busy_handler(Some(signal_migration_lock))
                 .unwrap();
