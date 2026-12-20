@@ -14850,6 +14850,7 @@ fn build_channel_by_id(
                     sg.ignore_attachments,
                     sg.ignore_stories,
                 )
+                .with_text_styles(sg.text_styles)
                 .with_approval_timeout_secs(sg.approval_timeout_secs)
                 .with_workspace_dir(workspace_dir),
             ))
@@ -16643,6 +16644,7 @@ fn collect_configured_channels_with_authority(
                         sig.ignore_stories,
                     )
                     .with_proxy_url(sig.proxy_url.clone())
+                    .with_text_styles(sig.text_styles)
                     .with_approval_timeout_secs(sig.approval_timeout_secs)
                     .with_workspace_dir(config.channel_workspace_dir(&format!("signal.{alias}"))),
                 ),
@@ -19561,6 +19563,7 @@ pub async fn deliver_announcement(
                 sg.ignore_attachments,
                 sg.ignore_stories,
             )
+            .with_text_styles(sg.text_styles)
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
