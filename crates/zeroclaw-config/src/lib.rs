@@ -8,6 +8,7 @@ pub mod browse;
 pub mod builtin_tools;
 pub mod comment_writer;
 pub mod cost;
+pub mod cron_delivery;
 pub mod domain_matcher;
 mod edit_validation;
 pub mod env_overrides;
