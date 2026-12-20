@@ -35,6 +35,7 @@ const SAFE_PUBLIC_ERROR_KEYS: &[&str] = &[
     "tool-native-ssh-authentication",
     "tool-native-ssh-host-key",
     "tool-native-ssh-latched",
+    "tool-native-ssh-exit-255",
 ];
 
 fn public_failure_message(display: &str) -> String {
@@ -128,7 +129,13 @@ impl ClientDiagnostics {
         let status = status.context(message("tool-native-ssh-connection"))?;
         let diagnostics = diagnostics.context(message("tool-native-ssh-connection"))?;
         let code = status.code().unwrap_or(255);
-        ensure!(code != 255, "{}", message(diagnostics.failure_key()));
+        let failure_key = diagnostics.failure_key();
+        let failure_key = if failure_key == "tool-native-ssh-connection" {
+            "tool-native-ssh-exit-255"
+        } else {
+            failure_key
+        };
+        ensure!(code != 255, "{}", message(failure_key));
         Ok(code)
     }
 }
@@ -1248,6 +1255,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_exit_255_preserves_stderr_with_neutral_diagnostic() {
+        let diagnostics = super::ClientDiagnostics::new().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("printf REMOTE_STDERR >&2; exit 255");
+        let (status, stderr) = collect_client_stderr(command, diagnostics).await;
+        assert_eq!(stderr, b"REMOTE_STDERR");
+        assert_eq!(
+            status.unwrap_err().to_string(),
+            super::message("tool-native-ssh-exit-255")
+        );
+    }
+
+    #[tokio::test]
     async fn real_client_debug_missing_socket_never_exposes_openssh_diagnostics() {
         let diagnostics = super::ClientDiagnostics::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1272,7 +1292,7 @@ mod tests {
         let (status, stderr) = collect_client_stderr(command, diagnostics).await;
         assert_eq!(
             status.unwrap_err().to_string(),
-            super::message("tool-native-ssh-connection")
+            super::message("tool-native-ssh-exit-255")
         );
         assert!(
             stderr.is_empty(),
