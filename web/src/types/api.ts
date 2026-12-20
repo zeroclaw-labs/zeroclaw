@@ -297,7 +297,9 @@ export interface WsMessage {
   tool?: string;
   arguments_summary?: string;
   timeout_secs?: number;
-  approval_options?: Array<{ optionId: string; name?: string; kind?: string }>;
+  approval_options?: ApprovalOption[];
+  /** Daemon-owned permission to offer the persistent approval action. */
+  allow_always?: boolean;
   dropped_messages?: number;
   dropped_turns?: number;
   kept_turns?: number;
@@ -338,6 +340,8 @@ export interface PendingApproval {
   argumentsSummary: string;
   timeoutSecs: number;
   options?: ApprovalOption[];
+  /** False for required one-time session-prompt confirmations. */
+  allowAlways: boolean;
   /** Wall-clock millis when the request arrived; used to compute remaining time. */
   receivedAt: number;
 }

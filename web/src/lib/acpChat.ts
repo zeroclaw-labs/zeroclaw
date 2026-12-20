@@ -167,6 +167,7 @@ export function acpPermissionToWsMessage(request: AcpRequest, serverNowMs: numbe
       ?? (text(toolCall.content) || JSON.stringify(toolCall.rawInput ?? {})),
     timeout_secs: expiresAt === undefined ? undefined : Math.max(0, (expiresAt - serverNowMs) / 1000),
     approval_options: options,
+    allow_always: params?.allow_always !== false && options.some((option) => option.optionId === 'allow-always'),
   };
 }
 
