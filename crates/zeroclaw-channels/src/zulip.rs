@@ -1876,6 +1876,10 @@ impl Channel for ZulipChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> Result<Option<AttributedApprovalResponse>> {
+        // Zulip renders the prompt as Markdown: no inert exact-content preview
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let target = Target::parse(recipient)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -3206,6 +3210,22 @@ mod wire_tests {
             position: None,
             strict_session_prompt_approval: false,
         }
+    }
+
+    #[tokio::test]
+    async fn strict_session_prompt_approval_is_declined_without_posting() {
+        let server = MockServer::start().await;
+        let ch = channel_for(&server);
+        let request = ChannelApprovalRequest {
+            strict_session_prompt_approval: true,
+            ..approval_request()
+        };
+        let answer = ch
+            .request_approval_attributed(&format!("dm:{OPERATOR}"), &request)
+            .await
+            .unwrap();
+        assert!(answer.is_none());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     /// Waits until the prompt is posted and bound to its message.
