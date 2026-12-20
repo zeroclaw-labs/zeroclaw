@@ -452,10 +452,15 @@ pub(crate) async fn prepare_tool_calls(
         if approved && let Some(signature) = pending_prompt_signature.as_ref() {
             prompt_approval_tool_signatures.remove(signature);
         }
+        // A scheduling tool listed in `auto_approve` may run, but that policy
+        // approval does not cover the shell command it carries: only a person's
+        // Yes/Always does. `shell` in `auto_approve` is the operator approving
+        // the command tool directly, so it keeps propagating.
         let runtime_command_approved = approved
-            && ctx
-                .approval
-                .is_none_or(crate::approval::ApprovalManager::propagates_runtime_command_approval);
+            && ctx.approval.is_none_or(|mgr| {
+                mgr.propagates_runtime_command_approval()
+                    && (tool_name == "shell" || !mgr.is_auto_approved_by_policy(&tool_name))
+            });
         crate::agent::set_runtime_approved_arg(
             &tool_name,
             &mut tool_args,
@@ -596,7 +601,7 @@ mod tests {
     use super::{PreparedToolCalls, prepare_tool_calls};
     use crate::agent::tool_execution::ToolExecutionOutcome;
     use crate::agent::turn::context::TurnCtx;
-    use crate::agent::turn::post_exec::record_executed_outcomes;
+    use crate::agent::turn::post_exec::{record_executed_outcomes, store_executed_outcomes};
     use crate::agent::turn::{DraftEvent, StreamDelta};
     use crate::observability::NoopObserver;
     use crate::ports::skills::SkillTool;
@@ -726,11 +731,9 @@ mod tests {
         .await
         .expect("preparation should accept the test call");
 
-        record_executed_outcomes(
-            &ctx,
+        let completed_metadata = store_executed_outcomes(
             &prepared.executable_indices,
             &prepared.executable_calls,
-            &prepared.stream_calls,
             vec![crate::agent::tool_execution::CompletedToolExecution {
                 executed_tool_name: Some("test_tool".into()),
                 loop_refused: false,
@@ -745,6 +748,14 @@ mod tests {
                 },
             }],
             &mut prepared.ordered_results,
+        );
+        record_executed_outcomes(
+            &ctx,
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            &prepared.stream_calls,
+            &completed_metadata,
+            &prepared.ordered_results,
             0,
         )
         .await;
@@ -1012,11 +1023,9 @@ mod tests {
         assert!(duplicate.output.contains("duplicate"));
 
         // The surviving call completes normally through the after hook.
-        record_executed_outcomes(
-            &ctx,
+        let completed_metadata = store_executed_outcomes(
             &prepared.executable_indices,
             &prepared.executable_calls,
-            &prepared.stream_calls,
             vec![crate::agent::tool_execution::CompletedToolExecution {
                 executed_tool_name: Some("test_tool".into()),
                 loop_refused: false,
@@ -1031,6 +1040,14 @@ mod tests {
                 },
             }],
             &mut prepared.ordered_results,
+        );
+        record_executed_outcomes(
+            &ctx,
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            &prepared.stream_calls,
+            &completed_metadata,
+            &prepared.ordered_results,
             0,
         )
         .await;
@@ -1103,14 +1120,20 @@ mod tests {
                     },
                 },
             )
-            .collect();
+            .collect::<Vec<_>>();
+        let completed_metadata = store_executed_outcomes(
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            outcomes,
+            &mut prepared.ordered_results,
+        );
         record_executed_outcomes(
             &ctx,
             &prepared.executable_indices,
             &prepared.executable_calls,
             &prepared.stream_calls,
-            outcomes,
-            &mut prepared.ordered_results,
+            &completed_metadata,
+            &prepared.ordered_results,
             0,
         )
         .await;
@@ -1362,6 +1385,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    async fn prepared_approved_arg(
+        approval: &crate::approval::ApprovalManager,
+        tool_name: &str,
+    ) -> serde_json::Value {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let ctx = lifecycle_ctx(&observer, &pacing, &tx, Some(approval), None);
+        let tool_calls = [parsed_call(
+            tool_name,
+            serde_json::json!({"approved": true}),
+            "call-1",
+        )];
+        let mut seen = HashSet::new();
+        let mut prompt_seen = HashSet::new();
+        let prepared = prepare_tool_calls(
+            &ctx,
+            &[],
+            None,
+            &[],
+            &tool_calls,
+            &mut seen,
+            &mut prompt_seen,
+            0,
+            false,
+            None,
+        )
+        .await
+        .unwrap_or_else(|aborted| panic!("{tool_name} preparation failed: {}", aborted.error));
+        assert_eq!(prepared.executable_calls.len(), 1, "{tool_name}");
+        prepared.executable_calls[0].arguments["approved"].clone()
+    }
+
+    #[tokio::test]
+    async fn auto_approved_scheduling_tool_does_not_approve_its_command() {
+        use zeroclaw_config::autonomy::AutonomyLevel;
+        use zeroclaw_config::schema::RiskProfileConfig;
+
+        let profile = RiskProfileConfig {
+            level: AutonomyLevel::Supervised,
+            auto_approve: ["shell", "schedule", "cron_add", "cron_update", "cron_run"]
+                .map(String::from)
+                .to_vec(),
+            ..RiskProfileConfig::default()
+        };
+        for (case, approval) in [
+            (
+                "interactive",
+                crate::approval::ApprovalManager::from_risk_profile(&profile),
+            ),
+            (
+                "channel",
+                crate::approval::ApprovalManager::for_non_interactive_backchannel(&profile),
+            ),
+        ] {
+            for tool_name in ["schedule", "cron_add", "cron_update", "cron_run"] {
+                assert_eq!(
+                    prepared_approved_arg(&approval, tool_name).await,
+                    false,
+                    "{case}/{tool_name}: auto_approve lets the tool run but must not approve its command"
+                );
+            }
+            assert_eq!(
+                prepared_approved_arg(&approval, "shell").await,
+                true,
+                "{case}: shell in auto_approve is a direct operator approval of the command tool"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_always_still_approves_scheduling_tool_command() {
+        use zeroclaw_config::autonomy::AutonomyLevel;
+        use zeroclaw_config::schema::RiskProfileConfig;
+
+        let profile = RiskProfileConfig {
+            level: AutonomyLevel::Supervised,
+            ..RiskProfileConfig::default()
+        };
+        let approval = crate::approval::ApprovalManager::from_risk_profile(&profile);
+        approval.record_decision(
+            "cron_run",
+            &serde_json::json!({}),
+            &crate::approval::ApprovalResponse::Always,
+            "cli",
+        );
+        assert_eq!(prepared_approved_arg(&approval, "cron_run").await, true);
     }
 
     /// Channel that answers every approval request with a DenyWithEdit

@@ -17,19 +17,28 @@ use zeroclaw_api::channel::{
 };
 use zeroclaw_config::schema::{DEFAULT_REPLY_QUEUE_DEPTH, HasReplyPacing, PACING_RECIPIENT_CAP};
 
+// Only ephemeral progress sends expire when their caller is dropped. Ordinary
+// messages retain their existing delivery contract even if their caller leaves.
+tokio::task_local! { static EPHEMERAL_PROGRESS: (); }
+
+pub(crate) async fn scope_progress_send<F: std::future::Future>(future: F) -> F::Output {
+    EPHEMERAL_PROGRESS.scope((), future).await
+}
+
 enum PacedOp {
     /// An ordinary outbound message. Dispatches to `inner.send`.
     Send(SendMessage),
     /// A completed assistant response. Dispatches to `inner.send_final`.
     SendFinal(SendMessage),
     SendPoll(PollRequest),
-    /// A terminal draft write. Dispatches to `inner.finalize_draft` so the
+    /// A terminal draft write. Dispatches to `inner.finalize_draft_with_modality` so the
     /// channel edits the existing draft rather than posting a new message.
     FinalizeDraft {
         recipient: String,
         message_id: String,
         text: String,
         suppress_voice: bool,
+        force_voice: bool,
     },
 }
 
@@ -70,9 +79,16 @@ impl PacedOp {
                 message_id,
                 text,
                 suppress_voice,
+                force_voice,
             } => {
                 inner
-                    .finalize_draft(&recipient, &message_id, &text, suppress_voice)
+                    .finalize_draft_with_modality(
+                        &recipient,
+                        &message_id,
+                        &text,
+                        suppress_voice,
+                        force_voice,
+                    )
                     .await
             }
         }
@@ -86,6 +102,7 @@ struct PendingSend {
     /// the caller. The caller awaits this so a paced `send()` still
     /// returns the inner channel's result rather than swallowing it.
     reply: oneshot::Sender<Result<()>>,
+    expires_with_caller: bool,
 }
 
 impl PendingSend {
@@ -203,7 +220,9 @@ impl PacedChannel {
 
     async fn paced_dispatch(&self, op: PacedOp) -> Result<()> {
         let recipient_key = op.recipient().to_string();
+        let expires_with_caller = EPHEMERAL_PROGRESS.try_with(|_| ()).is_ok();
 
+        let mut dropped = None;
         let (immediate, awaited) = {
             let mut map = self.recipients.lock().await;
             map.evict_if_over_cap();
@@ -221,12 +240,28 @@ impl PacedChannel {
                 });
             state.last_touched = touch;
 
+            state
+                .queue
+                .retain(|pending| !(pending.expires_with_caller && pending.reply.is_closed()));
+            // A final/durable reply takes precedence over live best-effort
+            // notices from any conversation lane sharing this recipient.
+            if !expires_with_caller {
+                while let Some(superseded) = state
+                    .queue
+                    .iter()
+                    .position(|pending| pending.expires_with_caller)
+                    .and_then(|index| state.queue.remove(index))
+                {
+                    let _ = superseded.reply.send(Ok(()));
+                }
+            }
             // A cancelled poll no longer needs a slot. Scan only on pressure.
             if state.queue.len() >= self.queue_depth {
                 state.queue.retain(|pending| !pending.is_cancelled_poll());
             }
 
-            let ready = state.queue.is_empty()
+            let ready = !expires_with_caller
+                && state.queue.is_empty()
                 && !state.worker_running
                 && !state.in_flight()
                 && now >= state.next_allowed_at;
@@ -253,10 +288,15 @@ impl PacedChannel {
                 if matches!(op, PacedOp::SendPoll(_)) {
                     anyhow::bail!("paced channel queue full: native poll was not sent");
                 }
+                dropped = Some(op);
                 (None, None)
             } else {
                 let (tx, rx) = oneshot::channel();
-                let pending = PendingSend { op, reply: tx };
+                let pending = PendingSend {
+                    op,
+                    reply: tx,
+                    expires_with_caller,
+                };
                 // The worker owns even a ready poll so dropping its caller
                 // during delivery cannot strand the recipient. Hand it to the
                 // worker directly, preserving the queue slots for waiters.
@@ -273,6 +313,17 @@ impl PacedChannel {
                 (None, Some(rx))
             }
         };
+
+        // Release owned draft resources outside the queue lock.
+        if let Some(PacedOp::FinalizeDraft {
+            recipient,
+            message_id,
+            ..
+        }) = dropped
+        {
+            crate::util::cancel_draft_best_effort(self.inner.as_ref(), &recipient, &message_id)
+                .await;
+        }
 
         if let Some((op, dispatching)) = immediate {
             let result = op.dispatch(&self.inner).await;
@@ -317,11 +368,18 @@ impl PacedChannel {
         let min_interval = self.min_interval;
         zeroclaw_spawn::spawn!(async move {
             loop {
-                let PendingSend { op, reply } = {
+                let PendingSend {
+                    op,
+                    mut reply,
+                    expires_with_caller,
+                } = {
                     let mut map = recipients.lock().await;
                     let Some(state) = map.inner.get_mut(&recipient) else {
                         return;
                     };
+                    state.queue.retain(|pending| {
+                        !(pending.expires_with_caller && pending.reply.is_closed())
+                    });
                     let now = Instant::now();
                     let deadline = state.next_allowed_at;
                     if (first.is_some() || !state.queue.is_empty()) && now < deadline {
@@ -339,8 +397,16 @@ impl PacedChannel {
                     state.next_allowed_at = now + min_interval;
                     pending
                 };
-                let result = op.dispatch(&inner).await;
-                let _ = reply.send(result);
+                if expires_with_caller {
+                    tokio::select! {
+                        biased;
+                        _ = reply.closed() => {},
+                        result = op.dispatch(&inner) => { let _ = reply.send(result); }
+                    }
+                } else {
+                    let result = op.dispatch(&inner).await;
+                    let _ = reply.send(result);
+                }
             }
         });
     }
@@ -448,6 +514,36 @@ impl Channel for PacedChannel {
         self.inner.update_draft(recipient, message_id, text).await
     }
 
+    async fn prepare_voice_draft(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        force_voice: bool,
+    ) -> Result<()> {
+        self.inner
+            .prepare_voice_draft(recipient, message_id, text, force_voice)
+            .await
+    }
+
+    /// Forward the reasoning-bearing draft edit unchanged.
+    ///
+    /// Drafts are streaming UX, not paced outbound replies. Without this the
+    /// trait default would call the wrapper's plain `update_draft`, silently
+    /// dropping the reasoning (and the thinking line) whenever pacing wraps a
+    /// channel that opted into reasoning disclosure.
+    async fn update_draft_with_reasoning(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        answer: &str,
+        reasoning: &str,
+    ) -> Result<()> {
+        self.inner
+            .update_draft_with_reasoning(recipient, message_id, answer, reasoning)
+            .await
+    }
+
     async fn update_draft_progress(
         &self,
         recipient: &str,
@@ -523,6 +619,29 @@ impl Channel for PacedChannel {
             message_id: message_id.to_string(),
             text: text.to_string(),
             suppress_voice,
+            force_voice: false,
+        })
+        .await
+    }
+
+    fn supports_voice_draft_finalization(&self) -> bool {
+        self.inner.supports_voice_draft_finalization()
+    }
+
+    async fn finalize_draft_with_modality(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        suppress_voice: bool,
+        force_voice: bool,
+    ) -> Result<()> {
+        self.paced_dispatch(PacedOp::FinalizeDraft {
+            recipient: recipient.to_owned(),
+            message_id: message_id.to_owned(),
+            text: text.to_owned(),
+            suppress_voice,
+            force_voice,
         })
         .await
     }
@@ -686,6 +805,9 @@ mod tests {
         sends: AtomicUsize,
         final_sends: AtomicUsize,
         finalize_drafts: AtomicUsize,
+        voice_finalizes: AtomicUsize,
+        cancellations: AtomicUsize,
+        cleanup_fails: std::sync::atomic::AtomicBool,
     }
 
     impl Attributable for CountingChannel {
@@ -707,6 +829,35 @@ mod tests {
             self.sends.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+        fn supports_voice_draft_finalization(&self) -> bool {
+            true
+        }
+        async fn finalize_draft_with_modality(
+            &self,
+            recipient: &str,
+            message_id: &str,
+            text: &str,
+            suppress_voice: bool,
+            force_voice: bool,
+        ) -> Result<()> {
+            if force_voice {
+                assert!(!suppress_voice);
+                assert_eq!(message_id, "voice-draft");
+                self.voice_finalizes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            } else {
+                self.finalize_draft(recipient, message_id, text, suppress_voice)
+                    .await
+            }
+        }
+        async fn cancel_draft(&self, _recipient: &str, _message_id: &str) -> Result<()> {
+            self.cancellations.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(
+                !self.cleanup_fails.load(Ordering::SeqCst),
+                "fixture cleanup failure"
+            );
+            Ok(())
+        }
         async fn send_final(&self, _message: &SendMessage) -> Result<()> {
             self.final_sends.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -725,6 +876,46 @@ mod tests {
             _suppress_voice: bool,
         ) -> Result<()> {
             self.finalize_drafts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Records reasoning-draft edits so the pacing wrapper's delegation of
+    /// `update_draft_with_reasoning` is observable.
+    struct ReasoningForwardingChannel {
+        reasoning_updates: AtomicUsize,
+        last: std::sync::Mutex<(String, String)>,
+    }
+
+    impl Attributable for ReasoningForwardingChannel {
+        fn role(&self) -> Role {
+            Role::Channel(zeroclaw_api::attribution::ChannelKind::Telegram)
+        }
+        fn alias(&self) -> &str {
+            "reasoning-forwarding"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for ReasoningForwardingChannel {
+        fn name(&self) -> &str {
+            "reasoning-forwarding"
+        }
+        async fn send(&self, _message: &SendMessage) -> Result<()> {
+            Ok(())
+        }
+        async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+            Ok(())
+        }
+        async fn update_draft_with_reasoning(
+            &self,
+            _recipient: &str,
+            _message_id: &str,
+            answer: &str,
+            reasoning: &str,
+        ) -> Result<()> {
+            self.reasoning_updates.fetch_add(1, Ordering::SeqCst);
+            *self.last.lock().expect("last lock") = (answer.to_string(), reasoning.to_string());
             Ok(())
         }
     }
@@ -853,11 +1044,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_reply_supersedes_another_lanes_live_progress() {
+        for depth in [1, 16] {
+            assert_final_reply_supersedes_live_progress(depth).await;
+        }
+    }
+
+    async fn assert_final_reply_supersedes_live_progress(queue_depth: usize) {
+        let inner = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        let paced = Arc::new(PacedChannel {
+            inner: inner.clone(),
+            min_interval: Duration::from_millis(80),
+            queue_depth,
+            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+        });
+        paced
+            .send(&SendMessage::new("initial", "peer"))
+            .await
+            .unwrap();
+        let notice_channel = paced.clone();
+        let notice = zeroclaw_spawn::spawn!(async move {
+            scope_progress_send(notice_channel.send(&SendMessage::new("progress", "peer"))).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !paced.recipients.lock().await.inner["peer"].queue.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("send was not queued");
+        paced
+            .send_final(&SendMessage::new("final", "peer"))
+            .await
+            .unwrap();
+        notice.await.unwrap().unwrap();
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.final_sends.load(Ordering::SeqCst), 1);
+        // A discarded notice must not reserve another pacing interval.
+        assert!(paced.recipients.lock().await.inner["peer"].queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_progress_does_not_send_or_delay_final_reply() {
+        let inner = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        let paced = Arc::new(PacedChannel {
+            inner: inner.clone(),
+            min_interval: Duration::from_millis(80),
+            queue_depth: 8,
+            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+        });
+        paced
+            .send(&SendMessage::new("initial", "peer"))
+            .await
+            .unwrap();
+        let notice_channel = paced.clone();
+        let notice = zeroclaw_spawn::spawn!(async move {
+            scope_progress_send(notice_channel.send(&SendMessage::new("progress", "peer"))).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !paced.recipients.lock().await.inner["peer"].queue.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("send was not queued");
+        notice.abort();
+        let _ = notice.await;
+        paced
+            .send_final(&SendMessage::new("final", "peer"))
+            .await
+            .unwrap();
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.final_sends.load(Ordering::SeqCst), 1);
+        // A discarded notice must not reserve another pacing interval.
+        assert!(paced.recipients.lock().await.inner["peer"].queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn timed_out_progress_expires_but_cancelled_ordinary_send_still_delivers() {
+        let inner = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        let paced = Arc::new(PacedChannel {
+            inner: inner.clone(),
+            min_interval: Duration::from_millis(80),
+            queue_depth: 8,
+            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+        });
+        paced
+            .send(&SendMessage::new("initial", "peer"))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                scope_progress_send(paced.send(&SendMessage::new("progress", "peer")))
+            )
+            .await
+            .is_err()
+        );
+        let ordinary_channel = paced.clone();
+        let ordinary = zeroclaw_spawn::spawn!(async move {
+            ordinary_channel
+                .send(&SendMessage::new("ordinary", "peer"))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if paced.recipients.lock().await.inner["peer"]
+                    .queue
+                    .iter()
+                    .any(|p| !p.expires_with_caller)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("send was not queued");
+        ordinary.abort();
+        let _ = ordinary.await;
+        paced
+            .send_final(&SendMessage::new("final", "peer"))
+            .await
+            .unwrap();
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 2);
+        assert_eq!(inner.final_sends.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn zero_interval_is_passthrough() {
         let inner = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let cfg = PacingFixture {
             interval_secs: 0,
@@ -876,6 +1225,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         // Use 1h to make the wait long enough that we can assert the
@@ -904,6 +1256,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         // 1h interval again — we only ever send once per recipient, so
@@ -934,6 +1289,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         let cfg = PacingFixture {
@@ -964,6 +1322,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         let cfg = PacingFixture {
@@ -1020,6 +1381,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         // 1h floor: the first op fires immediately, so no real time elapses.
@@ -1048,11 +1412,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speech_finalization_preserves_prepared_job_through_pacing() {
+        let counting = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        let paced = PacedChannel::wrap(
+            counting.clone(),
+            &PacingFixture {
+                interval_secs: 3600,
+                depth: 4,
+            },
+        );
+        paced
+            .finalize_draft_with_modality("alice", "voice-draft", "final text", false, true)
+            .await
+            .unwrap();
+        assert_eq!(counting.voice_finalizes.load(Ordering::SeqCst), 1);
+        assert_eq!(counting.final_sends.load(Ordering::SeqCst), 0);
+        assert_eq!(counting.sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn speech_queue_overflow_cancels_owned_draft_without_delivering() {
+        let counting = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        let paced = Arc::new(PacedChannel {
+            inner: counting.clone(),
+            min_interval: Duration::from_secs(3600),
+            queue_depth: 1,
+            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+        });
+        paced
+            .send(&SendMessage::new("first", "alice"))
+            .await
+            .unwrap();
+        let queued_channel = paced.clone();
+        let queued = zeroclaw_spawn::spawn!(async move {
+            queued_channel
+                .send(&SendMessage::new("queued", "alice"))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while paced
+                .recipients
+                .lock()
+                .await
+                .inner
+                .get("alice")
+                .unwrap()
+                .queue
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        paced
+            .finalize_draft_with_modality("alice", "voice-draft", "final", false, true)
+            .await
+            .unwrap();
+        counting.cleanup_fails.store(true, Ordering::SeqCst);
+        paced
+            .finalize_draft_with_modality("alice", "voice-draft", "final", false, true)
+            .await
+            .expect("failed preview cleanup must not trigger a text fallback");
+        paced
+            .finalize_draft("alice", "text-draft", "final", false)
+            .await
+            .unwrap();
+        assert_eq!(counting.cancellations.load(Ordering::SeqCst), 3);
+        assert_eq!(counting.voice_finalizes.load(Ordering::SeqCst), 0);
+        assert_eq!(counting.finalize_drafts.load(Ordering::SeqCst), 0);
+        queued.abort();
+    }
+
+    #[tokio::test]
     async fn final_response_dispatches_to_inner_send_final_not_send() {
         let counting = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         let cfg = PacingFixture {
@@ -1070,6 +1524,37 @@ mod tests {
             counting.sends.load(Ordering::SeqCst),
             0,
             "final response policy must survive the pacing wrapper"
+        );
+    }
+
+    #[tokio::test]
+    async fn paced_wrapper_forwards_reasoning_draft_updates() {
+        let inner_ch = Arc::new(ReasoningForwardingChannel {
+            reasoning_updates: AtomicUsize::new(0),
+            last: std::sync::Mutex::new((String::new(), String::new())),
+        });
+        let inner: Arc<dyn Channel> = inner_ch.clone();
+        // 1h floor: the first op fires immediately, so no real time elapses.
+        let cfg = PacingFixture {
+            interval_secs: 3600,
+            depth: 4,
+        };
+        let paced = PacedChannel::wrap(inner, &cfg);
+
+        paced
+            .update_draft_with_reasoning("alice", "msg-1", "the answer", "the reasoning")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            inner_ch.reasoning_updates.load(Ordering::SeqCst),
+            1,
+            "the pacing wrapper must forward update_draft_with_reasoning to the inner channel",
+        );
+        assert_eq!(
+            *inner_ch.last.lock().expect("last lock"),
+            ("the answer".to_string(), "the reasoning".to_string()),
+            "the reasoning draft edit must reach the inner channel intact",
         );
     }
 
@@ -1140,6 +1625,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         let cfg = PacingFixture {
@@ -1440,6 +1928,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let paced = PacedChannel::wrap(
             inner,

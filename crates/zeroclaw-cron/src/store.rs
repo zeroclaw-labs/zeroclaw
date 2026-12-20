@@ -15,12 +15,12 @@ const MAX_CRON_OUTPUT_BYTES: usize = 16 * 1024;
 
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
+    static PATCH_WRITER_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PATCH_WRITER_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Only the worker thread's next patch transaction installs this notifier.
-/// Its first SQLite busy callback proves an actual writer wait, not arrival
-/// somewhere before the database acquisition.
+/// Notify only on the worker thread's first SQLite busy callback while
+/// acquiring a patch transaction, not while opening or initializing the store.
 #[cfg(any(test, feature = "test-util"))]
 pub fn notify_patch_writer_wait_for_test(sender: std::sync::mpsc::Sender<()>) {
     PATCH_WRITER_WAIT.set(Some(sender));
@@ -2636,6 +2636,12 @@ pub(crate) fn with_initialized_connection<T>(
     let conn = Connection::open(&db_path)
         .with_context(|| format!("Failed to open cron DB: {}", db_path.display()))?;
     initialize_schema(&conn, config)?;
+    #[cfg(any(test, feature = "test-util"))]
+    let conn = {
+        let mut conn = conn;
+        install_patch_writer_wait_handler(&mut conn)?;
+        conn
+    };
 
     f(&conn)
 }
@@ -2904,25 +2910,35 @@ const MIGRATION_CONTENTION_CONTEXT: &str = concat!(
     "incomplete; the operation was not started and can be retried"
 );
 
+#[cfg(any(test, feature = "test-util"))]
+fn install_patch_writer_wait_handler(conn: &mut Connection) -> Result<()> {
+    if PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
+        conn.busy_handler(Some(|attempt| {
+            if PATCH_WRITER_ACTIVE.get() {
+                PATCH_WRITER_WAIT.with(|sender| {
+                    if let Some(sender) = sender.borrow_mut().take() {
+                        let _ = sender.send(());
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            attempt < 500
+        }))?;
+    }
+    Ok(())
+}
+
 /// Begin an IMMEDIATE transaction for a recovery or migration write: the
 /// write lock is taken up front, so the busy timeout applies to acquiring
 /// it — unlike a deferred transaction's read-to-write upgrade, which SQLite
 /// fails immediately without consulting the busy handler.
 fn begin_immediate<'c>(conn: &'c Connection, phase: &str) -> Result<Transaction<'c>> {
     #[cfg(any(test, feature = "test-util"))]
-    if phase == "job patch" && PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
-        conn.busy_handler(Some(|attempt| {
-            PATCH_WRITER_WAIT.with(|sender| {
-                if let Some(sender) = sender.borrow_mut().take() {
-                    let _ = sender.send(());
-                }
-            });
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            attempt < 500
-        }))?;
-    }
-    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
-        .with_context(|| format!("Failed to begin cron {phase} transaction"))
+    let previous = PATCH_WRITER_ACTIVE.replace(phase == "job patch");
+    let result = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    #[cfg(any(test, feature = "test-util"))]
+    PATCH_WRITER_ACTIVE.set(previous);
+    result.with_context(|| format!("Failed to begin cron {phase} transaction"))
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {

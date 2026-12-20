@@ -359,18 +359,19 @@ pub fn read_agent_workspace_file(
         use cap_std::fs::OpenOptionsExt;
         open_opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = match root_dir.open_with(&rel_path, &open_opts) {
-        Ok(file) => file,
-        Err(err) => {
-            // Windows can refuse to open a directory as a file before there
-            // is a handle to inspect. Use scoped metadata only to classify
-            // the failure; it never authorizes a read or a second open.
-            if root_dir.metadata(&rel_path).is_ok_and(|meta| meta.is_dir()) {
-                return Err(BrowseError::NotADirectory(raw.to_string()));
-            }
-            return Err(map_cap_err(err, &root, raw));
+    let file = root_dir.open_with(&rel_path, &open_opts).map_err(|err| {
+        // Windows may reject a directory before a file handle is opened.
+        // Classify it through the already-confined root, without following
+        // a final symlink or weakening any open/containment failure.
+        #[cfg(windows)]
+        if root_dir
+            .symlink_metadata(&rel_path)
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return BrowseError::NotADirectory(raw.to_string());
         }
-    };
+        map_cap_err(err, &root, raw)
+    })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(BrowseError::NotADirectory(raw.to_string()));

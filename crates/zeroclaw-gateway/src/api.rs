@@ -3516,13 +3516,12 @@ pub(crate) mod tests {
 
         // Only markdown and none override the install-wide backend; every
         // SQL/vector selector inherits `[memory].backend`. The install-wide
-        // value varies per case so postgres and lucid cannot pass by matching
-        // their own selector.
+        // value varies per case so postgres cannot pass by matching its own
+        // selector.
         for (install_wide, selector, expected) in [
             ("postgres.default", MemoryBackendKind::Sqlite, "postgres"),
             ("postgres.default", MemoryBackendKind::Qdrant, "postgres"),
             ("sqlite.default", MemoryBackendKind::Postgres, "sqlite"),
-            ("sqlite.default", MemoryBackendKind::Lucid, "sqlite"),
             ("postgres.default", MemoryBackendKind::Markdown, "markdown"),
             ("postgres.default", MemoryBackendKind::None, "none"),
         ] {
@@ -4510,7 +4509,11 @@ pub(crate) mod tests {
         }
         assert!(
             backend
-                .set_generated_session_title("gw_titled", "Postgres migration")
+                .set_generated_session_title(
+                    "gw_titled",
+                    "Postgres migration",
+                    backend.transcript_token("gw_titled"),
+                )
                 .unwrap()
         );
         backend.set_session_name("gw_named", "Billing DB").unwrap();
