@@ -1316,6 +1316,11 @@ impl OpenAiCompatibleModelProvider {
     /// Whether system messages should be flattened into the first user message,
     /// either because the model_provider was configured that way or the model requires it.
     fn effective_merge_system(&self, model: &str) -> bool {
+        if matches!(self.name.as_str(), "Qwen" | "Qwen Code")
+            && crate::qwen_video::supports_model(model)
+        {
+            return false;
+        }
         self.merge_system_into_user || Self::model_requires_system_merge(model)
     }
 
@@ -1539,11 +1544,15 @@ impl OpenAiCompatibleModelProvider {
             Self::flatten_system_messages(&normalized, merge);
         // Strip native tool constructs for non-native-tool model_providers.
         let effective_messages = self.strip_native_tool_messages(&effective_messages);
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
         let api_messages: Vec<Message> = effective_messages
             .iter()
-            .map(|m| Message {
+            .zip(prepared_contents)
+            .map(|(m, content)| Message {
                 role: m.role.clone(),
-                content: self.message_content_for_role(&m.role, &m.content, !merge),
+                content,
                 thinking_blocks: self.fallback_thinking_replay(m),
             })
             .collect();
@@ -1926,6 +1935,9 @@ enum MessagePart {
     },
     ImageUrl {
         image_url: ImageUrlPart,
+    },
+    VideoUrl {
+        video_url: ImageUrlPart,
     },
 }
 
@@ -3390,11 +3402,15 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
+        contents: Option<Vec<MessageContent>>,
     ) -> NativeChatRequest {
         let has_tool_entries = tools.as_ref().is_some_and(|tools| !tools.is_empty());
         let tool_choice = has_tool_entries.then(|| "auto".to_string());
-        let mut messages =
-            self.convert_messages_for_native(effective_messages, allow_user_image_parts);
+        let mut messages = self.convert_messages_with_contents(
+            effective_messages,
+            allow_user_image_parts,
+            contents,
+        );
         let carrier = Self::merged_system_carrier_index(&messages, system_merged);
         self.apply_cache_breakpoints(&mut messages, carrier);
 
@@ -3425,10 +3441,14 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
+        contents: Option<Vec<MessageContent>>,
     ) -> NativeChatRequest<&'a [serde_json::Value]> {
         let has_tool_entries = tools.is_some_and(|tools| !tools.is_empty());
-        let mut messages =
-            self.convert_messages_for_native(effective_messages, allow_user_image_parts);
+        let mut messages = self.convert_messages_with_contents(
+            effective_messages,
+            allow_user_image_parts,
+            contents,
+        );
         let carrier = Self::merged_system_carrier_index(&messages, system_merged);
         self.apply_cache_breakpoints(&mut messages, carrier);
         let shape = self.resolve_request_shape(model, thinking, temperature, self.max_tokens);
@@ -3478,6 +3498,7 @@ impl OpenAiCompatibleModelProvider {
         merge: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
+        contents: Option<Vec<MessageContent>>,
     ) -> NativeChatRequest {
         // Guard on the converted tools being non-empty (not just the raw
         // input being non-empty): convert_tool_specs_for_model can sanitize
@@ -3487,7 +3508,8 @@ impl OpenAiCompatibleModelProvider {
         let tool_choice = tools
             .as_ref()
             .and_then(|t| (!t.is_empty()).then(|| "auto".to_string()));
-        let mut messages = self.convert_messages_for_native(effective_messages, !merge);
+        let mut messages =
+            self.convert_messages_with_contents(effective_messages, !merge, contents);
         let carrier = Self::merged_system_carrier_index(&messages, system_merged);
         self.apply_cache_breakpoints(&mut messages, carrier);
         // Streamed requests are thinking-off under passthrough (see
@@ -3530,6 +3552,49 @@ impl OpenAiCompatibleModelProvider {
             max_tokens: shape.max_tokens,
             extra_body: shape.extra_body,
         }
+    }
+
+    async fn prepare_message_contents(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        allow: bool,
+    ) -> Vec<MessageContent> {
+        if !allow || !matches!(self.name.as_str(), "Qwen" | "Qwen Code") {
+            return messages
+                .iter()
+                .map(|message| {
+                    self.message_content_for_role(&message.role, &message.content, allow)
+                })
+                .collect();
+        }
+        let prepared = crate::qwen_video::prepare_messages(messages, model).await;
+        messages
+            .iter()
+            .zip(prepared)
+            .map(|(message, prepared)| {
+                let content = self.message_content_for_role(&message.role, &prepared.text, allow);
+                if prepared.videos.is_empty() {
+                    return content;
+                }
+                let mut parts = match content {
+                    MessageContent::Text(text) => vec![MessagePart::Text {
+                        text,
+                        cache_control: None,
+                    }],
+                    MessageContent::Parts(parts) => parts,
+                };
+                parts.extend(
+                    prepared
+                        .videos
+                        .into_iter()
+                        .map(|url| MessagePart::VideoUrl {
+                            video_url: ImageUrlPart { url },
+                        }),
+                );
+                MessageContent::Parts(parts)
+            })
+            .collect()
     }
 
     /// Normalize image markers into inline data URIs for the upstream request.
@@ -3725,11 +3790,22 @@ impl OpenAiCompatibleModelProvider {
         Self::to_message_content(role, content, allow_user_image_parts)
     }
 
+    #[cfg(test)]
     fn convert_messages_for_native(
         &self,
         messages: &[ChatMessage],
-        allow_user_image_parts: bool,
+        allow: bool,
     ) -> Vec<NativeMessage> {
+        self.convert_messages_with_contents(messages, allow, None)
+    }
+
+    fn convert_messages_with_contents(
+        &self,
+        messages: &[ChatMessage],
+        allow_user_image_parts: bool,
+        contents: Option<Vec<MessageContent>>,
+    ) -> Vec<NativeMessage> {
+        let mut contents = contents.map(Vec::into_iter);
         let targets_mistral_tool_call_contract = self.targets_mistral_tool_call_contract();
         let requires_string_tool_call_content = self.requires_string_tool_call_content();
         let mut used_tool_call_ids = std::collections::HashSet::new();
@@ -3740,6 +3816,7 @@ impl OpenAiCompatibleModelProvider {
         let native: Vec<NativeMessage> = messages
             .iter()
             .map(|message| {
+                let prepared = contents.as_mut().and_then(Iterator::next);
                 if message.role != "tool" {
                     pending_tool_call_ids.clear();
                 }
@@ -3877,11 +3954,13 @@ impl OpenAiCompatibleModelProvider {
 
                 NativeMessage {
                     role: message.role.clone(),
-                    content: Some(self.message_content_for_role(
-                        &message.role,
-                        &message.content,
-                        allow_user_image_parts,
-                    )),
+                    content: Some(prepared.unwrap_or_else(|| {
+                        self.message_content_for_role(
+                            &message.role,
+                            &message.content,
+                            allow_user_image_parts,
+                        )
+                    })),
                     tool_call_id,
                     tool_calls: None,
                     reasoning_content: None,
@@ -3946,7 +4025,9 @@ impl OpenAiCompatibleModelProvider {
                     let mut images: Vec<MessagePart> = Vec::new();
                     for part in parts {
                         match part {
-                            MessagePart::ImageUrl { .. } => images.push(part),
+                            MessagePart::ImageUrl { .. } | MessagePart::VideoUrl { .. } => {
+                                images.push(part)
+                            }
                             MessagePart::Text { text, .. } => texts.push(text),
                         }
                     }
@@ -4093,7 +4174,16 @@ impl OpenAiCompatibleModelProvider {
         let mut coalesced: Vec<ChatMessage> = Vec::with_capacity(messages.len());
         for msg in intermediate {
             match coalesced.last_mut() {
-                Some(last) if last.role == msg.role && msg.role != "system" => {
+                Some(last)
+                    if last.role == msg.role
+                        && msg.role != "system"
+                        && !(matches!(self.name.as_str(), "Qwen" | "Qwen Code")
+                            && (is_tool_result_carrier(&last.role, &last.content)
+                                || is_tool_result_carrier(&msg.role, &msg.content)
+                                || (msg.role == "user"
+                                    && (last.content.contains("[VIDEO:")
+                                        || msg.content.contains("[VIDEO:"))))) =>
+                {
                     if !last.content.is_empty() && !msg.content.is_empty() {
                         last.content.push_str("\n\n");
                     }
@@ -4578,9 +4668,12 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             .await?
             .pop()
             .unwrap_or(user_msg);
-        let normalized_message = normalized_user.content;
+        let normalized_message = normalized_user.content.clone();
 
         let merge = self.effective_merge_system(model);
+        let mut prepared_contents = self
+            .prepare_message_contents(std::slice::from_ref(&normalized_user), model, !merge)
+            .await;
         let mut messages = Vec::new();
 
         if merge {
@@ -4590,7 +4683,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             };
             messages.push(Message {
                 role: "user".to_string(),
-                content: Self::to_message_content("user", &content, !merge),
+                content: self.message_content_for_role("user", &content, !merge),
                 thinking_blocks: None,
             });
         } else {
@@ -4603,7 +4696,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             }
             messages.push(Message {
                 role: "user".to_string(),
-                content: Self::to_message_content("user", &normalized_message, true),
+                content: prepared_contents.remove(0),
                 thinking_blocks: None,
             });
         }
@@ -4716,6 +4809,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         } else {
             self.strip_native_tool_messages(&effective_messages)
         };
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
         let request = self.build_raw_native_tool_chat_request(
             &effective_messages,
             (!tools.is_empty()).then_some(tools),
@@ -4726,6 +4822,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             // Legacy entry point: carries no `ChatRequest`, so no runtime
             // thinking params are available to forward.
             None,
+            Some(prepared_contents),
         );
         let mut payload = serde_json::to_value(request)?;
         let tools_count = payload
@@ -4839,6 +4936,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         };
 
         let tools = self.convert_tool_specs_for_model(request.tools, model);
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
         let native_request = self.build_native_tool_chat_request(
             &effective_messages,
             tools,
@@ -4847,6 +4947,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             !merge,
             system_merged,
             request.thinking,
+            Some(prepared_contents),
         );
         let mut payload = serde_json::to_value(native_request)?;
         let tools_count = payload
@@ -5019,10 +5120,13 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
+        let video_policy = crate::qwen_video::current_read_policy();
         let handle = ::zeroclaw_spawn::spawn!(async move {
-            let normalized = match provider
-                .normalize_messages_for_upstream(&messages_owned)
-                .await
+            let normalized = match crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.normalize_messages_for_upstream(&messages_owned),
+            )
+            .await
             {
                 Ok(n) => n,
                 Err(err) => {
@@ -5037,6 +5141,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let (effective_messages, system_merged) =
                 Self::flatten_system_messages(&normalized, merge);
             let effective_messages = provider.strip_native_tool_messages(&effective_messages);
+            let prepared_contents = crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.prepare_message_contents(&effective_messages, &model, !merge),
+            )
+            .await;
             let tools = provider.convert_tool_specs_for_model(tools_owned.as_deref(), &model);
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = tools_count > 0;
@@ -5056,22 +5165,15 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     merge,
                     system_merged,
                     thinking_owned,
+                    Some(prepared_contents),
                 ))
             } else {
                 let mut messages: Vec<Message> = effective_messages
                     .iter()
-                    .map(|message| Message {
+                    .zip(prepared_contents)
+                    .map(|(message, content)| Message {
                         role: message.role.clone(),
-                        content: provider.message_content_for_role(
-                            &message.role,
-                            &message.content,
-                            !merge,
-                            // Streamed requests are thinking-off under
-                            // passthrough (see streaming_thinking_params):
-                            // history replay blocks require the request
-                            // thinking object, so they never ride the
-                            // streamed wire.
-                        ),
+                        content,
                         thinking_blocks: None,
                     })
                     .collect();
@@ -5268,6 +5370,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Use a channel to bridge the async HTTP response to the stream
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
+        let video_policy = crate::qwen_video::current_read_policy();
         let handle = ::zeroclaw_spawn::spawn!(async move {
             // Normalize image markers in the user-supplied message before
             // forwarding upstream — seefor the OpenAI-compatible
@@ -5276,9 +5379,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 role: "user".to_string(),
                 content: message_owned,
             };
-            let normalized_user = match provider
-                .normalize_messages_for_upstream(std::slice::from_ref(&user_msg))
-                .await
+            let normalized_user = match crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.normalize_messages_for_upstream(std::slice::from_ref(&user_msg)),
+            )
+            .await
             {
                 Ok(mut msgs) => msgs.pop().unwrap_or(user_msg),
                 Err(err) => {
@@ -5288,9 +5393,18 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     return;
                 }
             };
-            let normalized_message_content = normalized_user.content;
+            let normalized_message_content = normalized_user.content.clone();
 
             let merge = provider.effective_merge_system(&model);
+            let mut prepared_contents = crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.prepare_message_contents(
+                    std::slice::from_ref(&normalized_user),
+                    &model,
+                    !merge,
+                ),
+            )
+            .await;
             let mut messages = Vec::new();
             if merge {
                 let content = match system_prompt_owned.as_deref() {
@@ -5299,7 +5413,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 };
                 messages.push(Message {
                     role: "user".to_string(),
-                    content: Self::to_message_content("user", &content, !merge),
+                    content: provider.message_content_for_role("user", &content, !merge),
                     thinking_blocks: None,
                 });
             } else {
@@ -5312,7 +5426,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 }
                 messages.push(Message {
                     role: "user".to_string(),
-                    content: Self::to_message_content("user", &normalized_message_content, !merge),
+                    content: prepared_contents.remove(0),
                     thinking_blocks: None,
                 });
             }
@@ -5444,10 +5558,13 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
+        let video_policy = crate::qwen_video::current_read_policy();
         let handle = ::zeroclaw_spawn::spawn!(async move {
-            let normalized = match provider
-                .normalize_messages_for_upstream(&messages_owned)
-                .await
+            let normalized = match crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.normalize_messages_for_upstream(&messages_owned),
+            )
+            .await
             {
                 Ok(n) => n,
                 Err(err) => {
@@ -5462,11 +5579,17 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let (effective_messages, _system_merged) =
                 Self::flatten_system_messages(&normalized, merge);
             let effective_messages = provider.strip_native_tool_messages(&effective_messages);
+            let prepared_contents = crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.prepare_message_contents(&effective_messages, &model, !merge),
+            )
+            .await;
             let api_messages: Vec<Message> = effective_messages
                 .iter()
-                .map(|m| Message {
+                .zip(prepared_contents)
+                .map(|(m, content)| Message {
                     role: m.role.clone(),
-                    content: provider.message_content_for_role(&m.role, &m.content, !merge),
+                    content,
                     thinking_blocks: None,
                 })
                 .collect();
@@ -6265,6 +6388,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6316,6 +6440,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6355,6 +6480,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6378,6 +6504,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6414,6 +6541,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6512,6 +6640,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6561,6 +6690,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6641,6 +6771,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6698,6 +6829,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6760,6 +6892,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6886,6 +7019,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6929,6 +7063,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6963,6 +7098,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &[ChatMessage::system("be brief"), ChatMessage::user("hello")],
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -7011,6 +7147,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &[ChatMessage::system("be brief"), ChatMessage::user("hello")],
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -7362,6 +7499,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         ))
         .unwrap();
 
@@ -7394,6 +7532,7 @@ mod tests {
             true,
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -7473,6 +7612,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         let without_params = serde_json::to_value(p.build_native_tool_chat_request(
@@ -7482,6 +7622,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -7532,6 +7673,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -7553,6 +7695,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert!(
@@ -7587,6 +7730,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert!(with_tools.get("thinking").is_none());
@@ -7601,6 +7745,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert!(
@@ -7767,6 +7912,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -7809,6 +7955,7 @@ mod tests {
                 false,
                 false,
                 Some(params),
+                None,
             );
             let value = serde_json::to_value(&req).unwrap();
             assert_eq!(
@@ -7832,6 +7979,7 @@ mod tests {
                 false,
                 false,
                 Some(params),
+                None,
             );
             let value = serde_json::to_value(&req).unwrap();
             assert_eq!(
@@ -7862,6 +8010,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -8086,6 +8235,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8132,6 +8282,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8217,6 +8368,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: Some(params),
                 },
                 "test-model",
@@ -8249,6 +8401,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: Some(params),
                 },
                 "test-model",
@@ -8379,6 +8532,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8401,6 +8555,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8420,6 +8575,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8454,6 +8610,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8472,6 +8629,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8488,6 +8646,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8524,6 +8683,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8569,6 +8729,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8591,6 +8752,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8719,6 +8881,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8747,6 +8910,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8766,6 +8930,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8801,6 +8966,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8825,6 +8991,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8841,6 +9008,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8878,6 +9046,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8902,6 +9071,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8938,6 +9108,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8984,6 +9155,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -9012,6 +9184,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -9130,6 +9303,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert!(
@@ -9145,6 +9319,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value_empty = serde_json::to_value(&req_empty).unwrap();
@@ -9175,6 +9350,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -9217,6 +9393,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -9242,8 +9419,9 @@ mod tests {
             .build();
         let messages = vec![ChatMessage::user("hello")];
 
-        let req =
-            p.build_native_tool_chat_request(&messages, None, "gpt-5", None, false, false, None);
+        let req = p.build_native_tool_chat_request(
+            &messages, None, "gpt-5", None, false, false, None, None,
+        );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
             value
@@ -9305,6 +9483,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert!(
@@ -9333,6 +9512,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -9352,6 +9532,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -9382,6 +9563,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -9518,6 +9700,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -9770,6 +9953,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &turn_one,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: Some(thinking),
                 },
                 "test-model",
@@ -9800,6 +9984,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &turn_two,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: Some(thinking),
                 },
                 "test-model",
@@ -9874,6 +10059,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -9924,6 +10110,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: Some(thinking),
                 },
                 "test-model",
@@ -10027,6 +10214,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: Some(thinking),
                 },
                 "test-model",
@@ -10146,6 +10334,7 @@ mod tests {
         let request = crate::traits::ChatRequest {
             messages: &messages,
             tools: Some(&tools),
+            thinking_level: Some(zeroclaw_api::model_provider::ThinkingLevel::Max),
             thinking: None,
         };
         assert!(!provider.supports_exact_request_replay(request, "gpt-5"));
@@ -10198,6 +10387,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: Some(zeroclaw_api::model_provider::ThinkingLevel::Max),
                     thinking: None,
                 },
                 "gpt-5",
@@ -10260,6 +10450,7 @@ mod tests {
                     crate::traits::ChatRequest {
                         messages: &messages,
                         tools: Some(&tools),
+                        thinking_level: None,
                         thinking: None,
                     },
                     "gpt-5",
@@ -10356,6 +10547,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -10408,6 +10600,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -10533,6 +10726,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -10610,6 +10804,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -11217,6 +11412,7 @@ mod tests {
                     ProviderChatRequest {
                         messages: &messages,
                         tools: Some(&tools),
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test-model",
@@ -11684,6 +11880,7 @@ mod tests {
                     ProviderChatRequest {
                         messages: &history,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "m",
@@ -11703,6 +11900,7 @@ mod tests {
             ProviderChatRequest {
                 messages: &history,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "m",
@@ -12138,6 +12336,7 @@ mod tests {
             ProviderChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -13804,6 +14003,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -14697,6 +14897,7 @@ mod tests {
             Some(0.7),
             true,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&request).unwrap();
@@ -15746,6 +15947,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -15798,6 +16000,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                         budget_tokens: 2048,
                         display: None,
@@ -15871,6 +16074,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -15919,6 +16123,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -15970,6 +16175,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -16012,6 +16218,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &[ChatMessage::system("be brief"), ChatMessage::user("hello")],
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -16060,6 +16267,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -16958,6 +17166,7 @@ mod tests {
             true,
             false,
             None,
+            None,
         );
         let default_message = &default_request.messages[0];
         assert_eq!(default_message.role, "assistant");
@@ -16994,6 +17203,7 @@ mod tests {
             None,
             true,
             false,
+            None,
             None,
         );
         let groq_message = &groq_request.messages[0];
@@ -17739,6 +17949,7 @@ mod tests {
             crate::traits::ChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -17796,6 +18007,7 @@ mod tests {
             crate::traits::ChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -17873,6 +18085,7 @@ mod tests {
             crate::traits::ChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -18053,6 +18266,7 @@ mod tests {
             crate::traits::ChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "gpt-test",
@@ -19004,3 +19218,7 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "compatible_qwen_video_tests.rs"]
+mod qwen_video_tests;

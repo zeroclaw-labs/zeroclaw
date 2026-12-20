@@ -570,3 +570,18 @@ test("the value from before Save all can be deliberately saved again without rem
   await f.click("Save all");
   assert.deepEqual(f.patches[1], [{ op: "replace", path: token, value: 500 }]);
 });
+
+test("an edit made while the Discard all refresh is pending stays staged and is the only value saved", async (t) => {
+  const f = await fixture(t);
+  await f.show();
+  await f.enter(token, "600");
+  f.holdRefresh();
+  await f.click("Discard all");
+  assert.equal(f.input(token).props.value, "500", "Discard all restores the applied baseline before its refresh lands");
+  await f.enter(token, "650");
+  await f.finishRefresh();
+  assert.equal(f.staged(token), 650);
+  assert.equal(f.input(token).props.value, "650");
+  await f.click("Save");
+  assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 650 }]]);
+});
