@@ -368,6 +368,7 @@ tool-native-ssh-pam-step-one = SSH rejected PAM challenge 1. Check the configure
 tool-native-ssh-pam-step-two = SSH rejected PAM challenge 2. Check the configured role and prompt label for this step.
 tool-native-ssh-pam-step-three = SSH rejected PAM challenge 3. Check the configured role and prompt label for this step.
 tool-native-ssh-connection = The managed SSH connection could not be established.
+tool-native-ssh-exit-255 = SSH returned status 255; this may be a remote command status or a transport failure. Verify the remote result before retrying.
 tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
 tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
 tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
