@@ -200,6 +200,22 @@ mod tests {
     }
 
     #[test]
+    fn resolve_aliases_to_specstream() {
+        let specstream_aliases = [
+            "specstream",
+            "SpecStream",
+            "specstream-search",
+            "specstream_search",
+        ];
+        for alias in specstream_aliases {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::SpecStream);
+            assert_eq!(resolved.canonical_provider, "specstream");
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
     fn resolve_aliases_to_autom() {
         for alias in ["autom", "autom-dev", "autom_dev", " Autom "] {
             let resolved = resolve_web_search_provider(alias);

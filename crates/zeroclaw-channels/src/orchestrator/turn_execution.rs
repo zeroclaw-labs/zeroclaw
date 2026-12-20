@@ -225,7 +225,9 @@ impl<'a> PrimaryChannelTurn<'a> {
             handle: ctx.memory.as_ref(),
             query: self.message.content.clone(),
             sessions,
-            suppress: false,
+            suppress: !defaults
+                .config
+                .effective_memory_auto_recall(&ctx.agent_alias),
             // Resolve the reloadable limit from this turn's config snapshot.
             cfg: MemoryInjectConfig {
                 min_relevance_score: ctx.min_relevance_score,

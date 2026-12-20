@@ -1969,8 +1969,10 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                     });
                     let tool_loop = zeroclaw_runtime::tools::TURN_ROUTING
                         .scope(Some(Arc::clone(&turn_routing)), tool_loop);
-                    let tool_loop = zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                        .scope(thinking.params.native_thinking, tool_loop);
+                    let tool_loop = zeroclaw_runtime::agent::thinking::scope_native_thinking(
+                        &thinking.params,
+                        tool_loop,
+                    );
                     let tool_loop =
                         zeroclaw_runtime::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
                             .scope(receipt_scope.clone(), tool_loop);
@@ -2344,6 +2346,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             &mut settled_attempts,
@@ -5509,6 +5512,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 &route.model,

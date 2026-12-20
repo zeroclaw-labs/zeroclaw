@@ -225,8 +225,8 @@ mod tests {
                     ("new", "z", 0.5, false),
                 ],
             );
-            let writers = [Connection::open(&path)?, Connection::open(&path)?];
-            for writer in &writers {
+            let mut writers = [Connection::open(&path)?, Connection::open(&path)?];
+            for writer in &mut writers {
                 writer.busy_handler(Some(wait_for_write))?;
             }
 
