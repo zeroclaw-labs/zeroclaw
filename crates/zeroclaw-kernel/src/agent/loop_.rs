@@ -1030,7 +1030,7 @@ async fn clear_interactive_memory(mem: &dyn Memory) -> usize {
     cleared
 }
 
-fn autosave_memory_key(prefix: &str) -> String {
+pub(super) fn autosave_memory_key(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
 }
 
