@@ -1032,6 +1032,29 @@ pub struct ModelProviderConfig {
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    /// Nucleus sampling probability threshold (`0.0..=1.0`). Considers the
+    /// smallest set of top tokens whose cumulative probability meets or exceeds
+    /// `top_p`. Leave unset to omit the field from requests and let the backend
+    /// pick its own default.
+    #[tab(Advanced)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    /// Top-K sampling token limit (`>= 0`). Restricts next-token sampling to
+    /// the `top_k` highest-probability tokens (`0` explicitly disables top-K
+    /// filtering on backends such as llama.cpp and OpenRouter). Leave unset to
+    /// omit the field from requests; strict OpenAI endpoints reject unknown
+    /// sampling keys.
+    #[tab(Advanced)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Minimum probability threshold relative to the most likely token
+    /// (`0.0..=1.0`). Filters out tokens with probability below
+    /// `min_p * max_token_prob` (supported by llama.cpp, vLLM, SGLang,
+    /// OpenRouter, and compatible local servers; `0.0` disables filtering).
+    /// Leave unset to omit the field from requests.
+    #[tab(Advanced)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
     /// HTTP request timeout in seconds. Bump this for slow local model_providers (Ollama on CPU, big local models) or high-latency networks; leave unset otherwise. When set above 300 it also raises the provider's streaming idle bound (default 300 s, the maximum gap between stream reads) on OpenAI-compatible and OpenAI Responses providers.
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2738,6 +2761,33 @@ pub struct AtlasCloudModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Standard Compute ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StandardComputeEndpoint {
+    #[default]
+    Default,
+}
+impl ModelEndpoint for StandardComputeEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => "https://api.stdcmpt.com/v1",
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.standardcompute"]
+pub struct StandardComputeModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Cheaper Inference ──
 
 #[derive(
@@ -2946,6 +2996,42 @@ impl ModelEndpoint for InferenceNetEndpoint {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.inference_net"]
 pub struct InferenceNetModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── MartLLM ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MartllmEndpoint {
+    #[default]
+    Default,
+}
+
+impl MartllmEndpoint {
+    /// Canonical MartLLM endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `MartllmModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.martllm.com/v1";
+}
+
+impl ModelEndpoint for MartllmEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.martllm"]
+pub struct MartllmModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
@@ -4065,6 +4151,47 @@ pub struct ZerorouterModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── LLMTR (OpenAI-compatible chat gateway) ──
+
+/// LLMTR endpoint. The single variant is the public gateway base
+/// `https://llmtr.com/v1`. Chat uses `POST /v1/chat/completions` only.
+/// `GET /v1/models` is public and does not validate an API key.
+/// [`LLMTR_DEFAULT_URL`] is the canonical default consumed by both schema
+/// and provider construction.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LlmtrEndpoint {
+    #[default]
+    Default,
+}
+
+/// Default API base for the LLMTR chat-completions gateway.
+pub const LLMTR_DEFAULT_URL: &str = "https://llmtr.com/v1";
+
+/// Model id verified on the public LLMTR catalog. Examples and the local
+/// one-chat smoke use this id verbatim. It is not a generated alias and it
+/// is not a token-limit default.
+pub const LLMTR_EXAMPLE_MODEL: &str = "minimax/minimax-m3.1-flash";
+
+impl ModelEndpoint for LlmtrEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => LLMTR_DEFAULT_URL,
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.llmtr"]
+pub struct LlmtrModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Custom (user-supplied URL, no canonical default) ──
 
 /// Custom catch-all for operator-defined endpoints. The endpoint variant has
@@ -4187,16 +4314,19 @@ impl_default_family_endpoint! {
     NearaiModelProviderConfig,
     NovitaModelProviderConfig,
     ZerorouterModelProviderConfig,
+    LlmtrModelProviderConfig,
     NvidiaModelProviderConfig,
     TelnyxModelProviderConfig,
     VercelModelProviderConfig,
     CloudflareModelProviderConfig,
     AtlasCloudModelProviderConfig,
+    StandardComputeModelProviderConfig,
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
     LowRefusalModelProviderConfig,
     ObscurifyModelProviderConfig,
     InferenceNetModelProviderConfig,
+    MartllmModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -5926,6 +6056,12 @@ fn default_delegate_agentic_timeout_secs() -> u64 {
 /// Valid temperature range for all paths (config, CLI, env override).
 pub const TEMPERATURE_RANGE: std::ops::RangeInclusive<f64> = 0.0..=2.0;
 
+/// Valid `top_p` nucleus-sampling range for all paths (config, CLI, env override).
+pub const TOP_P_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+
+/// Valid `min_p` sampling range for all paths (config, CLI, env override).
+pub const MIN_P_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+
 /// Context window assumed when no provider profile declares one.
 ///
 /// Deliberately conservative: it has to be safe for any model, which means it
@@ -6016,6 +6152,32 @@ pub fn validate_temperature(value: f64) -> std::result::Result<f64, String> {
             "temperature {value} is out of range (expected {}..={})",
             TEMPERATURE_RANGE.start(),
             TEMPERATURE_RANGE.end()
+        ))
+    }
+}
+
+/// Validate that a `top_p` value is within the allowed range.
+pub fn validate_top_p(value: f64) -> std::result::Result<f64, String> {
+    if TOP_P_RANGE.contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "top_p {value} is out of range (expected {}..={})",
+            TOP_P_RANGE.start(),
+            TOP_P_RANGE.end()
+        ))
+    }
+}
+
+/// Validate that a `min_p` value is within the allowed range.
+pub fn validate_min_p(value: f64) -> std::result::Result<f64, String> {
+    if MIN_P_RANGE.contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "min_p {value} is out of range (expected {}..={})",
+            MIN_P_RANGE.start(),
+            MIN_P_RANGE.end()
         ))
     }
 }
@@ -10001,7 +10163,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), or "perplexity" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "perplexity" (requires API key), or "deepseek" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -10079,6 +10241,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub perplexity_api_key: Option<String>,
+    /// DeepSeek API key (required if search_provider is `"deepseek"`).
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub deepseek_api_key: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -10127,6 +10295,7 @@ impl Default for WebSearchConfig {
             autom_engine: None,
             sofya_api_key: None,
             perplexity_api_key: None,
+            deepseek_api_key: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
@@ -18329,6 +18498,22 @@ pub enum MatrixStreamMode {
     MultiMessage,
 }
 
+/// Matrix conversation-history boundary for one sender in one room.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MatrixSessionScope {
+    /// One shared history per room and sender; Matrix threads are only reply
+    /// anchors (default).
+    #[default]
+    RoomSender,
+    /// One history per room, sender, and Matrix thread root. Top-level
+    /// messages that do not open a thread keep the room+sender history.
+    RoomSenderThread,
+}
+
 /// Matrix single-message reasoning visibility.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
@@ -18594,6 +18779,16 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default = "default_draft_update_interval_ms")]
     pub draft_update_interval_ms: u64,
+    /// Visibility of the model's reasoning in the Telegram streaming draft.
+    ///
+    /// Only effective when `stream_mode = "partial"`: the other modes have no
+    /// editable draft to carry it. `off` (default) leaves the draft unchanged,
+    /// `status` shows a liveness-only thinking line, and `full` renders the raw
+    /// reasoning text as a collapsed blockquote above the in-progress answer.
+    /// Reasoning is never included in the finalized reply.
+    #[tab(Behavior)]
+    #[serde(default = "default_stream_reasoning_off")]
+    pub stream_reasoning: StreamReasoningMode,
     /// Minimum delay (ms) between successive multi_message narration messages
     /// (and before the approval prompt) for one recipient. Does not apply to the
     /// fixed pacing between physical fragments of a single over-4096-character
@@ -18750,6 +18945,13 @@ pub struct TelegramConfig {
     pub reply_queue_depth_max: u16,
 }
 
+/// Default reasoning visibility for the channels that must not surface
+/// reasoning unless an operator opts in. `StreamReasoningMode` itself
+/// defaults to `Status` for Matrix, so these configs need their own default.
+fn default_stream_reasoning_off() -> StreamReasoningMode {
+    StreamReasoningMode::Off
+}
+
 impl Default for TelegramConfig {
     fn default() -> Self {
         Self {
@@ -18761,6 +18963,7 @@ impl Default for TelegramConfig {
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: false,
             mention_only: false,
+            stream_reasoning: StreamReasoningMode::Off,
             trusted_groups: Vec::new(),
             trusted_dm_users: Vec::new(),
             unauthorized_message: None,
@@ -19149,6 +19352,16 @@ pub struct SlackConfig {
     #[tab(Behavior)]
     #[serde(default = "default_slack_draft_update_interval_ms")]
     pub draft_update_interval_ms: u64,
+    /// Visibility of the model's reasoning in the Slack streaming draft.
+    ///
+    /// Only effective when `stream_drafts = true`; otherwise there is no draft
+    /// to carry it. `off` (default) leaves the draft unchanged, `status` shows a
+    /// liveness-only thinking line, and `full` renders the raw reasoning text as
+    /// a quoted block above the in-progress answer. Reasoning is never included
+    /// in the finalized reply.
+    #[tab(Behavior)]
+    #[serde(default = "default_stream_reasoning_off")]
+    pub stream_reasoning: StreamReasoningMode,
     /// Emoji reaction name (without colons) that cancels an in-flight request.
     /// For example, `"x"` means reacting with `:x:` cancels the task.
     /// Leave unset to disable reaction-based cancellation.
@@ -19722,6 +19935,14 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default = "default_true")]
     pub reply_in_thread: bool,
+    /// Conversation-history boundary. `"room_sender"` (default): one history
+    /// per room and sender, shared across Matrix threads. `"room_sender_thread"`:
+    /// each Matrix thread root gets its own history, interruption scope, and
+    /// reset target; with `reply_in_thread = true` every top-level message
+    /// opens its own thread and therefore its own conversation.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub session_scope: MatrixSessionScope,
     /// Override for the top-level `[channels].ack_reactions`. When
     /// `None`, falls back to the channels-wide default. When set
     /// explicitly (`true`/`false`), takes precedence for this Matrix
@@ -27737,6 +27958,40 @@ impl Config {
                 })?;
             }
 
+            if let Some(top_p) = profile.top_p {
+                validate_top_p(top_p).map_err(|e| {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "profile": profile_name,
+                                "top_p": top_p,
+                                "error": e,
+                            })),
+                        "providers.models.<alias>.top_p rejected"
+                    );
+                    anyhow::Error::msg(format!("providers.models.{profile_name}.top_p: {e}"))
+                })?;
+            }
+
+            if let Some(min_p) = profile.min_p {
+                validate_min_p(min_p).map_err(|e| {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "profile": profile_name,
+                                "min_p": min_p,
+                                "error": e,
+                            })),
+                        "providers.models.<alias>.min_p rejected"
+                    );
+                    anyhow::Error::msg(format!("providers.models.{profile_name}.min_p: {e}"))
+                })?;
+            }
+
             for (key, value) in &profile.pricing {
                 if value.is_nan() {
                     anyhow::bail!(
@@ -32752,6 +33007,91 @@ mod tests {
         assert!(
             parsed.is_err(),
             "cache_ttl is a closed enum; unknown lifetimes must not parse into a silent default"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn sampling_params_deserialize_round_trip_and_omit_when_unset() {
+        let parsed: ModelProviderConfig =
+            toml::from_str("top_p = 0.95\ntop_k = 40\nmin_p = 0.05\n").unwrap();
+        assert_eq!(parsed.top_p, Some(0.95));
+        assert_eq!(parsed.top_k, Some(40));
+        assert_eq!(parsed.min_p, Some(0.05));
+
+        let round_trip: ModelProviderConfig =
+            toml::from_str(&toml::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(round_trip.top_p, Some(0.95));
+        assert_eq!(round_trip.top_k, Some(40));
+        assert_eq!(round_trip.min_p, Some(0.05));
+
+        let serialized_default = toml::to_string(&ModelProviderConfig::default()).unwrap();
+        assert!(
+            !serialized_default.contains("top_p")
+                && !serialized_default.contains("top_k")
+                && !serialized_default.contains("min_p"),
+            "unset sampling params must be omitted from serialized config, got: {serialized_default}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn sampling_params_expose_advanced_tab_and_prop_paths_on_custom_and_compat() {
+        let mut cfg = Config::default();
+        cfg.providers.models.custom.insert(
+            "local".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("http://127.0.0.1:8080/v1".into()),
+                    model: Some("qwen3".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.models.llamacpp.insert(
+            "local".to_string(),
+            LlamacppModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("qwen3".into()),
+                    ..Default::default()
+                },
+            },
+        );
+
+        for field in ["top_p", "top_k", "min_p"] {
+            let custom_path = format!("providers.models.custom.local.{field}");
+            let meta = cfg
+                .prop_fields()
+                .into_iter()
+                .find(|prop| prop.name == custom_path)
+                .unwrap_or_else(|| panic!("missing prop {custom_path}"));
+            assert_eq!(
+                meta.tab,
+                crate::traits::ConfigTab::Advanced,
+                "{custom_path} must belong to the Advanced tab"
+            );
+        }
+
+        cfg.set_prop("providers.models.custom.local.top_p", "0.9")
+            .unwrap();
+        cfg.set_prop("providers.models.custom.local.top_k", "40")
+            .unwrap();
+        cfg.set_prop("providers.models.custom.local.min_p", "0.05")
+            .unwrap();
+        cfg.set_prop("providers.models.llamacpp.local.top_k", "0")
+            .unwrap();
+
+        let custom = cfg.providers.models.custom.get("local").unwrap();
+        assert_eq!(custom.base.top_p, Some(0.9));
+        assert_eq!(custom.base.top_k, Some(40));
+        assert_eq!(custom.base.min_p, Some(0.05));
+        assert_eq!(
+            cfg.providers
+                .models
+                .llamacpp
+                .get("local")
+                .unwrap()
+                .base
+                .top_k,
+            Some(0)
         );
     }
 
@@ -38932,6 +39272,7 @@ auto_save = true
                         api_base_url: default_telegram_api_base_url(),
                         stream_mode: StreamMode::default(),
                         draft_update_interval_ms: default_draft_update_interval_ms(),
+                        stream_reasoning: StreamReasoningMode::Off,
                         multi_message_delay_ms: default_multi_message_delay_ms(),
                         debounce_ms: None,
                         interrupt_on_new_message: false,
@@ -41496,6 +41837,7 @@ default_temperature = 0.7
             api_base_url: default_telegram_api_base_url(),
             stream_mode: StreamMode::Partial,
             draft_update_interval_ms: 500,
+            stream_reasoning: StreamReasoningMode::Off,
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: true,
             mention_only: false,
@@ -41682,6 +42024,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -41723,6 +42066,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -41816,6 +42160,29 @@ access_token = "tok"
         let parsed: MatrixConfig = toml::from_str(toml).unwrap();
         assert!(parsed.approval_typed_instructions);
         assert!(MatrixConfig::default().approval_typed_instructions);
+    }
+
+    #[test]
+    async fn matrix_config_session_scope_defaults_to_room_sender_and_parses_thread() {
+        let base = r#"
+homeserver = "https://matrix.org"
+access_token = "tok"
+"#;
+        let parsed: MatrixConfig = toml::from_str(base).unwrap();
+        assert_eq!(parsed.session_scope, MatrixSessionScope::RoomSender);
+        assert_eq!(
+            MatrixConfig::default().session_scope,
+            MatrixSessionScope::RoomSender
+        );
+
+        let threaded: MatrixConfig =
+            toml::from_str(&format!("{base}session_scope = \"room_sender_thread\"\n")).unwrap();
+        assert_eq!(threaded.session_scope, MatrixSessionScope::RoomSenderThread);
+
+        assert!(
+            toml::from_str::<MatrixConfig>(&format!("{base}session_scope = \"thread\"\n")).is_err(),
+            "unknown session_scope values must be rejected, not silently defaulted"
+        );
     }
 
     #[test]
@@ -41921,6 +42288,7 @@ access_token = "tok"
                     approval_timeout_secs: 300,
                     approval_typed_instructions: true,
                     reply_in_thread: true,
+                    session_scope: MatrixSessionScope::default(),
                     ack_reactions: Some(true),
                     excluded_tools: vec![],
                     reply_min_interval_secs: 0,
@@ -45892,6 +46260,81 @@ runtime_profile = "default"
         assert!(config.validate().is_ok());
     }
 
+    #[test]
+    async fn validate_rejects_out_of_range_top_p_and_min_p() {
+        for bad_top_p in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            let mut config = Config::default();
+            config.providers.models.custom.insert(
+                "local".to_string(),
+                CustomModelProviderConfig {
+                    base: ModelProviderConfig {
+                        uri: Some("http://127.0.0.1:8080/v1".into()),
+                        model: Some("local-model".into()),
+                        top_p: Some(bad_top_p),
+                        ..Default::default()
+                    },
+                },
+            );
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("top_p"),
+                "expected top_p validation error for {bad_top_p}, got: {err}"
+            );
+        }
+
+        for bad_min_p in [-0.01, 1.01, f64::NAN, f64::NEG_INFINITY] {
+            let mut config = Config::default();
+            config.providers.models.custom.insert(
+                "local".to_string(),
+                CustomModelProviderConfig {
+                    base: ModelProviderConfig {
+                        uri: Some("http://127.0.0.1:8080/v1".into()),
+                        model: Some("local-model".into()),
+                        min_p: Some(bad_min_p),
+                        ..Default::default()
+                    },
+                },
+            );
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("min_p"),
+                "expected min_p validation error for {bad_min_p}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    async fn validate_accepts_boundary_sampling_params() {
+        let mut config = Config::default();
+        config.providers.models.custom.insert(
+            "bounds_low".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("http://127.0.0.1:8080/v1".into()),
+                    model: Some("local-model".into()),
+                    top_p: Some(0.0),
+                    top_k: Some(0),
+                    min_p: Some(0.0),
+                    ..Default::default()
+                },
+            },
+        );
+        config.providers.models.custom.insert(
+            "bounds_high".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("http://127.0.0.1:8080/v1".into()),
+                    model: Some("local-model".into()),
+                    top_p: Some(1.0),
+                    top_k: Some(100),
+                    min_p: Some(1.0),
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(config.validate().is_ok());
+    }
+
     #[cfg(feature = "tool-jira")]
     #[test]
     async fn validate_rejects_unknown_jira_actions() {
@@ -49713,6 +50156,7 @@ high_entropy_tokens = false
                 api_base_url: default_telegram_api_base_url(),
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                stream_reasoning: StreamReasoningMode::Off,
                 multi_message_delay_ms: default_multi_message_delay_ms(),
                 interrupt_on_new_message: false,
                 mention_only: false,
@@ -53659,6 +54103,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -53711,6 +54156,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -53744,6 +54190,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -53778,6 +54225,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -53823,6 +54271,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 approval_timeout_secs: 300,
                 approval_typed_instructions: true,
                 reply_in_thread: true,
+                session_scope: MatrixSessionScope::default(),
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
@@ -53867,6 +54316,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 approval_timeout_secs: 300,
                 approval_typed_instructions: true,
                 reply_in_thread: true,
+                session_scope: MatrixSessionScope::default(),
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
@@ -53916,6 +54366,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 approval_timeout_secs: 300,
                 approval_typed_instructions: true,
                 reply_in_thread: true,
+                session_scope: MatrixSessionScope::default(),
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
@@ -54033,6 +54484,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -54078,6 +54530,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -54119,6 +54572,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -54167,6 +54621,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -54667,6 +55122,55 @@ stream_tool_arguments = [
         mx.set_prop("channels.matrix.stream_reasoning", "full")
             .unwrap();
         assert_eq!(mx.stream_reasoning, StreamReasoningMode::Full);
+    }
+
+    #[test]
+    async fn stream_reasoning_defaults_to_off_on_telegram_and_slack() {
+        assert_eq!(
+            TelegramConfig::default().stream_reasoning,
+            StreamReasoningMode::Off
+        );
+        assert_eq!(
+            SlackConfig::default().stream_reasoning,
+            StreamReasoningMode::Off
+        );
+    }
+
+    #[test]
+    async fn set_prop_stream_reasoning_telegram_and_slack() {
+        let mut tg = TelegramConfig::default();
+        tg.set_prop("channels.telegram.stream_reasoning", "full")
+            .unwrap();
+        assert_eq!(tg.stream_reasoning, StreamReasoningMode::Full);
+
+        let mut sl = SlackConfig::default();
+        sl.set_prop("channels.slack.stream_reasoning", "status")
+            .unwrap();
+        assert_eq!(sl.stream_reasoning, StreamReasoningMode::Status);
+
+        let err = sl
+            .set_prop("channels.slack.stream_reasoning", "raw")
+            .unwrap_err();
+        assert!(err.to_string().contains("expected one of"));
+    }
+
+    #[test]
+    async fn telegram_and_slack_expose_stream_reasoning_as_an_enum_property() {
+        let tg = TelegramConfig::default();
+        let fields = tg.prop_fields();
+        let by_name: std::collections::HashMap<&str, &crate::traits::PropFieldInfo> =
+            fields.iter().map(|f| (f.name.as_str(), f)).collect();
+        let field = by_name["channels.telegram.stream_reasoning"];
+        assert!(field.is_enum());
+        assert_eq!(field.display_value, "off");
+
+        let sl = SlackConfig::default();
+        let fields = sl.prop_fields();
+        let by_name: std::collections::HashMap<&str, &crate::traits::PropFieldInfo> =
+            fields.iter().map(|f| (f.name.as_str(), f)).collect();
+        let field = by_name["channels.slack.stream_reasoning"];
+        assert!(field.is_enum());
+        assert_eq!(field.display_value, "off");
     }
 
     #[test]

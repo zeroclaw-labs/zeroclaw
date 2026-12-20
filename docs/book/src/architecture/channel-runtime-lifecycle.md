@@ -75,6 +75,25 @@ and tested.
 
 ## Runtime turn responsibilities
 
+Channel turns use the shared runtime's result-aware recovery policy. Recovery
+evidence belongs to one logical turn and survives an in-turn model switch;
+unchanged successful polling is advisory, while repeated identical completed
+failures receive a correction and one final retry. Tool approval and dispatch
+remain subject to the existing policy.
+
+On timeout or cancellation, the channel requests cooperative cancellation and
+allows at most five seconds for executor closeout. With tool-context retention
+enabled, the runtime's canonical current-turn messages are saved to the existing
+session backend before the interruption marker. Native tool pairs and paired
+prompt-mode results both survive a later session reload. This is a transcript
+checkpoint, not an automatic retry or crash-resumable job: an operation without
+a recorded result can have an uncertain outcome and must be checked before it
+is repeated. Checkpoint writes use the fallible exchange writer under the sender
+lock. If a result cannot be saved, accepted rows are rolled back where possible
+and the cache mirrors any rows that remain durable. Closeout reports an incomplete
+checkpoint instead of saving a terminal marker or delivering a successful reply.
+The processing deadline is not extended by a model switch. With tool-context retention enabled, completed tool rows are persisted before the outbound hook; a hook that cancels the reply suppresses delivery but does not remove those rows.
+
 The shared lifecycle should own behavior that must be consistent across
 channels:
 
@@ -96,6 +115,11 @@ channels:
 If a PR changes one of those responsibilities for only one channel, reviewers
 should ask whether it belongs in the shared lifecycle or in typed channel
 capability metadata.
+
+Speculative speech preparation waits when hook handlers are installed. An
+enabled but empty hook runner does not defer preparation. Permanent narration
+flushes and final replies still cross the outbound hook and leak-detection
+boundary.
 
 ## Gateway webhooks
 
@@ -202,6 +226,17 @@ Review streaming changes by asking:
   were complete?
 - does the user-visible behavior stay consistent across direct messages,
   group chats, and threaded replies?
+
+### Speculative speech
+
+The shared draft updater calls `Channel::prepare_voice_draft` only for sanitized,
+leak-checked text in the current assistant phase and only when no hook handlers
+are installed. This optional capability prepares audio without sending it. The
+pacing wrapper forwards preparation immediately; it still paces final delivery.
+Telegram owns one worker per draft identity. Finalization must compare with the
+authorized final text and cancellation must drop the worker. Turns with installed
+hook handlers prepare speech only after final approval. See
+[Telegram voice preparation](../channels/telegram.md#streaming-voice-preparation).
 
 ## Health and backoff
 
