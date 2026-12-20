@@ -581,19 +581,20 @@ use zeroclaw_config::schema::{
     InceptionModelProviderConfig, InferenceNetModelProviderConfig, KiloCliModelProviderConfig,
     KiloModelProviderConfig, LambdaAiModelProviderConfig, LeptonModelProviderConfig,
     LitellmModelProviderConfig, LlamacppModelProviderConfig, LmstudioModelProviderConfig,
-    LowRefusalModelProviderConfig, ManifestModelProviderConfig, MinimaxModelProviderConfig,
-    MistralModelProviderConfig, MoonshotEndpoint, MoonshotModelProviderConfig,
-    MorphModelProviderConfig, NearaiModelProviderConfig, NebiusModelProviderConfig,
-    NovitaModelProviderConfig, NscaleModelProviderConfig, NvidiaModelProviderConfig,
-    ObscurifyModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
-    OpenRouterModelProviderConfig, OpencodeModelProviderConfig, OsaurusModelProviderConfig,
-    OvhModelProviderConfig, PerplexityModelProviderConfig, QianfanModelProviderConfig,
-    QwenModelProviderConfig, RekaModelProviderConfig, SambanovaModelProviderConfig,
-    SglangModelProviderConfig, SiliconflowModelProviderConfig, StandardComputeModelProviderConfig,
-    StepfunModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
-    TogetherModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
-    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
-    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
+    LowRefusalModelProviderConfig, ManifestModelProviderConfig, MartllmModelProviderConfig,
+    MinimaxModelProviderConfig, MistralModelProviderConfig, MoonshotEndpoint,
+    MoonshotModelProviderConfig, MorphModelProviderConfig, NearaiModelProviderConfig,
+    NebiusModelProviderConfig, NovitaModelProviderConfig, NscaleModelProviderConfig,
+    NvidiaModelProviderConfig, ObscurifyModelProviderConfig, OllamaModelProviderConfig,
+    OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
+    OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
+    QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
+    SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
+    StandardComputeModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
+    TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
+    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
+    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    ZerorouterModelProviderConfig,
 };
 
 #[must_use]
@@ -705,6 +706,13 @@ impl CompatFamilySpec for ObscurifyModelProviderConfig {
 impl CompatFamilySpec for InferenceNetModelProviderConfig {
     const DISPLAY: &'static str = "Inference.net";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::InferenceNetEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for MartllmModelProviderConfig {
+    const DISPLAY: &'static str = "MartLLM";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
@@ -2836,6 +2844,20 @@ mod tests {
         assert_eq!(
             InferenceNetEndpoint::default().uri(),
             "https://api.inference.net/v1"
+        );
+    }
+
+    #[test]
+    fn martllm_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{MartllmEndpoint, ModelEndpoint};
+        assert_eq!(
+            <MartllmModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            MartllmEndpoint::default().uri(),
+            "schema MartllmEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            MartllmEndpoint::default().uri(),
+            "https://api.martllm.com/v1"
         );
     }
 

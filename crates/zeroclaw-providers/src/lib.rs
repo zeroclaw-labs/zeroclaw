@@ -2312,6 +2312,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("lowrefusal", "LowRefusal", false),
             ("obscurify", "Obscurify.ai", false),
             ("inference_net", "Inference.net", false),
+            ("martllm", "MartLLM", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2740,6 +2741,21 @@ model = "{MODEL}"
         assert!(
             create_model_provider("inference_net", Some("provider-test-credential")).is_ok(),
             "Inference.net should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn martllm_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let martllm = providers
+            .iter()
+            .find(|provider| provider.name == "martllm")
+            .expect("MartLLM provider should be listed");
+        assert_eq!(martllm.display_name, "MartLLM");
+        assert_eq!(canonicalize_v2_model_provider_name("martllm"), "martllm");
+        assert!(
+            create_model_provider("martllm", Some("provider-test-credential")).is_ok(),
+            "MartLLM should construct through the OpenAI-compatible family factory"
         );
     }
 

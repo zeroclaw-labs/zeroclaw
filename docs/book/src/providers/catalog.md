@@ -715,6 +715,18 @@ model = "deepseek-v4.1-flash-1017"
 api_key = "..."
 ```
 
+**MartLLM**: slot `martllm`. OpenAI-compatible endpoint
+`https://api.martllm.com/v1` with bearer-token auth.
+`GET https://api.martllm.com/v1/models` lists available model IDs without a
+key. Create a key at
+[martllm.com](https://martllm.com/signup?ref=agent:zeroclaw&next=/dashboard/keys).
+
+```toml
+[providers.models.martllm.default]
+model = "deepseek/deepseek-v4.1-flash"
+api_key = "..."
+```
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 
