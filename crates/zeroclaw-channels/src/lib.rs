@@ -18,6 +18,11 @@ pub mod login_relink;
 pub(crate) mod model_picker_delivery;
 pub mod orchestrator;
 pub mod paced_channel;
+/// Sentence and paragraph boundaries for streaming voice replies.
+#[cfg(feature = "channel-telegram")]
+pub(crate) mod speech_segment;
+#[cfg(feature = "channel-telegram")]
+pub(crate) mod tts;
 pub mod util;
 
 // Always-compiled channels and utilities (no feature gate)
@@ -100,3 +105,8 @@ pub mod whatsapp;
 pub mod whatsapp_storage;
 #[cfg(feature = "whatsapp-web")]
 pub mod whatsapp_web;
+#[cfg(feature = "channel-xmpp")]
+pub mod xmpp;
+
+#[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+mod xmpp_omemo;
