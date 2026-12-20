@@ -14,6 +14,22 @@ use zeroclaw_api::model_provider::{
 
 pub(crate) mod accounting;
 
+tokio::task_local! {
+    static PROFILE_EFFORT_ENABLED: bool;
+}
+
+/// Allow a logical provider call to use the request's opted-in level as
+/// provider-native effort. Scope the call and stream consumption, outside tool execution.
+pub fn scope_profile_effort<F: Future>(enabled: bool, call: F) -> impl Future<Output = F::Output> {
+    PROFILE_EFFORT_ENABLED.scope(enabled, call)
+}
+
+pub(crate) fn profile_effort_enabled() -> bool {
+    PROFILE_EFFORT_ENABLED
+        .try_with(|enabled| *enabled)
+        .unwrap_or(false)
+}
+
 /// Display label for usage whose serving model could not be established.
 ///
 /// The label alone does not determine priceability: a real model may have the

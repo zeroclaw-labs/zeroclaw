@@ -240,7 +240,7 @@ where
                     TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                         cost_context,
                         guard
-                            .turn_streamed_with_native_reply_occurrence(
+                            .turn_streamed_for_bridge_with_native_reply_occurrence(
                                 &prompt,
                                 event_tx,
                                 Some(cancel_clone),

@@ -1151,7 +1151,18 @@ pub(crate) async fn run_responses_sse(
             }
         }
         let mut stop_stream = false;
-        while let Some(chunk_str) = frames.next(&chunk_buf) {
+        loop {
+            let chunk_str = match frames.next(&chunk_buf) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(error) => {
+                    ids.log_failure("stream_error", None);
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(error.to_string())))
+                        .await;
+                    return;
+                }
+            };
             match process_sse_chunk(chunk_str, &mut state) {
                 Ok(events) => {
                     for event in events {
@@ -1178,13 +1189,10 @@ pub(crate) async fn run_responses_sse(
                 Err(err) => {
                     if err.downcast_ref::<ResponsesStreamApiError>().is_some() {
                         ids.log_failure("stream_error", None);
-                        if let Some(outcome) = state
-                            .failure_outcome(
-                                frames.remaining(&chunk_buf),
-                                &pending_utf8,
-                                &mut byte_stream,
-                            )
-                            .await
+                        if let Ok(remaining) = frames.remaining(&chunk_buf)
+                            && let Some(outcome) = state
+                                .failure_outcome(remaining, &pending_utf8, &mut byte_stream)
+                                .await
                         {
                             let _ = delivery.0.set(outcome);
                         }
