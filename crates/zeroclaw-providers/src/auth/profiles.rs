@@ -23,7 +23,7 @@ pub enum AuthProfileKind {
     Token,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TokenSet {
     pub access_token: String,
     #[serde(default)]
@@ -36,6 +36,38 @@ pub struct TokenSet {
     pub token_type: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
+    /// Base64url-encoded ES256 PKCS#8 DER private key for RFC 9449 DPoP
+    /// token binding (e.g. Google `generative-language.peruserquota`).
+    /// Encrypted at rest via [`SecretStore`] alongside `access_token` and
+    /// `refresh_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpop_private_key_pkcs8: Option<String>,
+    /// Optional issuing OAuth client ID persisted with imported credentials
+    /// so refreshes always target the issuing client. Encrypted at rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    /// Optional issuing OAuth client secret persisted with imported
+    /// confidential-client credentials. Encrypted at rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("expires_at", &self.expires_at)
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("has_id_token", &self.id_token.is_some())
+            .field("has_dpop_key", &self.dpop_private_key_pkcs8.is_some())
+            .field("has_oauth_client_id", &self.oauth_client_id.is_some())
+            .field(
+                "has_oauth_client_secret",
+                &self.oauth_client_secret.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl TokenSet {
@@ -149,7 +181,7 @@ pub(crate) enum OAuthAccessSnapshot {
     MissingAccessToken,
     Access {
         account_id: Option<String>,
-        tokens: TokenSet,
+        tokens: Box<TokenSet>,
     },
 }
 
@@ -219,14 +251,17 @@ impl AuthProfilesStore {
             .map_err(|_| anyhow::Error::msg("invalid expiry on the selected profile"))?;
         Ok(Some(OAuthAccessSnapshot::Access {
             account_id: p.account_id.clone(),
-            tokens: TokenSet {
+            tokens: Box::new(TokenSet {
                 access_token,
                 refresh_token: None,
                 id_token: None,
                 expires_at,
-                token_type: None,
-                scope: None,
-            },
+                token_type: p.token_type.clone(),
+                scope: p.scope.clone(),
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+            }),
         }))
     }
 
@@ -332,6 +367,12 @@ impl AuthProfilesStore {
                 self.decrypt_optional(p.refresh_token.as_deref())?;
             let (id_token, id_migrated) = self.decrypt_optional(p.id_token.as_deref())?;
             let (token, token_migrated) = self.decrypt_optional(p.token.as_deref())?;
+            let (dpop_private_key_pkcs8, dpop_migrated) =
+                self.decrypt_optional(p.dpop_private_key_pkcs8.as_deref())?;
+            let (oauth_client_id, client_id_migrated) =
+                self.decrypt_optional(p.oauth_client_id.as_deref())?;
+            let (oauth_client_secret, client_secret_migrated) =
+                self.decrypt_optional(p.oauth_client_secret.as_deref())?;
 
             if let Some(value) = access_migrated {
                 p.access_token = Some(value);
@@ -347,6 +388,18 @@ impl AuthProfilesStore {
             }
             if let Some(value) = token_migrated {
                 p.token = Some(value);
+                migrated = true;
+            }
+            if let Some(value) = dpop_migrated {
+                p.dpop_private_key_pkcs8 = Some(value);
+                migrated = true;
+            }
+            if let Some(value) = client_id_migrated {
+                p.oauth_client_id = Some(value);
+                migrated = true;
+            }
+            if let Some(value) = client_secret_migrated {
+                p.oauth_client_secret = Some(value);
                 migrated = true;
             }
 
@@ -376,6 +429,9 @@ impl AuthProfilesStore {
                         expires_at: parse_optional_datetime(p.expires_at.as_deref())?,
                         token_type: p.token_type.clone(),
                         scope: p.scope.clone(),
+                        dpop_private_key_pkcs8,
+                        oauth_client_id,
+                        oauth_client_secret,
                     })
                 }
                 AuthProfileKind::Token => None,
@@ -420,18 +476,30 @@ impl AuthProfilesStore {
         };
 
         for (id, profile) in &data.profiles {
-            let (access_token, refresh_token, id_token, expires_at, token_type, scope) =
-                match (&profile.kind, &profile.token_set) {
-                    (AuthProfileKind::OAuth, Some(token_set)) => (
-                        self.encrypt_optional(Some(&token_set.access_token))?,
-                        self.encrypt_optional(token_set.refresh_token.as_deref())?,
-                        self.encrypt_optional(token_set.id_token.as_deref())?,
-                        token_set.expires_at.as_ref().map(DateTime::to_rfc3339),
-                        token_set.token_type.clone(),
-                        token_set.scope.clone(),
-                    ),
-                    _ => (None, None, None, None, None, None),
-                };
+            let (
+                access_token,
+                refresh_token,
+                id_token,
+                expires_at,
+                token_type,
+                scope,
+                dpop_private_key_pkcs8,
+                oauth_client_id,
+                oauth_client_secret,
+            ) = match (&profile.kind, &profile.token_set) {
+                (AuthProfileKind::OAuth, Some(token_set)) => (
+                    self.encrypt_optional(Some(&token_set.access_token))?,
+                    self.encrypt_optional(token_set.refresh_token.as_deref())?,
+                    self.encrypt_optional(token_set.id_token.as_deref())?,
+                    token_set.expires_at.as_ref().map(DateTime::to_rfc3339),
+                    token_set.token_type.clone(),
+                    token_set.scope.clone(),
+                    self.encrypt_optional(token_set.dpop_private_key_pkcs8.as_deref())?,
+                    self.encrypt_optional(token_set.oauth_client_id.as_deref())?,
+                    self.encrypt_optional(token_set.oauth_client_secret.as_deref())?,
+                ),
+                _ => (None, None, None, None, None, None, None, None, None),
+            };
 
             let token = self.encrypt_optional(profile.token.as_deref())?;
 
@@ -450,6 +518,9 @@ impl AuthProfilesStore {
                     expires_at,
                     token_type,
                     scope,
+                    dpop_private_key_pkcs8,
+                    oauth_client_id,
+                    oauth_client_secret,
                     metadata: profile.metadata.clone(),
                     created_at: profile.created_at.to_rfc3339(),
                     updated_at: profile.updated_at.to_rfc3339(),
@@ -702,6 +773,12 @@ struct PersistedAuthProfile {
     token_type: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dpop_private_key_pkcs8: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_client_secret: Option<String>,
     #[serde(default = "default_now_rfc3339")]
     created_at: String,
     #[serde(default = "default_now_rfc3339")]
@@ -798,6 +875,9 @@ mod tests {
             expires_at: Some(Utc::now() + chrono::Duration::seconds(10)),
             token_type: Some("Bearer".into()),
             scope: None,
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
         };
 
         assert!(token_set.is_expiring_within(Duration::from_secs(15)));
@@ -819,6 +899,9 @@ mod tests {
                 expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
                 token_type: Some("Bearer".into()),
                 scope: Some("openid offline_access".into()),
+                dpop_private_key_pkcs8: Some("dpop-secret-key-material".into()),
+                oauth_client_id: Some("client-id-secret".into()),
+                oauth_client_secret: Some("client-secret-value".into()),
             },
         );
         profile.account_id = Some("acct_123".into());
@@ -843,6 +926,36 @@ mod tests {
         assert!(raw.contains("enc2:"));
         assert!(!raw.contains("refresh-123"));
         assert!(!raw.contains("access-123"));
+        assert!(!raw.contains("dpop-secret-key-material"));
+        assert!(!raw.contains("client-id-secret"));
+        assert!(!raw.contains("client-secret-value"));
+        let dbg = format!("{:?}", loaded.token_set.as_ref().unwrap());
+        assert!(!dbg.contains("access-123"));
+        assert!(!dbg.contains("refresh-123"));
+        assert!(!dbg.contains("dpop-secret-key-material"));
+        assert!(!dbg.contains("client-id-secret"));
+        assert!(!dbg.contains("client-secret-value"));
+        assert_eq!(
+            loaded
+                .token_set
+                .as_ref()
+                .and_then(|t| t.dpop_private_key_pkcs8.as_deref()),
+            Some("dpop-secret-key-material")
+        );
+        assert_eq!(
+            loaded
+                .token_set
+                .as_ref()
+                .and_then(|t| t.oauth_client_id.as_deref()),
+            Some("client-id-secret")
+        );
+        assert_eq!(
+            loaded
+                .token_set
+                .as_ref()
+                .and_then(|t| t.oauth_client_secret.as_deref()),
+            Some("client-secret-value")
+        );
     }
 
     #[tokio::test]
@@ -859,6 +972,9 @@ mod tests {
                 expires_at: None,
                 token_type: None,
                 scope: None,
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
             },
         );
         store.upsert_profile(profile, true).await.unwrap();
@@ -910,6 +1026,9 @@ mod tests {
                 expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
                 token_type: Some("Bearer".into()),
                 scope: None,
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
             },
         );
         let anthropic = AuthProfile::new_token("anthropic", "default", "token-abc".into());

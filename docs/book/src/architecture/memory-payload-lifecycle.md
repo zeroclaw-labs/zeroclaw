@@ -12,7 +12,7 @@ but "which surface owns this data, and how long does it live?"
 
 | Surface | Owner | Durability | What reviewers should check |
 | --- | --- | --- | --- |
-| Long-term memory | `zeroclaw-memory` behind `Arc<dyn Memory>` | Backend-specific: SQLite/Postgres/Lucid/Qdrant/shared stores, or per-agent Markdown files | Stores and recalls must stay agent-scoped. A tool result, log line, or session row is not long-term memory unless a memory write happened. |
+| Long-term memory | `zeroclaw-memory` behind `Arc<dyn Memory>` | Backend-specific: SQLite/Postgres/Qdrant/shared stores, or per-agent Markdown files | Stores and recalls must stay agent-scoped. A tool result, log line, or session row is not long-term memory unless a memory write happened. |
 | Relationship memory | `knowledge` tool and knowledge graph | Graph backend, when enabled | Capture is explicit. Enabling the graph does not automatically ingest conversations, files, or channel data. |
 | Session history | `zeroclaw-infra` session backends, ACP store, and live RPC/session maps | Chat/ACP history can persist; live RPC handles are process-local | History preserves conversation continuity. It is not the canonical store for user preferences, config, or files. |
 | Current prompt context | Agent loop prompt assembly | Ephemeral provider request | Recalled memory, hardware RAG, current input, system prompt, skills, and tool results may be sent to the provider. This does not make them durable. |
@@ -86,7 +86,19 @@ dispatcher converts those results into provider messages for the next model
 call, while streaming clients can receive correlated `ToolCall` and
 `ToolResult` events during the turn.
 
-Tool result payloads are easy to over-preserve. Reviewers should check:
+Tool result payloads require explicit privacy provenance as well as size limits.
+
+The typed `ToolResultMessage.session_prompt_tool_result` flag carries the host's
+executed-result privacy provenance through Agent history and request replay.
+It is independent of the original provider-selected tool name, which a hook may
+have changed before execution. Native reconstruction restores the host result
+key; text reconstruction restores the private-result carrier marker. Provider
+content remains intact while non-provider exports mask the result. Ordinary
+Rust struct literals set the flag to `false`; absent serialized fields default
+to `false` and ordinary serialized results omit it. Chat replay conversions
+preserve the flag. This adds no ACP prompt-tool capability.
+
+Reviewers should check:
 
 - maximum result size, including `max_tool_result_chars`;
 - whether truncation preserves structured envelopes and image markers;
