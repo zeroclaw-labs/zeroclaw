@@ -21,6 +21,7 @@ class MemoryStorage implements Storage {
 }
 
 const storage = new MemoryStorage();
+const tabStorage = new MemoryStorage();
 let reloads = 0;
 let assigned: string[] = [];
 let opened: string[] = [];
@@ -33,6 +34,7 @@ const fakeWindow = Object.assign(new EventTarget(), {
     port: "",
     pathname: "/agent/main",
     search: "",
+    hash: "",
     reload: () => {
       reloads += 1;
     },
@@ -43,6 +45,17 @@ const fakeWindow = Object.assign(new EventTarget(), {
   open: (url: string) => {
     opened.push(url);
     return popupBlocked ? null : {};
+  },
+});
+const replacedUrls: string[] = [];
+Object.assign(fakeWindow, {
+  history: {
+    state: { route: "test" },
+    replaceState(state: unknown, _title: string, url: string) {
+      assert.deepEqual(state, { route: "test" });
+      replacedUrls.push(url);
+      fakeWindow.location.hash = new URL(url, "https://zc.example").hash;
+    },
   },
 });
 const fakeDocument = Object.assign(new EventTarget(), { visibilityState: "visible" });
@@ -73,6 +86,7 @@ Object.assign(globalThis, {
   window: fakeWindow,
   document: fakeDocument,
   localStorage: storage,
+  sessionStorage: tabStorage,
   WebSocket: FakeWebSocket,
 });
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -89,10 +103,10 @@ let providers: string[] = [];
 let viaRelay = false;
 // How `/api/auth/methods` fails, when a test makes it fail.
 let methodsFailure: null | "network" | number = null;
-let sessionResponse: () => Response = () => new Response("", { status: 401 });
+let sessionResponse: () => Response | Promise<Response> = () => new Response("", { status: 401 });
 // Paths whose next request meets a gateway generation that is stopping for a reload.
 let restartingOnce = new Set<string>();
-// Other API paths a test answers itself.
+// Routes a test answers instead of the default response.
 let routes = new Map<string, () => Response | Promise<Response>>();
 
 const json = (status: number, body: unknown) =>
@@ -111,6 +125,9 @@ globalThis.fetch = async (input, init) => {
       });
     }
   }
+  for (const [path, respond] of routes) {
+    if (url.endsWith(path)) return respond();
+  }
   if (url.endsWith("/health")) return json(200, health);
   if (url.endsWith("/api/auth/methods")) {
     if (methodsFailure === "network") throw new TypeError("Failed to fetch");
@@ -123,9 +140,6 @@ globalThis.fetch = async (input, init) => {
   }
   if (url.endsWith("/api/auth/session")) return sessionResponse();
   if (url.endsWith("/auth/sign-out")) return new Response(null, { status: 204 });
-  for (const [path, respond] of routes) {
-    if (url.endsWith(path)) return respond();
-  }
   return json(404, {});
 };
 
@@ -240,6 +254,10 @@ async function broadcast(message: { type: string }): Promise<void> {
 beforeEach(() => {
   FakeWebSocket.instances = [];
   storage.clear();
+  tabStorage.clear();
+  replacedUrls.length = 0;
+  fakeWindow.location.hash = "";
+  fakeWindow.location.search = "";
   auth.setOidcSession(null);
   requests = [];
   reloads = 0;
@@ -480,6 +498,83 @@ test("sign-out ends the session, tells other tabs, and names the provider", asyn
   assert.deepEqual(heard, [{ type: "signed-out" }]);
 });
 
+test("a session check from before sign-out cannot dismiss the sign-out notice", async () => {
+  providers = ["corp"];
+  sessionResponse = () => json(200, session());
+  await mountScreen();
+  assert.equal(state().isAuthenticated, true);
+  let deliver!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    deliver = resolve;
+  });
+  let probes = 0;
+  sessionResponse = () => {
+    probes += 1;
+    return pending;
+  };
+  await fire("accessLost");
+  assert.equal(probes, 1);
+  await act(async () => {
+    await state().signOut();
+  });
+
+  await act(async () => {
+    deliver(json(200, session()));
+  });
+  assert.equal(auth.getOidcSession(), null);
+  assert.equal(state().isAuthenticated, false);
+  const notices = renderer!.root.findAllByProps({ role: "status" });
+  assert.ok(notices.some((node) =>
+    node.children.includes("You're signed out of ZeroClaw. You may still be signed in at corp."),
+  ));
+
+  sessionResponse = () => json(200, session({ csrf_token: "csrf-fresh" }));
+  await broadcast({ type: "signed-in" });
+  assert.equal(state().session?.csrf_token, "csrf-fresh");
+});
+
+test("a sign-out broadcast invalidates the pending session check during startup", async () => {
+  providers = ["corp"];
+  let deliver!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    deliver = resolve;
+  });
+  let probes = 0;
+  sessionResponse = () => {
+    probes += 1;
+    return pending;
+  };
+  await mount();
+  assert.equal(probes, 1);
+  await broadcast({ type: "signed-out" });
+  await act(async () => {
+    deliver(json(200, session()));
+  });
+  assert.equal(state().loading, false);
+  assert.equal(state().isAuthenticated, false);
+  assert.equal(auth.getOidcSession(), null);
+});
+
+test("startup picks up a new sign-in before its session check begins", async () => {
+  providers = ["corp"];
+  let finishHealth!: (response: Response) => void;
+  const pendingHealth = new Promise<Response>((resolve) => { finishHealth = resolve; });
+  routes.set("/health", () => pendingHealth);
+  await mountScreen();
+  assert.equal(state().loading, true);
+  await broadcast({ type: "signed-out" });
+  sessionResponse = () => json(200, session({ display_name: "New session" }));
+  await broadcast({ type: "signed-in" });
+  assert.equal(requests.some((r) => r.url.endsWith("/api/auth/session")), false);
+
+  await act(async () => {
+    finishHealth(json(200, health));
+  });
+  assert.equal(state().loading, false);
+  assert.equal(state().session?.display_name, "New session");
+  assert.equal(rendered("data-signin-provider"), 0);
+});
+
 test("sign-out in another tab signs this tab out too", async () => {
   await mountSignedIn();
   await broadcast({ type: "signed-out" });
@@ -530,7 +625,7 @@ test("lost access re-checks the session", async () => {
  * Signing in again ends the session the browser held. A request sent under it
  * comes back 401 `session_invalid` once the browser holds `renewed`: after this
  * tab adopted it (`announced`, as the re-auth window reports), or without this
- * tab hearing of it (a full-page sign-in in another tab, #12108). A second
+ * tab hearing of it (a full-page sign-in in another tab). A second
  * send of the request succeeds.
  */
 async function staleRequestAfterRenewal(
@@ -672,16 +767,150 @@ test("re-auth opens the provider's popup; a blocked popup can continue in the ta
   await act(async () => {
     state().continueReauthHere();
   });
-  assert.deepEqual(assigned, ["/auth/sign-in/corp?return=%2Fagent%2Fmain"]);
+  const start = new URL(assigned[0]!, "https://zc.example");
+  assert.equal(start.pathname, "/auth/sign-in/corp");
+  assert.equal(start.searchParams.get("return"), "/agent/main");
+  assert.match(start.searchParams.get("notice") ?? "", /^[a-f0-9-]{36}$/);
 });
 
-test("sign-in from the screen returns to the current page", async () => {
+test("a full-page sign-in tells other tabs once and restores the exact return URL", async () => {
   providers = ["corp"];
-  await mount();
-  await act(async () => {
-    state().signIn("corp");
-  });
-  assert.deepEqual(assigned, ["/auth/sign-in/corp?return=%2Fagent%2Fmain"]);
+  fakeWindow.location.search = "?sort=new";
+  fakeWindow.location.hash = "#turn";
+  await mountScreen();
+
+  const heard: unknown[] = [];
+  const otherTab = new BroadcastChannel("zeroclaw-auth");
+  otherTab.onmessage = (event: MessageEvent) => heard.push(event.data);
+  try {
+    await act(async () => { state().signIn("corp"); });
+    const start = new URL(assigned[0]!, "https://zc.example");
+    assert.equal(start.searchParams.get("return"), "/agent/main?sort=new#turn");
+    const notice = start.searchParams.get("notice");
+    assert.ok(notice);
+    await unmount();
+
+    // The successful gateway callback redirects to this location with its session cookie.
+    const completed = `#turn#zeroclaw-signed-in=${notice}`;
+    fakeWindow.location.hash = completed;
+    sessionResponse = () => json(200, session());
+    await mount();
+    assert.equal(state().isAuthenticated, true);
+    assert.deepEqual(heard, [{ type: "signed-in" }]);
+    assert.deepEqual(replacedUrls, ["/agent/main?sort=new#turn"]);
+
+    await unmount();
+    await mount();
+    assert.deepEqual(heard, [{ type: "signed-in" }]);
+
+    // Loading a bookmark of the completed callback also stays quiet.
+    await unmount();
+    fakeWindow.location.hash = completed;
+    await mount();
+    assert.deepEqual(heard, [{ type: "signed-in" }]);
+  } finally {
+    otherTab.close();
+  }
+});
+
+async function returnFromFullPageSignIn(): Promise<void> {
+  providers = ["corp"];
+  await mountScreen();
+  await act(async () => { state().signIn("corp"); });
+  const notice = new URL(assigned[0]!, "https://zc.example").searchParams.get("notice");
+  assert.ok(notice);
+  await unmount();
+  fakeWindow.location.hash += `#zeroclaw-signed-in=${notice}`;
+}
+
+test("a completed sign-in announces once when a reload recovers the cookie session", async () => {
+  await returnFromFullPageSignIn();
+  const heard: unknown[] = [];
+  const otherTab = new BroadcastChannel("zeroclaw-auth");
+  otherTab.onmessage = (event: MessageEvent) => heard.push(event.data);
+  try {
+    sessionResponse = () => json(503, { error: "unavailable" });
+    await mountScreen();
+    assert.equal(state().isAuthenticated, false);
+    assert.equal(rendered("data-signin-provider"), 1);
+    assert.deepEqual(heard, []);
+
+    await unmount();
+    sessionResponse = () => json(200, session());
+    await mountScreen();
+    assert.equal(state().isAuthenticated, true);
+    assert.deepEqual(heard, [{ type: "signed-in" }]);
+    assert.deepEqual(replacedUrls, ["/agent/main"]);
+
+    await unmount();
+    await mountScreen();
+    assert.deepEqual(heard, [{ type: "signed-in" }]);
+  } finally {
+    otherTab.close();
+  }
+});
+
+test("a sign-out cancels a completion notice waiting for the gateway", async () => {
+  await returnFromFullPageSignIn();
+  sessionResponse = () => json(503, { error: "unavailable" });
+  await mountScreen();
+  await broadcast({ type: "signed-out" });
+  await unmount();
+
+  const heard: unknown[] = [];
+  const otherTab = new BroadcastChannel("zeroclaw-auth");
+  otherTab.onmessage = (event: MessageEvent) => heard.push(event.data);
+  try {
+    sessionResponse = () => json(200, session({ display_name: "Later session" }));
+    await mountScreen();
+    assert.equal(state().session?.display_name, "Later session");
+    assert.deepEqual(heard, []);
+  } finally {
+    otherTab.close();
+  }
+});
+
+test("starting sign-in again after a failed check returns to the original fragment", async () => {
+  fakeWindow.location.hash = "#turn";
+  await returnFromFullPageSignIn();
+  sessionResponse = () => json(503, { error: "unavailable" });
+  await mountScreen();
+
+  await act(async () => { state().signIn("corp"); });
+  const next = new URL(assigned[1]!, "https://zc.example");
+  assert.equal(next.searchParams.get("return"), "/agent/main#turn");
+  // An unrelated session event during navigation must not discard the new attempt.
+  await broadcast({ type: "signed-out" });
+  await unmount();
+  fakeWindow.location.hash = `#turn#zeroclaw-signed-in=${next.searchParams.get("notice")}`;
+  sessionResponse = () => json(200, session());
+  await mountScreen();
+  assert.equal(fakeWindow.location.hash, "#turn");
+});
+
+test("returning from an abandoned sign-in ignores a lookalike fragment", async () => {
+  await mountSignedIn();
+  const heard: unknown[] = [];
+  const otherTab = new BroadcastChannel("zeroclaw-auth");
+  otherTab.onmessage = (event: MessageEvent) => heard.push(event.data);
+  try {
+    await act(async () => { state().continueReauthHere(); });
+    const notice = new URL(assigned[0]!, "https://zc.example").searchParams.get("notice");
+    assert.ok(notice);
+    await unmount();
+    fakeWindow.location.hash = "#zeroclaw-signed-in=some-other-attempt";
+    await mount();
+    assert.equal(state().isAuthenticated, true);
+    assert.deepEqual(heard, []);
+    assert.deepEqual(replacedUrls, []);
+
+    await unmount();
+    fakeWindow.location.hash = `#zeroclaw-signed-in=${notice}`;
+    await mount();
+    assert.deepEqual(heard, []);
+  } finally {
+    otherTab.close();
+  }
 });
 
 // ---------------------------------------------------------------------------
