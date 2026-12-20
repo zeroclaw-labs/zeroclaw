@@ -10701,6 +10701,7 @@ mod tool_lifecycle_abandonment_tests {
         };
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![response(false), response(false), response(true)]),
+            calls: Mutex::new(0),
         };
         let tools_registry = registry_with(vec![
             Box::new(EchoTool {
