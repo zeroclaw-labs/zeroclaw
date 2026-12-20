@@ -519,7 +519,7 @@ api_key = "..."   # a ZeroRouter key (prefix `zcr_`); or inject from the env
 ```
 
 OpenAI-compatible LLM gateway; Bearer-token auth. ZeroRouter is currently in
-beta. The slot defaults to the public hosted deployment at
+beta. [Create a hosted ZeroRouter account](https://zerorouter.ai/?utm_source=zeroclaw&utm_medium=docs&utm_campaign=provider-catalog) to get an API key. The slot defaults to the public hosted deployment at
 `https://zerorouter.ai/v1`, so model discovery works with no configuration at
 all. ZeroRouter is also self-hostable (AGPL); to reach your own router,
 locally at `http://localhost:8080/v1` or anywhere else, set `uri` explicitly.
@@ -543,6 +543,43 @@ from the environment the same way as any other provider key (see
 > standard typed `api_key` path only; it does not add a device-flow login,
 > OAuth, or provider-specific credential storage. Set `api_key` (or its env
 > injection) to run inference.
+
+### LLMTR: slot `llmtr`
+
+```toml
+[providers.models.llmtr.home]
+model   = "minimax/minimax-m3.1-flash"
+api_key = "..."
+```
+
+OpenAI-compatible chat gateway at `https://llmtr.com/v1`. Bearer auth.
+Requests go to `POST /v1/chat/completions`. This slot does not select the
+Responses API: `wire_api = "responses"` is ignored.
+
+`GET /v1/models` is public. A successful listing does not validate
+`api_key`. Inference needs a key on the typed alias. Bridge an existing
+`LLMTR_API_KEY` with
+`ZEROCLAW_providers__models__llmtr__home__api_key="$LLMTR_API_KEY"`.
+The provider constructor does not read `LLMTR_API_KEY` itself.
+
+Model ids are sent verbatim, including an `llmtr/` prefix and a vendor path
+such as `minimax/minimax-m3.1-flash`. The public catalog record for that id
+(retrieved 2026-11-06) reports `context_length` 1000000 and
+`top_provider.max_completion_tokens` 524288, and it lists only
+`CHAT_COMPLETIONS` / `/v1/chat/completions`. Those figures are catalog
+fields. This slot does not copy them into the request, and it does not ship
+a price table. When the live record includes `pricing.prompt`,
+`pricing.completion`, or `pricing.input_cache_read`, listing keeps those
+strings. Set `max_tokens` when the completion must be shorter than the
+catalog cap.
+
+That catalog record also marks reasoning as mandatory and enabled by
+default on the server. This slot omits a `reasoning` object and omits
+`reasoning_effort`, even when `reasoning_effort` or
+`reasoning_effort_passthrough` is set on the runtime options. It does not
+send a disable flag. Server-side reasoning still applies.
+
+Use the canonical `llmtr` slot only.
 
 ---
 
@@ -608,6 +645,19 @@ model = "..."
 api_key = "..."
 ```
 
+**Standard Compute**: slot `standardcompute`. OpenAI-compatible endpoint
+`https://api.stdcmpt.com/v1` with bearer-token auth; monthly plans with a fixed
+compute budget. The model `standardcompute` routes each request to one of the
+models enabled in the account; an exact ID such as `anthropic/claude-sonnet-5.5`
+pins one model. `GET https://api.stdcmpt.com/v1/models` lists the IDs without a
+key. Key from [standardcompute.com](https://standardcompute.com).
+
+```toml
+[providers.models.standardcompute.default]
+model = "standardcompute"
+api_key = "..."
+```
+
 **bf16.ai**: slot `bf16`. An OpenAI-compatible uncensored LLM API serving
 open-weight models (refusal behavior removed from the weights rather than
 papered over with system prompts) with 1M context windows, vision, structured
@@ -636,6 +686,27 @@ vision = true
 To bridge an existing `BF16_API_KEY` shell variable into ZeroClaw's
 schema-mirror env surface, set
 `ZEROCLAW_providers__models__bf16__default__api_key="$BF16_API_KEY"`.
+
+**LowRefusal** uses the `lowrefusal` slot for OpenAI Chat Completions.
+Browse the public [model catalog](https://lowrefusal.com/models), then create
+an [API key](https://lowrefusal.com/dashboard/keys) to make inference requests.
+The default API base is `https://lowrefusal.com/v1`.
+
+```toml
+schema_version = 4
+
+[providers.models.lowrefusal.default]
+model = "lowrefusal/deepseek-v4.1-flash"
+
+[agents.main]
+model_provider = "lowrefusal.default"
+```
+
+Set the key through the typed profile's environment override:
+
+```sh
+export ZEROCLAW_providers__models__lowrefusal__default__api_key="$LOWREFUSAL_API_KEY"
+```
 
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
 gateway with one endpoint for models from several labs. Current models and
@@ -667,6 +738,29 @@ without a key. Key from the account page at
 ```toml
 [providers.models.obscurify.default]
 model = "z-ai/glm-5.3"
+api_key = "..."
+```
+
+**Inference.net**: slot `inference_net`. OpenAI-compatible endpoint
+`https://api.inference.net/v1` with bearer-token auth.
+`GET https://api.inference.net/v1/models` lists available model IDs without a
+key. Create a key at [inference.net/dashboard](https://inference.net/dashboard).
+
+```toml
+[providers.models.inference_net.default]
+model = "deepseek-v4.1-flash-1017"
+api_key = "..."
+```
+
+**MartLLM**: slot `martllm`. OpenAI-compatible endpoint
+`https://api.martllm.com/v1` with bearer-token auth.
+`GET https://api.martllm.com/v1/models` lists available model IDs without a
+key. Create a key at
+[martllm.com](https://martllm.com/signup?ref=agent:zeroclaw&next=/dashboard/keys).
+
+```toml
+[providers.models.martllm.default]
+model = "deepseek/deepseek-v4.1-flash"
 api_key = "..."
 ```
 
@@ -710,16 +804,56 @@ Variants: `cn`, `intl`, `code`.
 
 OAuth-backed Qwen accounts use the same slot with `auth_mode = "o_auth"`.
 
+Qwen video-file input uses the Chat Completions wire. For a video-capable model
+such as `qwen3.8-flash`, supply an explicit `[VIDEO:/absolute/path/clip.mp4]`
+reference or `[VIDEO:data:video/mp4;base64,...]` in the user message. ZeroClaw
+reads the MP4 under the current turn's agent filesystem policy using a bounded
+loader and sends a `video_url` content
+part containing the full Base64 Data URL. Frame sampling uses Qwen's service
+default. Existing image inputs can accompany the video.
+
+The supported IDs and dated snapshots are defined by `qwen_video::supports_model`
+in `zeroclaw-providers`. The request-wide raw-video budget is strictly below
+7,000,000 bytes, including videos retained in history. Container checks validate
+the MP4 signature; the service validates codec decodability. References that
+cannot be loaded, unsupported models, invalid Base64 and
+exhausted budgets retain their literal video-marker text so the request can
+continue. Video history is processed newest-first, with successful loads alone
+spending the request budget. Older references that no longer load remain text.
+Files remain in their original location. Low-level provider callers must scope
+local reads with `with_video_read_policy`; an unscoped caller can supply inline
+video bytes. Video reference syntax in tool-result
+body text, system messages and assistant messages remains literal text.
+
+For an explicit live smoke test with a public MP4 fixture, set
+`ZEROCLAW_TEST_QWEN_API_KEY`, `ZEROCLAW_TEST_QWEN_ENDPOINT`,
+`ZEROCLAW_TEST_QWEN_VIDEO` and optionally `ZEROCLAW_TEST_QWEN_MODEL`, then run:
+
+```sh
+cargo test --locked -p zeroclaw-providers --test live \
+  qwen_video_file_factory_to_real_provider -- --ignored --nocapture
+```
+
+This test makes a paid provider request. Credentials are read only from the
+explicit test environment. See [Qwen's visual input documentation](https://platform.qianwenai.com/docs/developer-guides/multimodal/vision)
+for the service's video-file format and size requirements.
+
 ### GLM: slot `glm`
 
 ### MiniMax: slot `minimax`
 
 ```toml
 [providers.models.minimax.intl]
-model    = "MiniMax-M3"                       # or MiniMax-M2.7, MiniMax-M2.7-highspeed
+model    = "MiniMax-M3.1-Flash"               # or MiniMax-M3
 api_key  = "..."
 endpoint = "intl"                            # variants: cn, intl
 ```
+
+The direct MiniMax fallback catalog recommends `MiniMax-M3.1-Flash` first, then
+`MiniMax-M3`. Discovered MiniMax text choices put the same pair first when they
+are returned, while retaining every other catalog ID, including gateway and
+`:free` routes. Existing saved or explicitly entered model IDs remain valid
+configuration choices.
 
 For MiniMax's Anthropic-compatible API, use `[providers.models.anthropic.minimax]` with `uri = "https://api.minimax.io/anthropic"` (Global) or `uri = "https://api.minimaxi.com/anthropic"` (China) instead.
 

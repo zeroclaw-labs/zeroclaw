@@ -1505,8 +1505,12 @@ impl SopEngine {
                     .steps
                     .iter()
                     .find(|step| step.number == run.current_step)?;
-                pending_step_blocks_direct_advance(&sop_for_run(sop, run.decided_mode), step)
-                    .then(|| (sop.clone(), step.clone()))
+                pending_step_blocks_direct_advance(
+                    &sop_for_run(sop, run.decided_mode),
+                    step,
+                    run_has_executed_step(run),
+                )
+                .then(|| (sop.clone(), step.clone()))
             }) else {
                 continue;
             };
@@ -2315,6 +2319,7 @@ impl SopEngine {
             return err;
         }
         self.active_runs.remove(run_id);
+        self.forget_run_revision(run_id);
         self.release_claim_best_effort(claim);
         err
     }
@@ -2338,6 +2343,7 @@ impl SopEngine {
             return;
         };
         if holds_exec_claim(run.status) {
+            self.forget_run_revision(run_id);
             self.release_claim_best_effort(&Self::claim_handle_for_run(&run));
             return;
         }
@@ -2356,6 +2362,9 @@ impl SopEngine {
                 "SOP dispatch: could not durably cancel a rolled-back parked AMQP sibling; a stale parked row may be reconstructed on restart"
             );
         }
+        // `persist_terminal` stamps its write from this entry and clears the entry only
+        // on success. Nothing retries a failed write and the run is already gone.
+        self.forget_run_revision(run_id);
     }
 
     pub fn start_run(&mut self, sop_name: &str, event: SopEvent) -> Result<SopRunAction> {
@@ -2726,6 +2735,7 @@ impl SopEngine {
                 && pending_step_blocks_direct_advance(
                     &sop_for_run(&sop, run.decided_mode),
                     &current_step,
+                    run_has_executed_step(run),
                 )
         }) {
             ::zeroclaw_log::record!(
@@ -3258,6 +3268,10 @@ impl SopEngine {
         // SOP-level mode needs it (strictly stronger than the old
         // approval_mode-conditional escalation), so the mode param is gone.
         let decided_mode = self.active_runs.get(run_id).and_then(|r| r.decided_mode);
+        let run_started = self
+            .active_runs
+            .get(run_id)
+            .is_some_and(run_has_executed_step);
         let sop = sop_for_run(sop, decided_mode);
         let action = resolve_step_action(
             self.execution_capability.as_ref(),
@@ -3265,6 +3279,7 @@ impl SopEngine {
             &step,
             run_id.to_string(),
             context,
+            run_started,
         );
         let parked_for_approval = matches!(action, SopRunAction::WaitApproval { .. });
         let has_prior_gate_presentation = parked_for_approval
@@ -6598,6 +6613,10 @@ impl SopEngine {
                 sop_name,
                 reason: reason.unwrap_or_default(),
             },
+            SopRunStatus::Cancelled => SopRunAction::Cancelled {
+                run_id: run_id_owned,
+                sop_name,
+            },
             _ => SopRunAction::Completed {
                 run_id: run_id_owned,
                 sop_name,
@@ -7181,14 +7200,27 @@ fn sop_for_run(sop: &Sop, decided_mode: Option<SopExecutionMode>) -> std::borrow
     }
 }
 
-fn execution_mode_needs_approval(mode: SopExecutionMode, sop: &Sop, step: &SopStep) -> bool {
+/// Whether the run has executed a step. A supervised run gates once, before
+/// its first executed step; a step that an earlier `decide` answer (or a route)
+/// skipped never executes, so it must not consume that single gate. Recorded
+/// results are the only durable evidence: a step parked at its gate has none.
+fn run_has_executed_step(run: &SopRun) -> bool {
+    run.step_results.iter().any(|result| {
+        matches!(
+            result.status,
+            SopStepStatus::Completed | SopStepStatus::Failed
+        )
+    })
+}
+
+fn execution_mode_needs_approval(mode: SopExecutionMode, sop: &Sop, run_started: bool) -> bool {
     match mode {
         // Deterministic mode is handled via start_deterministic_run;
         // if we reach here via the standard path, treat as Auto.
         SopExecutionMode::Auto | SopExecutionMode::Deterministic => false,
         SopExecutionMode::Supervised => {
-            // Supervised: approval only before the first step
-            step.number == 1
+            // Supervised: approval once, before the first step that actually runs
+            !run_started
         }
         SopExecutionMode::StepByStep => true,
         SopExecutionMode::PriorityBased => match sop.priority {
@@ -7197,24 +7229,24 @@ fn execution_mode_needs_approval(mode: SopExecutionMode, sop: &Sop, step: &SopSt
             SopPriority::Critical | SopPriority::High => true,
             SopPriority::Normal | SopPriority::Low => {
                 // Supervised behavior for normal/low
-                step.number == 1
+                !run_started
             }
         },
     }
 }
 
-fn step_requires_approval_gate(sop: &Sop, step: &SopStep) -> bool {
+fn step_requires_approval_gate(sop: &Sop, step: &SopStep, run_started: bool) -> bool {
     if step.requires_confirmation {
         return true;
     }
 
     let effective_mode = step.mode.unwrap_or(sop.execution_mode);
-    execution_mode_needs_approval(sop.execution_mode, sop, step)
-        || execution_mode_needs_approval(effective_mode, sop, step)
+    execution_mode_needs_approval(sop.execution_mode, sop, run_started)
+        || execution_mode_needs_approval(effective_mode, sop, run_started)
 }
 
-fn pending_step_blocks_direct_advance(sop: &Sop, step: &SopStep) -> bool {
-    step.kind == SopStepKind::Checkpoint || step_requires_approval_gate(sop, step)
+fn pending_step_blocks_direct_advance(sop: &Sop, step: &SopStep, run_started: bool) -> bool {
+    step.kind == SopStepKind::Checkpoint || step_requires_approval_gate(sop, step, run_started)
 }
 
 /// Determine the action for a step based on the effective execution mode.
@@ -7227,6 +7259,7 @@ fn resolve_step_action(
     step: &SopStep,
     run_id: String,
     context: String,
+    run_started: bool,
 ) -> SopRunAction {
     let mut step = step.clone();
     step.agent = step
@@ -7234,7 +7267,7 @@ fn resolve_step_action(
         .map(str::to_string);
     let step = &step;
 
-    if step_requires_approval_gate(sop, step) {
+    if step_requires_approval_gate(sop, step, run_started) {
         SopRunAction::WaitApproval {
             run_id,
             step: step.clone(),
@@ -7356,9 +7389,11 @@ fn decision_skip_reason(
         && *p < threshold
     {
         // The question can carry long context; the reason names it, not repeats it.
-        let question = match question.char_indices().nth(80) {
-            Some((cut, _)) => format!("{}…", &question[..cut]),
-            None => question.clone(),
+        let question = if question.chars().nth(80).is_some() {
+            let head: String = question.chars().take(80).collect();
+            format!("{head}…")
+        } else {
+            question.clone()
         };
         return Some(format!(
             "{DECISION_SKIP_PREFIX} answered no to \"{question}\" (p(yes) {p:.2} < {threshold:.2})"
@@ -13448,7 +13483,11 @@ mod tests {
 
         let actions = engine.check_approval_timeouts();
         assert_eq!(actions.len(), 1);
-        assert!(matches!(actions[0], SopRunAction::Completed { .. }));
+        assert!(
+            matches!(actions[0], SopRunAction::Cancelled { .. }),
+            "the action must report the cancellation it stored, got {:?}",
+            actions[0]
+        );
         assert_eq!(
             engine.get_run(&run_id).unwrap().status,
             SopRunStatus::Cancelled,
@@ -14066,6 +14105,121 @@ mod tests {
         assert!(
             restored.is_none() || restored == Some(SopRunStatus::Cancelled),
             "restart must not resurrect the rolled-back sibling as a live parked run (got {restored:?})"
+        );
+    }
+
+    /// An executing sibling saved its first snapshot before the rollback, so the
+    /// engine noted a revision for it. The run is gone afterwards and nothing
+    /// else would clear that entry; a run the engine still holds keeps its own.
+    #[test]
+    fn rollback_activated_run_forgets_an_executing_siblings_revision() {
+        let mut engine = engine_with_sops(vec![
+            test_sop("rolled-back", SopExecutionMode::Auto, SopPriority::Normal),
+            test_sop("still-held", SopExecutionMode::Auto, SopPriority::Normal),
+        ]);
+        let action = engine.start_run("rolled-back", manual_event()).unwrap();
+        assert!(matches!(action, SopRunAction::ExecuteStep { .. }));
+        let run_id = extract_run_id(&action).to_string();
+        let action = engine.start_run("still-held", manual_event()).unwrap();
+        let held_run_id = extract_run_id(&action).to_string();
+        assert!(
+            engine.run_revisions.lock().contains_key(&run_id),
+            "the sibling's first dispatch noted a revision"
+        );
+
+        engine.rollback_activated_run(&run_id);
+
+        assert!(engine.get_run(&run_id).is_none());
+        assert_eq!(
+            engine.run_revisions.lock().keys().collect::<Vec<_>>(),
+            vec![&held_run_id],
+            "only the run the engine still holds may keep a revision"
+        );
+    }
+
+    /// A parked sibling's cancel write can fail, and nothing retries it. The run
+    /// is gone afterwards, so its entry must go too; a run the engine still holds
+    /// keeps its own.
+    #[test]
+    fn rollback_activated_run_forgets_a_parked_siblings_revision_on_a_failed_cancel() {
+        let store = Arc::new(FailFirstFinishStore::new());
+        let mut engine = engine_with_sops(vec![
+            test_sop(
+                "rolled-back",
+                SopExecutionMode::Supervised,
+                SopPriority::Normal,
+            ),
+            test_sop(
+                "still-held",
+                SopExecutionMode::Supervised,
+                SopPriority::Normal,
+            ),
+        ])
+        .with_store(store.clone());
+        let action = engine.start_run("rolled-back", manual_event()).unwrap();
+        assert!(matches!(action, SopRunAction::WaitApproval { .. }));
+        let run_id = extract_run_id(&action).to_string();
+        let action = engine.start_run("still-held", manual_event()).unwrap();
+        let held_run_id = extract_run_id(&action).to_string();
+        assert!(
+            engine.run_revisions.lock().contains_key(&run_id),
+            "the sibling's park snapshot noted a revision"
+        );
+
+        engine.rollback_activated_run(&run_id);
+
+        assert!(engine.get_run(&run_id).is_none());
+        assert!(
+            store
+                .load_active_runs()
+                .unwrap()
+                .iter()
+                .any(|r| r.run.run_id == run_id),
+            "the injected failure kept the cancel write out of the store"
+        );
+        assert_eq!(
+            engine.run_revisions.lock().keys().collect::<Vec<_>>(),
+            vec![&held_run_id],
+            "only the run the engine still holds may keep a revision"
+        );
+    }
+
+    /// The first write of a start is refused because the store holds a newer
+    /// record of the run. Adopting that record notes its revision, and the
+    /// rollback that follows must not leave the entry behind.
+    #[test]
+    fn failed_start_forgets_the_revision_its_refused_write_adopted() {
+        let inner: Arc<dyn SopRunStore> = Arc::new(InMemoryRunStore::new());
+        let lagging = Arc::new(LaggingLoadStore {
+            inner: inner.clone(),
+            lagged: parking_lot::Mutex::new(None),
+        });
+        let sop = test_sop("refused", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut engine = engine_with_sops(vec![sop.clone()]).with_store(lagging.clone());
+        let reservation = engine.reserve_run_slot("refused").unwrap();
+        let run_id = reservation.run_id.clone();
+
+        // The store holds revision 5, but the read that stamps the first write
+        // reports revision 0, so the store's revision guard refuses that write.
+        let mut other_writer = engine_with_sops(vec![sop]);
+        let action = other_writer.start_run("refused", manual_event()).unwrap();
+        let mut run = other_writer.active_runs()[extract_run_id(&action)].clone();
+        run.run_id = run_id.clone();
+        let mut record = PersistedRun::new(run, now_iso8601(), SopTriggerSource::Manual);
+        record.revision = 5;
+        inner.save_run(&record).unwrap();
+        record.revision = 0;
+        *lagging.lagged.lock() = Some(record);
+
+        let err = engine
+            .activate_reserved_run(reservation, manual_event(), None, None)
+            .unwrap_err();
+
+        assert!(err_is_stale_run_copy(&err), "got {err}");
+        assert!(engine.get_run(&run_id).is_none());
+        assert!(
+            engine.run_revisions.lock().is_empty(),
+            "a run dropped by a failed start must leave no revision entry"
         );
     }
 
