@@ -3,6 +3,9 @@ use crate::openai_codex::{
     ResponsesStreamApiError, ResponsesStreamState, ResponsesToolSpec, append_utf8_stream_chunk,
     build_responses_input, convert_tools, first_nonempty, parse_responses_usage, process_sse_chunk,
 };
+use crate::openai_reasoning::{
+    NativeEffort, ReasoningApi, ReasoningCall, ReasoningContext, profile_temperature,
+};
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
@@ -33,6 +36,7 @@ pub struct OpenAiModelProvider {
     credential: Option<String>,
     max_tokens: Option<u32>,
     timeout_secs: u64,
+    reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,6 +47,8 @@ struct ChatRequest {
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +105,8 @@ struct NativeChatRequest {
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,9 +253,18 @@ pub struct OpenAiBuilder {
     single_tool_rounds_supported: bool,
     max_tokens: Option<u32>,
     timeout_secs: Option<u64>,
+    reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
 }
 
 impl OpenAiBuilder {
+    pub(crate) fn reasoning_surface(
+        mut self,
+        surface: super::openai_reasoning::ReasoningSurface,
+    ) -> Self {
+        self.reasoning_surface = Some(surface);
+        self
+    }
+
     pub(crate) fn single_tool_rounds_supported(mut self, supported: bool) -> Self {
         self.single_tool_rounds_supported = supported;
         self
@@ -296,6 +313,7 @@ impl OpenAiBuilder {
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             canonical_base_url: self.canonical_base_url.unwrap_or(BASE_URL),
             single_tool_rounds_supported: self.single_tool_rounds_supported,
+            reasoning_surface: self.reasoning_surface,
             credential: self.credential,
             max_tokens: self.max_tokens,
             timeout_secs: self.timeout_secs.unwrap_or(120),
@@ -304,6 +322,25 @@ impl OpenAiBuilder {
 }
 
 impl OpenAiModelProvider {
+    fn profile_effort(
+        &self,
+        model: &str,
+        level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
+        has_tools: bool,
+        call: ReasoningCall,
+    ) -> Option<NativeEffort> {
+        ReasoningContext {
+            surface: self.reasoning_surface,
+            api: ReasoningApi::ChatCompletions,
+            alias: &self.alias,
+            model,
+            has_tools,
+            custom_endpoint: self.base_url != BASE_URL,
+            call,
+        }
+        .resolve_level(level, None, None)
+    }
+
     /// Entry point. Only `alias` is required; every other field is set
     /// via a labelled chain method on the returned [`OpenAiBuilder`].
     pub fn builder(alias: &str) -> OpenAiBuilder {
@@ -313,6 +350,7 @@ impl OpenAiModelProvider {
             base_url: None,
             canonical_base_url: None,
             single_tool_rounds_supported: false,
+            reasoning_surface: None,
             max_tokens: None,
             timeout_secs: None,
         }
@@ -503,8 +541,16 @@ impl ModelProvider for OpenAiModelProvider {
             anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
         })?;
 
-        let adjusted_temperature =
-            temperature.map(|t| Self::adjust_temperature_for_model(model, t));
+        let effort = self.profile_effort(
+            model,
+            zeroclaw_api::current_one_shot_native_thinking_level(),
+            false,
+            ReasoningCall::OneShot,
+        );
+        let adjusted_temperature = profile_temperature(
+            temperature.map(|t| Self::adjust_temperature_for_model(model, t)),
+            effort,
+        );
 
         let mut messages = Vec::new();
 
@@ -525,6 +571,7 @@ impl ModelProvider for OpenAiModelProvider {
             messages,
             temperature: adjusted_temperature,
             max_tokens: self.max_tokens,
+            reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
         };
 
         let response = self
@@ -591,11 +638,18 @@ impl ModelProvider for OpenAiModelProvider {
             anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
         })?;
 
-        let adjusted_temperature =
-            temperature.map(|t| Self::adjust_temperature_for_model(model, t));
-
         let tools = Self::convert_tools(request.tools);
         let tools_count = tools.as_ref().map_or(0, Vec::len);
+        let effort = self.profile_effort(
+            model,
+            request.thinking_level,
+            tools_count > 0,
+            ReasoningCall::Turn,
+        );
+        let adjusted_temperature = profile_temperature(
+            temperature.map(|t| Self::adjust_temperature_for_model(model, t)),
+            effort,
+        );
         let native_request = NativeChatRequest {
             model: model.to_string(),
             messages: Self::convert_messages(request.messages),
@@ -609,6 +663,7 @@ impl ModelProvider for OpenAiModelProvider {
             .then_some(false),
             tools,
             max_tokens: self.max_tokens,
+            reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
         };
         if ::zeroclaw_log::debug_enabled() {
             ::zeroclaw_log::record!(
@@ -713,6 +768,7 @@ impl ModelProvider for OpenAiModelProvider {
             tools: native_tools,
             parallel_tool_calls: None,
             max_tokens: self.max_tokens,
+            reasoning_effort: None,
         };
 
         let response = self
@@ -951,10 +1007,12 @@ pub(crate) async fn run_responses_sse(
         // without shifting on each event, then compact once per read.
         let mut cursor = 0;
         let mut stop_stream = false;
-        while let Some(rel_idx) = chunk_buf[cursor..].find("\n\n") {
-            let end = cursor + rel_idx;
-            let chunk_str = &chunk_buf[cursor..end];
-            cursor = end + 2;
+        // `cursor` only ever lands just past a `\n\n`, so `get` always succeeds.
+        while let Some((chunk_str, _)) = chunk_buf
+            .get(cursor..)
+            .and_then(|rest| rest.split_once("\n\n"))
+        {
+            cursor += chunk_str.len() + "\n\n".len();
 
             match process_sse_chunk(chunk_str, &mut state) {
                 Ok(events) => {
@@ -1032,6 +1090,7 @@ pub struct OpenAiResponsesModelProvider {
     credential: Option<String>,
     max_tokens: Option<u32>,
     reasoning_effort: Option<String>,
+    reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
     /// HTTP request timeout in seconds for non-streaming LLM API calls.
     /// Streaming SSE calls use `streaming_client`, which sets no overall
     /// timeout (long-running responses aren't killed mid-stream) and derives
@@ -1060,11 +1119,20 @@ pub struct OpenAiResponsesBuilder {
     credential: Option<String>,
     max_tokens: Option<u32>,
     reasoning_effort: Option<String>,
+    reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
     timeout_secs: Option<u64>,
     extra_headers: std::collections::HashMap<String, String>,
 }
 
 impl OpenAiResponsesBuilder {
+    pub(crate) fn reasoning_surface(
+        mut self,
+        surface: Option<super::openai_reasoning::ReasoningSurface>,
+    ) -> Self {
+        self.reasoning_surface = surface;
+        self
+    }
+
     pub(crate) fn single_tool_rounds_supported(mut self, supported: bool) -> Self {
         self.single_tool_rounds_supported = supported;
         self
@@ -1138,6 +1206,7 @@ impl OpenAiResponsesBuilder {
             credential: self.credential,
             max_tokens: self.max_tokens,
             reasoning_effort: self.reasoning_effort,
+            reasoning_surface: self.reasoning_surface,
             timeout_secs: self.timeout_secs.unwrap_or(120),
             extra_headers: self.extra_headers,
         }
@@ -1145,6 +1214,48 @@ impl OpenAiResponsesBuilder {
 }
 
 impl OpenAiResponsesModelProvider {
+    fn profile_effort(
+        &self,
+        model: &str,
+        level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
+        has_tools: bool,
+        call: ReasoningCall,
+    ) -> Option<NativeEffort> {
+        ReasoningContext {
+            surface: self.reasoning_surface,
+            api: ReasoningApi::Responses,
+            alias: &self.alias,
+            model,
+            has_tools,
+            custom_endpoint: self.responses_url.trim_end_matches('/') != RESPONSES_URL,
+            call,
+        }
+        .resolve_level(
+            level,
+            self.reasoning_effort.as_deref(),
+            self.reasoning_effort.as_deref(),
+        )
+    }
+
+    fn apply_profile_effort(
+        &self,
+        request: &mut ResponsesApiRequest,
+        level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
+        call: ReasoningCall,
+    ) {
+        if let Some(effort) = self.profile_effort(
+            &request.model,
+            level,
+            has_responses_tools(request.tools.as_deref()),
+            call,
+        ) {
+            request.reasoning = Some(ResponsesApiReasoning {
+                effort: effort.as_str().to_owned(),
+            });
+            request.temperature = profile_temperature(request.temperature, Some(effort));
+        }
+    }
+
     /// Entry point. Only `alias` is required; every other field is set
     /// via a labelled chain method on the returned [`OpenAiResponsesBuilder`].
     pub fn builder(alias: &str) -> OpenAiResponsesBuilder {
@@ -1155,6 +1266,7 @@ impl OpenAiResponsesModelProvider {
             credential: None,
             max_tokens: None,
             reasoning_effort: None,
+            reasoning_surface: None,
             timeout_secs: None,
             extra_headers: std::collections::HashMap::new(),
         }
@@ -1257,6 +1369,15 @@ impl OpenAiResponsesModelProvider {
 
     fn http_client(&self) -> Client {
         let default_headers = self.build_default_headers();
+        if default_headers.is_empty()
+            && !crate::opencode_session::is_opencode_target(&self.responses_url)
+        {
+            return zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
+                "model_provider.openai",
+                self.timeout_secs,
+                10,
+            );
+        }
         let mut builder = Client::builder()
             .timeout(std::time::Duration::from_secs(self.timeout_secs))
             .connect_timeout(std::time::Duration::from_secs(10));
@@ -1287,9 +1408,21 @@ impl OpenAiResponsesModelProvider {
 
     fn streaming_client(&self) -> Client {
         let default_headers = self.build_default_headers();
+        let read_timeout_secs = super::stream_idle_timeout(self.timeout_secs)
+            .duration()
+            .as_secs();
+        if default_headers.is_empty()
+            && !crate::opencode_session::is_opencode_target(&self.responses_url)
+        {
+            return zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
+                "model_provider.openai",
+                read_timeout_secs,
+                10,
+            );
+        }
         let mut builder = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration());
+            .read_timeout(std::time::Duration::from_secs(read_timeout_secs));
         if !default_headers.is_empty() {
             builder = builder.default_headers(default_headers);
         }
@@ -1384,7 +1517,12 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         messages.push(ChatMessage::user(message));
         let (instructions, input) = build_responses_input(&messages, model);
         let instructions = instructions.filter(|text| !text.is_empty());
-        let req = self.build_request(instructions, input, None, model, temperature, false);
+        let mut req = self.build_request(instructions, input, None, model, temperature, false);
+        self.apply_profile_effort(
+            &mut req,
+            zeroclaw_api::current_one_shot_native_thinking_level(),
+            ReasoningCall::OneShot,
+        );
         let response = self
             .apply_opencode_session_header(
                 self.http_client()
@@ -1432,6 +1570,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let tools = convert_tools(request.tools);
         let tools_count = tools.as_ref().map_or(0, Vec::len);
         let mut req = self.build_request(instructions, input, tools, model, temperature, false);
+        self.apply_profile_effort(&mut req, request.thinking_level, ReasoningCall::Turn);
         if tools_count > 0
             && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
             && self.supports_single_tool_rounds(model)
@@ -1522,7 +1661,16 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         // not task-locals, so the conversation scope is unreadable inside.
         let opencode_session = self.opencode_session_value();
         let count_tokens = options.count_tokens;
-        let reasoning_effort = self.reasoning_effort.clone();
+        let effort = self.profile_effort(
+            &model,
+            request.thinking_level,
+            request.tools.is_some_and(|tools| !tools.is_empty()),
+            ReasoningCall::Turn,
+        );
+        let reasoning_effort = effort
+            .map(|effort| effort.as_str().to_owned())
+            .or_else(|| self.reasoning_effort.clone());
+        let temperature = profile_temperature(temperature, effort);
         let max_tokens = self.max_tokens;
         let client = self.streaming_client();
         let idle_timeout = super::stream_idle_timeout(self.timeout_secs);
@@ -1712,6 +1860,7 @@ mod tool_round_policy_tests {
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         for (streaming, retries) in [(false, 0), (false, 1), (true, 0)] {
@@ -1923,6 +2072,7 @@ mod tool_round_policy_tests {
         let request = ProviderChatRequest {
             messages: &messages,
             tools: (tool_shape != 0).then_some(tools.as_slice()),
+            thinking_level: None,
             thinking: None,
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2340,6 +2490,7 @@ mod tests {
                 let request = ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 };
                 if stream {
@@ -2394,6 +2545,7 @@ mod tests {
                     ProviderChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     model,
@@ -2427,6 +2579,7 @@ mod tests {
                     ProviderChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     model,
@@ -2491,6 +2644,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-4o-mini",
@@ -3145,6 +3299,7 @@ mod tests {
             ],
             temperature: Some(0.7),
             max_tokens: None,
+            reasoning_effort: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"role\":\"system\""));
@@ -3162,6 +3317,7 @@ mod tests {
             }],
             temperature: Some(0.0),
             max_tokens: None,
+            reasoning_effort: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("system"));
@@ -4057,6 +4213,7 @@ mod tests {
             messages: std::slice::from_ref(&user_msg),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let _ = responses_provider.chat(req, "gpt-4o", None).await.unwrap();
 
@@ -4083,6 +4240,98 @@ mod tests {
                         == Some("data:image/png;base64,QUJD")
             }),
             "Responses payload must include an input_image part: {responses_content:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_provider_reuses_pooled_keepalive_connections() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                zeroclaw_spawn::spawn!(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = OpenAiResponsesModelProvider::builder("openai.responses.pool")
+            .credential(Some("sk-test"))
+            .api_url(&format!("http://{addr}/responses"))
+            .build();
+        let url = format!("http://{addr}/responses");
+
+        // Retry across a few short trials so parallel `#[tokio::test]` runtimes
+        // evicting the process-global cache entry cannot cause flakiness under
+        // plain `cargo test`; a per-call client can never complete 3 requests
+        // on <= 1 accepted TCP connection.
+        let mut streaming_reused = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .streaming_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                streaming_reused = true;
+                break;
+            }
+        }
+        assert!(
+            streaming_reused,
+            "consecutive streaming_client() calls must reuse a pooled TCP connection"
+        );
+
+        let mut http_reused = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .http_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                http_reused = true;
+                break;
+            }
+        }
+        server.abort();
+        assert!(
+            http_reused,
+            "consecutive http_client() calls must reuse a pooled TCP connection"
         );
     }
 }
