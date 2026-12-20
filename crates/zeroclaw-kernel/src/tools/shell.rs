@@ -2487,6 +2487,34 @@ mod tests {
     }
 
     #[test]
+    fn shell_child_receives_only_allowed_install_environment() {
+        let security = test_security_with_env_cmd();
+        let names = collect_allowed_shell_env_vars(&security);
+        let mut cmd = test_runtime()
+            .build_shell_command(env_print_command(), &security.workspace_dir)
+            .expect("environment print command should build");
+        let config_dir = "/dummy/custom install";
+        cmd.env_clear();
+        super::apply_shell_env_vars(&mut cmd, &names, |key| match key {
+            "ZEROCLAW_CONFIG_DIR" => Some(config_dir.to_string()),
+            "ZEROCLAW_TEST_PRIVATE_ENV" => Some("not forwarded".to_string()),
+            _ => None,
+        });
+
+        let output = cmd.as_std_mut().output().expect("child should run");
+        assert!(output.status.success());
+        let output = String::from_utf8_lossy(&output.stdout);
+        assert!(!env_output_contains_key(
+            &output,
+            "ZEROCLAW_TEST_PRIVATE_ENV"
+        ));
+        assert!(
+            env_output_contains_assignment(&output, "ZEROCLAW_CONFIG_DIR", config_dir),
+            "child should receive the custom installation directory"
+        );
+    }
+
+    #[test]
     fn invalid_shell_env_passthrough_names_are_filtered() {
         let security = SecurityPolicy {
             shell_env_passthrough: vec![
