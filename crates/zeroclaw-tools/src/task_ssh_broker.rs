@@ -417,7 +417,7 @@ impl OwnedMaster {
             .context("missing supervisor diagnostics")?;
         let diagnostics = Arc::new(std::sync::Mutex::new(DiagnosticTail::default()));
         let tail = diagnostics.clone();
-        let diagnostic_reader = tokio::spawn(async move {
+        let diagnostic_reader = zeroclaw_spawn::spawn!(async move {
             let mut buffer = zeroize::Zeroizing::new([0u8; 2048]);
             loop {
                 match stderr.read(&mut buffer[..]).await {
@@ -580,7 +580,7 @@ async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
 fn transport_socket(dir: &Path, host: &str, effective: &str) -> Result<PathBuf> {
     let fingerprint = serde_json::to_vec(&(host, effective))?;
     let key = format!("{:x}", Sha256::digest(fingerprint));
-    Ok(dir.join(&key[..24]))
+    Ok(dir.join(key.chars().take(24).collect::<String>()))
 }
 
 async fn lease(
