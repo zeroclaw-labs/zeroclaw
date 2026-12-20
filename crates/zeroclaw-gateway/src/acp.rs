@@ -912,7 +912,7 @@ async fn handle_socket(
                 }
                 // Intercept gateway-level turn coordination frames:
                 // 1) `_zeroclaw/session/reattach` reattaches to an in-flight turn
-                // 2) `session/cancel` cancels a detached turn if owned by this principal
+                // 2) cancel, close and stop reach the principal's detached turn
                 // 3) `session/prompt` acquires a `SessionActorQueue` permit & registers in `AcpTurnHub`
                 if let Ok(parsed) = parsed
                     && let Some(method) = parsed.get("method").and_then(serde_json::Value::as_str)
@@ -995,14 +995,49 @@ async fn handle_socket(
                         }
                         continue;
                     }
-                    if method == "session/cancel"
+                    if matches!(method, "session/cancel" | "session/close" | "session/stop")
+                        && parsed["jsonrpc"] == "2.0"
                         && let Some(sid) = parsed
                             .get("params")
                             .and_then(|p| p.get("sessionId").or_else(||p.get("session_id")))
                             .and_then(serde_json::Value::as_str)
                         && server.has_gateway_session(sid).await
                     {
-                        let _ = turn_hub.cancel_turn(sid, principal_id.as_deref());
+                        let cancelled = turn_hub.cancel_turn(sid, principal_id.as_deref());
+                        if let Err(code) = cancelled {
+                            if let Some(id) = parsed.get("id") {
+                                let _ = wire_tx.send(serde_json::json!({
+                                    "jsonrpc":"2.0","id":id,
+                                    "error":{"code":code,"message":"Session belongs to another principal"}
+                                }).to_string()).await;
+                            }
+                            continue;
+                        }
+                        if method != "session/cancel" && cancelled == Ok(true) {
+                            // A replacement socket has its own server and lifecycle gate.
+                            // The shared permit returns only after the origin commits and
+                            // emits the terminal response. Keep other socket input flowing.
+                            let queue = Arc::clone(&turn_hub.queue);
+                            let input = input_tx.clone();
+                            let wire = wire_tx.clone();
+                            let sid = sid.to_owned();
+                            zeroclaw_spawn::spawn!(async move {
+                                match queue.acquire(&sid).await {
+                                    Ok(_permit) => {
+                                        let _ = input.send(text).await;
+                                    }
+                                    Err(_) => {
+                                        if let Some(id) = parsed.get("id") {
+                                            let _ = wire.send(serde_json::json!({
+                                                "jsonrpc":"2.0","id":id,
+                                                "error":{"code":SESSION_BUSY,"message":"Session is still busy"}
+                                            }).to_string()).await;
+                                        }
+                                    }
+                                }
+                            });
+                            continue;
+                        }
                     }
                     if method == "session/prompt"
                         && let Some(sid) = parsed

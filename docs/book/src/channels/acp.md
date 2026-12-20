@@ -219,7 +219,7 @@ Abort an in-flight `session/prompt` turn. This method is a ZeroClaw extension,
 not part of the base ACP spec. If ACP later standardizes a conflicting
 `session/cancel`, ZeroClaw will move its extension to `_meta/session/cancel`.
 
-**Cancel vs. stop:** `session/cancel` aborts an in-flight prompt turn and returns `stopReason: "cancelled"` with any streamed text accumulated up to the interrupt point. `session/stop` gracefully ends the session after the current turn completes, it waits for the turn to finish rather than interrupting it.
+`session/cancel` interrupts the turn and keeps the session open. The prompt returns `stopReason: "cancelled"` with any text streamed before the interruption. Both `session/stop` and `session/close` cancel an active turn and wait for it to finish before ending the session, including after a gateway reconnect.
 
 The canonical parameter is `sessionId`; `session_id` is accepted as a compatibility alias.
 
