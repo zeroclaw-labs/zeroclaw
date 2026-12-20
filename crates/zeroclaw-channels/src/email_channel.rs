@@ -8,7 +8,7 @@ use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
 use mail_parser::{MessageParser, MimeHeaders};
-use pulldown_cmark::{Options, Parser, html};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd, html};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::DnsName;
 use sha2::{Digest, Sha256};
@@ -39,6 +39,11 @@ pub struct EmailChannel {
     /// Resolves inbound external peers from canonical state at message-time.
     /// No cache (see AGENTS.md "Single Source Of Truth").
     pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Resolves the hosts whose remote images the HTML part may keep
+    /// (`html_image_domains`) at send time, so a host removed from the live
+    /// config is refused from the next message on. Defaults to the list this
+    /// handle was built with, which suits a one-shot send.
+    html_image_domains: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     seen_messages: Arc<Mutex<HashSet<String>>>,
     /// Messages received since start, kept so a reply can quote the one it
     /// answers (`quote_original`). Bounded; the oldest is dropped first.
@@ -55,15 +60,28 @@ impl EmailChannel {
         alias: impl Into<String>,
         peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Self {
+        let built_image_domains = config.html_image_domains.clone();
         Self {
             config,
             alias: alias.into(),
             peer_resolver,
+            html_image_domains: Arc::new(move || built_image_domains.clone()),
             seen_messages: Arc::new(Mutex::new(HashSet::new())),
             recent_inbound: Arc::new(StdMutex::new(RecentInbound::default())),
             auth_service: None,
             workspace_dir: None,
         }
+    }
+
+    /// Resolve `html_image_domains` from canonical config at send time
+    /// instead of the copy taken at construction. Long-lived channels use
+    /// this; see AGENTS.md "Single Source Of Truth".
+    pub fn with_html_image_domains_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.html_image_domains = resolver;
+        self
     }
 
     pub fn with_workspace_dir(mut self, dir: PathBuf) -> Self {
@@ -397,17 +415,16 @@ impl EmailChannel {
     const MAX_FETCH_BATCH: usize = 10;
 
     fn sanitize_subject(subject: &str) -> String {
-        let mut cleaned = subject;
+        // Normalize first so control characters or leading whitespace cannot
+        // hide the reserved prefix from the check below.
+        let normalized = sanitize_header_value(subject);
+        let mut cleaned = normalized.as_str();
         while let Some(rest) =
             cleaned.strip_prefix(zeroclaw_api::channel::CHANNEL_SOP_SUBJECT_PREFIX)
         {
-            cleaned = rest;
+            cleaned = rest.trim_start();
         }
-        if cleaned.len() == subject.len() {
-            subject.to_string()
-        } else {
-            cleaned.trim_start().to_string()
-        }
+        cleaned.to_string()
     }
 
     fn build_parsed_email(
@@ -1024,8 +1041,12 @@ impl EmailChannel {
     /// The HTML body of an outbound message: the rendered agent text,
     /// followed by the quoted original when there is one. Only built when
     /// the channel sends an HTML part.
-    fn compose_html(body: &str, original: Option<&QuotedOriginal>) -> String {
-        let html_body = markdown_to_html(body);
+    fn compose_html(
+        body: &str,
+        original: Option<&QuotedOriginal>,
+        image_domains: &[String],
+    ) -> String {
+        let html_body = markdown_to_html(body, image_domains);
         let Some(original) = original else {
             return html_body;
         };
@@ -1041,7 +1062,7 @@ impl EmailChannel {
     fn compose_bodies(body: &str, original: Option<&QuotedOriginal>) -> (String, String) {
         (
             Self::compose_plain(body, original),
-            Self::compose_html(body, original),
+            Self::compose_html(body, original, &[]),
         )
     }
 
@@ -1066,6 +1087,11 @@ impl EmailChannel {
             (default_subject, message.content.as_str())
         };
 
+        let mut subject_to_use = sanitize_header_value(subject);
+        if subject_to_use.is_empty() {
+            subject_to_use = sanitize_header_value(default_subject);
+        }
+
         let mut builder = Message::builder()
             .from(
                 non_blank_value(self.config.from_address.as_deref())
@@ -1073,17 +1099,18 @@ impl EmailChannel {
                     .parse()?,
             )
             .to(message.recipient.parse()?)
-            .subject(subject);
+            .subject(subject_to_use);
         if let Some(ref reply_id) = message.in_reply_to
             && !is_synthetic_email_message_id(reply_id)
+            && let Some(wrapped) = angle_wrap_message_id(reply_id)
         {
-            builder = builder.in_reply_to(angle_wrap_message_id(reply_id));
+            builder = builder.in_reply_to(wrapped);
         }
         let references: Vec<String> = message
             .references
             .iter()
             .filter(|id| !is_synthetic_email_message_id(id))
-            .map(|id| angle_wrap_message_id(id))
+            .filter_map(|id| angle_wrap_message_id(id))
             .collect();
         if !references.is_empty() {
             builder = builder.references(references.join(" "));
@@ -1093,7 +1120,8 @@ impl EmailChannel {
         let plain_body = Self::compose_plain(body, original.as_ref());
 
         let email = if self.config.html_body {
-            let html_body = Self::compose_html(body, original.as_ref());
+            let image_domains = (self.html_image_domains)();
+            let html_body = Self::compose_html(body, original.as_ref(), &image_domains);
             let alt = MultiPart::alternative()
                 .singlepart(SinglePart::plain(plain_body))
                 .singlepart(SinglePart::html(html_body));
@@ -1220,13 +1248,61 @@ impl ::zeroclaw_api::attribution::Attributable for EmailChannel {
     }
 }
 
-fn markdown_to_html(md: &str) -> String {
+/// Render the agent's Markdown as the HTML part of an outbound message.
+///
+/// Markdown lets raw HTML through, and the agent's text can be steered by the
+/// mail it answers, so the HTML part is built from Markdown structure only:
+/// - Raw inline HTML is dropped (the text between tags stays); `<br>` becomes
+///   a line break. A raw HTML block is shown as text, never as markup.
+/// - An image is kept only when its source is an inline attachment (`cid:`)
+///   or an `https` URL on `image_domains`; any other image is reduced to its
+///   alt text. A remote image is fetched by the reader's mail client, so an
+///   arbitrary one could carry data out in its URL.
+/// - A link is kept only for `http`, `https`, `mailto` and `tel`; any other
+///   target is reduced to the link text.
+fn markdown_to_html(md: &str, image_domains: &[String]) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
-    let parser = Parser::new_ext(md, options);
+    let mut dropping_image = false;
+    let mut dropped_links: Vec<bool> = Vec::new();
+    let events = Parser::new_ext(md, options).filter_map(|event| match event {
+        Event::InlineHtml(raw) if is_line_break_tag(&raw) => Some(Event::HardBreak),
+        Event::InlineHtml(_) => None,
+        Event::Html(raw) => Some(Event::Text(raw)),
+        Event::Start(Tag::Image { ref dest_url, .. }) => {
+            if image_source_allowed(dest_url, image_domains) {
+                Some(event)
+            } else {
+                dropping_image = true;
+                None
+            }
+        }
+        Event::End(TagEnd::Image) if dropping_image => {
+            dropping_image = false;
+            None
+        }
+        Event::Start(Tag::Link {
+            link_type,
+            ref dest_url,
+            ..
+        }) => {
+            // An email autolink carries the bare address; the writer adds `mailto:`.
+            let allowed = link_type == LinkType::Email || link_target_allowed(dest_url);
+            dropped_links.push(!allowed);
+            allowed.then_some(event)
+        }
+        Event::End(TagEnd::Link) => {
+            if dropped_links.pop().unwrap_or(false) {
+                None
+            } else {
+                Some(event)
+            }
+        }
+        other => Some(other),
+    });
     let mut html_output = String::new();
-    html::push_html(&mut html_output, parser);
+    html::push_html(&mut html_output, events);
     html_output
 }
 
@@ -1255,6 +1331,45 @@ fn header_keyword(value: &str) -> String {
         }
     }
     keyword
+}
+
+fn is_line_break_tag(raw: &str) -> bool {
+    let tag: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(tag.as_str(), "<br>" | "<br/>")
+}
+
+/// Whether an image source may appear in the HTML part: an inline attachment
+/// (`cid:`), or an `https` URL whose host is one of `domains` or below one.
+fn image_source_allowed(src: &str, domains: &[String]) -> bool {
+    let src = src.trim();
+    if src
+        .get(..4)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("cid:"))
+    {
+        return true;
+    }
+    let Ok(url) = url::Url::parse(src) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    domains.iter().any(|domain| {
+        let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+    })
+}
+
+fn link_target_allowed(target: &str) -> bool {
+    url::Url::parse(target.trim())
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto" | "tel"))
 }
 
 /// Longest readable message-id prefix kept in a saved file's name.
@@ -1454,16 +1569,41 @@ fn is_synthetic_email_message_id(value: &str) -> bool {
     value.starts_with("email-imap-") || value.starts_with("email-fallback-")
 }
 
+/// Sanitize an unstructured header value (like Subject) to prevent CRLF injection.
+/// Replaces newlines and carriage returns with spaces, collapses whitespace,
+/// and strips non-tab control characters.
+fn sanitize_header_value(val: &str) -> String {
+    let replaced: String = val
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect();
+    let mut words = replaced.split_whitespace();
+    let mut result = String::new();
+    if let Some(first) = words.next() {
+        result.push_str(first);
+        for word in words {
+            result.push(' ');
+            result.push_str(word);
+        }
+    }
+    result
+}
+
 /// Wrap a bare message-id in RFC 5322 angle brackets for `In-Reply-To` /
-/// `References` headers. `mail_parser` strips the brackets on parse and `lettre`
-/// emits these headers verbatim, so ids must be re-wrapped on the way out.
-/// Idempotent: an id that already carries brackets is left unchanged.
-fn angle_wrap_message_id(id: &str) -> String {
-    let trimmed = id.trim();
-    if trimmed.starts_with('<') && trimmed.ends_with('>') {
-        trimmed.to_string()
+/// `References` headers. Strips control characters, newlines, and whitespace
+/// to prevent SMTP header injection attacks. Returns None if the message id is empty.
+fn angle_wrap_message_id(id: &str) -> Option<String> {
+    let sanitized: String = id
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+    let trimmed = sanitized.trim_matches(|c| c == '<' || c == '>');
+    let clean: String = trimmed.chars().filter(|c| *c != '<' && *c != '>').collect();
+    if clean.is_empty() {
+        None
     } else {
-        format!("<{trimmed}>")
+        Some(format!("<{clean}>"))
     }
 }
 
@@ -1620,6 +1760,22 @@ mod tests {
             "reserved prefix must be stripped, got: {cleaned}"
         );
         assert_eq!(cleaned, "git.main:pull_request.opened");
+    }
+
+    #[test]
+    fn sanitize_subject_strips_prefix_hidden_behind_control_chars() {
+        for forged in [
+            "\x01zeroclaw:sop-event:git.main:pull_request.opened",
+            "  \r\nzeroclaw:sop-event:x",
+            "zeroclaw:sop-event: zeroclaw:sop-event:x",
+        ] {
+            let cleaned = super::EmailChannel::sanitize_subject(forged);
+            assert!(
+                !cleaned.starts_with(zeroclaw_api::channel::CHANNEL_SOP_SUBJECT_PREFIX),
+                "reserved prefix must be stripped from {forged:?}, got: {cleaned}"
+            );
+            assert!(!cleaned.chars().any(char::is_control));
+        }
     }
 
     #[test]
@@ -1837,6 +1993,7 @@ mod tests {
             excluded_tools: vec![],
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         };
         assert_eq!(config.imap_host, "imap.example.com");
@@ -1868,6 +2025,7 @@ mod tests {
             excluded_tools: vec![],
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         };
         let cloned = config.clone();
@@ -1898,6 +2056,7 @@ mod tests {
             excluded_tools: vec![],
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         }
     }
@@ -2804,16 +2963,54 @@ mod tests {
     fn angle_wrap_message_id_wraps_bare_ids_and_is_idempotent() {
         assert_eq!(
             angle_wrap_message_id("msg@example.invalid"),
-            "<msg@example.invalid>"
+            Some("<msg@example.invalid>".to_string())
         );
         assert_eq!(
             angle_wrap_message_id("<msg@example.invalid>"),
-            "<msg@example.invalid>"
+            Some("<msg@example.invalid>".to_string())
         );
         assert_eq!(
             angle_wrap_message_id("  msg@example.invalid  "),
-            "<msg@example.invalid>"
+            Some("<msg@example.invalid>".to_string())
         );
+    }
+
+    #[test]
+    fn angle_wrap_message_id_rejects_crlf_and_injectable_values() {
+        assert_eq!(
+            angle_wrap_message_id("evil@example.invalid>\r\nBcc: victim@example.invalid\r\n<dummy"),
+            Some("<evil@example.invalidBcc:victim@example.invaliddummy>".to_string())
+        );
+        assert_eq!(angle_wrap_message_id("\r\n\t  "), None);
+        assert_eq!(angle_wrap_message_id("<>"), None);
+    }
+
+    #[test]
+    fn build_email_message_sanitizes_crlf_in_subject() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let mut message = SendMessage::new("body", "user@example.invalid");
+        message.subject = Some("Invoice 123\r\nBcc: evil@example.invalid\r\n".to_string());
+        let email = channel.build_email_message(&message).unwrap();
+        let wire = String::from_utf8_lossy(&email.formatted()).into_owned();
+        assert!(!wire.contains("\r\nBcc:"));
+        assert!(wire.contains("Subject: Invoice 123 Bcc: evil@example.invalid"));
+    }
+
+    #[test]
+    fn build_email_message_sanitizes_default_subject_fallback() {
+        let mut config = mailbox_identity_config();
+        config.default_subject = "Fallback\r\nBcc: evil@example.invalid".to_string();
+        let channel = EmailChannel::new(config, "email_test_alias", empty_resolver());
+        let mut message = SendMessage::new("body", "user@example.invalid");
+        message.subject = Some("\r\n".to_string());
+        let email = channel.build_email_message(&message).unwrap();
+        let wire = String::from_utf8_lossy(&email.formatted()).into_owned();
+        assert!(!wire.contains("\r\nBcc:"));
+        assert!(wire.contains("Subject: Fallback Bcc: evil@example.invalid"));
     }
 
     #[tokio::test]
@@ -3059,6 +3256,7 @@ mod tests {
             html_body: true,
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         };
 
@@ -3230,6 +3428,139 @@ mod tests {
         assert_eq!(creds, expected);
     }
 
+    // -- outbound HTML safety --
+
+    fn html(md: &str) -> String {
+        markdown_to_html(md, &["oxfirst.example".to_string()])
+    }
+
+    #[test]
+    fn raw_inline_html_is_dropped_but_its_text_kept() {
+        let out = html("Hello <b>world</b> and <span style=\"x\">more</span>");
+        assert!(out.contains("Hello world and more"), "{out}");
+        assert!(!out.contains("<b>") && !out.contains("<span"), "{out}");
+    }
+
+    #[test]
+    fn a_br_tag_becomes_a_line_break() {
+        assert!(html("one<br>two").contains("one<br />"));
+        assert!(html("one<BR />two").contains("one<br />"));
+    }
+
+    #[test]
+    fn a_raw_html_block_is_shown_as_text() {
+        let out = html("<div onclick=\"x()\">hi</div>\n");
+        assert!(out.contains("&lt;div"), "{out}");
+        assert!(!out.contains("<div"), "{out}");
+    }
+
+    #[test]
+    fn a_remote_image_is_reduced_to_its_alt_text() {
+        for src in [
+            "https://attacker.invalid/p.png?d=secret",
+            "http://oxfirst.example/logo.png",
+            "https://evil-oxfirst.example/logo.png",
+            "https://oxfirst.example@attacker.invalid/logo.png",
+            "data:image/png;base64,AAAA",
+        ] {
+            let out = html(&format!("![the logo]({src})"));
+            assert!(!out.contains("<img"), "{src}: {out}");
+            assert!(out.contains("the logo"), "{src}: {out}");
+        }
+    }
+
+    #[test]
+    fn listed_and_inline_images_are_kept() {
+        for src in [
+            "https://oxfirst.example/logo.png",
+            "https://www.oxfirst.example/logo.png",
+            "cid:logo@example.invalid",
+        ] {
+            assert!(html(&format!("![logo]({src})")).contains("<img"), "{src}");
+        }
+        // No listed domains: only inline attachments.
+        assert!(!markdown_to_html("![l](https://oxfirst.example/l.png)", &[]).contains("<img"));
+    }
+
+    #[test]
+    fn unsafe_link_targets_keep_only_their_text() {
+        let out = html("[click](javascript:alert(1)) and [site](https://example.invalid)");
+        assert!(!out.contains("javascript"), "{out}");
+        assert!(out.contains("click"), "{out}");
+        assert!(out.contains("href=\"https://example.invalid\""), "{out}");
+    }
+
+    #[test]
+    fn email_autolinks_stay_clickable() {
+        let out = html("Write to <person@example.invalid>.");
+        assert!(
+            out.contains("href=\"mailto:person@example.invalid\""),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn tables_and_emphasis_still_render() {
+        let out = html("| a | b |\n|---|---|\n| 1 | 2 |\n\n**bold** ~~gone~~");
+        assert!(
+            out.contains("<table>") && out.contains("<strong>bold</strong>"),
+            "{out}"
+        );
+        assert!(out.contains("<del>gone</del>"), "{out}");
+    }
+
+    #[test]
+    fn the_sent_html_part_drops_a_remote_image() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let message = SendMessage::new(
+            "Report ![x](https://attacker.invalid/t.png?d=1)",
+            "user@example.invalid",
+        );
+        let email = channel.build_email_message(&message).unwrap();
+        let wire = String::from_utf8_lossy(&email.formatted()).into_owned();
+        // The plain part keeps the agent's text as written; a mail client
+        // fetches nothing from it. The HTML part must carry no image element.
+        assert!(wire.contains("text/html"), "{wire}");
+        assert!(!wire.contains("<img"), "{wire}");
+    }
+
+    #[test]
+    fn a_host_removed_from_live_config_loses_its_images_on_the_next_send() {
+        let live = Arc::new(StdMutex::new(vec!["oxfirst.example".to_string()]));
+        let resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let live = Arc::clone(&live);
+            Arc::new(move || live.lock().unwrap().clone())
+        };
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        )
+        .with_html_image_domains_resolver(resolver);
+        let message = SendMessage::new(
+            "Logo ![logo](https://oxfirst.example/logo.png)",
+            "user@example.invalid",
+        );
+        let wire = |channel: &EmailChannel| {
+            let email = channel.build_email_message(&message).unwrap();
+            String::from_utf8_lossy(&email.formatted()).into_owned()
+        };
+
+        assert!(
+            wire(&channel).contains("<img"),
+            "a listed host keeps its image"
+        );
+        live.lock().unwrap().clear();
+        assert!(
+            !wire(&channel).contains("<img"),
+            "the next send must read the list without the removed host"
+        );
+    }
+
     /// Fake IMAP server over an in-memory stream. It answers LOGIN,
     /// `UID SEARCH UID n:*` and `UID FETCH`, and adds `arrives_during_fetch`
     /// to the mailbox while the first FETCH runs, the way new mail races a
@@ -3385,7 +3716,7 @@ mod tests {
 
         let (plain, html) = EmailChannel::compose_bodies("Yes.", None);
         assert_eq!(plain, "Yes.");
-        assert_eq!(html, markdown_to_html("Yes."));
+        assert_eq!(html, markdown_to_html("Yes.", &[]));
     }
 
     #[test]
