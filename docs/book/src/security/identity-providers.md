@@ -16,6 +16,7 @@ The daemon verifies every access token with the same rules, whether it arrives t
     - **Human-only sign-in.** For an untyped token or a custom client claim, set `actor_claim_marks = "human"` and point `actor_claim` at a signed, nonblank string the issuer supplies only for a person. Entra supplies delegated scopes in `scp`, and Okta supplies the user ID in `uid`.
     - **People and services sharing an app.** Configure `actor_claim` and `actor_claim_values` to match the issuer's signed string for each kind of token. Entra's API registration can request the optional `idtyp` access-token claim with `include_user_token`. In that provider's ZeroClaw settings, use `actor_claim = "idtyp"` and `actor_claim_values = { app = "service", user = "human" }`. Leave a shared app out of both `interactive_clients` and `service_clients`. Map its service permissions through `service_profile_map` and its users' roles through `profile_map`. A missing, unknown, or non-string value denies sign-in, as does a value that conflicts with a client declaration. [Microsoft's optional claims reference](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference).
   - `introspection`: RFC 7662 token introspection whose answer carries `active: true`, `token_type: Bearer`, the configured `audience` and a `client_id`. The discovery document must list `introspection_endpoint`. This mode needs the entry's `client_secret`.
+    - **Answers without `token_type`.** RFC 7662 makes `token_type` optional, and providers built on fosite, such as Pocket ID, leave it out. Such an answer is accepted only for the entry's own sign-in token: `audience` is also the entry's client, and that client is listed in `interactive_clients`. The answer's `client_id` must be that client, and its `aud` must be that client, optionally together with the configured `issuer` and nothing else. The token itself must also prove that it is an access token: an RFC 9068 JWT typed `at+jwt` that passes the same checks as `jwks` mode, against the issuer's key set. Opaque tokens, such as refresh tokens, and JWTs typed `JWT` are refused. An answer that does carry `token_type` must still say `Bearer`.
 - **Nothing that marks it as another kind of token.** In either mode, the token (or the introspection answer) must not carry a `nonce` claim. A `typ` or `token_use` claim, if present, must name an access token: `typ` `Bearer` or `at+jwt`, and `token_use` exactly `access`.
 - **The audience.** The access token's `aud` must contain the configured `audience`.
 - **Roles or groups in the token.** The values at `claim_path` must be in the access token (or the introspection answer). ZeroClaw requests only `openid` unless the entry sets `scopes` (for the device grant and browser sign-in) or `service_scopes` (for `client_credentials`), so a provider that releases groups only for another scope needs that scope listed there. Otherwise, map people one by one, for example with `claim_path = "sub"`.
@@ -24,13 +25,14 @@ The daemon verifies every access token with the same rules, whether it arrives t
 
 ## Tested providers
 
-Each provider below signed in an administrator and a member account through dashboard sign-in, with the profiles their claims map to. On the bearer path, the same provider's ID token, refresh token, and an access token issued to another of its clients were each refused. The tests ran against v0.9.0 pre-release builds in October and November 2026. Keycloak was tested with the gateway on plain HTTP and on its own TLS listener, and with `zerocode` and `zeroclaw oidc login`. Zitadel and Authelia were tested with dashboard sign-in only.
+Each provider below signed in an administrator and a member account through dashboard sign-in, with the profiles their claims map to. On the bearer path, the same provider's ID token, refresh token, and an access token issued to another of its clients were each refused. The tests ran against v0.9.0 pre-release builds in October and November 2026. Keycloak was tested with the gateway on plain HTTP and on its own TLS listener, and with `zerocode` and `zeroclaw oidc login`. Zitadel and Authelia were tested with dashboard sign-in only. Pocket ID was tested in December 2026 with dashboard sign-in only, with one account. Its refusals of other tokens are covered only by unit tests that reproduce its introspection answers.
 
 | Provider | Version tested | `validation` |
 |---|---|---|
 | [Keycloak](#keycloak) | 26.8.0 | `jwks` or `introspection` |
 | [Zitadel](#zitadel), self-hosted | v4.20.1 | `introspection` |
 | [Authelia](#authelia) | 4.39.28 | `jwks` |
+| [Pocket ID](#pocket-id) | v2.19.3 | `introspection` |
 
 ### Keycloak
 
@@ -58,15 +60,37 @@ Each provider below signed in an administrator and a member account through dash
 - Register the client with `token_endpoint_auth_method: client_secret_post`, `access_token_signed_response_alg: RS256` and PKCE `S256`. The default `client_secret_basic` fails the code exchange.
 - Set the client's `audience` to the configured `audience`, with `requested_audience_mode: implicit`. Authelia's default, `explicit`, adds an audience only when the client asks for one, and ZeroClaw doesn't.
 - Map people one by one (`claim_path = "sub"`). Authelia's group claim needs a `groups` scope. It can now be requested with `scopes = ["openid", "groups"]`, but that hasn't been tested with Authelia.
-- `introspection` doesn't work: Authelia's introspection answer has no `token_type`.
+- `introspection` hasn't been tested since answers without `token_type` were accepted. Authelia's introspection answer has no `token_type`, so it can only pass under the rules in [Answers without `token_type`](#what-a-provider-needs): `audience` must be the entry's own client, listed in `interactive_clients`.
 - Authelia serves its issuer over HTTPS only, so its certificate must chain to a certificate authority the daemon trusts (see [Limitations](#limitations-in-v090)).
+
+### Pocket ID
+
+- Create a confidential client with PKCE, for example `zeroclaw`, with the callback URL `<dashboard origin>/oidc/callback`.
+- Use `validation = "introspection"`, and set `client_id` and `audience` to that client. List it in `interactive_clients`. Pocket ID's introspection answer has no `token_type`, so ZeroClaw accepts it only for the entry's own sign-in token (see [Answers without `token_type`](#what-a-provider-needs)).
+- Pocket ID adds its own issuer to the `aud` of access tokens granted `openid` or another identity scope, so the answer's `aud` is `[<client>, <issuer>]`. That is accepted.
+- Map people one by one (`claim_path = "sub"`).
+- `jwks` wasn't tested.
+
+```toml
+[oidc.pocketid]
+issuer = "https://pocket-id.example"
+client_id = "zeroclaw"
+client_secret = "<the client's secret>"
+audience = "zeroclaw"
+validation = "introspection"
+interactive_clients = ["zeroclaw"]
+claim_path = "sub"
+
+[gateway.dashboard_sign_in]
+oidc = ["pocketid"]
+```
 
 ## Known not to work yet
 
 These were tested and have no configuration that works in v0.9.0:
 
 - **Dex** (v2.46.1). Its JWT access tokens have no `typ` in their header and carry the sign-in nonce, and its introspection marks tokens `token_use: access_token` while answering for its ID tokens the same way. Accepting that would let an ID token be used as an access token, so it stays refused.
-- **Authentik** (2026.8.5). Its access token is typed `JWT` and carries the sign-in nonce, and its introspection answer has no `token_type`.
+- **Authentik** (2026.8.5). Its access token is typed `JWT` and carries the sign-in nonce, and its introspection answer has no `token_type`. An answer without `token_type` is accepted only for a token typed `at+jwt`, so that doesn't help.
 - **Logto** (1.45.0, tested with `zeroclaw oidc login` and not with the dashboard). Its access tokens for people are opaque unless the token request names an RFC 8707 `resource`, which ZeroClaw doesn't send yet. So people can't sign in. A Logto service client using `client_credentials` works only with a default API resource set and Logto's signing key rotated to RSA: its default key signs with ES384, which ZeroClaw doesn't verify.
 
 Not tested. Going by their documentation, published discovery documents and source, these aren't expected to work yet:

@@ -123,6 +123,10 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 ///   that trace has no sink under `observability.log_persistence = "none"`;
 ///   this warning is the channel that survives, since `zeroclaw doctor` and the
 ///   config API read the structured list rather than the log.
+/// - `matrix_auth_missing`: `channels.matrix.<alias>.enabled` is set without
+///   `access_token` or `user_id` + `password`. A saved Matrix session can
+///   still restore the login, so this is a warning rather than a validation
+///   error; Quickstart refuses to stage an alias with no auth mode at all.
 /// - `tool_compiled_out`: a `[<tool>]` section is enabled, but this build was
 ///   compiled without the tool's `tool-*` feature, so the section has no
 ///   effect and its settings are not validated.
