@@ -555,7 +555,9 @@ async fn execute_one_tool_with_provenance(
     // thread stack (cron_uses_memory_free_8695).
     let execute = scope_parent_turn_events(
         parent_events,
-        Box::pin(context.run(tool.execute_with_context(call_arguments.clone(), &context))),
+        Box::pin(crate::agent::turn::without_tool_protocol_prompts(
+            context.run(tool.execute_with_context(call_arguments.clone(), &context)),
+        )),
     )
     .instrument(tool_span.clone());
     let tool_result = LOCAL_FILE_DIFF_CAPTURE
