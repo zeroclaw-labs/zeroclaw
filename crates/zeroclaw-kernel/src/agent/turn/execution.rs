@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, SemanticEmptyTerminalCompletion};
 use zeroclaw_config::schema::{MultimodalConfig, PacingConfig, ResolvedContextLimits};
-use zeroclaw_providers::dispatch::{AccountedAttempt, with_exact_dispatch_route};
+use zeroclaw_providers::dispatch::{
+    AccountedAttempt, AccountedCallReport, AccountedChatScope, with_exact_dispatch_route,
+};
 use zeroclaw_providers::{ModelProvider, ProviderDispatch, multimodal};
 
 use super::{ContextLimitsResolver, LoopKnobs, ModelSwitchCallback};
@@ -15,6 +17,66 @@ use crate::observability::Observer;
 use crate::security::SecurityPolicy;
 use crate::tools::ActivatedToolSet;
 use crate::tools::scoped::ScopedToolRegistry;
+
+/// Normal exits hand all attempts to the settlement owner. If an outer
+/// timeout drops this call instead, settle only the already-known native
+/// truncations, using the cost context captured before polling the provider.
+pub(crate) struct NativeIncompleteHandoff<'a> {
+    scope: &'a AccountedChatScope,
+    cost_context: Option<crate::agent::cost::ToolLoopCostTrackingContext>,
+    session_key: Option<String>,
+}
+
+impl<'a> NativeIncompleteHandoff<'a> {
+    pub(crate) fn new(scope: &'a AccountedChatScope) -> Self {
+        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE};
+        let cost_context = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .map(|mut context| {
+                if let Some(usage) = TOOL_LOOP_TURN_USAGE.try_with(Clone::clone).ok().flatten() {
+                    context.turn_usage = usage;
+                }
+                context
+            });
+        Self {
+            scope,
+            cost_context,
+            session_key: zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok()
+                .flatten(),
+        }
+    }
+
+    pub(crate) fn take(mut self) -> AccountedCallReport {
+        self.cost_context = None;
+        self.scope.take()
+    }
+}
+
+impl Drop for NativeIncompleteHandoff<'_> {
+    fn drop(&mut self) {
+        use crate::agent::cost::{
+            TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, settle_provider_attempts,
+        };
+        let Some(context) = self.cost_context.take() else {
+            return;
+        };
+        let attempts = self.scope.take_abandoned_anthropic_incomplete();
+        if attempts.is_empty() {
+            return;
+        }
+        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
+            TOOL_LOOP_TURN_USAGE.sync_scope(None, || {
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY.sync_scope(self.session_key.take(), || {
+                    settle_provider_attempts(&attempts, None);
+                });
+            });
+        });
+    }
+}
 
 /// The resolved model binding: which provider, model, and temperature a turn
 /// uses. The base layer any LLM call needs; [`ResolvedAgentExecution`] composes
@@ -107,7 +169,8 @@ impl ResolvedModelAccess<'_> {
             thinking,
         };
         let dispatcher = ProviderDispatch::from_ref(self.model_provider);
-        let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let scope = AccountedChatScope::new();
+        let mut unsettled = crate::agent::cost::SettleIfDropped::new(&scope);
         let result = scope
             // The route identity records the model that actually serves this
             // request, while the dispatch call keeps the provider-facing
@@ -119,6 +182,7 @@ impl ResolvedModelAccess<'_> {
                 dispatcher.chat(request, self.dispatch_model, self.temperature),
             ))
             .await;
+        unsettled.disarm();
         if result.is_ok() {
             scope.mark_logical_success();
         }
@@ -443,6 +507,57 @@ mod run_model_query_tests {
         }
     }
 
+    /// Answers empty once (billed, then retried by Reliable), and never
+    /// answers the retry.
+    struct EmptyThenHangProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for EmptyThenHangProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(ChatResponse {
+                text: None,
+                tool_calls: Vec::new(),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl Attributable for EmptyThenHangProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "empty-then-hang-test"
+        }
+    }
+
     struct DirectResponseProvider {
         response: ChatResponse,
     }
@@ -685,6 +800,61 @@ mod run_model_query_tests {
         assert!(summaries[1].accepted);
         assert_eq!(summaries[1].input_tokens, Some(80));
         assert_eq!(summaries[1].output_tokens, Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_run_model_query_still_bills_its_finished_attempts() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reliable = ReliableModelProvider::new(
+            "reliable",
+            vec![(
+                "primary".to_string(),
+                Box::new(EmptyThenHangProvider {
+                    calls: Arc::clone(&calls),
+                }) as Box<dyn ModelProvider>,
+            )],
+            1,
+            1,
+        );
+        let messages = [ChatMessage::user("hi")];
+        let ctx = ToolLoopCostTrackingContext::usage_only();
+        let turn_usage = Arc::clone(&ctx.turn_usage);
+
+        let mut summaries = Vec::new();
+        // The timeout sits outside the cost scope, as a caller's own timeout does.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
+                ResolvedModelAccess {
+                    model_provider: &reliable,
+                    provider_name: "reliable",
+                    model: "test-model",
+                    dispatch_model: "test-model",
+                    temperature: None,
+                }
+                .run_model_query(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    &mut summaries,
+                )
+                .await
+            }),
+        )
+        .await;
+
+        assert!(
+            outcome.is_err(),
+            "the retry never answers, so the call times out"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let recorded = *turn_usage.lock();
+        assert_eq!(recorded.input_tokens, 80);
+        assert_eq!(recorded.output_tokens, 5);
+        assert_eq!(recorded.last_input_tokens, 0);
     }
 
     #[tokio::test]
