@@ -112,8 +112,8 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `dependencies` | `Cargo.toml`, `**/Cargo.toml`, `Cargo.lock`, `**/Cargo.lock`, `deny.toml`, `.github/dependabot.yml` |
 | `ci` | `.github/codeql/**`, `.github/workflows/**`, `.github/*.yaml`, `.github/*.yml`, `.github/*.json`, `.githooks/**` |
 | `core` | `src/*.rs` |
-| `cli` | `src/main.rs`, `src/lib.rs`, `src/commands/**`, `src/alias_cli/**`, `src/cli_input.rs`, `src/memory/cli.rs` (the `zeroclaw memory` command), `crates/zeroclaw-commands/**`, `crates/zeroclaw-runtime/src/cli_input.rs` |
-| `agent` | `src/agent/**`, `crates/zeroclaw-runtime/src/agent/**` |
+| `cli` | `src/main.rs`, `src/lib.rs`, `src/commands/**`, `src/alias_cli/**`, `src/cli_input.rs`, `src/memory/cli.rs` (the `zeroclaw memory` command), `crates/zeroclaw-commands/**`, `crates/zeroclaw-infra/src/cli_input.rs` |
+| `agent` | `src/agent/**`, `crates/zeroclaw-kernel/src/agent/**` |
 | `channel` | `src/channels/**`, `crates/zeroclaw-channels/src/**` |
 | `gateway` | `src/gateway/**`, `crates/zeroclaw-gateway/src/**` |
 | `config` | `src/config/**`, `crates/zeroclaw-config/src/**` |
@@ -122,9 +122,9 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `doctor` | `src/doctor/**`, `crates/zeroclaw-runtime/src/doctor/**` |
 | `health` | `crates/zeroclaw-runtime/src/health/**` |
 | `heartbeat` | `crates/zeroclaw-runtime/src/heartbeat/**` |
-| `integration` | `src/integrations/**`, `crates/zeroclaw-runtime/src/integrations/**` |
+| `integration` | `src/integrations/**`, `crates/zeroclaw-providers/src/integrations/**` |
 | `memory` | `src/memory/**`, `crates/zeroclaw-memory/src/**` |
-| `security` | `src/security/**`, `crates/zeroclaw-runtime/src/security/**` |
+| `security` | `src/security/**`, `crates/zeroclaw-security/src/security/**` |
 | `runtime` | `crates/zeroclaw-runtime/src/**` |
 | `quickstart` | `crates/zeroclaw-runtime/src/quickstart/**`, `crates/zeroclaw-gateway/src/api_quickstart.rs`, `apps/zerocode/src/quickstart_pane.rs`, `web/src/pages/quickstart/**` |
 | `desktop` | `apps/tauri/**` |
@@ -132,10 +132,10 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `web` | `web/**` |
 | `zerocode` | `apps/zerocode/**` |
 | `provider` | `src/providers/**`, `crates/zeroclaw-providers/src/**` |
-| `service` | `src/service/**`, `crates/zeroclaw-runtime/src/service/**` |
+| `service` | `src/service/**`, `crates/zeroclaw-service/**` |
 | `skills` | `src/skills/**`, `crates/zeroclaw-runtime/src/skills/**` |
 | `tool` | `src/tools/**`, `crates/zeroclaw-tools/src/**` |
-| `tunnel` | `src/tunnel/**`, `crates/zeroclaw-runtime/src/tunnel/**` |
+| `tunnel` | `src/tunnel/**`, `crates/zeroclaw-tunnel/**` |
 | `observability` | `src/observability/**`, `crates/zeroclaw-observability/src/observability/**` |
 | `tests` | `tests/**` |
 | `scripts` | `scripts/**` |
@@ -187,7 +187,7 @@ The following duplicate domain and product-surface labels are pending retirement
 
 The retained product labels are intentionally distinct. `cli` is the end-user command-line surface, while `channel:cli` is the interactive CLI chat channel. `web` is the browser dashboard and web-chat product, while `tool:web` is the agent's web-fetch/search tool group. `zerocode` is the ZeroCode terminal application, `hardware` covers the host integrations, support crates, and firmware tree, and `desktop` is the Tauri desktop product. Use the applicable tool or product label for native computer-use work outside `apps/tauri/**`; do not apply synchronized `desktop` manually to a PR whose paths do not match.
 
-`agent:prompt` is for provider-visible prompt, context, and response-guidance policy. Use it when the work is about system-prompt content, tool-call formatting guidance, prompt-cache-sensitive context, channel response guidance, or other model-visible instruction surfaces that cross the base `agent`, `channel`, `memory`, `provider`, or `runtime` labels. Apply it in addition to applicable base or scope labels; it does not replace them. Do not apply it to every `crates/zeroclaw-runtime/src/agent/**` change; use the base `agent` label for ordinary agent runtime changes.
+`agent:prompt` is for provider-visible prompt, context, and response-guidance policy. Use it when the work is about system-prompt content, tool-call formatting guidance, prompt-cache-sensitive context, channel response guidance, or other model-visible instruction surfaces that cross the base `agent`, `channel`, `memory`, `provider`, or `runtime` labels. Apply it in addition to applicable base or scope labels; it does not replace them. Do not apply it to every `crates/zeroclaw-kernel/src/agent/**` change; use the base `agent` label for ordinary agent runtime changes.
 
 `agent:loop` is retired. For agent-loop routing, use base `agent` plus any matching `runtime`, provider, channel, tool, or risk labels.
 
@@ -273,17 +273,17 @@ Tools are grouped by logical function rather than one label per file.
 | `tool:cloud` | `cloud_ops.rs`, `cloud_patterns.rs` |
 | `tool:composio` | `composio.rs` |
 | `tool:cron` | `crates/zeroclaw-runtime/src/tools/cron_add.rs`, `crates/zeroclaw-runtime/src/tools/cron_common.rs`, `crates/zeroclaw-runtime/src/tools/cron_list.rs`, `crates/zeroclaw-runtime/src/tools/cron_remove.rs`, `crates/zeroclaw-runtime/src/tools/cron_run.rs`, `crates/zeroclaw-runtime/src/tools/cron_runs.rs`, `crates/zeroclaw-runtime/src/tools/cron_update.rs` |
-| `tool:delegate` | `crates/zeroclaw-runtime/src/tools/delegate.rs` |
-| `tool:file` | `crates/zeroclaw-tools/src/file_edit.rs`, `crates/zeroclaw-runtime/src/tools/file_read.rs`, `crates/zeroclaw-tools/src/file_write.rs`, `crates/zeroclaw-tools/src/glob_search.rs`, `crates/zeroclaw-tools/src/content_search.rs` |
+| `tool:delegate` | `crates/zeroclaw-kernel/src/tools/delegate.rs` |
+| `tool:file` | `crates/zeroclaw-tools/src/file_edit.rs`, `crates/zeroclaw-kernel/src/tools/file_read.rs`, `crates/zeroclaw-tools/src/file_write.rs`, `crates/zeroclaw-tools/src/glob_search.rs`, `crates/zeroclaw-tools/src/content_search.rs` |
 | `tool:google-workspace` | `google_workspace.rs` |
 | `tool:mcp` | `mcp_client.rs`, `mcp_deferred.rs`, `mcp_protocol.rs`, `mcp_tool.rs`, `mcp_transport.rs` |
 | `tool:memory` | `memory_forget.rs`, `memory_recall.rs`, `memory_store.rs` |
 | `tool:microsoft365` | `microsoft365/**` |
 | `tool:pushover` | `pushover.rs` |
-| `tool:security` | `crates/zeroclaw-runtime/src/tools/security_ops.rs`, `crates/zeroclaw-runtime/src/tools/verifiable_intent.rs` |
-| `tool:shell` | `crates/zeroclaw-runtime/src/tools/shell.rs`, `crates/zeroclaw-gateway/src/node_tool.rs`, `crates/zeroclaw-tools/src/cli_discovery.rs` |
-| `tool:sop` | `crates/zeroclaw-runtime/src/tools/sop_advance.rs`, `crates/zeroclaw-runtime/src/tools/sop_approve.rs`, `crates/zeroclaw-runtime/src/tools/sop_execute.rs`, `crates/zeroclaw-runtime/src/tools/sop_list.rs`, `crates/zeroclaw-runtime/src/tools/sop_status.rs` |
-| `tool:web` | `web_fetch.rs`, `web_search_tool.rs`, `web_search_provider_routing.rs`, `http_request.rs` |
+| `tool:security` | `crates/zeroclaw-kernel/src/tools/security_ops.rs`, `crates/zeroclaw-tools/src/verifiable_intent_tool.rs`, `crates/zeroclaw-tools/src/verifiable_intent/**` |
+| `tool:shell` | `crates/zeroclaw-kernel/src/tools/shell.rs`, `crates/zeroclaw-gateway/src/node_tool.rs`, `crates/zeroclaw-tools/src/cli_discovery.rs` |
+| `tool:sop` | `crates/zeroclaw-runtime/src/sop/tools/sop_advance.rs`, `crates/zeroclaw-runtime/src/sop/tools/sop_approve.rs`, `crates/zeroclaw-runtime/src/sop/tools/sop_execute.rs`, `crates/zeroclaw-runtime/src/sop/tools/sop_list.rs`, `crates/zeroclaw-runtime/src/sop/tools/sop_status.rs` |
+| `tool:web` | `web_fetch.rs`, `web_search_tool.rs`, `web_search_tool/**`, `web_search_provider_routing.rs`, `http_request.rs` |
 
 `tool:schema` is a manual-only label for tool-schema serialization and cleaning issues. Do not add broad schema files to `.github/labeler.yml`; many schema files are shared config, provider, or API surfaces and would over-label unrelated changes.
 

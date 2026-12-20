@@ -11,9 +11,16 @@ use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 pub use zeroclaw_api::model_provider::ModelRefusalError as AnthropicRefusalError;
-use zeroclaw_api::model_provider::ThinkingDisplay;
+use zeroclaw_api::model_provider::{ThinkingDisplay, ThinkingLevel};
 use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_config::schema::CacheTtl;
+
+fn supports_bridge_profile_effort(model: &str) -> bool {
+    matches!(
+        claude_model_family_version(model),
+        Some(("opus" | "sonnet", (5, 5)))
+    )
+}
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
@@ -406,12 +413,12 @@ fn claude_model_version(model: &str) -> Option<(u32, u32)> {
 fn claude_model_family_version(model: &str) -> Option<(&'static str, (u32, u32))> {
     const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
     model.match_indices("claude-").find_map(|(at, token)| {
-        let rest = &model[at + token.len()..];
-        let family = FAMILIES
+        let rest = model.get(at + token.len()..)?;
+        let (family, rest) = FAMILIES
             .iter()
             .copied()
-            .find(|family| rest.starts_with(family))?;
-        let rest = rest[family.len()..].strip_prefix('-')?;
+            .find_map(|family| Some((family, rest.strip_prefix(family)?)))?;
+        let rest = rest.strip_prefix('-')?;
         let (major, rest) = leading_version_number(rest)?;
         // A minor is one or two digits after `-` or `.`. An eight-digit
         // snapshot date is not a minor, and neither is a later component
@@ -432,7 +439,8 @@ fn leading_version_number(s: &str) -> Option<(u32, &str)> {
     if !(1..=2).contains(&digits) {
         return None;
     }
-    Some((s[..digits].parse().ok()?, &s[digits..]))
+    let (number, rest) = s.split_at_checked(digits)?;
+    Some((number.parse().ok()?, rest))
 }
 
 /// Characters legal between `data:` and `;base64,` in a data URI header: the
@@ -902,6 +910,49 @@ impl AnthropicModelProvider {
         self.effort.clone().map(|effort| OutputConfig { effort })
     }
 
+    fn request_output_config(
+        &self,
+        level: Option<ThinkingLevel>,
+        model: &str,
+        fallbacks: Option<&[NativeFallbackEntry]>,
+    ) -> Option<OutputConfig> {
+        if !crate::dispatch::profile_effort_enabled()
+            || !supports_bridge_profile_effort(model)
+            || fallbacks.is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| !supports_bridge_profile_effort(&entry.model))
+            })
+        {
+            return self.output_config();
+        }
+        match level {
+            Some(level) => {
+                let effort = match level {
+                    ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+                    ThinkingLevel::Medium => "medium",
+                    ThinkingLevel::High => "high",
+                    ThinkingLevel::Max => "max",
+                };
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_category(::zeroclaw_log::EventCategory::Provider)
+                        .with_attrs(serde_json::json!({
+                            "model": model,
+                            "requested_level": level,
+                            "effective_effort": effort,
+                        })),
+                    "applied Anthropic profile effort"
+                );
+                Some(OutputConfig {
+                    effort: effort.to_owned(),
+                })
+            }
+            None => self.output_config(),
+        }
+    }
+
     fn is_setup_token(token: &str) -> bool {
         token.starts_with("sk-ant-oat01-")
     }
@@ -1320,31 +1371,42 @@ impl AnthropicModelProvider {
         const SCHEME: &str = "data:";
 
         let mut out: Option<String> = None;
-        // Everything before `copied` is already in `out`; `scan` is where the
-        // next search for `data:` starts. They differ whenever a `data:` was
-        // examined and left alone.
+        // Everything before `copied` is already in `out`, and `uncopied` is the
+        // text from `copied` on; `scan` is where the next search for `data:`
+        // starts. They differ whenever a `data:` was examined and left alone.
+        //
+        // Every position the sweep slices at sits just past an ASCII byte (or
+        // at either end of `text`), so the `get` and `split_at_checked` calls
+        // below always succeed. Were one ever to fail, that `data:` is left
+        // alone like one with an implausible header.
         let mut copied = 0usize;
+        let mut uncopied = text;
         let mut scan = 0usize;
 
-        while let Some(relative) = text[scan..].find(SCHEME) {
-            let start = scan + relative;
+        while let Some((skipped, after_scheme)) =
+            text.get(scan..).and_then(|rest| rest.split_once(SCHEME))
+        {
+            let start = scan + skipped.len();
             let header_start = start + SCHEME.len();
             // Walk the header forward rather than searching ahead for
             // `;base64,`: a real header holds only media-type and parameter
             // characters, so it either ends at `;base64,` or this `data:` is
             // prose. Walking keeps the pass linear.
-            let header_end =
-                header_start + Self::run_len(&text[header_start..], is_data_uri_header_char);
+            let header_len = Self::run_len(after_scheme, is_data_uri_header_char);
+            let header_end = header_start + header_len;
+            let (header, after_header) = after_scheme
+                .split_at_checked(header_len)
+                .unwrap_or_default();
             // `base64` may sit anywhere in the parameter list, which is what
             // `crate::multimodal::split_base64_image_data_uri` accepts. Requiring
             // it last would leave `data:image/png;base64;charset=x,<payload>`
             // unswept while the same header is delivered as an image elsewhere.
-            let mut header_parts = text[header_start..header_end].split(';');
+            let mut header_parts = header.split(';');
             let plausible_header = header_parts
                 .next()
                 .is_some_and(|media_type| !media_type.is_empty())
                 && header_parts.any(|parameter| parameter == "base64")
-                && text[header_end..].starts_with(',');
+                && after_header.starts_with(',');
             if !plausible_header {
                 // Resume at the character after `data:`, not at `header_end`: the
                 // four letters of `data` are header-legal, so a second `data:`
@@ -1363,17 +1425,23 @@ impl AnthropicModelProvider {
 
             let payload_start = header_end + 1;
             let end = Self::residual_payload_end(text, payload_start);
+            let (Some(kept), Some(after_payload)) = (text.get(copied..start), text.get(end..))
+            else {
+                scan = header_start;
+                continue;
+            };
 
             let buffer = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buffer.push_str(&text[copied..start]);
+            buffer.push_str(kept);
             buffer.push_str(TRUNCATED_DATA_NOTE);
             copied = end;
+            uncopied = after_payload;
             scan = end;
         }
 
         match out {
             Some(mut buffer) => {
-                buffer.push_str(&text[copied..]);
+                buffer.push_str(uncopied);
                 Cow::Owned(buffer)
             }
             None => Cow::Borrowed(text),
@@ -1438,14 +1506,14 @@ impl AnthropicModelProvider {
     fn without_trailing_scheme_prefix(text: &str, payload_start: usize, end: usize) -> usize {
         const SCHEME_NAME: &str = "data";
 
-        if !text[end..].starts_with(':') {
+        if text.as_bytes().get(end) != Some(&b':') {
             return end;
         }
         let Some(candidate) = end.checked_sub(SCHEME_NAME.len()) else {
             return end;
         };
         // Never reach back into the header: only payload bytes may be given up.
-        if candidate < payload_start || &text[candidate..end] != SCHEME_NAME {
+        if candidate < payload_start || text.get(candidate..end) != Some(SCHEME_NAME) {
             return end;
         }
         candidate
@@ -1454,20 +1522,29 @@ impl AnthropicModelProvider {
     /// End of the base64 run itself, before the overlap adjustment in
     /// [`Self::residual_payload_end`].
     fn residual_payload_run_end(text: &str, payload_start: usize) -> usize {
-        let first_end =
-            payload_start + Self::run_len(&text[payload_start..], is_base64_payload_char);
-        let first_len = first_end - payload_start;
+        // `payload_start` follows the header's `,` and every later `end`
+        // follows a base64 character or a line terminator, all ASCII, so each
+        // `get` below succeeds. Were one to fail, the run would end there.
+        let first_len = text
+            .get(payload_start..)
+            .map_or(0, |payload| Self::run_len(payload, is_base64_payload_char));
+        let first_end = payload_start + first_len;
         let mut end = first_end;
         let mut wrap_width: Option<usize> = None;
 
         loop {
-            let rest = &text[end..];
+            let Some(rest) = text.get(end..) else {
+                return end;
+            };
             let Some(gap) = Self::line_terminator_len(rest) else {
                 // The run ended at punctuation, at a space, or at the end of the
                 // string — not at a line break.
                 return end;
             };
-            let segment = Self::run_len(&rest[gap..], is_base64_payload_char);
+            let Some(next_line) = rest.get(gap..) else {
+                return end;
+            };
+            let segment = Self::run_len(next_line, is_base64_payload_char);
             match wrap_width {
                 Some(width) if segment == width => {}
                 Some(_) => return end,
@@ -2742,10 +2819,9 @@ impl AnthropicModelProvider {
                 }
             };
             let line = line.trim().to_string();
-            if !line.starts_with("data: ") {
+            let Some(json_str) = line.strip_prefix("data: ") else {
                 continue;
-            }
-            let json_str = &line["data: ".len()..];
+            };
 
             let event: serde_json::Value = match serde_json::from_str(json_str) {
                 Ok(v) => v,
@@ -3184,6 +3260,8 @@ impl AnthropicModelProvider {
         if fallbacks.is_some() {
             extra_betas.push(ANTHROPIC_SERVER_FALLBACK_BETA);
         }
+        let output_config =
+            self.request_output_config(request.thinking_level, model, fallbacks.as_deref());
         let native_request = NativeChatRequest {
             model: model.to_string(),
             max_tokens: effective_max_tokens,
@@ -3195,7 +3273,7 @@ impl AnthropicModelProvider {
             stream: None,
             thinking: thinking_config,
             fallbacks,
-            output_config: self.output_config(),
+            output_config,
         };
 
         let client = match budget {
@@ -3453,6 +3531,7 @@ impl ModelProvider for AnthropicModelProvider {
             } else {
                 Some(&tool_specs)
             },
+            thinking_level: None,
             thinking: None,
         };
         self.chat(request, model, temperature).await
@@ -3562,6 +3641,7 @@ impl ModelProvider for AnthropicModelProvider {
 
         let (effective_temperature, thinking_config, effective_max_tokens) =
             self.resolve_thinking(request.thinking, temperature, model);
+        let output_config = self.request_output_config(request.thinking_level, model, None);
         let thinking_display_beta = thinking_config
             .as_ref()
             .is_some_and(|config| config.display.is_some());
@@ -3598,7 +3678,7 @@ impl ModelProvider for AnthropicModelProvider {
                 // Streaming path (incl. this thinking `stream: None` request):
                 // never opts into server-side fallback.
                 fallbacks: None,
-                output_config: self.output_config(),
+                output_config,
             };
             // Serialize eagerly so the request body is owned and `'static`
             // across the async boundary.
@@ -3731,7 +3811,7 @@ impl ModelProvider for AnthropicModelProvider {
             thinking: thinking_config,
             // Streaming never opts into server-side fallback.
             fallbacks: None,
-            output_config: self.output_config(),
+            output_config,
         };
 
         let body = match Self::build_streaming_request(&native_request) {
@@ -4422,6 +4502,7 @@ data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\"
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "claude-haiku-4-5",
@@ -4603,6 +4684,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = p.chat(request, "claude-sonnet-4-5", Some(0.7)).await;
@@ -4620,6 +4702,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream = p.stream_chat(
@@ -9869,6 +9952,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -9899,6 +9983,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -9935,6 +10020,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let provider = AnthropicModelProvider::builder("test")
@@ -10197,6 +10283,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: messages.as_slice(),
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             };
             let stream =
@@ -10232,6 +10319,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: messages.as_slice(),
                 tools: None,
+                thinking_level: None,
                 thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                     budget_tokens: 1024,
                     display: None,
@@ -10275,6 +10363,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                 budget_tokens: 1024,
                 display: None,
@@ -10317,6 +10406,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let _ = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -10352,6 +10442,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", Some(0.7)).await;
@@ -10378,6 +10469,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -10409,6 +10501,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -10572,6 +10665,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                 budget_tokens: 10_000,
                 display: None,
@@ -10863,6 +10957,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -10902,6 +10997,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -10960,6 +11056,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -11004,6 +11101,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     ProviderChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "claude-sonnet-4-6",
@@ -11030,6 +11128,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                         ProviderChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "claude-sonnet-4-6",
@@ -11471,6 +11570,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: Some(NativeThinkingParams {
                     budget_tokens: 2_048,
                     display: Some(ThinkingDisplay::Updates),
@@ -11704,6 +11804,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "claude-test",
@@ -12062,6 +12163,109 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[tokio::test]
+    async fn bridge_profile_effort_maps_each_level_without_rewriting_the_request() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = binding_test_provider(addr, false);
+        let messages = [
+            ChatMessage::system("stable prefix"),
+            ChatMessage::user("hello"),
+        ];
+        let mut request = ProviderChatRequest::new(&messages);
+
+        for (level, effort) in [
+            (ThinkingLevel::Off, "low"),
+            (ThinkingLevel::Minimal, "low"),
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Max, "max"),
+        ] {
+            request.thinking_level = Some(level);
+            crate::dispatch::scope_profile_effort(
+                true,
+                provider.chat(request, "claude-opus-5-5", Some(0.7)),
+            )
+            .await
+            .unwrap();
+            let stream = crate::dispatch::scope_profile_effort(true, async {
+                provider.stream_chat(
+                    request,
+                    "claude-opus-5-5",
+                    Some(0.7),
+                    StreamOptions {
+                        enabled: true,
+                        count_tokens: false,
+                    },
+                )
+            })
+            .await;
+            assert!(
+                stream
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .all(|event| event.is_ok())
+            );
+            let bodies = std::mem::take(&mut *captured.lock().unwrap());
+            assert_eq!(bodies.len(), 2);
+            for (_, body) in &bodies {
+                assert_eq!(body["output_config"]["effort"], effort);
+                assert_eq!(body["temperature"], 0.7);
+                assert!(body.get("thinking").is_none());
+                assert!(body["system"].to_string().contains("stable prefix"));
+            }
+            assert!(bodies[0].1.get("stream").is_none());
+            assert_eq!(bodies[1].1["stream"], true);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_profile_effort_preserves_unsupported_and_server_fallback_requests() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = AnthropicModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .base_url(&format!("http://{addr}"))
+            .server_fallback_models(vec!["claude-opus-4-8".into()])
+            .build();
+        let messages = [ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            thinking_level: Some(ThinkingLevel::Max),
+            ..ProviderChatRequest::new(&messages)
+        };
+        crate::dispatch::scope_profile_effort(
+            true,
+            provider.chat(request, "claude-sonnet-5-5", None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            captured.lock().unwrap()[0].1["fallbacks"][0]["model"],
+            "claude-opus-4-8"
+        );
+
+        let legacy = binding_test_provider(addr, false);
+        let legacy_request = request.with_thinking(adaptive_thinking_params(None));
+        crate::dispatch::scope_profile_effort(
+            true,
+            legacy.chat(legacy_request, "claude-sonnet-4-6", Some(0.7)),
+        )
+        .await
+        .unwrap();
+        let bodies = captured.lock().unwrap();
+        assert!(
+            bodies
+                .iter()
+                .all(|(_, body)| body.get("output_config").is_none())
+        );
+        assert_eq!(bodies[1].1["thinking"]["type"], "enabled");
+        assert_eq!(bodies[1].1["temperature"], 1.0);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn chat_sends_drop_block_with_its_beta_and_reads_drops() {
         let (addr, server, captured) =
             spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
@@ -12071,6 +12275,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
         };
         let result = provider.chat(request, "claude-opus-5-5", None).await;
         server.abort();
@@ -12092,6 +12297,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: Some(adaptive_thinking_params(display)),
+                thinking_level: None,
             };
             let events: Vec<_> = provider
                 .stream_chat(
@@ -12124,6 +12330,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-5-5", None)
@@ -12228,6 +12435,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-5-5", None)
@@ -12247,6 +12455,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let events: Vec<_> = provider
             .stream_chat(
@@ -12283,6 +12492,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             };
             provider
                 .chat(request, model, None)
@@ -12309,6 +12519,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-4-8", None)
@@ -12336,6 +12547,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-5-5", None)
@@ -12375,6 +12587,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = provider.chat(request, "claude-opus-5-5", None).await;
         server.abort();
@@ -12473,6 +12686,7 @@ mod attempt_budget_tests {
                 messages: &messages,
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             };
             provider
                 .chat(request(), "claude-opus-5-5", None)
