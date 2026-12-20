@@ -11,13 +11,20 @@ use futures_util::stream::{self, StreamExt, TryStreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 pub use zeroclaw_api::model_provider::ModelRefusalError as AnthropicRefusalError;
-use zeroclaw_api::model_provider::ThinkingDisplay;
+use zeroclaw_api::model_provider::{ThinkingDisplay, ThinkingLevel};
 use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_config::schema::CacheTtl;
 
 use crate::auth::AuthService;
 use crate::auth::anthropic_token::{AnthropicAuthKind, detect_auth_kind, is_setup_token};
 use crate::auth::profiles::AuthProfileKind;
+
+fn supports_bridge_profile_effort(model: &str) -> bool {
+    matches!(
+        claude_model_family_version(model),
+        Some(("opus" | "sonnet", (5, 5)))
+    )
+}
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
@@ -1093,6 +1100,49 @@ impl AnthropicModelProvider {
         }
 
         Ok(ResolvedAnthropicCredential { token, auth_kind })
+    }
+
+    fn request_output_config(
+        &self,
+        level: Option<ThinkingLevel>,
+        model: &str,
+        fallbacks: Option<&[NativeFallbackEntry]>,
+    ) -> Option<OutputConfig> {
+        if !crate::dispatch::profile_effort_enabled()
+            || !supports_bridge_profile_effort(model)
+            || fallbacks.is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| !supports_bridge_profile_effort(&entry.model))
+            })
+        {
+            return self.output_config();
+        }
+        match level {
+            Some(level) => {
+                let effort = match level {
+                    ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+                    ThinkingLevel::Medium => "medium",
+                    ThinkingLevel::High => "high",
+                    ThinkingLevel::Max => "max",
+                };
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_category(::zeroclaw_log::EventCategory::Provider)
+                        .with_attrs(serde_json::json!({
+                            "model": model,
+                            "requested_level": level,
+                            "effective_effort": effort,
+                        })),
+                    "applied Anthropic profile effort"
+                );
+                Some(OutputConfig {
+                    effort: effort.to_owned(),
+                })
+            }
+            None => self.output_config(),
+        }
     }
 
     /// Apply the credential headers plus any `extra_betas` opt-in beta values.
@@ -3511,6 +3561,8 @@ impl ModelProvider for AnthropicModelProvider {
         if fallbacks.is_some() {
             extra_betas.push(ANTHROPIC_SERVER_FALLBACK_BETA);
         }
+        let output_config =
+            self.request_output_config(request.thinking_level, model, fallbacks.as_deref());
         let native_request = NativeChatRequest {
             model: model.to_string(),
             max_tokens: effective_max_tokens,
@@ -3522,7 +3574,7 @@ impl ModelProvider for AnthropicModelProvider {
             stream: None,
             thinking: thinking_config,
             fallbacks,
-            output_config: self.output_config(),
+            output_config,
         };
 
         let req = self
@@ -3621,6 +3673,7 @@ impl ModelProvider for AnthropicModelProvider {
             } else {
                 Some(&tool_specs)
             },
+            thinking_level: None,
             thinking: None,
         };
         self.chat(request, model, temperature).await
@@ -3726,7 +3779,7 @@ impl AnthropicModelProvider {
             tools,
             tool_choice,
             thinking,
-            output_config: self.output_config(),
+            output_config: self.request_output_config(request.thinking_level, model, None),
             cache_ttl: self.cache_ttl,
         }
     }
@@ -4666,6 +4719,7 @@ data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\"
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "claude-haiku-4-5",
@@ -4847,6 +4901,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = p.chat(request, "claude-sonnet-4-5", Some(0.7)).await;
@@ -4864,6 +4919,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream = p.stream_chat(
@@ -4922,6 +4978,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 let request = ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 };
                 if single {
@@ -5372,6 +5429,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                         ProviderChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "claude-opus-4-6",
@@ -5421,6 +5479,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "claude-opus-4-6",
@@ -5466,6 +5525,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "claude-opus-4-6",
@@ -5609,6 +5669,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 ProviderChatRequest {
                     messages: &messages,
                     tools: include_tools.then_some(tools.as_slice()),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "claude-opus-4-6",
@@ -5648,6 +5709,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "claude-opus-4-6",
@@ -8205,6 +8267,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                     budget_tokens: 1_024,
                     display: None,
@@ -11142,6 +11205,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -11172,6 +11236,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -11208,6 +11273,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let provider = AnthropicModelProvider::builder("test")
@@ -11477,6 +11543,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: Some(NativeThinkingParams {
                     budget_tokens: 1024,
                     display: None,
@@ -11542,6 +11609,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: messages.as_slice(),
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             };
             let stream =
@@ -11577,6 +11645,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: messages.as_slice(),
                 tools: None,
+                thinking_level: None,
                 thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                     budget_tokens: 1024,
                     display: None,
@@ -11620,6 +11689,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                 budget_tokens: 1024,
                 display: None,
@@ -11662,6 +11732,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let _ = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -11697,6 +11768,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", Some(0.7)).await;
@@ -11723,6 +11795,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -11754,6 +11827,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -11917,6 +11991,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                 budget_tokens: 10_000,
                 display: None,
@@ -11964,6 +12039,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: messages.as_slice(),
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             };
             let events: Vec<StreamResult<StreamEvent>> = provider
@@ -12239,6 +12315,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -12278,6 +12355,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -12336,6 +12414,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -12380,6 +12459,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     ProviderChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "claude-sonnet-4-6",
@@ -12406,6 +12486,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                         ProviderChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "claude-sonnet-4-6",
@@ -12853,6 +12934,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: Some(NativeThinkingParams {
                     budget_tokens: 2_048,
                     display: Some(ThinkingDisplay::Updates),
@@ -13086,6 +13168,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "claude-test",
@@ -13444,6 +13527,109 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[tokio::test]
+    async fn bridge_profile_effort_maps_each_level_without_rewriting_the_request() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = binding_test_provider(addr, false);
+        let messages = [
+            ChatMessage::system("stable prefix"),
+            ChatMessage::user("hello"),
+        ];
+        let mut request = ProviderChatRequest::new(&messages);
+
+        for (level, effort) in [
+            (ThinkingLevel::Off, "low"),
+            (ThinkingLevel::Minimal, "low"),
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Max, "max"),
+        ] {
+            request.thinking_level = Some(level);
+            crate::dispatch::scope_profile_effort(
+                true,
+                provider.chat(request, "claude-opus-5-5", Some(0.7)),
+            )
+            .await
+            .unwrap();
+            let stream = crate::dispatch::scope_profile_effort(true, async {
+                provider.stream_chat(
+                    request,
+                    "claude-opus-5-5",
+                    Some(0.7),
+                    StreamOptions {
+                        enabled: true,
+                        count_tokens: false,
+                    },
+                )
+            })
+            .await;
+            assert!(
+                stream
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .all(|event| event.is_ok())
+            );
+            let bodies = std::mem::take(&mut *captured.lock().unwrap());
+            assert_eq!(bodies.len(), 2);
+            for (_, body) in &bodies {
+                assert_eq!(body["output_config"]["effort"], effort);
+                assert_eq!(body["temperature"], 0.7);
+                assert!(body.get("thinking").is_none());
+                assert!(body["system"].to_string().contains("stable prefix"));
+            }
+            assert!(bodies[0].1.get("stream").is_none());
+            assert_eq!(bodies[1].1["stream"], true);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_profile_effort_preserves_unsupported_and_server_fallback_requests() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = AnthropicModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .base_url(&format!("http://{addr}"))
+            .server_fallback_models(vec!["claude-opus-4-8".into()])
+            .build();
+        let messages = [ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            thinking_level: Some(ThinkingLevel::Max),
+            ..ProviderChatRequest::new(&messages)
+        };
+        crate::dispatch::scope_profile_effort(
+            true,
+            provider.chat(request, "claude-sonnet-5-5", None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            captured.lock().unwrap()[0].1["fallbacks"][0]["model"],
+            "claude-opus-4-8"
+        );
+
+        let legacy = binding_test_provider(addr, false);
+        let legacy_request = request.with_thinking(adaptive_thinking_params(None));
+        crate::dispatch::scope_profile_effort(
+            true,
+            legacy.chat(legacy_request, "claude-sonnet-4-6", Some(0.7)),
+        )
+        .await
+        .unwrap();
+        let bodies = captured.lock().unwrap();
+        assert!(
+            bodies
+                .iter()
+                .all(|(_, body)| body.get("output_config").is_none())
+        );
+        assert_eq!(bodies[1].1["thinking"]["type"], "enabled");
+        assert_eq!(bodies[1].1["temperature"], 1.0);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn chat_sends_drop_block_with_its_beta_and_reads_drops() {
         let (addr, server, captured) =
             spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
@@ -13453,6 +13639,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
         };
         let result = provider.chat(request, "claude-opus-5-5", None).await;
         server.abort();
@@ -13474,6 +13661,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: Some(adaptive_thinking_params(display)),
+                thinking_level: None,
             };
             let events: Vec<_> = provider
                 .stream_chat(
@@ -13506,6 +13694,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-5-5", None)
@@ -13610,6 +13799,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-5-5", None)
@@ -13629,6 +13819,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let events: Vec<_> = provider
             .stream_chat(
@@ -13682,6 +13873,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                             ProviderChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking,
                             },
                             "claude-opus-5-5",
@@ -13733,6 +13925,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             };
             provider
                 .chat(request, model, None)
@@ -13759,6 +13952,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-4-8", None)
@@ -13786,6 +13980,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-5-5", None)
@@ -13825,6 +14020,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = provider.chat(request, "claude-opus-5-5", None).await;
         server.abort();

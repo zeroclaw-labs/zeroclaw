@@ -14,6 +14,22 @@ use zeroclaw_api::model_provider::{
 
 pub(crate) mod accounting;
 
+tokio::task_local! {
+    static PROFILE_EFFORT_ENABLED: bool;
+}
+
+/// Allow a logical provider call to use the request's opted-in level as
+/// provider-native effort. Scope the call and stream consumption, outside tool execution.
+pub fn scope_profile_effort<F: Future>(enabled: bool, call: F) -> impl Future<Output = F::Output> {
+    PROFILE_EFFORT_ENABLED.scope(enabled, call)
+}
+
+pub(crate) fn profile_effort_enabled() -> bool {
+    PROFILE_EFFORT_ENABLED
+        .try_with(|enabled| *enabled)
+        .unwrap_or(false)
+}
+
 fn share_stream_error<T>(result: Poll<Option<StreamResult<T>>>) -> Poll<Option<StreamResult<T>>> {
     result.map(|item| item.map(|result| result.map_err(crate::traits::share_typed_stream_source)))
 }
@@ -1210,6 +1226,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -1298,6 +1315,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "model",
@@ -1326,6 +1344,7 @@ mod tests {
         let request = ChatRequest {
             messages: &[ChatMessage::user("hello")],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -1354,6 +1373,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "model",
@@ -1384,6 +1404,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "model",
@@ -1415,6 +1436,7 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let _ = dispatch.chat(request, "claude-sonnet-4-6", None).await;
@@ -1601,6 +1623,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -1644,6 +1667,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -1698,6 +1722,7 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream = if borrowed {
@@ -1781,6 +1806,7 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let _ = dispatch.chat(request, "claude-sonnet-4-6", None).await;
@@ -1946,6 +1972,7 @@ mod tests {
             let request = ChatRequest {
                 messages: &history,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             };
             let refusal = || crate::AnthropicRefusalError {
