@@ -230,11 +230,6 @@ impl Tool for CronUpdateTool {
                             }
                         }
                     }
-                },
-                "approved": {
-                    "type": "boolean",
-                    "description": "Set true to explicitly approve medium/high-risk shell commands in supervised mode",
-                    "default": false
                 }
             },
             "required": ["job_id", "patch"]
@@ -559,6 +554,20 @@ mod tests {
             )
             .await,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_does_not_advertise_self_approval() {
+        // `approved` is runtime plumbing injected by the approval gate,
+        // never a model-facing parameter.
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        assert!(
+            tool.parameters_schema()["properties"]
+                .get("approved")
+                .is_none()
         );
     }
 

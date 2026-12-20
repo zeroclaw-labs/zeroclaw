@@ -17,6 +17,12 @@ Switching to another pane parks your draft. Navigation that would replace a pend
 
 Before opening an external personality or Skills editor, Config explains that a successful editor exit imports and saves changed content. You can cancel before launch and continue in the inline editor.
 
+## Rename provider aliases
+
+Model, TTS, and transcription provider aliases can be renamed from Config. Select the alias in its provider family's alias list, or open the alias's settings, and press `e`; the configured `rename_alias` action can replace that key. The editor opens with the current name in it: replace it with the new name and press Enter to review. The confirmation shows the alias's map path with the old and new names, and a second Enter applies the rename. Escape cancels without changing settings; a rename started from the alias's settings returns to the same tab and field.
+
+The daemon performs the rename and updates the references to the alias that the rename covers. That is not every setting that can name a provider: `multimodal.vision_model_provider`, for one, keeps the old name, so check such settings afterwards. The confirmation does not list which settings refer to it. On success, Config reloads the list and selects the new name, showing any warnings the daemon returned. If the daemon answers that nothing was renamed, the editor stays open. A rename the daemon rejects as invalid, such as a name already in use, or does not support at all, stays open for editing. Any other failure counts as an unknown outcome, including a lost reply and a rename refused for lack of permission: Config reports that, closes the editor, and reloads the aliases; check the current names before renaming again. In Config, rename covers these three provider categories only.
+
 ## Delete entries and reset fields
 
 By default, `x` opens a deletion confirmation for the selected alias or Costs entry. The `d` shortcut opens a reset confirmation for an optional field or a secret-map entry. It no longer deletes Costs entries. Rebound shortcuts appear in the pane's help and footer. Fields that cannot be cleared have no reset footer hint; pressing `d` shows a message to edit the value instead.
@@ -125,6 +131,17 @@ terminal grows again. Selecting an existing agent from the
 sidebar starts a new Chat or Code session without replacing the other sessions
 already tracked by that pane.
 
+Each Chat or Code pane tracks at most eight sessions by default, including its focused session, background sessions, and retained reconnect entries. Headless and scripted setups can raise or lower that client-side bound in `zerocode-config.toml`; this field is not yet exposed as a Config-pane control:
+
+```toml
+[sessions]
+max_tracked_per_pane = 8 # valid range: 1 through 32
+```
+
+This is a ZeroCode memory and background-work bound, not daemon capacity. The daemon's ACP and WSS session limits are enforced independently, so increasing this value cannot exceed a lower server-side limit.
+
+ZeroCode resolves this setting at startup, so file changes take effect after restarting ZeroCode; reconnects within the same run keep the original value.
+
 TodoWrite values are re-read at every session boundary, so an edit made in the
 Config pane applies to the next session you start, restart, or switch to, with
 no zerocode restart needed.
@@ -139,6 +156,7 @@ as `__`:
 ZEROCODE_todotracker__enabled=false zerocode
 ZEROCODE_todotracker__location=bottom zerocode
 ZEROCODE_sidebar__visible=false zerocode
+ZEROCODE_sessions__max_tracked_per_pane=12 zerocode
 ```
 
 These overrides are process-transient: they affect the running instance only and
