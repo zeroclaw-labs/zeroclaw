@@ -1358,10 +1358,10 @@ pub use super::turn::{
     MemoryPreamble, ModelSwitchCallback, ModelSwitchRequested, PROGRESS_MIN_INTERVAL_MS,
     ProgressEvent, REASONING_FULL_PREFIX, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess,
     ResolvedRuntimeKnobs, ServedRoute, ServedRouteSink, SopStepReassembly, StreamDelta,
-    SummaryCompaction, THINKING_STATUS_PREFIX, ToolLoop, ToolLoopCancelled,
+    SummaryCompaction, THINKING_STATUS_PREFIX, ToolLoop, ToolLoopCancelled, ToolLoopRecovery,
     drain_steering_messages, is_model_switch_requested, is_thinking_status_text,
-    is_tool_loop_cancelled, run_tool_call_loop, scrub_credentials, thinking_status_label_round,
-    thinking_status_round, thinking_status_text,
+    is_tool_loop_cancelled, run_tool_call_loop, run_tool_call_loop_with_recovery,
+    scrub_credentials, thinking_status_label_round, thinking_status_round, thinking_status_text,
 };
 #[cfg(test)]
 pub(crate) use super::turn::{
@@ -16749,7 +16749,9 @@ This is an example, not an invocation."#;
             .lock()
             .unwrap()
             .set_deferred_builtin_specs(vec![tools[1].spec()]);
-        let build = |excluded: &[String]| {
+        let native_provider =
+            ScriptedModelProvider::from_text_responses(vec!["ok"]).with_native_tool_support();
+        let build_with = |provider: &dyn ModelProvider, excluded: &[String]| {
             super::build_system_prompt_for_turn(
                 workspace.path(),
                 "test-model",
@@ -16759,7 +16761,7 @@ This is an example, not an invocation."#;
                 None,
                 None,
                 &RiskProfileConfig::default(),
-                &provider,
+                provider,
                 &tools,
                 excluded,
                 Some(&activated),
@@ -16774,6 +16776,8 @@ This is an example, not an invocation."#;
             )
             .unwrap()
         };
+        let build = |excluded: &[String]| build_with(&provider, excluded);
+        let native_initial = build_with(&native_provider, &[]);
         let initial = build(&[]);
         assert!(initial.contains("catalog_probe - "));
         assert!(!initial.contains("**catalog_probe**"));
@@ -16800,7 +16804,8 @@ This is an example, not an invocation."#;
             tools[1].description(),
             tools[1].parameters_schema()
         )));
-        assert!(!selected.contains("catalog_probe - "));
+        assert!(selected.contains("catalog_probe - "));
+        assert_eq!(build_with(&native_provider, &[]), native_initial);
     }
 
     #[test]

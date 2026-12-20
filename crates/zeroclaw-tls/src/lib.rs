@@ -732,7 +732,7 @@ mod tests {
         std::fs::write(ca_file.path(), &ca_crt).unwrap();
         let crl = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(crl.path(), "").unwrap();
-        let fixed_mtime = crl.as_file().metadata().unwrap().modified().unwrap();
+        let fixed_mtime = std::fs::metadata(crl.path()).unwrap().modified().unwrap();
         let verifier = build_client_verifier(&ClientAuthParams {
             ca_cert_path: ca_file.path().to_string_lossy().into_owned(),
             require_client_cert: true,
@@ -744,8 +744,12 @@ mod tests {
         assert!(verifier.verify_client_cert(&leaf_der, &[], now).is_ok());
 
         std::fs::write(crl.path(), format!("{fp}\n")).unwrap();
-        crl.as_file()
-            .set_times(std::fs::FileTimes::new().set_modified(fixed_mtime))
+        let times = std::fs::FileTimes::new().set_modified(fixed_mtime);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(crl.path())
+            .unwrap()
+            .set_times(times)
             .unwrap();
         let err = verifier
             .verify_client_cert(&leaf_der, &[], now)
