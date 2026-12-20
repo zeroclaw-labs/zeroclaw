@@ -529,11 +529,14 @@ auto_timeout_secs = 5
 
 That costs one extra model call per turn whose level auto picks. If the
 classifier fails, answers with anything else, or takes longer than
-`auto_timeout_secs`, auto falls back to the local estimate for that turn.
-When `effort_routing` is set, auto always uses the local estimate, so
-request text never reaches a provider outside the route that effort routing
-selected. The same `classifier_provider` also serves the channel
-reply-intent precheck.
+`auto_timeout_secs` to set up and answer, auto falls back to the local
+estimate for that turn. `auto_timeout_secs` defaults to 5 and is clamped to
+1..=30. On channels, auto runs only for messages that will be answered, so
+a skipped message does not pay for a rating. When `effort_routing` is set,
+auto always uses the local estimate, so request text never reaches a
+provider outside the route that effort routing selected. The same
+`classifier_provider` also serves the channel reply-intent precheck, so a
+channel turn that replies can make two classifier calls in a row.
 
 Auto applies wherever thinking levels already do: interactive and one-shot
 CLI runs, other callers of the shared message path, and channels. Gateway

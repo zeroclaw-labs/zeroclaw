@@ -286,17 +286,18 @@ fn effort_turn_route(
 
 /// The agent's `classifier_provider`, built for `thinking.auto` to rate
 /// request difficulty.
+#[derive(Clone)]
 struct AutoThinkingJudge {
-    provider: Box<dyn ModelProvider>,
+    provider: Arc<dyn ModelProvider>,
     model: String,
     temperature: Option<f64>,
 }
 
 impl AutoThinkingJudge {
-    fn judge(&self) -> crate::agent::thinking::ThinkingJudge<'_> {
+    fn judge(&self) -> crate::agent::thinking::ThinkingJudge {
         crate::agent::thinking::ThinkingJudge {
-            provider: self.provider.as_ref(),
-            model: &self.model,
+            provider: Arc::clone(&self.provider),
+            model: self.model.clone(),
             temperature: self.temperature,
         }
     }
@@ -344,7 +345,7 @@ fn auto_thinking_judge(
         principal,
     }) {
         Ok(provider) => Some(AutoThinkingJudge {
-            provider,
+            provider: Arc::from(provider),
             model: model.to_string(),
             temperature: entry.and_then(|entry| entry.temperature),
         }),
@@ -2418,13 +2419,8 @@ async fn run_inner(
         // Save the base system prompt before any thinking modifications so
         // the interactive loop can restore it between turns.
         let base_system_prompt = system_prompt.clone();
-        let auto_judge = auto_thinking_judge(
-            &config,
-            &agent,
-            agent_alias,
-            &capabilities,
-            principal.as_ref(),
-        );
+        // Built on first use, so turns with an explicit level skip it.
+        let auto_judge = std::sync::OnceLock::<Option<AutoThinkingJudge>>::new();
 
         if let Some(msg) = message {
             // ── Parse thinking directive from user message ─────────
@@ -2450,7 +2446,20 @@ async fn run_inner(
                 None,
                 &agent.resolved.thinking,
                 &effective_msg,
-                auto_judge.as_ref().map(AutoThinkingJudge::judge),
+                async {
+                    auto_judge
+                        .get_or_init(|| {
+                            auto_thinking_judge(
+                                &config,
+                                &agent,
+                                agent_alias,
+                                &capabilities,
+                                principal.as_ref(),
+                            )
+                        })
+                        .as_ref()
+                        .map(AutoThinkingJudge::judge)
+                },
             )
             .await;
             let thinking_params = crate::agent::thinking::apply_thinking_level_with_config(
@@ -2998,7 +3007,20 @@ async fn run_inner(
                     None,
                     &agent.resolved.thinking,
                     &effective_input,
-                    auto_judge.as_ref().map(AutoThinkingJudge::judge),
+                    async {
+                        auto_judge
+                            .get_or_init(|| {
+                                auto_thinking_judge(
+                                    &config,
+                                    &agent,
+                                    agent_alias,
+                                    &capabilities,
+                                    principal.as_ref(),
+                                )
+                            })
+                            .as_ref()
+                            .map(AutoThinkingJudge::judge)
+                    },
                 )
                 .await;
                 let thinking_params = crate::agent::thinking::apply_thinking_level_with_config(
@@ -4441,19 +4463,21 @@ async fn process_message_inner(
                 }
                 None => (None, message.to_string()),
             };
-        let auto_judge = auto_thinking_judge(
-            &config,
-            &agent,
-            agent_alias,
-            &capabilities,
-            principal.as_ref(),
-        );
         let thinking_level = crate::agent::thinking::resolve_thinking_level(
             thinking_directive,
             None,
             &agent.resolved.thinking,
             &effective_message,
-            auto_judge.as_ref().map(AutoThinkingJudge::judge),
+            async {
+                auto_thinking_judge(
+                    &config,
+                    &agent,
+                    agent_alias,
+                    &capabilities,
+                    principal.as_ref(),
+                )
+                .map(|auto_judge| auto_judge.judge())
+            },
         )
         .await;
         let thinking_params = crate::agent::thinking::apply_thinking_level_with_config(

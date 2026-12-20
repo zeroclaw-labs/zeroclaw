@@ -91,8 +91,8 @@ pub struct ThinkingConfig {
     /// does, at no model cost.
     #[serde(default)]
     pub auto: bool,
-    /// Seconds to wait for the `classifier_provider` rating before `auto`
-    /// falls back to the local estimate.
+    /// Seconds to wait for the `classifier_provider` setup and rating before
+    /// `auto` falls back to the local estimate. Clamped to 1..=30 when used.
     #[serde(default = "default_auto_timeout_secs")]
     pub auto_timeout_secs: u64,
 }

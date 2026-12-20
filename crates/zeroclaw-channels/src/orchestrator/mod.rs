@@ -2966,7 +2966,7 @@ async fn resolve_channel_thinking(
     content: &str,
     config: &ThinkingConfig,
     base_temperature: Option<f64>,
-    judge: Option<ThinkingJudge<'_>>,
+    judge: impl Future<Output = Option<ThinkingJudge>>,
 ) -> ChannelThinkingResolution {
     let level = zeroclaw_runtime::agent::thinking::resolve_thinking_level(
         directive,
@@ -10802,40 +10802,6 @@ async fn process_channel_message_body(
     // here — it carries per-turn data that would invalidate the provider-side
     // prompt cache The preamble below carries it into the outgoing
     // user turn instead, matching the CLI shape.
-    let thinking_config = &ctx.agent_cfg.resolved.thinking;
-    // Effort routing keeps request text on the route it selected, so auto
-    // rates the request locally there.
-    let auto_judge = if thinking_config.auto
-        && thinking_directive.or(thinking_override).is_none()
-        && effort_policy.is_none()
-    {
-        resolve_classifier_route(
-            ctx.as_ref(),
-            &ctx.agent_cfg.classifier_provider,
-            &runtime_defaults,
-        )
-        .await
-    } else {
-        None
-    };
-    let thinking = resolve_channel_thinking(
-        thinking_directive,
-        thinking_override,
-        &effort_routing_content,
-        thinking_config,
-        runtime_defaults.defaults.temperature,
-        auto_judge
-            .as_ref()
-            .map(|(provider, model, temperature)| ThinkingJudge {
-                provider: provider.as_ref(),
-                model,
-                temperature: *temperature,
-            }),
-    )
-    .await;
-    if let Some(ref prefix) = thinking.params.system_prompt_prefix {
-        system_prompt = format!("{prefix}\n\n{system_prompt}");
-    }
     // Captured before the tool-call loop can drop whole turns, so the
     // post-loop resync below can detect that a trim happened.
     let prior_turns_len_before_loop = prior_turns.len();
@@ -11219,6 +11185,45 @@ async fn process_channel_message_body(
             "channel_message_no_reply"
         );
         return;
+    }
+
+    // Resolved only now that the message will be answered, so a skipped
+    // message pays neither for classifier setup nor for a rating. Effort
+    // routing keeps request text on the route it selected, so auto rates the
+    // request locally there.
+    let thinking_config = &ctx.agent_cfg.resolved.thinking;
+    let auto_judge = async {
+        if !(thinking_config.auto
+            && thinking_directive.or(thinking_override).is_none()
+            && effort_policy.is_none())
+        {
+            return None;
+        }
+        resolve_classifier_route(
+            ctx.as_ref(),
+            &ctx.agent_cfg.classifier_provider,
+            &runtime_defaults,
+        )
+        .await
+        .map(
+            |(provider, _provider_name, model, temperature)| ThinkingJudge {
+                provider,
+                model,
+                temperature,
+            },
+        )
+    };
+    let thinking = resolve_channel_thinking(
+        thinking_directive,
+        thinking_override,
+        &effort_routing_content,
+        thinking_config,
+        runtime_defaults.defaults.temperature,
+        auto_judge,
+    )
+    .await;
+    if let Some(prefix) = &thinking.params.system_prompt_prefix {
+        history[0].content = format!("{prefix}\n\n{}", history[0].content);
     }
 
     let use_draft_streaming = target_channel
@@ -51964,7 +51969,7 @@ api_key = "other-key"
             "explain the tradeoff",
             &config,
             Some(0.5),
-            None,
+            std::future::ready(None),
         )
         .await;
 
@@ -51990,7 +51995,7 @@ api_key = "other-key"
             "explain briefly",
             &config,
             Some(0.5),
-            None,
+            std::future::ready(None),
         )
         .await;
 
@@ -52011,8 +52016,15 @@ api_key = "other-key"
             auto: true,
             ..ThinkingConfig::default()
         };
-        let resolved =
-            resolve_channel_thinking(None, None, "thanks!", &config, Some(0.5), None).await;
+        let resolved = resolve_channel_thinking(
+            None,
+            None,
+            "thanks!",
+            &config,
+            Some(0.5),
+            std::future::ready(None),
+        )
+        .await;
 
         assert_eq!(
             resolved.params,
