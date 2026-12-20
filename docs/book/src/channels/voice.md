@@ -48,6 +48,8 @@ The agent doesn't send audio anywhere; wake detection is local. Only post-wake s
 
 > **OpenAI-compatible TTS requires `model`.** OpenAI retires its legacy Speech API models (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) on **2027-01-06**, and the provider no longer falls back to `tts-1`. Set `providers.tts.openai.<alias>.model` explicitly for an OpenAI-compatible endpoint (for example a self-hosted Kokoro-FastAPI, openedai-speech, or Groq endpoint); entries without it are skipped and reported by `zeroclaw doctor`.
 
+Piper speaks Piper's own HTTP API (`POST /synthesize` on Piper's server, default `http://127.0.0.1:5000/synthesize`; override with `uri`). Start it with `python3 -m piper_tts.http_server -m <voice>` (install `piper-tts[http]`) and set `voice` to the Piper voice name if needed. An OpenAI-compatible wrapper such as openedai-speech should be configured through the `openai` family with its `uri` and an explicit `model` instead.
+
 ---
 
 ## Latency budget

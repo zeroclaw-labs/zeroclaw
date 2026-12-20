@@ -7424,7 +7424,7 @@ pub enum PiperTtsEndpoint {
 impl TtsEndpoint for PiperTtsEndpoint {
     fn uri(&self) -> &'static str {
         match self {
-            Self::LocalDefault => "http://127.0.0.1:5000/v1/audio/speech",
+            Self::LocalDefault => "http://127.0.0.1:5000/synthesize",
         }
     }
 }
