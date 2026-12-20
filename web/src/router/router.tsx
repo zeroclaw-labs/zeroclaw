@@ -14,6 +14,7 @@ import {
   Integrations,
   Logs,
   Pairing,
+  Plugins,
   Quickstart,
   RunDetail,
   Runs,
@@ -43,6 +44,7 @@ export const Router = () => (
         <Route path="/agent" element={<Navigate to="/agents" replace />} />
         <Route path="/agents" element={<AgentsList />} />
         <Route path="/agent/:alias" element={<AgentChat />} />
+        <Route path="/agent/:alias/new" element={<AgentChat />} />
         <Route path="/agent/:alias/workspace" element={<AgentWorkspaceExplorer />} />
         <Route path="/tools" element={<Tools />} />
         <Route path="/cron" element={<Cron />} />
@@ -54,6 +56,7 @@ export const Router = () => (
         <Route path="/runs" element={<Runs />} />
         <Route path="/runs/:sop/:runId" element={<RunDetail />} />
         <Route path="/integrations" element={<Integrations />} />
+        <Route path="/plugins" element={<Plugins />} />
         <Route path="/memory" element={<Navigate to="/?tab=memories" replace />} />
         <Route path="/config" element={<Config />} />
         <Route path="/config/:section" element={<Config />} />

@@ -256,16 +256,15 @@ async fn channel_listen_produces_correct_identity_fields() {
 }
 
 #[tokio::test]
-async fn channel_send_reply_uses_sender_from_listen() {
+async fn channel_send_reply_uses_reply_target_from_listen() {
     let channel = CapturingChannel::new();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
-    // Simulate: listen() → receive message → send reply using sender
     channel.listen(tx).await.unwrap();
     let incoming = rx.recv().await.expect("should receive message");
 
     // Reply should go to the reply_target, not sender
-    let reply = SendMessage::new("reply content", &incoming.reply_target);
+    let reply = SendMessage::reply_to(&incoming, "reply content");
     channel.send(&reply).await.unwrap();
 
     let sent = channel.sent_messages();

@@ -35,6 +35,7 @@ pub enum AliasSource {
     SkillBundles,
     KnowledgeBundles,
     McpBundles,
+    McpServers,
 }
 
 impl AliasSource {
@@ -51,6 +52,7 @@ impl AliasSource {
             Self::SkillBundles => "skill_bundles",
             Self::KnowledgeBundles => "knowledge_bundles",
             Self::McpBundles => "mcp_bundles",
+            Self::McpServers => "mcp.servers",
         }
     }
 
@@ -82,6 +84,13 @@ pub enum PropKind {
     StringArray,
     ObjectArray,
     Object,
+    /// Container row for a `#[secret] HashMap<String, String>` field (MCP
+    /// `env`/`headers`, provider `extra_headers`, …). The row exists so
+    /// surfaces can offer "add key" even when the map is empty; its display
+    /// value lists key names only, never values. Individual entries are the
+    /// `<path>.<KEY>` rows: set one to add/replace it, set it to the empty
+    /// string (`config delete`) to remove it.
+    SecretMap,
 }
 
 /// Maps Rust types to PropKind at compile time.
@@ -243,9 +252,6 @@ impl HasPropKind for crate::schema::DelegateExecutionMode {
 impl HasPropKind for Vec<crate::schema::DelegateTargetConfig> {
     const PROP_KIND: PropKind = PropKind::ObjectArray;
 }
-impl HasPropKind for Vec<crate::schema::NevisRoleMappingConfig> {
-    const PROP_KIND: PropKind = PropKind::ObjectArray;
-}
 impl HasPropKind for Vec<crate::schema::PeripheralBoardConfig> {
     const PROP_KIND: PropKind = PropKind::ObjectArray;
 }
@@ -352,6 +358,23 @@ impl std::fmt::Display for ConfigTab {
     }
 }
 
+/// Setup information for a field required by a covered configuration contract.
+/// Absence of this metadata means the requirement is unknown.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConfigFieldSetup {
+    pub missing: bool,
+}
+
+/// Potential application mechanism, not evidence of consumer adoption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationCapability {
+    #[default]
+    ReloadRequired,
+    ModelProviderRefresh,
+}
+
 /// Describes a single property field discovered via `#[derive(Configurable)]`.
 #[derive(Clone)]
 pub struct PropFieldInfo {
@@ -382,15 +405,20 @@ pub struct PropFieldInfo {
     pub derived_from_secret: bool,
     /// Explicit security classification for credential-shaped surfaces.
     pub credential_class: Option<CredentialSurfaceClass>,
+    /// Conservative schema-owned application capability.
+    pub application: ApplicationCapability,
     /// Tab grouping for this field. `ConfigTab::None` when the field has
     /// no tab annotation (flat display, no tab bar).
     pub tab: ConfigTab,
-    /// Alias namespace for `PropKind::AliasRef` fields; `None` otherwise.
+    /// Alias namespace for reference scalars and arrays; `None` for ordinary values.
     pub alias_source: Option<AliasSource>,
     /// Whether this field is marked `#[multiline]`, a hint that surfaces
     /// should render a multi-line text area (e.g. a PEM key body) rather
     /// than a single-line input.
     pub multiline: bool,
+    /// Derived from typed config independently of secret display masking. Present only
+    /// for fields required by a covered setup contract.
+    pub setup: Option<ConfigFieldSetup>,
 }
 
 impl PropKind {
@@ -408,6 +436,7 @@ impl PropKind {
             Self::StringArray => "string_array",
             Self::ObjectArray => "object_array",
             Self::Object => "object",
+            Self::SecretMap => "secret_map",
         }
     }
 }
@@ -425,6 +454,7 @@ impl std::fmt::Debug for PropFieldInfo {
             .field("kind", &self.kind)
             .field("is_secret", &self.is_secret)
             .field("credential_class", &self.credential_class)
+            .field("application", &self.application)
             .field("tab", &self.tab)
             .finish_non_exhaustive()
     }
@@ -858,6 +888,9 @@ pub struct ConfigFieldEntry {
     /// instead of a single-line input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiline: bool,
+    /// A present entry identifies a required field. Absence is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<ConfigFieldSetup>,
 }
 
 impl ConfigFieldEntry {
@@ -891,14 +924,14 @@ impl ConfigFieldEntry {
             tab: info.tab,
             alias_source: info.alias_source,
             multiline: info.multiline,
+            setup: info.setup,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct NestedOptionEntry {
-    /// snake_case field name on the parent struct (e.g. `"telegram"`,
-    /// `"voice_duplex"`).
+    /// snake_case field name on the parent struct (e.g. `"telegram"`).
     pub field: &'static str,
     /// `true` when the parent struct's field is `Some(_)`.
     pub present: bool,
@@ -913,8 +946,9 @@ pub struct NestedOptionEntry {
 
 /// One row emitted by the `Configurable` derive's `integration_descriptor()`
 /// method on structs annotated with `#[integration(...)]`. Used for nested
-/// toggleable configs (e.g. `BrowserConfig`, `CronConfig`) where the
-/// integration is "active" iff a named bool field on the struct is `true`.
+/// toggleable configs (e.g. `GoogleWorkspaceConfig`, `BrowserConfig`) where the
+/// integration is "active" iff a named bool field (`status_field`) or a named
+/// method (`status_method`) on the struct returns `true`.
 #[derive(Debug, Clone, Copy)]
 pub struct IntegrationDescriptor {
     pub display_name: &'static str,
@@ -1201,5 +1235,121 @@ mod resource_key_tests {
                  resource id, so it must not be marked #[resource_key]"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod alias_metadata_tests {
+    use super::{AliasSource, PropKind};
+    use crate::schema::{Config, McpServerConfig};
+
+    fn config_with_aliases() -> Config {
+        let mut config = Config::default();
+        for (section, alias) in [
+            ("providers.models.openai", "primary"),
+            ("channels.telegram", "work"),
+            ("agents", "assistant"),
+            ("peer_groups", "team"),
+            ("skill_bundles", "skills"),
+            ("knowledge_bundles", "knowledge"),
+            ("mcp_bundles", "tools"),
+        ] {
+            config
+                .create_map_key(section, alias)
+                .expect("fixture alias should be created");
+        }
+        config.mcp.servers.push(McpServerConfig {
+            name: "docs".to_string(),
+            ..McpServerConfig::default()
+        });
+        config
+    }
+
+    #[test]
+    fn config_reference_arrays_declare_canonical_sources() {
+        let fields = config_with_aliases().prop_fields();
+        for (name, source) in [
+            ("agents.assistant.skill_bundles", AliasSource::SkillBundles),
+            (
+                "agents.assistant.knowledge_bundles",
+                AliasSource::KnowledgeBundles,
+            ),
+            ("agents.assistant.mcp_bundles", AliasSource::McpBundles),
+            ("mcp_bundles.tools.servers", AliasSource::McpServers),
+            ("mcp_bundles.tools.exclude", AliasSource::McpServers),
+        ] {
+            let field = fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("missing generated field {name}"));
+            assert_eq!(field.kind, PropKind::StringArray, "{name}");
+            assert_eq!(field.alias_source, Some(source), "{name}");
+            let entry = super::ConfigFieldEntry::from_prop_field(field.clone(), false);
+            assert_eq!(entry.alias_source, Some(source), "wire entry for {name}");
+        }
+    }
+
+    #[test]
+    fn unannotated_config_arrays_keep_the_text_editor() {
+        let fields = config_with_aliases().prop_fields();
+        for name in [
+            "providers.models.openai.primary.fallback",
+            "agents.assistant.channels",
+            "peer_groups.team.agents",
+            "providers.models.openai.primary.fallback_models",
+            "peer_groups.team.external_peers",
+            "peer_groups.team.ignore",
+            "mcp.servers.docs.args",
+            "mcp.servers.docs.pinned_resources",
+        ] {
+            let field = fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("missing generated field {name}"));
+            assert_eq!(field.kind, PropKind::StringArray, "{name}");
+            assert_eq!(field.alias_source, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn alias_resolver_reads_live_reference_namespaces() {
+        let mut config = config_with_aliases();
+        for (source, expected) in [
+            (AliasSource::ModelProviders, "openai.primary"),
+            (AliasSource::Channels, "telegram.work"),
+            (AliasSource::Agents, "assistant"),
+            (AliasSource::SkillBundles, "skills"),
+            (AliasSource::KnowledgeBundles, "knowledge"),
+            (AliasSource::McpBundles, "tools"),
+            (AliasSource::McpServers, "docs"),
+        ] {
+            assert_eq!(
+                config.resolve_alias_source(source),
+                vec![expected.to_string()]
+            );
+        }
+        config.mcp.servers.push(McpServerConfig {
+            name: "a-search".to_string(),
+            ..McpServerConfig::default()
+        });
+        assert_eq!(
+            config.resolve_alias_source(AliasSource::McpServers),
+            ["a-search", "docs"]
+        );
+        config.mcp.servers[0].name = "z_docs".to_string();
+        assert_eq!(
+            config.resolve_alias_source(AliasSource::McpServers),
+            ["a-search", "z_docs"]
+        );
+        config.mcp.servers.clear();
+        assert!(
+            config
+                .resolve_alias_source(AliasSource::McpServers)
+                .is_empty()
+        );
+        assert_eq!(
+            serde_json::to_value(AliasSource::McpServers).unwrap(),
+            "mcp_servers"
+        );
     }
 }

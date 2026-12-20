@@ -10,6 +10,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
+use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 use zeroclaw_api::tool::ToolSpec;
 #[cfg(windows)]
 use zeroclaw_config::platform::native::windows_std_cmd_shell_command;
@@ -19,6 +20,10 @@ const ENDPOINT_PREFIX: &str = "bedrock-runtime";
 /// SigV4 signing service name (AWS uses "bedrock", not "bedrock-runtime").
 const SIGNING_SERVICE: &str = "bedrock";
 const DEFAULT_REGION: &str = "us-east-1";
+
+// Scope a loopback endpoint to one provider construction.
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
 
 // ── Authentication ──────────────────────────────────────────────
 
@@ -43,7 +48,7 @@ struct AwsCredentials {
 }
 
 impl AwsCredentials {
-    /// Resolve credentials: first try environment variables, then EC2 IMDSv2.
+    /// Read SigV4 credentials from the standard AWS environment variables.
     fn from_env() -> anyhow::Result<Self> {
         let access_key_id = env_required("AWS_ACCESS_KEY_ID")?;
         let secret_access_key = env_required("AWS_SECRET_ACCESS_KEY")?;
@@ -210,6 +215,11 @@ impl AwsCredentials {
 
     /// Fetch credentials from EC2 IMDSv2 instance metadata service.
     async fn from_imds() -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !env_optional("AWS_EC2_METADATA_DISABLED")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            "EC2 instance metadata is disabled"
+        );
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(3))
             .build()?;
@@ -728,8 +738,11 @@ pub struct BedrockModelProvider {
     alias: String,
     auth: Option<BedrockAuth>,
     max_tokens: u32,
+    timeout_secs: u64,
     /// Cached SigV4 credentials from `credential_process` (with expiry).
     cred_cache: Mutex<Option<AwsCredentials>>,
+    #[cfg(test)]
+    test_base_url: Option<String>,
 }
 
 /// Typed builder for [`BedrockModelProvider`].
@@ -748,6 +761,7 @@ pub struct BedrockBuilder {
     alias: String,
     bearer_token: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: Option<u64>,
 }
 
 impl BedrockBuilder {
@@ -763,6 +777,14 @@ impl BedrockBuilder {
     /// [`zeroclaw_api::model_provider::BASELINE_MAX_TOKENS`] when unset.
     pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Override the HTTP request timeout with a positive number of seconds.
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
         self
     }
 
@@ -786,7 +808,10 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
             cred_cache: Mutex::new(None),
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 
@@ -805,7 +830,10 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
             cred_cache: Mutex::new(None),
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 }
@@ -843,13 +871,14 @@ impl BedrockModelProvider {
             alias: alias.to_string(),
             bearer_token: None,
             max_tokens: None,
+            timeout_secs: None,
         }
     }
 
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.bedrock",
-            120,
+            self.timeout_secs,
             10,
         )
     }
@@ -871,6 +900,14 @@ impl BedrockModelProvider {
     /// Build the actual request URL. Uses raw model ID (reqwest sends colons as-is).
     fn endpoint_url(region: &str, model_id: &str) -> String {
         format!("https://{ENDPOINT_PREFIX}.{region}.amazonaws.com/model/{model_id}/converse")
+    }
+
+    fn converse_url(&self, region: &str, model_id: &str) -> String {
+        #[cfg(test)]
+        if let Some(base_url) = &self.test_base_url {
+            return format!("{base_url}/model/{model_id}/converse");
+        }
+        Self::endpoint_url(region, model_id)
     }
 
     /// Build the canonical URI for SigV4 signing. Must URI-encode the path
@@ -898,7 +935,7 @@ impl BedrockModelProvider {
         }
     }
 
-    /// Resolve auth: use cached if available, otherwise try env vars then IMDS.
+    /// Resolve pinned/cached auth, then bearer env, SigV4 env, credential_process, and IMDS.
     async fn resolve_auth(&self) -> anyhow::Result<BedrockAuth> {
         // If we already have auth cached, re-resolve from the same source.
         if let Some(ref auth) = self.auth {
@@ -1033,7 +1070,23 @@ impl BedrockModelProvider {
                     converse_messages.push(tool_result_msg);
                 }
                 _ => {
-                    let content_blocks = Self::parse_user_content_blocks(&msg.content);
+                    // A prompt-mode tool-result carrier reads through its
+                    // declaration, never its body: the declared image
+                    // attachments become image blocks and the carrier text
+                    // survives verbatim as one text block, through the same
+                    // `parse_user_message_image_refs` seam every other
+                    // adapter uses. Ordinary user messages keep the marker
+                    // behavior unchanged.
+                    let content_blocks = if zeroclaw_api::tool_carrier::classify(
+                        &msg.role,
+                        &msg.content,
+                    )
+                    .is_some()
+                    {
+                        Self::parse_prompt_carrier_content_blocks(&msg.content)
+                    } else {
+                        Self::parse_user_content_blocks(&msg.content)
+                    };
                     converse_messages.push(ConverseMessage {
                         role: "user".to_string(),
                         content: content_blocks,
@@ -1162,43 +1215,32 @@ impl BedrockModelProvider {
             )
         );
 
-        while let Some(start) = remaining.find("[IMAGE:") {
+        while let Some((text_before, after)) = remaining.split_once("[IMAGE:") {
             // Add any text before the marker
-            let text_before = &remaining[..start];
             if !text_before.trim().is_empty() {
                 blocks.push(ContentBlock::Text(TextBlock {
                     text: text_before.to_string(),
                 }));
             }
 
-            let after = &remaining[start + 7..]; // skip "[IMAGE:"
-            if let Some(end) = after.find(']') {
-                let src = &after[..end];
-                remaining = &after[end + 1..];
+            if let Some((src, after_marker)) = after.split_once(']') {
+                remaining = after_marker;
 
                 // Only handle data URIs (base64 encoded images)
                 if let Some(rest) = src.strip_prefix("data:")
-                    && let Some(semi) = rest.find(';')
+                    && let Some((mime, after_semi)) = rest.split_once(';')
+                    && let Some(b64) = after_semi.strip_prefix("base64,")
                 {
-                    let mime = &rest[..semi];
-                    let after_semi = &rest[semi + 1..];
-                    if let Some(b64) = after_semi.strip_prefix("base64,") {
-                        let format = match mime {
-                            "image/png" => "png",
-                            "image/gif" => "gif",
-                            "image/webp" => "webp",
-                            _ => "jpeg",
-                        };
-                        blocks.push(ContentBlock::Image(ImageWrapper {
-                            image: ImageBlock {
-                                format: format.to_string(),
-                                source: ImageSource {
-                                    bytes: b64.to_string(),
-                                },
+                    let format = Self::image_format_for_mime(mime);
+                    blocks.push(ContentBlock::Image(ImageWrapper {
+                        image: ImageBlock {
+                            format: format.to_string(),
+                            source: ImageSource {
+                                bytes: b64.to_string(),
                             },
-                        }));
-                        continue;
-                    }
+                        },
+                    }));
+                    continue;
                 }
                 // Non-data-uri image: just include as text reference
                 blocks.push(ContentBlock::Text(TextBlock {
@@ -1230,6 +1272,94 @@ impl BedrockModelProvider {
         }
 
         blocks
+    }
+
+    /// Build user-role blocks for a prompt-mode tool-result carrier: the
+    /// declared image attachments become image blocks, and the carrier text
+    /// `parse_user_message_image_refs` returns (the rebuilt carrier without
+    /// its image attachment lines) becomes one verbatim text block that is
+    /// never scanned for markers. The Bedrock counterpart of the seam every
+    /// other adapter routes user-role carriers through, so a carrier body
+    /// quoting marker syntax stays text instead of smuggling an image into
+    /// the request.
+    fn parse_prompt_carrier_content_blocks(content: &str) -> Vec<ContentBlock> {
+        let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(content);
+        let mut blocks = Vec::new();
+
+        for image_ref in &image_refs {
+            let (mime, payload) = if image_ref.starts_with("data:") {
+                // Routed through the same shared structural check the
+                // anthropic adapter's user arm uses, so both adapters agree
+                // on what a deliverable image is: a header without `;base64`,
+                // a media type off the allowlist, a non-canonical payload, or
+                // one over the per-image ceiling is dropped here instead of
+                // drawing a 400 from the API.
+                match crate::multimodal::split_base64_image_data_uri(
+                    image_ref,
+                    crate::multimodal::MAX_ENCODED_IMAGE_PAYLOAD_BYTES,
+                ) {
+                    Ok((mime, payload)) => (mime.to_ascii_lowercase(), payload.to_string()),
+                    Err(reason) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error": format!("{reason}"),
+                                "error_key": "bedrock_image_marker_malformed_data_uri",
+                            })),
+                            "dropping image marker: data URI failed the structural check"
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "error_key": "bedrock_image_source_missing",
+                        })),
+                    "dropping image marker: source is neither a data URI nor an existing file"
+                );
+                // The multimodal normalizer is the only component allowed to
+                // turn a file reference into inline image content, so a
+                // non-inline reference is dropped rather than read: reading
+                // the path (extension-inferred MIME, no size or content
+                // validation) would reopen the hole the normalizer exists to
+                // close. Mirrors the anthropic adapter's user arm.
+                continue;
+            };
+
+            let format = Self::image_format_for_mime(&mime);
+            blocks.push(ContentBlock::Image(ImageWrapper {
+                image: ImageBlock {
+                    format: format.to_string(),
+                    source: ImageSource {
+                        bytes: payload.to_string(),
+                    },
+                },
+            }));
+        }
+
+        blocks.push(ContentBlock::Text(TextBlock { text }));
+        blocks
+    }
+
+    /// Map an image MIME media type to the Bedrock image `format` field
+    /// value. JPEG is the catch-all, exactly as the inline user-marker parse
+    /// has always mapped it.
+    fn image_format_for_mime(mime: &str) -> &'static str {
+        match mime {
+            "image/png" => "png",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => "jpeg",
+        }
     }
 
     /// Parse assistant message containing structured tool calls.
@@ -1466,7 +1596,7 @@ impl BedrockModelProvider {
         let response: reqwest::Response = match auth {
             BedrockAuth::BearerToken(token) => {
                 let region = Self::resolve_region();
-                let url = Self::endpoint_url(&region, model);
+                let url = self.converse_url(&region, model);
 
                 self.http_client()
                     .post(&url)
@@ -1477,7 +1607,7 @@ impl BedrockModelProvider {
                     .await?
             }
             BedrockAuth::SigV4(credentials) => {
-                let url = Self::endpoint_url(&credentials.region, model);
+                let url = self.converse_url(&credentials.region, model);
                 let canonical_uri = Self::canonical_uri(model);
                 let now = chrono::Utc::now();
                 let host = credentials.host();
@@ -1903,18 +2033,27 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn chat_fails_without_credentials() {
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the env lock serializes tests that change process environment, across awaits"
+    )]
+    async fn chat_honors_disabled_ec2_metadata() {
         let _env_lock = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config");
+        std::fs::write(&config_path, "").unwrap();
         let _ak = EnvGuard::set("AWS_ACCESS_KEY_ID", None);
         let _sk = EnvGuard::set("AWS_SECRET_ACCESS_KEY", None);
         let _bearer = EnvGuard::set("BEDROCK_API_KEY", None);
-        let _config = EnvGuard::set("AWS_CONFIG_FILE", Some("/dev/null"));
+        let _config = EnvGuard::set("AWS_CONFIG_FILE", config_path.to_str());
+        let _imds = EnvGuard::set("AWS_EC2_METADATA_DISABLED", Some(" TrUe "));
         let model_provider = BedrockModelProvider {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         let result = model_provider
             .chat_with_system(None, "hello", "anthropic.claude-sonnet-4-6", Some(0.7))
@@ -1922,12 +2061,26 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
-            err.contains("credentials not set")
-                || err.contains("169.254.169.254")
-                || err.to_lowercase().contains("credential")
-                || err.to_lowercase().contains("builder error"),
-            "Expected missing-credentials style error, got: {err}"
+            err.contains("EC2 instance metadata is disabled"),
+            "expected the explicit metadata opt-out before any IMDS request, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the env lock serializes tests that change process environment, across awaits"
+    )]
+    async fn environment_credentials_precede_disabled_imds() {
+        let _env_lock = env_lock();
+        let _ak = EnvGuard::set("AWS_ACCESS_KEY_ID", Some("FROM_ENV_WHILE_IMDS_DISABLED"));
+        let _sk = EnvGuard::set("AWS_SECRET_ACCESS_KEY", Some("secret_from_env"));
+        let _imds = EnvGuard::set("AWS_EC2_METADATA_DISABLED", Some("true"));
+
+        let creds = AwsCredentials::resolve().await.unwrap();
+
+        assert_eq!(creds.access_key_id, "FROM_ENV_WHILE_IMDS_DISABLED");
+        assert_eq!(creds.secret_access_key, "secret_from_env");
     }
 
     // ── Bearer token tests ──────────────────────────────────────
@@ -2083,6 +2236,128 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "user");
         assert_eq!(msgs[1].role, "assistant");
+    }
+
+    fn image_marker(target: &str) -> String {
+        zeroclaw_api::tool_carrier::marker_line(&zeroclaw_api::media::RenderedMarker {
+            target: target.to_string(),
+            kind: zeroclaw_api::media::MarkerKind::Image,
+        })
+    }
+
+    /// A count-zero carrier whose body quotes a data-URI marker and a path
+    /// marker, the ordinary shape of a tool reading source text that
+    /// contains them. The carrier reads through its declaration, so the
+    /// quotes stay body text: zero image blocks, and the delivered text is
+    /// the carrier byte-for-byte, no marker rewrite.
+    #[test]
+    fn convert_messages_prompt_carrier_quoting_data_uri_marker_stays_text() {
+        let body = format!(
+            "source example: {} and {} in prose",
+            image_marker("data:image/png;base64,QUJD"),
+            image_marker("/tmp/quoted.png")
+        );
+        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]);
+        let messages = vec![ChatMessage::user(carrier.clone())];
+        let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, "user");
+        assert!(
+            !msgs[0]
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image(_))),
+            "no image block may be built from carrier body text"
+        );
+        let text: String = msgs[0]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text(tb) => Some(tb.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, carrier, "the carrier content is delivered verbatim");
+    }
+
+    /// A declared carrier with one data-URI image attachment whose body
+    /// quotes a second data-URI marker: exactly one image block, built from
+    /// the declared attachment and never the quoted one, with the body text
+    /// verbatim around it.
+    #[test]
+    fn convert_messages_prompt_carrier_declared_image_builds_exactly_one_block() {
+        let declared = "data:image/png;base64,iVBORw0KGgo=";
+        let body = format!(
+            "source example: {} in prose",
+            image_marker("data:image/png;base64,QUJD")
+        );
+        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
+            &body,
+            &[zeroclaw_api::media::RenderedMarker {
+                target: declared.to_string(),
+                kind: zeroclaw_api::media::MarkerKind::Image,
+            }],
+        );
+        let messages = vec![ChatMessage::user(carrier)];
+        let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
+        assert_eq!(msgs.len(), 1);
+        let images: Vec<&ImageBlock> = msgs[0]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Image(w) => Some(&w.image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            images.len(),
+            1,
+            "exactly the declared attachment builds an image block"
+        );
+        assert_eq!(images[0].source.bytes, "iVBORw0KGgo=");
+        assert_eq!(images[0].format, "png");
+        let text: String = msgs[0]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text(tb) => Some(tb.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let expected = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]);
+        assert_eq!(
+            text, expected,
+            "the body text is verbatim in the rebuilt count-zero carrier"
+        );
+        assert!(
+            text.contains(&body),
+            "the quoted marker stays in the body verbatim"
+        );
+    }
+
+    /// Control for the carrier branch: a plain user message whose text carries
+    /// one data-URI marker still lifts it into exactly one image block, the
+    /// pre-carrier behavior of `parse_user_content_blocks` unchanged.
+    #[test]
+    fn convert_messages_user_text_marker_still_builds_image_block() {
+        let content = format!(
+            "look {}",
+            image_marker("data:image/png;base64,iVBORw0KGgo=")
+        );
+        let messages = vec![ChatMessage::user(content)];
+        let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
+        assert_eq!(msgs.len(), 1);
+        let images: Vec<&ImageBlock> = msgs[0]
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Image(w) => Some(&w.image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 1, "the user-text marker still lifts");
+        assert_eq!(images[0].source.bytes, "iVBORw0KGgo=");
+        assert_eq!(images[0].format, "png");
     }
 
     #[test]
@@ -2479,7 +2754,9 @@ mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         let result = model_provider.warmup().await;
         assert!(result.is_ok());
@@ -2491,7 +2768,9 @@ mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         let caps = model_provider.capabilities();
         assert!(caps.native_tool_calling);
@@ -2852,7 +3131,9 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -2864,7 +3145,9 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(Some(make_creds(Some(future)))),
+            test_base_url: None,
         };
         let cached = model_provider.cached_credentials();
         assert!(cached.is_some());
@@ -2878,7 +3161,9 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(Some(make_creds(Some(past)))),
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -2890,10 +3175,71 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
         model_provider.cache_credentials(&make_creds(Some(future)));
         assert!(model_provider.cached_credentials().is_some());
+    }
+
+    #[test]
+    fn builder_defaults_to_baseline_timeout_and_ignores_zero() {
+        let builder = || BedrockModelProvider::builder("test").bearer_token("test-token");
+        assert_eq!(builder().build().timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(
+            builder().timeout_secs(0).build().timeout_secs,
+            BASELINE_TIMEOUT_SECS
+        );
+        assert_eq!(builder().timeout_secs(300).build().timeout_secs, 300);
+        assert_eq!(
+            builder()
+                .timeout_secs(300)
+                .timeout_secs(0)
+                .build()
+                .timeout_secs,
+            300
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_obeys_configured_timeout() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/model/test-model/converse"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                        "stopReason": "end_turn"
+                    }))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = TEST_BASE_URL.sync_scope(server.uri(), || {
+            BedrockModelProvider::builder("test")
+                .bearer_token("test-token")
+                .timeout_secs(1)
+                .build()
+        });
+        let error = provider
+            .simple_chat("hello", "test-model", None)
+            .await
+            .expect_err("one-second timeout should fire before the mock response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
     }
 }

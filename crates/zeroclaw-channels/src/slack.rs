@@ -10,10 +10,11 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::time::Instant as TokioInstant;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use zeroclaw_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, ProgressEvent,
-    SendMessage,
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, ListenerHealth,
+    ProgressEvent, SendMessage,
 };
 use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_runtime::i18n;
@@ -119,17 +120,35 @@ fn installation_method_cooldowns(bot_token: &str) -> MethodCooldowns {
     created
 }
 
+#[derive(Clone, Copy, Default)]
+enum SocketModeHealth {
+    #[default]
+    Pending,
+    ReceivingUntil(TokioInstant),
+    Unhealthy,
+}
+
+/// Mark the connection down even when the supervisor drops the listener future.
+struct SocketModeHealthGuard<'a>(&'a parking_lot::Mutex<SocketModeHealth>);
+
+impl Drop for SocketModeHealthGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = SocketModeHealth::Unhealthy;
+    }
+}
+
 /// Slack channel — polls conversations.history via Web API
-#[allow(clippy::struct_excessive_bools)]
 pub struct SlackChannel {
     bot_token: String,
     app_token: Option<String>,
+    /// The read loop publishes its inbound frame deadline for the supervisor.
+    socket_mode_health: parking_lot::Mutex<SocketModeHealth>,
     channel_ids: Vec<String>,
     /// The alias key under `[channels.slack.<alias>]` this handle is
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     thread_replies: bool,
     mention_only: bool,
@@ -201,6 +220,9 @@ pub struct SlackChannel {
     thread_context_max_messages_resolver: Arc<dyn Fn() -> usize + Send + Sync>,
     /// Use the newer `markdown` block type (richer formatting, 12k char limit).
     use_markdown_blocks: bool,
+    /// Accept `subtype = "bot_message"` posts from other Slack apps.
+    /// Off by default; see `SlackConfig::allow_bot_messages`.
+    allow_bot_messages: bool,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
     #[cfg(test)]
@@ -208,11 +230,17 @@ pub struct SlackChannel {
     /// Voice transcription config — when set, audio file attachments are
     /// downloaded, transcribed, and their text inlined into the message.
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager:
+        Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// Enable progressive draft message updates via `chat.update`.
     stream_drafts: bool,
     /// Minimum interval (ms) between draft edits to stay within Slack rate limits.
     draft_update_interval_ms: u64,
+    /// Resolves the current canonical `stream_reasoning` value on demand. This
+    /// is a resolver, not a cached copy, so config reload remains the source of
+    /// truth (see AGENTS.md "Single Source Of Truth").
+    stream_reasoning_resolver:
+        Arc<dyn Fn() -> zeroclaw_config::schema::StreamReasoningMode + Send + Sync>,
     /// Per-turn rate-limit tracker for draft edits.
     last_draft_edit: Mutex<HashMap<String, Instant>>,
     /// Maps lazy placeholder IDs to real Slack message timestamps.
@@ -230,6 +258,9 @@ pub struct SlackChannel {
     /// `Channel::self_handle` override reads it without an HTTP call so
     /// the guard runs on every inbound after the first.
     cached_bot_user_id: Mutex<Option<String>>,
+    /// This app's own `bot_id` from `auth.test`, used to drop the echoes of
+    /// our own posts once `allow_bot_messages` lets bot posts through.
+    cached_bot_id: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -281,6 +312,14 @@ const SLACK_HISTORY_MAX_JITTER_MS: u64 = 500;
 const SLACK_SOCKET_MODE_INITIAL_BACKOFF_SECS: u64 = 3;
 const SLACK_SOCKET_MODE_MAX_BACKOFF_SECS: u64 = 120;
 const SLACK_SOCKET_MODE_MAX_JITTER_MS: u64 = 500;
+#[cfg(not(test))]
+const SLACK_SOCKET_MODE_PING_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const SLACK_SOCKET_MODE_PING_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(not(test))]
+const SLACK_SOCKET_MODE_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(test)]
+const SLACK_SOCKET_MODE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 const SLACK_USER_CACHE_TTL_SECS: u64 = 6 * 60 * 60;
 const SLACK_ATTACHMENT_IMAGE_MAX_BYTES: usize = 5 * 1024 * 1024;
 const SLACK_ATTACHMENT_IMAGE_INLINE_FALLBACK_MAX_BYTES: usize = 512 * 1024;
@@ -340,19 +379,17 @@ fn parse_outbound_attachment_markers(
 ) -> (String, Vec<SlackOutboundAttachmentMarker>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_start) = message[cursor..].find('[') {
-        let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
 
-        let Some(rel_end) = message[start..].find(']') else {
-            cleaned.push_str(&message[start..]);
-            cursor = message.len();
+        let Some((marker_text, after_close)) = after_open.split_once(']') else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = start + rel_end;
-        let marker_text = &message[start + 1..end];
 
         let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
             let kind = SlackOutboundAttachmentKind::from_marker(kind.trim())?;
@@ -369,15 +406,14 @@ fn parse_outbound_attachment_markers(
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[start..=end]);
+            cleaned.push('[');
+            cleaned.push_str(marker_text);
+            cleaned.push(']');
         }
 
-        cursor = end + 1;
+        rest = after_close;
     }
-
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -386,10 +422,12 @@ fn extract_slack_ts(message_id: &str) -> &str {
     message_id
         .strip_prefix("slack_")
         .and_then(|rest| {
-            rest.find('.').map(|dot_pos| {
-                let underscore = rest[..dot_pos].rfind('_').unwrap_or(0);
-                &rest[underscore + 1..]
-            })
+            let (before_dot, _) = rest.split_once('.')?;
+            // With no `_` before the dot one byte is skipped. The reaction
+            // tool passes model-written ids, so that byte can be part of a
+            // character; such an id is passed through unparsed.
+            let skip = before_dot.rfind('_').map_or(1, |underscore| underscore + 1);
+            rest.get(skip..)
         })
         .unwrap_or(message_id)
 }
@@ -416,6 +454,71 @@ fn unicode_emoji_to_slack_name(emoji: &str) -> &str {
 /// Slack's `chat.update` is rate-limited to ~1 req/sec per channel.
 const SLACK_DRAFT_UPDATE_INTERVAL_MS: u64 = 1200;
 
+/// mrkdwn quote prefix for one line of reasoning in a streaming draft.
+const SLACK_REASONING_QUOTE_PREFIX: &str = "> ";
+
+/// Character cap for the reasoning shown in a Slack streaming draft. Bounds
+/// the quote block so the in-progress answer always keeps room in the message:
+/// `update_draft` keeps only the first [`SLACK_MESSAGE_MAX_CHARS`] bytes, so an
+/// unbounded reasoning trace (including reasoning accumulated across tool
+/// rounds) could otherwise push the answer out of the draft entirely.
+const SLACK_REASONING_DRAFT_MAX_CHARS: usize = 1_000;
+
+/// Render the model's reasoning as a mrkdwn quote above the in-progress answer
+/// for a streaming draft edit. Blank reasoning lines are dropped so the quote
+/// block stays contiguous. The reasoning is capped separately from the answer
+/// so a long trace can never crowd the answer out of the message; the combined
+/// string is then truncated by `update_draft`.
+fn slack_reasoning_draft_text(reasoning: &str, answer: &str) -> String {
+    let reasoning =
+        crate::util::truncate_with_ellipsis(reasoning.trim_end(), SLACK_REASONING_DRAFT_MAX_CHARS);
+    let mut out = String::new();
+    for line in reasoning.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        out.push_str(SLACK_REASONING_QUOTE_PREFIX);
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(answer);
+    out
+}
+
+/// Render the draft's reasoning slot under the mode resolved for this edit.
+///
+/// `full` keeps the quoted raw reasoning. `status` publishes only the liveness
+/// thinking line: the runtime's own tick when the turn already runs in status
+/// mode, otherwise the canonical first-round line. The latter matters for a
+/// live switch from `full` to `status` mid-turn — the runtime keeps emitting raw
+/// reasoning deltas for the rest of the turn, so the renderer is the boundary
+/// that must stop disclosing it.
+fn slack_reasoning_draft_text_for_mode(
+    mode: zeroclaw_config::schema::StreamReasoningMode,
+    reasoning: &str,
+    answer: &str,
+) -> String {
+    use zeroclaw_config::schema::StreamReasoningMode;
+    match mode {
+        StreamReasoningMode::Full => slack_reasoning_draft_text(reasoning, answer),
+        StreamReasoningMode::Status => {
+            // The tick carries its trailing newline; the predicate requires it.
+            let line = if zeroclaw_runtime::agent::loop_::is_thinking_status_text(reasoning) {
+                reasoning.trim_end().to_string()
+            } else {
+                zeroclaw_runtime::agent::loop_::thinking_status_text(0)
+                    .trim_end()
+                    .to_string()
+            };
+            format!("{line}\n\n{answer}")
+        }
+        StreamReasoningMode::Off => answer.to_string(),
+    }
+}
+
 /// Maximum text length for a single Slack message (approx 40k chars).
 const SLACK_MESSAGE_MAX_CHARS: usize = 40_000;
 
@@ -436,6 +539,17 @@ const SLACK_SUPPORTED_IMAGE_MIME_TYPES: &[&str] = &[
     "image/bmp",
 ];
 
+/// Resolved author of an inbound Slack message.
+///
+/// `is_bot` is the authorization-relevant half: bot-authored text may start a
+/// turn when the operator opts in, but it must never consume a pending
+/// human approval token. See `parse_approval_reply` call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InboundSender<'a> {
+    id: &'a str,
+    is_bot: bool,
+}
+
 impl SlackChannel {
     pub fn new(
         bot_token: String,
@@ -450,6 +564,7 @@ impl SlackChannel {
         Self {
             bot_token,
             app_token,
+            socket_mode_health: parking_lot::Mutex::default(),
             channel_ids,
             alias: alias.into(),
             peer_resolver,
@@ -470,6 +585,7 @@ impl SlackChannel {
                 zeroclaw_config::schema::DEFAULT_SLACK_THREAD_CONTEXT_MAX_MESSAGES
             }),
             use_markdown_blocks: false,
+            allow_bot_messages: false,
             proxy_url: None,
             #[cfg(test)]
             api_base_url: None,
@@ -477,12 +593,16 @@ impl SlackChannel {
             transcription_manager: None,
             stream_drafts: false,
             draft_update_interval_ms: SLACK_DRAFT_UPDATE_INTERVAL_MS,
+            stream_reasoning_resolver: Arc::new(|| {
+                zeroclaw_config::schema::StreamReasoningMode::Off
+            }),
             last_draft_edit: Mutex::new(HashMap::new()),
             lazy_draft_ts: tokio::sync::Mutex::new(HashMap::new()),
             cancel_reaction: None,
             pending_approvals: Arc::new(AsyncMutex::new(HashMap::new())),
             approval_timeout_secs: 300,
             cached_bot_user_id: Mutex::new(None),
+            cached_bot_id: Mutex::new(None),
         }
     }
 
@@ -560,6 +680,14 @@ impl SlackChannel {
         self
     }
 
+    /// Accept `subtype = "bot_message"` posts from other Slack apps (for
+    /// example Workflow Builder). Authorization still applies to the posting
+    /// app's bot ID.
+    pub fn with_allow_bot_messages(mut self, enabled: bool) -> Self {
+        self.allow_bot_messages = enabled;
+        self
+    }
+
     /// Set a per-channel proxy URL that overrides the global proxy config.
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url;
@@ -595,7 +723,7 @@ impl SlackChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -605,7 +733,7 @@ impl SlackChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -623,6 +751,27 @@ impl SlackChannel {
         self
     }
 
+    /// Supply the resolver for the streaming draft's reasoning visibility.
+    ///
+    /// The orchestrator resolves `[channels.slack.<alias>].stream_reasoning`
+    /// from the canonical live config per edit, so a published change reaches
+    /// the draft without a channel rebuild. `Off` (the default) leaves the
+    /// draft unchanged, `Status` shows a liveness-only thinking line and `Full`
+    /// renders the raw reasoning text as a quoted block above the in-progress
+    /// answer; the setting is only effective while `stream_drafts = true`.
+    pub fn with_stream_reasoning_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> zeroclaw_config::schema::StreamReasoningMode + Send + Sync>,
+    ) -> Self {
+        self.stream_reasoning_resolver = resolver;
+        self
+    }
+
+    /// Reasoning visibility for the streaming draft, resolved live.
+    fn stream_reasoning(&self) -> zeroclaw_config::schema::StreamReasoningMode {
+        (self.stream_reasoning_resolver)()
+    }
+
     /// Set the emoji reaction name that cancels an in-flight request.
     pub fn with_cancel_reaction(mut self, reaction: Option<String>) -> Self {
         self.cancel_reaction = reaction;
@@ -638,7 +787,7 @@ impl SlackChannel {
 
         let resp = self
             .http_client()
-            .post("https://slack.com/api/chat.delete")
+            .post(self.slack_api_url("chat.delete"))
             .bearer_auth(&self.bot_token)
             .json(&body)
             .send()
@@ -653,7 +802,7 @@ impl SlackChannel {
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
+                    .with_attrs(::serde_json::json!({"error": err})),
                 "chat.delete failed"
             );
         }
@@ -1048,7 +1197,12 @@ impl SlackChannel {
                 workspace.display()
             )
         })?;
-        let canonical_path = tokio::fs::canonicalize(path)
+        let (candidate, _) =
+            crate::util::check_workspace_attachment_path(path, workspace, &canonical_workspace)
+                .with_context(|| {
+                    format!("Slack outbound attachment path escapes workspace: {target}")
+                })?;
+        let canonical_path = tokio::fs::canonicalize(&candidate)
             .await
             .with_context(|| format!("Slack outbound attachment path not found: {target}"))?;
 
@@ -1367,9 +1521,29 @@ impl SlackChannel {
             .await
             .ok()?;
 
+        // `auth.test` returns the app's `bot_id` alongside the bot user id.
+        // Cache it so `inbound_sender_identity` can recognise our own posts
+        // when they echo back as `subtype = "bot_message"`. A blank value is
+        // not an identity: caching it would read as "known" everywhere and
+        // match none of our own posts, so leave the cache unset instead.
+        if let Some(bot_id) = resp
+            .get("bot_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && let Ok(mut guard) = self.cached_bot_id.lock()
+        {
+            *guard = Some(bot_id.to_string());
+        }
+
         resp.get("user_id")
             .and_then(|u| u.as_str())
             .map(String::from)
+    }
+
+    /// This app's cached `bot_id`, populated by `get_bot_user_id`.
+    fn own_bot_id(&self) -> Option<String> {
+        self.cached_bot_id.lock().ok().and_then(|g| g.clone())
     }
 
     /// Resolve the thread identifier for inbound Slack messages.
@@ -1414,12 +1588,11 @@ impl SlackChannel {
         if ids.is_empty() { None } else { Some(ids) }
     }
 
-    fn configured_app_token(&self) -> Option<String> {
+    fn configured_app_token(&self) -> Option<&str> {
         self.app_token
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
     }
 
     fn normalize_group_reply_allowed_sender_ids(sender_ids: Vec<String>) -> Vec<String> {
@@ -1555,9 +1728,7 @@ impl SlackChannel {
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(
-                        ::serde_json::json!({"error": format!("{}", err), "user_id": user_id})
-                    ),
+                    .with_attrs(::serde_json::json!({"error": err, "user_id": user_id})),
                 "users.info returned error for"
             );
             return None;
@@ -1631,6 +1802,102 @@ impl SlackChannel {
 
     fn is_supported_message_subtype(subtype: Option<&str>) -> bool {
         matches!(subtype, None | Some("file_share" | "thread_broadcast"))
+    }
+
+    /// Subtype gate for a channel that may also accept other apps' posts.
+    ///
+    /// Slack delivers Workflow Builder steps and app posts as
+    /// `subtype = "bot_message"` with no `user` field, so they fail both the
+    /// base subtype gate and the human-sender checks that follow it. Operators
+    /// opt in per channel with `allow_bot_messages`.
+    fn is_supported_message_subtype_with_bots(subtype: Option<&str>, allow_bots: bool) -> bool {
+        Self::is_supported_message_subtype(subtype)
+            || (allow_bots && subtype == Some("bot_message"))
+    }
+
+    /// Identity to authorize an inbound message under.
+    ///
+    /// Human posts carry `user`. A `bot_message` is always attributed to the
+    /// posting app's `bot_id` — that becomes the identity the peer allowlist
+    /// is matched against, even when the event also carries a `user` field —
+    /// enabling `allow_bot_messages` widens *which senders are considered*, it
+    /// does not skip authorization.
+    ///
+    /// Returns `None` when the message is one of our own posts (either the bot
+    /// user or this app's `bot_id`), which is what stops the agent replying to
+    /// itself once its own `chat.postMessage` echoes back as a bot post.
+    ///
+    /// A userless `bot_message` can only be told apart from our own echo by
+    /// comparing `bot_id` against this app's `bot_id`. Until that identity is
+    /// known (`auth.test` failed or omitted it), such posts are rejected: the
+    /// admission fails closed rather than risk re-entering on our own output.
+    /// That applies to every bot-authored event, including one that carries
+    /// `user` as well: `bot_user_id` is empty when `auth.test` returned no
+    /// user id, and an empty value matches nothing. For the same reason a
+    /// `bot_message` without a usable `bot_id` is rejected outright — there is
+    /// no `user` fallback, because the allowlist contract documents the `B...`
+    /// ID as the matching subject and a `user` entry must not stand in for an
+    /// unlisted or missing bot ID.
+    fn inbound_sender_identity<'a>(
+        message: &'a serde_json::Value,
+        bot_user_id: &str,
+        own_bot_id: Option<&str>,
+        allow_bots: bool,
+    ) -> Option<InboundSender<'a>> {
+        // Provenance comes from the subtype, not from which field supplied the
+        // identity: Slack may deliver a `bot_message` that *also* carries a
+        // `user`, and such a message must still be treated as bot-authored.
+        let is_bot = message.get("subtype").and_then(|v| v.as_str()) == Some("bot_message");
+
+        let user = message
+            .get("user")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default();
+        if is_bot {
+            // The opt-in admits `bot_message` posts, nothing else. Other
+            // events can carry a `bot_id` too (a bot-authored `file_share`,
+            // say) and already pass the subtype gate on their own merits;
+            // letting `bot_id` stand in for a sender there would silently
+            // widen the opt-in and make those events model-visible.
+            if !allow_bots {
+                return None;
+            }
+
+            // Our own identity is checked before any sender is resolved. The
+            // echo of our own post can arrive carrying `bot_id` alone or
+            // `user` and `bot_id` together, and only `bot_id` tells it apart
+            // from a foreign app reliably: `bot_user_id` is empty when
+            // `auth.test` returned no usable user id, and an empty value
+            // matches nothing. Without a known own `bot_id` there is nothing
+            // to compare against, so nothing bot-authored is admitted.
+            let own = own_bot_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            // A `bot_message` is authorized by the posting app's `bot_id`,
+            // never by a `user` it may also carry. Without a validated,
+            // non-empty `bot_id` the post cannot be attributed to an
+            // allowlisted app, so it is rejected here rather than falling
+            // back to `user`.
+            let bot_id = message
+                .get("bot_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            if bot_id == own {
+                return None;
+            }
+            if !user.is_empty() && user == bot_user_id {
+                return None;
+            }
+
+            return Some(InboundSender { id: bot_id, is_bot });
+        }
+
+        if user.is_empty() || user == bot_user_id {
+            return None;
+        }
+        Some(InboundSender { id: user, is_bot })
     }
 
     fn compose_incoming_content(text: String, attachment_blocks: Vec<String>) -> Option<String> {
@@ -2543,9 +2810,7 @@ impl SlackChannel {
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(
-                        ::serde_json::json!({"error": format!("{}", err), "file_id": file_id})
-                    ),
+                    .with_attrs(::serde_json::json!({"error": err, "file_id": file_id})),
                 "files.info returned error for"
             );
             return None;
@@ -3935,10 +4200,23 @@ impl SlackChannel {
             return true;
         }
 
-        if let Some(msg) = Self::parse_block_action_as_command(envelope, bot_user_id, &self.alias)
-            && tx.send(msg).await.is_err()
-        {
-            return false;
+        if let Some(msg) = Self::parse_block_action_as_command(envelope, bot_user_id, &self.alias) {
+            if !self.is_user_allowed(&msg.sender) {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "sender": msg.sender,
+                            "channel_id": msg.reply_target,
+                        })),
+                    "Slack block_actions command rejected for unauthorized user"
+                );
+                return true;
+            }
+            if tx.send(msg).await.is_err() {
+                return false;
+            }
         }
 
         true
@@ -3979,7 +4257,7 @@ impl SlackChannel {
             .get("user")
             .and_then(|u| u.get("id"))
             .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+            .filter(|id| !id.trim().is_empty())?;
 
         let channel_id = payload
             .get("channel")
@@ -4040,7 +4318,7 @@ impl SlackChannel {
 
         let resp = self
             .http_client()
-            .post("https://slack.com/api/apps.connections.open")
+            .post(self.slack_api_url("apps.connections.open"))
             .bearer_auth(app_token)
             .send()
             .await?;
@@ -4083,6 +4361,17 @@ impl SlackChannel {
             })
     }
 
+    async fn send_socket_mode_frame(
+        socket: &mut zeroclaw_config::schema::ProxiedWsStream,
+        frame: WsMessage,
+        deadline: TokioInstant,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout_at(deadline, socket.send(frame))
+            .await
+            .context("websocket send timed out")??;
+        Ok(())
+    }
+
     async fn listen_socket_mode(
         &self,
         tx: tokio::sync::mpsc::Sender<ChannelMessage>,
@@ -4100,6 +4389,7 @@ impl SlackChannel {
                     url
                 }
                 Err(e) => {
+                    *self.socket_mode_health.lock() = SocketModeHealth::Unhealthy;
                     let wait = Self::compute_socket_mode_retry_delay(open_url_attempt);
                     ::zeroclaw_log::record!(
                         WARN,
@@ -4117,18 +4407,25 @@ impl SlackChannel {
                 }
             };
 
-            let (ws_stream, _) = match zeroclaw_config::schema::ws_connect_with_proxy(
-                &ws_url,
-                "channel.slack",
-                self.proxy_url.as_deref(),
+            let connection = tokio::time::timeout(
+                SLACK_SOCKET_MODE_STALL_TIMEOUT,
+                zeroclaw_config::schema::ws_connect_with_proxy(
+                    &ws_url,
+                    "channel.slack",
+                    self.proxy_url.as_deref(),
+                ),
             )
-            .await
+            .await;
+            let (mut socket, _) = match connection
+                .context("Socket Mode: websocket connect timed out")
+                .flatten()
             {
                 Ok(connection) => {
                     socket_reconnect_attempt = 0;
                     connection
                 }
                 Err(e) => {
+                    *self.socket_mode_health.lock() = SocketModeHealth::Unhealthy;
                     let wait = Self::compute_socket_mode_retry_delay(socket_reconnect_attempt);
                     ::zeroclaw_log::record!(
                         WARN,
@@ -4151,53 +4448,66 @@ impl SlackChannel {
                 "Socket Mode: websocket connected"
             );
 
-            let (mut write, mut read) = ws_stream.split();
+            let health_guard = SocketModeHealthGuard(&self.socket_mode_health);
+            let connected_at = TokioInstant::now();
+            let first_frame_deadline = connected_at + SLACK_SOCKET_MODE_STALL_TIMEOUT;
+            let mut ping_at = connected_at + SLACK_SOCKET_MODE_PING_INTERVAL;
+            let mut max_age_at = None;
 
-            while let Some(frame) = read.next().await {
+            let disconnect_reason: String = loop {
+                let stall_at = match *self.socket_mode_health.lock() {
+                    SocketModeHealth::ReceivingUntil(deadline) => deadline,
+                    _ => first_frame_deadline,
+                };
+                let deadline = max_age_at.unwrap_or(stall_at).min(stall_at);
+                let frame = tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(deadline) => {
+                        break if max_age_at == Some(deadline) {
+                            "websocket reached maximum connection age".into()
+                        } else {
+                            "websocket stalled waiting for inbound frames".into()
+                        };
+                    }
+                    frame = socket.next() => frame,
+                    () = tokio::time::sleep_until(ping_at) => {
+                        let ping = WsMessage::Ping(Default::default());
+                        if let Err(e) = Self::send_socket_mode_frame(&mut socket, ping, deadline).await {
+                            break format!("ping send failed: {e}");
+                        }
+                        ping_at = TokioInstant::now() + SLACK_SOCKET_MODE_PING_INTERVAL;
+                        continue;
+                    }
+                };
+                let frame = match frame {
+                    Some(Ok(WsMessage::Close(_))) | None => {
+                        break "websocket closed by server".into();
+                    }
+                    Some(Err(e)) => break format!("websocket read failed: {e}"),
+                    Some(Ok(WsMessage::Frame(_))) => continue,
+                    Some(Ok(frame)) => frame,
+                };
+                let received_at = TokioInstant::now();
+                let stall_at = received_at + SLACK_SOCKET_MODE_STALL_TIMEOUT;
+                *self.socket_mode_health.lock() = SocketModeHealth::ReceivingUntil(stall_at);
+                ping_at = received_at + SLACK_SOCKET_MODE_PING_INTERVAL;
+
+                let deadline = max_age_at.unwrap_or(stall_at).min(stall_at);
                 let text = match frame {
-                    Ok(WsMessage::Text(text)) => text,
-                    Ok(WsMessage::Ping(payload)) => {
-                        if let Err(e) = write.send(WsMessage::Pong(payload)).await {
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                                "Socket Mode: pong send failed"
-                            );
-                            break;
+                    WsMessage::Text(text) => text,
+                    WsMessage::Ping(payload) => {
+                        if let Err(e) = Self::send_socket_mode_frame(
+                            &mut socket,
+                            WsMessage::Pong(payload),
+                            deadline,
+                        )
+                        .await
+                        {
+                            break format!("pong send failed: {e}");
                         }
                         continue;
                     }
-                    Ok(WsMessage::Close(_)) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                            "Socket Mode: websocket closed by server"
-                        );
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(e) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            "Socket Mode: websocket read failed"
-                        );
-                        break;
-                    }
+                    _ => continue,
                 };
 
                 let envelope: serde_json::Value = match serde_json::from_str(text.as_ref()) {
@@ -4219,18 +4529,14 @@ impl SlackChannel {
 
                 if let Some(envelope_id) = envelope.get("envelope_id").and_then(|v| v.as_str()) {
                     let ack = serde_json::json!({ "envelope_id": envelope_id });
-                    if let Err(e) = write.send(WsMessage::Text(ack.to_string().into())).await {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            "Socket Mode: ack send failed"
-                        );
-                        break;
+                    if let Err(e) = Self::send_socket_mode_frame(
+                        &mut socket,
+                        WsMessage::Text(ack.to_string().into()),
+                        deadline,
+                    )
+                    .await
+                    {
+                        break format!("ack send failed: {e}");
                     }
                 }
 
@@ -4238,14 +4544,17 @@ impl SlackChannel {
                     .get("type")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
+                if envelope_type == "hello" && max_age_at.is_none() {
+                    max_age_at = envelope
+                        .pointer("/debug_info/approximate_connection_time")
+                        .or_else(|| envelope.get("approximate_connection_time"))
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&seconds| seconds > 0)
+                        .and_then(|seconds| seconds.checked_mul(2))
+                        .and_then(|seconds| connected_at.checked_add(Duration::from_secs(seconds)));
+                }
                 if envelope_type == "disconnect" {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                        "Socket Mode: received disconnect event"
-                    );
-                    break;
+                    break "received disconnect event".into();
                 }
 
                 // Handle interactive payloads (block_actions from /config UI or approval buttons).
@@ -4359,7 +4668,7 @@ impl SlackChannel {
                     continue;
                 }
                 let subtype = event.get("subtype").and_then(|v| v.as_str());
-                if !Self::is_supported_message_subtype(subtype) {
+                if !Self::is_supported_message_subtype_with_bots(subtype, self.allow_bot_messages) {
                     continue;
                 }
 
@@ -4377,13 +4686,19 @@ impl SlackChannel {
                     continue;
                 }
 
-                let user = event
-                    .get("user")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if user.is_empty() || user == bot_user_id {
+                let own_bot_id = self.own_bot_id();
+                let Some(InboundSender {
+                    id: user,
+                    is_bot: sender_is_bot,
+                }) = Self::inbound_sender_identity(
+                    event,
+                    bot_user_id,
+                    own_bot_id.as_deref(),
+                    self.allow_bot_messages,
+                )
+                else {
                     continue;
-                }
+                };
                 let allowed_peers = (self.peer_resolver)();
                 if !crate::allowlist::is_user_allowed(
                     &allowed_peers,
@@ -4431,7 +4746,13 @@ impl SlackChannel {
                     continue;
                 };
 
-                if let Some((token, response)) = crate::util::parse_approval_reply(&normalized_text)
+                // Approvals are operator decisions. A bot may start a turn when
+                // the operator opts in, but must never consume a pending human
+                // approval token: permission to post must not become permission
+                // to authorize tool calls.
+                if !sender_is_bot
+                    && let Some((token, response)) =
+                        crate::util::parse_approval_reply(&normalized_text)
                     && crate::util::resolve_pending_approval(
                         &self.pending_approvals,
                         &token,
@@ -4473,15 +4794,17 @@ impl SlackChannel {
                 if tx.send(channel_msg).await.is_err() {
                     return Ok(());
                 }
-            }
+            };
 
+            drop(health_guard);
+            drop(socket);
             let wait = Self::compute_socket_mode_retry_delay(socket_reconnect_attempt);
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                 &format!(
-                    "Socket Mode: reconnecting in {:.3}s (attempt #{})...",
+                    "Socket Mode: {disconnect_reason}; reconnecting in {:.3}s (attempt #{})",
                     wait.as_secs_f64(),
                     socket_reconnect_attempt.saturating_add(1)
                 )
@@ -4547,12 +4870,13 @@ impl SlackChannel {
 
     fn compute_socket_mode_retry_delay(attempt: u32) -> Duration {
         let jitter_ms = Self::jitter_ms(SLACK_SOCKET_MODE_MAX_JITTER_MS);
-        Self::compute_exponential_backoff_delay(
+        let delay = Self::compute_exponential_backoff_delay(
             SLACK_SOCKET_MODE_INITIAL_BACKOFF_SECS,
             attempt,
             SLACK_SOCKET_MODE_MAX_BACKOFF_SECS,
             jitter_ms,
-        )
+        );
+        if cfg!(test) { delay / 1000 } else { delay }
     }
 
     fn next_retry_timestamp(wait: Duration) -> String {
@@ -4680,7 +5004,13 @@ impl SlackChannel {
                     .get("error")
                     .and_then(|e| e.as_str())
                     .unwrap_or("unknown");
-                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"error": format!("{}", err), "channel_id": channel_id})), "history error for channel");
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"error": err, "channel_id": channel_id})),
+                    "history error for channel"
+                );
                 return None;
             }
 
@@ -5004,6 +5334,14 @@ impl SlackChannel {
     }
 }
 
+// Slack decodes these entities for display without interpreting their contents
+// as mention/link control syntax. Encode ampersands first to preserve literals.
+fn escape_strict_approval_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// `chat.postMessage` body for a Socket Mode approval card.
 ///
 /// Split out from the send so the rendered card can be asserted directly.
@@ -5011,21 +5349,48 @@ impl SlackChannel {
 /// [`crate::util::build_yesno_approval_prompt`], so the position line has to be
 /// threaded into both surfaces the operator can read: the `text` notification
 /// fallback and the `mrkdwn` section.
+/// Strict session confirmations instead use literal plain text on both surfaces.
 fn build_socket_mode_approval_body(
     recipient: &str,
     token: &str,
     tool_name: &str,
     arguments_summary: &str,
     position: Option<(u32, u32)>,
+    strict_session_prompt_approval: bool,
 ) -> serde_json::Value {
     let heading = i18n::get_required_cli_string("channel-approval-heading-shout");
     let tool_label = i18n::get_required_cli_string("channel-approval-tool-label");
     let args_label = i18n::get_required_cli_string("channel-approval-args-label");
     let btn_approve = i18n::get_required_cli_string("channel-approval-btn-approve");
     let btn_deny = i18n::get_required_cli_string("channel-approval-btn-deny");
-    let btn_always = i18n::get_required_cli_string("channel-approval-btn-always");
+    let mut elements = vec![
+        serde_json::json!({ "type": "button", "text": { "type": "plain_text", "text": btn_approve }, "action_id": format!("approval_{token}_approve"), "style": "primary" }),
+        serde_json::json!({ "type": "button", "text": { "type": "plain_text", "text": btn_deny }, "action_id": format!("approval_{token}_deny"), "style": "danger" }),
+    ];
+    if !strict_session_prompt_approval {
+        let btn_always = i18n::get_required_cli_string("channel-approval-btn-always");
+        elements.push(serde_json::json!({ "type": "button", "text": { "type": "plain_text", "text": btn_always }, "action_id": format!("approval_{token}_always") }));
+    }
     // Two pending cards from one turn are otherwise identical until tapped.
     let position_line = crate::util::approval_position_line(position);
+    if strict_session_prompt_approval {
+        let text = escape_strict_approval_text(&format!(
+            "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"
+        ));
+        return serde_json::json!({
+            "channel": recipient,
+            "text": text,
+            "mrkdwn": false,
+            "parse": "none",
+            "link_names": false,
+            "unfurl_links": false,
+            "unfurl_media": false,
+            "blocks": [{
+                "type": "section",
+                "text": {"type": "plain_text", "text": text, "emoji": false}
+            }, {"type": "actions", "elements": elements}]
+        });
+    }
     serde_json::json!({
         "channel": recipient,
         "text": format!("{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"),
@@ -5037,11 +5402,7 @@ fn build_socket_mode_approval_body(
             }
         }, {
             "type": "actions",
-            "elements": [
-                { "type": "button", "text": { "type": "plain_text", "text": btn_approve }, "action_id": format!("approval_{token}_approve"), "style": "primary" },
-                { "type": "button", "text": { "type": "plain_text", "text": btn_deny }, "action_id": format!("approval_{token}_deny"), "style": "danger" },
-                { "type": "button", "text": { "type": "plain_text", "text": btn_always }, "action_id": format!("approval_{token}_always") },
-            ]
+            "elements": elements
         }]
     })
 }
@@ -5076,12 +5437,7 @@ fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Ve
                 let avail = remaining.floor_char_boundary(
                     max_chars.saturating_sub(SLACK_TRUNCATION_INDICATOR.len()),
                 );
-                let break_at = remaining[..avail]
-                    .rfind('\n')
-                    .map(|i| i + 1)
-                    .or_else(|| remaining[..avail].rfind(' ').map(|i| i + 1))
-                    .unwrap_or(avail);
-                let mut chunk = remaining[..break_at].to_string();
+                let mut chunk = slack_chunk_head(remaining, avail).0.to_string();
                 chunk.push_str(SLACK_TRUNCATION_INDICATOR);
                 chunks.push(chunk);
             }
@@ -5090,17 +5446,25 @@ fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Ve
 
         // Normal chunk: find a good break point.
         let limit = remaining.floor_char_boundary(max_chars);
-        let break_at = remaining[..limit]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .or_else(|| remaining[..limit].rfind(' ').map(|i| i + 1))
-            .unwrap_or(limit);
-
-        chunks.push(remaining[..break_at].to_string());
-        remaining = &remaining[break_at..];
+        let (chunk, rest) = slack_chunk_head(remaining, limit);
+        chunks.push(chunk.to_string());
+        remaining = rest;
     }
 
     chunks
+}
+
+/// Split `text` after the last newline (else space) within its first `limit`
+/// bytes, or at `limit` when there is neither. `limit` must come from
+/// `floor_char_boundary`; were it not, the whole text would be the head.
+fn slack_chunk_head(text: &str, limit: usize) -> (&str, &str) {
+    let window = text.get(..limit).unwrap_or(text);
+    let break_at = window
+        .rfind('\n')
+        .map(|i| i + 1)
+        .or_else(|| window.rfind(' ').map(|i| i + 1))
+        .unwrap_or(limit);
+    text.split_at_checked(break_at).unwrap_or((text, ""))
 }
 
 impl ::zeroclaw_api::attribution::Attributable for SlackChannel {
@@ -5332,12 +5696,10 @@ impl Channel for SlackChannel {
         // Fire-and-forget: spawn the HTTP call so we don't block the
         // draft updater task (which would back-pressure the tool loop).
         let display_text = if text.len() > SLACK_MESSAGE_MAX_CHARS {
-            text[..text
-                .char_indices()
+            text.char_indices()
                 .take_while(|(idx, _)| *idx < SLACK_MESSAGE_MAX_CHARS)
-                .last()
-                .map_or(0, |(idx, ch)| idx + ch.len_utf8())]
-                .to_string()
+                .map(|(_, ch)| ch)
+                .collect::<String>()
         } else {
             text.to_string()
         };
@@ -5379,7 +5741,7 @@ impl Channel for SlackChannel {
                                 module_path!(),
                                 ::zeroclaw_log::Action::Note
                             )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
+                            .with_attrs(::serde_json::json!({"error": err})),
                             "chat.update (draft) failed"
                         );
                     }
@@ -5406,6 +5768,31 @@ impl Channel for SlackChannel {
         }
 
         Ok(())
+    }
+
+    /// Edit the streaming draft with the in-progress answer plus the model's
+    /// reasoning as a mrkdwn quote above it.
+    ///
+    /// Reasoning is draft-only chrome: `finalize_draft` rewrites the message
+    /// with the final answer, so it never reaches the delivered reply. The edit
+    /// reuses `update_draft`, so it shares the same rate limit, lazy-draft
+    /// materialization and truncation.
+    async fn update_draft_with_reasoning(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        answer: &str,
+        reasoning: &str,
+    ) -> anyhow::Result<()> {
+        let mode = self.stream_reasoning();
+        if !self.stream_drafts
+            || mode == zeroclaw_config::schema::StreamReasoningMode::Off
+            || reasoning.trim().is_empty()
+        {
+            return self.update_draft(recipient, message_id, answer).await;
+        }
+        let text = slack_reasoning_draft_text_for_mode(mode, reasoning, answer);
+        self.update_draft(recipient, message_id, &text).await
     }
 
     async fn update_draft_progress(
@@ -5476,11 +5863,10 @@ impl Channel for SlackChannel {
         let draft_thread_ts = draft_turn.and_then(|turn| turn.thread_ts);
 
         let real_ts = self.resolve_draft_ts(message_id).await;
-        // Clean up lazy mapping
-        self.lazy_draft_ts.lock().await.remove(message_id);
 
         let Some(real_ts) = real_ts else {
             // Draft was never materialized — just send as a fresh message
+            self.lazy_draft_ts.lock().await.remove(message_id);
             let msg = SendMessage::new(text, recipient).in_thread(draft_thread_ts);
             return self.send(&msg).await;
         };
@@ -5488,6 +5874,7 @@ impl Channel for SlackChannel {
         // If text exceeds Slack limit, delete draft and send as regular message
         if text.len() > SLACK_MESSAGE_MAX_CHARS {
             let _ = self.delete_message(recipient, &real_ts).await;
+            self.lazy_draft_ts.lock().await.remove(message_id);
             let msg = SendMessage::new(text, recipient).in_thread(draft_thread_ts);
             return self.send(&msg).await;
         }
@@ -5508,32 +5895,44 @@ impl Channel for SlackChannel {
         }
 
         let update_url = self.slack_api_url("chat.update");
-        let resp = self
+        // A transport failure or a non-JSON body is just as terminal as an
+        // `ok: false`: either way the draft still holds the reasoning quote, so
+        // the final edit must fall through to the delete+send fallback below
+        // rather than bail with `?` and leave it on screen. `real_ts` is kept
+        // until that cleanup finishes so the message can still be deleted.
+        let err = match self
             .http_client()
             .post(update_url)
             .bearer_auth(&self.bot_token)
             .json(&body)
             .send()
-            .await?;
-
-        let resp_body: serde_json::Value = resp.json().await?;
-        if resp_body.get("ok") == Some(&serde_json::Value::Bool(true)) {
-            return Ok(());
-        }
+            .await
+        {
+            Ok(resp) => match resp.json::<serde_json::Value>().await {
+                Ok(resp_body) if resp_body.get("ok") == Some(&serde_json::Value::Bool(true)) => {
+                    self.lazy_draft_ts.lock().await.remove(message_id);
+                    return Ok(());
+                }
+                Ok(resp_body) => resp_body
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                Err(e) => e.to_string(),
+            },
+            Err(e) => e.to_string(),
+        };
 
         // Fallback: delete draft and send fresh
-        let err = resp_body
-            .get("error")
-            .and_then(|e| e.as_str())
-            .unwrap_or("unknown");
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
+                .with_attrs(::serde_json::json!({"error": err})),
             "chat.update (finalize) failed; falling back to delete+send"
         );
 
         let _ = self.delete_message(recipient, &real_ts).await;
+        self.lazy_draft_ts.lock().await.remove(message_id);
         let msg = SendMessage::new(text, recipient).in_thread(draft_thread_ts);
         self.send(&msg).await
     }
@@ -5656,6 +6055,18 @@ impl Channel for SlackChannel {
         // resolves without an additional `auth.test` round-trip.
         self.cache_bot_user_id().await;
         let bot_user_id = self.get_bot_user_id().await.unwrap_or_default();
+        if self.allow_bot_messages && self.own_bot_id().is_none() {
+            // `inbound_sender_identity` fails closed for userless bot posts
+            // until our own `bot_id` is known, so the opt-in is inert for
+            // those posts on this run. Say so instead of silently dropping.
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                "allow_bot_messages is enabled but auth.test did not return this app's bot_id; \
+                 app posts without a user field are ignored until the identity is known"
+            );
+        }
         let scoped_channels = self.scoped_channel_ids();
         if self.configured_app_token().is_some() {
             ::zeroclaw_log::record!(
@@ -5789,23 +6200,32 @@ impl Channel for SlackChannel {
                     // Messages come newest-first, reverse to process oldest first
                     for msg in messages.iter().rev() {
                         let subtype = msg.get("subtype").and_then(|value| value.as_str());
-                        if !Self::is_supported_message_subtype(subtype) {
+                        if !Self::is_supported_message_subtype_with_bots(
+                            subtype,
+                            self.allow_bot_messages,
+                        ) {
                             continue;
                         }
                         let ts = msg.get("ts").and_then(|t| t.as_str()).unwrap_or("");
-                        let user = msg
-                            .get("user")
-                            .and_then(|u| u.as_str())
-                            .unwrap_or("unknown");
+                        // Resolves `bot_id` for app posts and drops our own
+                        // messages, including their `bot_message` echoes.
+                        let own_bot_id = self.own_bot_id();
+                        let Some(InboundSender {
+                            id: user,
+                            is_bot: sender_is_bot,
+                        }) = Self::inbound_sender_identity(
+                            msg,
+                            &bot_user_id,
+                            own_bot_id.as_deref(),
+                            self.allow_bot_messages,
+                        )
+                        else {
+                            continue;
+                        };
                         let last_ts = last_ts_by_channel
                             .get(&channel_id)
                             .map(String::as_str)
                             .unwrap_or("");
-
-                        // Skip bot's own messages
-                        if user == bot_user_id {
-                            continue;
-                        }
 
                         // Sender validation
                         let allowed_peers = (self.peer_resolver)();
@@ -5853,8 +6273,11 @@ impl Channel for SlackChannel {
 
                         let sender = self.resolve_sender_identity(user).await;
 
-                        if let Some((token, response)) =
-                            crate::util::parse_approval_reply(&normalized_text)
+                        // Approvals are operator decisions; bot-authored text
+                        // must never consume a pending human approval token.
+                        if !sender_is_bot
+                            && let Some((token, response)) =
+                                crate::util::parse_approval_reply(&normalized_text)
                             && crate::util::resolve_pending_approval(
                                 &self.pending_approvals,
                                 &token,
@@ -5930,17 +6353,26 @@ impl Channel for SlackChannel {
                     Self::advance_active_thread_cursor(&mut active_threads, &thread_ts, reply_ts);
 
                     let subtype = reply.get("subtype").and_then(|v| v.as_str());
-                    if !Self::is_supported_message_subtype(subtype) {
+                    if !Self::is_supported_message_subtype_with_bots(
+                        subtype,
+                        self.allow_bot_messages,
+                    ) {
                         continue;
                     }
 
-                    let user = reply
-                        .get("user")
-                        .and_then(|u| u.as_str())
-                        .unwrap_or_default();
-                    if user.is_empty() || user == bot_user_id {
+                    let own_bot_id = self.own_bot_id();
+                    let Some(InboundSender {
+                        id: user,
+                        is_bot: sender_is_bot,
+                    }) = Self::inbound_sender_identity(
+                        reply,
+                        &bot_user_id,
+                        own_bot_id.as_deref(),
+                        self.allow_bot_messages,
+                    )
+                    else {
                         continue;
-                    }
+                    };
                     if !self.is_user_allowed(user) {
                         continue;
                     }
@@ -5960,8 +6392,11 @@ impl Channel for SlackChannel {
 
                     let sender = self.resolve_sender_identity(user).await;
 
-                    if let Some((token, response)) =
-                        crate::util::parse_approval_reply(&normalized_text)
+                    // Approvals are operator decisions; bot-authored text must
+                    // never consume a pending human approval token.
+                    if !sender_is_bot
+                        && let Some((token, response)) =
+                            crate::util::parse_approval_reply(&normalized_text)
                         && crate::util::resolve_pending_approval(
                             &self.pending_approvals,
                             &token,
@@ -6000,6 +6435,19 @@ impl Channel for SlackChannel {
                 }
             }
         }
+    }
+
+    fn listener_health(&self) -> Option<ListenerHealth> {
+        self.configured_app_token()?;
+        Some(match *self.socket_mode_health.lock() {
+            SocketModeHealth::Pending => ListenerHealth::Pending,
+            SocketModeHealth::ReceivingUntil(deadline) if TokioInstant::now() < deadline => {
+                ListenerHealth::Healthy
+            }
+            SocketModeHealth::ReceivingUntil(_) | SocketModeHealth::Unhealthy => {
+                ListenerHealth::Unhealthy
+            }
+        })
     }
 
     async fn health_check(&self) -> bool {
@@ -6053,6 +6501,51 @@ impl Channel for SlackChannel {
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let token = crate::util::new_approval_token();
+        let strict = zeroclaw_api::is_strict_session_prompt_approval(request);
+        let strict_body = if strict {
+            let body = if self.app_token.is_some() {
+                build_socket_mode_approval_body(
+                    recipient,
+                    &token,
+                    &request.tool_name,
+                    &request.arguments_summary,
+                    request.position_counter(),
+                    true,
+                )
+            } else {
+                let message = SendMessage::new(
+                    crate::util::build_yesno_approval_prompt_with_policy(
+                        &token,
+                        &request.tool_name,
+                        &request.arguments_summary,
+                        request.position_counter(),
+                        true,
+                    ),
+                    recipient,
+                );
+                let mut body = serde_json::json!({
+                    "channel": recipient,
+                    "text": escape_strict_approval_text(&message.content),
+                    "mrkdwn": false,
+                    "parse": "none",
+                    "link_names": false,
+                    "unfurl_links": false,
+                    "unfurl_media": false,
+                });
+                if let Some(ts) = self.outbound_thread_ts(&message) {
+                    body["thread_ts"] = serde_json::json!(ts);
+                }
+                body
+            };
+            // Exact confirmation cannot be split or silently truncated. Deny
+            // before parking an approval that the surface cannot display.
+            if body["text"].as_str().map_or(0, str::len) > SLACK_BLOCK_TEXT_MAX_CHARS {
+                return Ok(None);
+            }
+            Some(body)
+        } else {
+            None
+        };
 
         let (tx, rx) = oneshot::channel();
         self.pending_approvals.lock().await.insert(
@@ -6061,18 +6554,48 @@ impl Channel for SlackChannel {
                 sender: tx,
                 destination: recipient.to_string(),
                 tool_name: request.tool_name.clone(),
+                offered_actions: None,
+                strict_session_prompt_approval: strict,
             },
+        );
+        let mut guard = crate::util::PendingApprovalGuard::new(
+            Arc::clone(&self.pending_approvals),
+            token.clone(),
         );
 
         // Socket Mode: send interactive Block Kit buttons.
         // Polling mode: send plain text with token-echo instructions.
-        let send_result = if self.app_token.is_some() {
+        let send_result = if let Some(body) = strict_body {
+            // Proposed content is data: bypass attachment extraction entirely.
+            async {
+                let response = self
+                    .http_client()
+                    .post(self.slack_api_url("chat.postMessage"))
+                    .bearer_auth(&self.bot_token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                if !response.status().is_success() {
+                    anyhow::bail!(
+                        "strict approval delivery failed with HTTP {}",
+                        response.status()
+                    );
+                }
+                let result: serde_json::Value = response.json().await?;
+                if result["ok"] != true {
+                    anyhow::bail!("Slack rejected strict approval delivery");
+                }
+                Ok(())
+            }
+            .await
+        } else if self.app_token.is_some() {
             let body = build_socket_mode_approval_body(
                 recipient,
                 &token,
                 &request.tool_name,
                 &request.arguments_summary,
                 request.position_counter(),
+                zeroclaw_api::is_strict_session_prompt_approval(request),
             );
             self.http_client()
                 .post("https://slack.com/api/chat.postMessage")
@@ -6084,11 +6607,12 @@ impl Channel for SlackChannel {
                 .map_err(anyhow::Error::from)
         } else {
             self.send(&SendMessage::new(
-                crate::util::build_yesno_approval_prompt(
+                crate::util::build_yesno_approval_prompt_with_policy(
                     &token,
                     &request.tool_name,
                     &request.arguments_summary,
                     request.position_counter(),
+                    zeroclaw_api::is_strict_session_prompt_approval(request),
                 ),
                 recipient,
             ))
@@ -6096,7 +6620,7 @@ impl Channel for SlackChannel {
         };
 
         if let Err(err) = send_result {
-            self.pending_approvals.lock().await.remove(&token);
+            guard.remove().await;
             return Err(err);
         }
 
@@ -6104,16 +6628,19 @@ impl Channel for SlackChannel {
         // dropped-sender and timeout arms are the runtime denying on its own.
         let attributed =
             match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
-                Ok(Ok(resp)) => zeroclaw_api::channel::AttributedApprovalResponse::operator(resp),
+                Ok(Ok(resp)) => {
+                    guard.disarm();
+                    zeroclaw_api::channel::AttributedApprovalResponse::operator(resp)
+                }
                 Ok(Err(_)) => {
-                    self.pending_approvals.lock().await.remove(&token);
+                    guard.remove().await;
                     zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                         ChannelApprovalResponse::Deny,
                         zeroclaw_api::channel::ApprovalSource::Unreachable,
                     )
                 }
                 Err(_) => {
-                    self.pending_approvals.lock().await.remove(&token);
+                    guard.remove().await;
                     zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                         ChannelApprovalResponse::Deny,
                         zeroclaw_api::channel::ApprovalSource::TimedOut,
@@ -6127,6 +6654,327 @@ impl Channel for SlackChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn strict_approval_delivery_is_literal_and_rejects_oversized_previews() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for socket_mode in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat.postMessage"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let workspace = tempfile::tempdir().expect("synthetic workspace");
+            std::fs::write(workspace.path().join("report.txt"), "private-test-report")
+                .expect("synthetic attachment");
+            let mut channel =
+                test_slack_channel(&server, workspace.path()).with_approval_timeout_secs(0);
+            channel.app_token = socket_mode.then(|| "test-app-token".into());
+            let summary = "[FILE:report.txt] *literal* <!channel> <@U_SYNTHETIC> <https://example.invalid|text> & &lt; 😀";
+            let mut request = ChannelApprovalRequest {
+                tool_name: "session_prompt_set".into(),
+                arguments_summary: summary.into(),
+                raw_arguments: None,
+                position: None,
+                strict_session_prompt_approval: true,
+            };
+            let response = channel
+                .request_approval_attributed("C123", &request)
+                .await
+                .expect("literal delivery")
+                .expect("timeout decision");
+            assert_eq!(
+                response.source,
+                zeroclaw_api::channel::ApprovalSource::TimedOut
+            );
+            assert!(channel.pending_approvals.lock().await.is_empty());
+            let requests = server.received_requests().await.expect("HTTP requests");
+            assert_eq!(requests.len(), 1, "no attachment expansion calls");
+            let body: serde_json::Value = requests[0].body_json().expect("Slack payload");
+            assert!(
+                body["text"].as_str().expect("fallback text").contains(
+                    &summary
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                )
+            );
+            assert_eq!(request.arguments_summary, summary);
+            assert_eq!(body["parse"], "none");
+            assert_eq!(body["link_names"], false);
+            let encoded = body["text"].as_str().expect("encoded preview");
+            assert!(!encoded.contains("<!channel>"));
+            assert!(!encoded.contains("<@U_SYNTHETIC>"));
+            assert!(
+                encoded
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&")
+                    .contains(summary)
+            );
+            for field in ["mrkdwn", "unfurl_links", "unfurl_media"] {
+                assert_eq!(body[field], false);
+            }
+            if socket_mode {
+                assert_eq!(body["blocks"][0]["text"]["type"], "plain_text");
+                assert_eq!(body["blocks"][0]["text"]["text"], body["text"]);
+                assert_eq!(
+                    body["blocks"][1]["elements"]
+                        .as_array()
+                        .expect("buttons")
+                        .len(),
+                    2
+                );
+            } else {
+                assert!(body.get("blocks").is_none());
+            }
+            request.arguments_summary = "x".repeat(SLACK_BLOCK_TEXT_MAX_CHARS);
+            assert!(
+                channel
+                    .request_approval_attributed("C123", &request)
+                    .await
+                    .expect("oversized denial")
+                    .is_none()
+            );
+            assert!(channel.pending_approvals.lock().await.is_empty());
+            assert_eq!(
+                server
+                    .received_requests()
+                    .await
+                    .expect("HTTP requests")
+                    .len(),
+                1
+            );
+        }
+    }
+
+    /// Both strict delivery modes must release pending state on HTTP or API denial.
+    #[tokio::test]
+    async fn strict_approval_failure_removes_pending_without_echoing_content() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for socket_mode in [false, true] {
+            for status in [200, 400] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path("/chat.postMessage"))
+                    .respond_with(ResponseTemplate::new(status).set_body_json(
+                        serde_json::json!({"ok": false, "error": "PRIVATE-PREVIEW"}),
+                    ))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let workspace = tempfile::tempdir().expect("synthetic workspace");
+                let mut channel = test_slack_channel(&server, workspace.path());
+                channel.app_token = socket_mode.then(|| "test-app-token".into());
+                let request = ChannelApprovalRequest {
+                    tool_name: "session_prompt_set".into(),
+                    arguments_summary: "PRIVATE-PREVIEW".into(),
+                    raw_arguments: None,
+                    position: None,
+                    strict_session_prompt_approval: true,
+                };
+                let error = channel
+                    .request_approval_attributed("C123", &request)
+                    .await
+                    .expect_err("delivery denied");
+                assert!(!error.to_string().contains("PRIVATE-PREVIEW"));
+                assert!(channel.pending_approvals.lock().await.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn slack_reasoning_draft_text_quotes_each_reasoning_line() {
+        assert_eq!(
+            slack_reasoning_draft_text("step one\n\nstep two\n", "the answer"),
+            "> step one\n> step two\n\nthe answer"
+        );
+    }
+
+    #[test]
+    fn slack_reasoning_draft_text_falls_back_to_the_answer() {
+        assert_eq!(
+            slack_reasoning_draft_text("   \n\n", "the answer"),
+            "the answer"
+        );
+    }
+
+    /// A long reasoning trace must not crowd the in-progress answer out of the
+    /// draft: `update_draft` keeps only the first `SLACK_MESSAGE_MAX_CHARS`
+    /// bytes, so the reasoning is capped independently of the answer.
+    #[test]
+    fn slack_reasoning_draft_text_caps_reasoning_so_the_answer_survives() {
+        let reasoning = "reasoning line\n".repeat(5_000);
+        let text = slack_reasoning_draft_text(&reasoning, "the answer");
+        assert!(
+            text.len() < SLACK_MESSAGE_MAX_CHARS,
+            "the rendered draft must fit in one message even with huge reasoning: {} bytes",
+            text.len(),
+        );
+        assert!(
+            text.ends_with("the answer"),
+            "the answer must remain the tail of the draft",
+        );
+    }
+
+    #[test]
+    fn slack_reasoning_draft_text_for_mode_distinguishes_status_from_full() {
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let full = slack_reasoning_draft_text_for_mode(
+            StreamReasoningMode::Full,
+            "the raw reasoning",
+            "the answer",
+        );
+        assert!(full.contains("the raw reasoning"), "{full}");
+
+        let status = slack_reasoning_draft_text_for_mode(
+            StreamReasoningMode::Status,
+            "the raw reasoning",
+            "the answer",
+        );
+        assert!(status.contains("\u{1f914} Thinking..."), "{status}");
+        assert!(status.contains("the answer"), "{status}");
+        assert!(
+            !status.contains("the raw reasoning"),
+            "status must never render the supplied reasoning text: {status}"
+        );
+
+        let off = slack_reasoning_draft_text_for_mode(
+            StreamReasoningMode::Off,
+            "the raw reasoning",
+            "the answer",
+        );
+        assert_eq!(off, "the answer");
+    }
+
+    #[test]
+    fn slack_reasoning_draft_text_for_mode_keeps_the_runtime_status_line_verbatim() {
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let tick = zeroclaw_runtime::agent::loop_::thinking_status_text(2);
+        let text =
+            slack_reasoning_draft_text_for_mode(StreamReasoningMode::Status, &tick, "the answer");
+        assert!(text.contains("Thinking (round 3)..."), "{text}");
+        assert!(text.ends_with("the answer"), "{text}");
+    }
+
+    /// Regression: a live `full` -> `status` switch kept publishing the raw
+    /// reasoning already buffered for the turn, because the renderer only
+    /// suppressed reasoning under `off`.
+    #[tokio::test]
+    async fn switching_to_status_stops_publishing_buffered_reasoning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "ts": "draft-ts",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat.update"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&server)
+            .await;
+
+        // 1 = status, 2 = full; the channel resolves this per edit.
+        let published = Arc::new(AtomicUsize::new(2));
+        let resolver = Arc::clone(&published);
+        let ch = test_slack_channel(&server, tmp.path())
+            .with_streaming(true, 1)
+            .with_stream_reasoning_resolver(Arc::new(move || {
+                match resolver.load(Ordering::Relaxed) {
+                    1 => StreamReasoningMode::Status,
+                    2 => StreamReasoningMode::Full,
+                    _ => StreamReasoningMode::Off,
+                }
+            }));
+        let draft = ch
+            .send_draft(&SendMessage::new("...", "C123"))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Materialize the lazy draft so the edits below take the chat.update
+        // path rather than the first-post path.
+        ch.update_draft("C123", &draft, "...").await.unwrap();
+        // Materializing records a progress update; spend no wall-clock time on
+        // the per-draft edit pacing.
+        ch.last_draft_edit
+            .lock()
+            .expect("last_draft_edit lock")
+            .clear();
+        ch.update_draft_with_reasoning("C123", &draft, "the answer", "the raw reasoning")
+            .await
+            .unwrap();
+        // The Slack edit is fire-and-forget; wait for it to reach the mock.
+        let bodies = wait_for_chat_updates(&server, 1).await;
+        assert!(
+            bodies.iter().any(|body| body.contains("the raw reasoning")),
+            "the full-mode edit must publish the reasoning: {bodies:?}"
+        );
+
+        published.store(1, Ordering::Relaxed);
+        ch.last_draft_edit
+            .lock()
+            .expect("last_draft_edit lock")
+            .clear();
+        ch.update_draft_with_reasoning("C123", &draft, "the answer", "the raw reasoning")
+            .await
+            .unwrap();
+        let bodies = wait_for_chat_updates(&server, 2).await;
+
+        let last = bodies.last().expect("a status-mode edit");
+        assert!(last.contains("\u{1f914} Thinking..."), "{last}");
+        assert!(last.contains("the answer"), "{last}");
+        assert!(
+            !last.contains("the raw reasoning"),
+            "the edit after the switch must not republish reasoning: {last}"
+        );
+    }
+
+    /// Wait (bounded) for the detached Slack edits to reach the mock server.
+    async fn wait_for_chat_updates(server: &wiremock::MockServer, expected: usize) -> Vec<String> {
+        for _ in 0..200 {
+            let bodies: Vec<String> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path() == "/chat.update")
+                .map(|request| String::from_utf8_lossy(&request.body).to_string())
+                .collect();
+            if bodies.len() >= expected {
+                return bodies;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/chat.update")
+            .map(|request| String::from_utf8_lossy(&request.body).to_string())
+            .collect()
+    }
 
     #[test]
     fn split_text_into_chunks_safe_on_multibyte_utf8() {
@@ -6256,6 +7104,39 @@ mod tests {
         assert_eq!(ch.thread_context_max_messages(), 3);
         configured.store(7, Ordering::Relaxed);
         assert_eq!(ch.thread_context_max_messages(), 7);
+    }
+
+    #[test]
+    fn stream_reasoning_resolver_reads_live_value() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let configured = Arc::new(AtomicUsize::new(0));
+        let resolver_value = Arc::clone(&configured);
+        let ch = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_stream_reasoning_resolver(Arc::new(move || {
+            match resolver_value.load(Ordering::Relaxed) {
+                1 => zeroclaw_config::schema::StreamReasoningMode::Status,
+                2 => zeroclaw_config::schema::StreamReasoningMode::Full,
+                _ => zeroclaw_config::schema::StreamReasoningMode::Off,
+            }
+        }));
+
+        assert_eq!(
+            ch.stream_reasoning(),
+            zeroclaw_config::schema::StreamReasoningMode::Off
+        );
+        configured.store(2, Ordering::Relaxed);
+        assert_eq!(
+            ch.stream_reasoning(),
+            zeroclaw_config::schema::StreamReasoningMode::Full,
+            "the resolver must observe the newly published mode without a rebuild"
+        );
     }
 
     #[test]
@@ -6400,7 +7281,7 @@ mod tests {
             "slack_test_alias",
             Arc::new(Vec::new),
         );
-        assert_eq!(ch.configured_app_token().as_deref(), Some("xapp-123"));
+        assert_eq!(ch.configured_app_token(), Some("xapp-123"));
     }
 
     #[test]
@@ -6689,6 +7570,435 @@ mod tests {
     }
 
     #[test]
+    fn bot_message_with_user_field_is_still_bot_authored() {
+        // Slack can deliver a `bot_message` that also carries `user`. Taking
+        // provenance from whichever field supplied the id would mark this
+        // human and hand it the approval path.
+        let hybrid = serde_json::json!({
+            "subtype": "bot_message",
+            "user": "U_APP",
+            "bot_id": "B_APP",
+            "text": "deploy finished"
+        });
+
+        let resolved =
+            SlackChannel::inbound_sender_identity(&hybrid, "U_SELF", Some("B_SELF"), true)
+                .expect("an allowed bot post resolves");
+        assert_eq!(resolved.id, "B_APP");
+        assert!(
+            resolved.is_bot,
+            "subtype=bot_message is bot-authored even when `user` is present"
+        );
+
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&hybrid, "U_SELF", Some("B_SELF"), false),
+            None,
+            "with bots disabled the same message is not admitted at all"
+        );
+    }
+
+    #[test]
+    fn human_sender_is_never_marked_bot_authored() {
+        let human = serde_json::json!({"user": "U_HUMAN", "text": "abc123 approve"});
+        let resolved =
+            SlackChannel::inbound_sender_identity(&human, "U_SELF", Some("B_SELF"), true)
+                .expect("human resolves");
+        assert!(
+            !resolved.is_bot,
+            "ordinary human text keeps the approval path"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_reply_cannot_consume_a_pending_approval() {
+        // The authorization boundary: an admitted bot may start a turn, but
+        // answering a visible approval token must not authorize the tool call.
+        // Mirrors the guard at each `parse_approval_reply` call site.
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_allow_bot_messages(true);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        channel.pending_approvals.lock().await.insert(
+            "abc123".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "C_TEST".to_string(),
+                tool_name: "shell".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
+            },
+        );
+
+        // The exact escalation shape from review: token + decision + a trailing
+        // mention, which also satisfies mention-only mode.
+        let text = "abc123 approve <@U_SELF>";
+        let parsed = crate::util::parse_approval_reply(text);
+        assert!(parsed.is_some(), "fixture must be a valid approval reply");
+
+        let bot = serde_json::json!({"subtype": "bot_message", "bot_id": "B_APP", "text": text});
+        let sender =
+            SlackChannel::inbound_sender_identity(&bot, "U_SELF", Some("B_SELF"), true).unwrap();
+        assert!(sender.is_bot);
+
+        // Guard: bot-authored text never reaches the pending-approval map.
+        // Same shape as each receive path: the `!is_bot` gate short-circuits
+        // before `resolve_pending_approval` is ever reached.
+        if !sender.is_bot
+            && let Some((token, response)) = crate::util::parse_approval_reply(text)
+        {
+            let _ = crate::util::resolve_pending_approval(
+                &channel.pending_approvals,
+                &token,
+                response,
+                true,
+                "C_TEST",
+            )
+            .await;
+        }
+
+        assert!(
+            channel
+                .pending_approvals
+                .lock()
+                .await
+                .contains_key("abc123"),
+            "a bot reply must leave the pending approval untouched"
+        );
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn human_reply_still_resolves_a_pending_approval() {
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_allow_bot_messages(true);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        channel.pending_approvals.lock().await.insert(
+            "abc123".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "C_TEST".to_string(),
+                tool_name: "shell".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
+            },
+        );
+
+        let text = "abc123 approve";
+        let human = serde_json::json!({"user": "U_HUMAN", "text": text});
+        let sender =
+            SlackChannel::inbound_sender_identity(&human, "U_SELF", Some("B_SELF"), true).unwrap();
+        assert!(!sender.is_bot);
+
+        // Same shape as each receive path: the `!is_bot` gate short-circuits
+        // before `resolve_pending_approval` is ever reached.
+        if !sender.is_bot
+            && let Some((token, response)) = crate::util::parse_approval_reply(text)
+        {
+            let _ = crate::util::resolve_pending_approval(
+                &channel.pending_approvals,
+                &token,
+                response,
+                true,
+                "C_TEST",
+            )
+            .await;
+        }
+
+        assert!(
+            !channel
+                .pending_approvals
+                .lock()
+                .await
+                .contains_key("abc123"),
+            "a human reply must still resolve the approval"
+        );
+        assert!(rx.await.is_ok(), "the decision reaches the waiting request");
+    }
+
+    #[test]
+    fn bot_message_subtype_requires_opt_in() {
+        // Workflow Builder steps and app posts arrive as `bot_message`; they
+        // stay out unless the operator enables them for the channel.
+        assert!(!SlackChannel::is_supported_message_subtype_with_bots(
+            Some("bot_message"),
+            false
+        ));
+        assert!(SlackChannel::is_supported_message_subtype_with_bots(
+            Some("bot_message"),
+            true
+        ));
+    }
+
+    #[test]
+    fn allowing_bots_does_not_widen_other_subtypes() {
+        // Only `bot_message` is added; unrelated subtypes stay rejected.
+        for subtype in ["channel_join", "message_changed", "message_deleted"] {
+            assert!(
+                !SlackChannel::is_supported_message_subtype_with_bots(Some(subtype), true),
+                "{subtype} must stay filtered even with bots allowed"
+            );
+        }
+        assert!(SlackChannel::is_supported_message_subtype_with_bots(
+            None, true
+        ));
+        assert!(SlackChannel::is_supported_message_subtype_with_bots(
+            Some("file_share"),
+            true
+        ));
+    }
+
+    #[test]
+    fn inbound_identity_prefers_user_and_skips_our_bot_user() {
+        let human = serde_json::json!({"user": "U_HUMAN", "text": "hi"});
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&human, "U_SELF", Some("B_SELF"), true)
+                .map(|s| (s.id, s.is_bot)),
+            Some(("U_HUMAN", false))
+        );
+
+        let own = serde_json::json!({"user": "U_SELF", "text": "mine"});
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&own, "U_SELF", Some("B_SELF"), true),
+            None
+        );
+    }
+
+    #[test]
+    fn inbound_identity_uses_bot_id_only_when_bots_are_allowed() {
+        let workflow = serde_json::json!({"subtype": "bot_message", "bot_id": "B_WORKFLOW", "text": "deploy done"});
+
+        // Disabled: a userless bot post has no identity, so it never reaches
+        // the allowlist and cannot trigger a turn.
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&workflow, "U_SELF", Some("B_SELF"), false),
+            None
+        );
+
+        // Enabled: the posting app's bot ID becomes the authorization subject.
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&workflow, "U_SELF", Some("B_SELF"), true)
+                .map(|s| (s.id, s.is_bot)),
+            Some(("B_WORKFLOW", true))
+        );
+    }
+
+    #[test]
+    fn inbound_identity_admits_userless_bot_ids_only_for_bot_message() {
+        // The opt-in is scoped to `bot_message`. Other userless events can
+        // carry a `bot_id` as well, and some already pass the subtype gate on
+        // their own merits, but `bot_id` must not become a sender for them:
+        // that would widen the opt-in past its documented boundary.
+        for subtype in [
+            serde_json::Value::Null,
+            serde_json::json!("file_share"),
+            serde_json::json!("thread_broadcast"),
+            serde_json::json!("channel_join"),
+        ] {
+            let mut event = serde_json::json!({"bot_id": "B_WORKFLOW", "text": "x"});
+            if !subtype.is_null() {
+                event["subtype"] = subtype.clone();
+            }
+            assert_eq!(
+                SlackChannel::inbound_sender_identity(&event, "U_SELF", Some("B_SELF"), true),
+                None,
+                "userless event with subtype {subtype:?} must not resolve a bot sender"
+            );
+        }
+
+        // The documented case still resolves.
+        let post =
+            serde_json::json!({"subtype": "bot_message", "bot_id": "B_WORKFLOW", "text": "x"});
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&post, "U_SELF", Some("B_SELF"), true)
+                .map(|s| (s.id, s.is_bot)),
+            Some(("B_WORKFLOW", true))
+        );
+    }
+
+    #[test]
+    fn inbound_identity_drops_our_own_bot_echo() {
+        // Our own `chat.postMessage` echoes back as a bot post. Without this
+        // the agent would answer itself in a loop once bots are allowed.
+        let echo = serde_json::json!({"subtype": "bot_message", "bot_id": "B_SELF", "text": "my own reply"});
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&echo, "U_SELF", Some("B_SELF"), true),
+            None
+        );
+    }
+
+    #[test]
+    fn inbound_identity_ignores_blank_and_missing_bot_ids() {
+        let blank = serde_json::json!({"bot_id": "   ", "text": "x"});
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&blank, "U_SELF", Some("B_SELF"), true),
+            None
+        );
+
+        let neither = serde_json::json!({"text": "x"});
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&neither, "U_SELF", Some("B_SELF"), true),
+            None
+        );
+    }
+
+    #[test]
+    fn inbound_identity_rejects_userless_bot_posts_until_own_bot_id_is_known() {
+        // When `auth.test` failed or omitted `bot_id`, a userless post cannot
+        // be distinguished from our own echo, so admission fails closed for
+        // every such post, foreign or not. Once the identity is known the
+        // foreign bot resolves and our own echo is still dropped.
+        let workflow =
+            serde_json::json!({"subtype": "bot_message", "bot_id": "B_WORKFLOW", "text": "x"});
+        let own_echo =
+            serde_json::json!({"subtype": "bot_message", "bot_id": "B_SELF", "text": "x"});
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&workflow, "U_SELF", None, true),
+            None,
+            "unknown own identity must not admit a userless bot post"
+        );
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&own_echo, "U_SELF", None, true),
+            None
+        );
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&workflow, "U_SELF", Some("B_SELF"), true)
+                .map(|s| (s.id, s.is_bot)),
+            Some(("B_WORKFLOW", true))
+        );
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&own_echo, "U_SELF", Some("B_SELF"), true),
+            None
+        );
+    }
+
+    #[test]
+    fn inbound_identity_drops_our_own_hybrid_bot_echo_regardless_of_user() {
+        // Our own echo can arrive as a `bot_message` carrying both `user` and
+        // `bot_id`. The `user` comparison alone does not catch it when
+        // `auth.test` returned no user id, because `bot_user_id` is then empty
+        // and matches nothing, so `bot_id` has to be checked first.
+        let own_hybrid = serde_json::json!({
+            "subtype": "bot_message",
+            "user": "U_SELF",
+            "bot_id": "B_SELF",
+            "text": "4"
+        });
+
+        for bot_user_id in ["", "U_SELF"] {
+            assert_eq!(
+                SlackChannel::inbound_sender_identity(
+                    &own_hybrid,
+                    bot_user_id,
+                    Some("B_SELF"),
+                    true
+                ),
+                None,
+                "our own hybrid echo must never resolve (bot_user_id {bot_user_id:?})"
+            );
+        }
+
+        // Unknown own identity fails closed for a hybrid event too, rather
+        // than falling back to the `user` field.
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&own_hybrid, "", None, true),
+            None,
+            "an unknown own bot id must not fall back to `user`"
+        );
+
+        // A foreign hybrid post is still admitted, but attributed to the
+        // posting app's `bot_id` — the `user` field never stands in for it.
+        let foreign_hybrid = serde_json::json!({
+            "subtype": "bot_message",
+            "user": "U_APP",
+            "bot_id": "B_APP",
+            "text": "deploy finished"
+        });
+        assert_eq!(
+            SlackChannel::inbound_sender_identity(&foreign_hybrid, "", Some("B_SELF"), true)
+                .map(|s| (s.id, s.is_bot)),
+            Some(("B_APP", true))
+        );
+    }
+
+    #[test]
+    fn inbound_identity_rejects_hybrid_bot_message_without_bot_id() {
+        // A `bot_message` that carries a `user` but no usable `bot_id` cannot
+        // be attributed to an allowlisted app, so it is rejected outright even
+        // though the `user` alone would have resolved before.
+        for bot_id in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("   "),
+        ] {
+            let mut event = serde_json::json!({
+                "subtype": "bot_message",
+                "user": "U_APP",
+                "text": "deploy finished"
+            });
+            if !bot_id.is_null() {
+                event["bot_id"] = bot_id.clone();
+            }
+            assert_eq!(
+                SlackChannel::inbound_sender_identity(&event, "U_SELF", Some("B_SELF"), true),
+                None,
+                "a hybrid bot_message without a usable bot_id must not resolve (bot_id {bot_id:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn inbound_identity_treats_blank_own_bot_id_as_unknown() {
+        // A blank own id is not an identity: compared literally it differs
+        // from our real `bot_id` and would admit our own echo, so it has to
+        // count as unknown and fail closed like an absent one.
+        let own_echo =
+            serde_json::json!({"subtype": "bot_message", "bot_id": "B_SELF", "text": "4"});
+        let workflow =
+            serde_json::json!({"subtype": "bot_message", "bot_id": "B_WORKFLOW", "text": "x"});
+        for blank in ["", "   ", "\t"] {
+            assert_eq!(
+                SlackChannel::inbound_sender_identity(&own_echo, "U_SELF", Some(blank), true),
+                None,
+                "blank own bot id {blank:?} must not admit our own echo"
+            );
+            assert_eq!(
+                SlackChannel::inbound_sender_identity(&workflow, "U_SELF", Some(blank), true),
+                None,
+                "blank own bot id {blank:?} must fail closed for foreign bots too"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_bot_messages_defaults_off_and_builder_sets_it() {
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        );
+        assert!(
+            !channel.allow_bot_messages,
+            "accepting other apps' posts must be opt-in"
+        );
+        assert!(channel.with_allow_bot_messages(true).allow_bot_messages);
+    }
+
+    #[test]
     fn message_subtype_support_allows_file_share() {
         assert!(SlackChannel::is_supported_message_subtype(None));
         assert!(SlackChannel::is_supported_message_subtype(Some(
@@ -6857,6 +8167,39 @@ mod tests {
             .to_string();
 
         assert!(err.contains("escapes workspace"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_outbound_attachment_marker_distinguishes_missing_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir(&workspace).await.unwrap();
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_workspace_dir(workspace.clone());
+
+        for (path, reason) in [
+            (workspace.join("missing.png"), "path not found"),
+            (
+                workspace.join("..").join("missing.png"),
+                "escapes workspace",
+            ),
+        ] {
+            let marker = SlackOutboundAttachmentMarker {
+                kind: SlackOutboundAttachmentKind::Image,
+                target: path.to_str().unwrap().to_string(),
+            };
+            let err = channel
+                .resolve_outbound_attachment_marker(&marker)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
     }
 
     async fn mock_slack_upload_flow(
@@ -7207,6 +8550,115 @@ mod tests {
         assert!(SlackChannel::evaluate_health(true, false, true));
         assert!(!SlackChannel::evaluate_health(true, true, false));
         assert!(SlackChannel::evaluate_health(true, true, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn socket_mode_listener_health_expires_without_inbound_frames() {
+        let mut channel = SlackChannel::new(
+            unique_test_bot_token(),
+            Some("xapp-fake".into()),
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        );
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Pending));
+
+        *channel.socket_mode_health.lock() =
+            SocketModeHealth::ReceivingUntil(TokioInstant::now() + SLACK_SOCKET_MODE_STALL_TIMEOUT);
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+        tokio::time::advance(SLACK_SOCKET_MODE_STALL_TIMEOUT).await;
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+
+        channel.app_token = None;
+        assert_eq!(channel.listener_health(), None);
+    }
+
+    #[tokio::test]
+    async fn socket_mode_probes_silent_socket_and_delivers_after_reconnect() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ws_server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth.test"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"ok": true, "user_id": "U_BOT"})),
+            )
+            .mount(&api)
+            .await;
+        let ws_url = format!("ws://{}", ws_server.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+        Mock::given(method("POST"))
+            .and(path("/apps.connections.open"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true, "url": ws_url
+            })))
+            .expect(2..)
+            .mount(&api)
+            .await;
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            Some("xapp-fake".into()),
+            vec!["D_TEST".into()],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_TEST".into()]),
+        )
+        .with_api_base_url(api.uri());
+        channel.cache_sender_display_name("U_TEST", "Test user");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChannelMessage>(1);
+        let exchange = async {
+            let (stream, _) = ws_server.accept().await.unwrap();
+            let mut silent = tokio_tungstenite::accept_async(stream).await.unwrap();
+            silent
+                .send(WsMessage::text(
+                    r#"{"type":"hello","debug_info":{"approximate_connection_time":3600}}"#,
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(silent.next().await, Some(Ok(WsMessage::Ping(_)))));
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+
+            // Reading the ping queues a pong in tungstenite. Keep the first
+            // socket open without polling it again so that pong stays unsent.
+            let (stream, _) = ws_server.accept().await.unwrap();
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+            drop(silent);
+            let mut reconnected = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let event = json!({
+                "type": "events_api", "envelope_id": "env-reconnected",
+                "payload": {"event": {
+                    "type": "message", "channel": "D_TEST", "user": "U_TEST",
+                    "ts": "123.456", "text": "message after reconnect"
+                }}
+            });
+            reconnected
+                .send(WsMessage::text(event.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(
+                reconnected.next().await.unwrap().unwrap(),
+                WsMessage::text(r#"{"envelope_id":"env-reconnected"}"#)
+            );
+            assert_eq!(rx.recv().await.unwrap().content, "message after reconnect");
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+
+            reconnected
+                .send(WsMessage::text(r#"{"type":"disconnect"}"#))
+                .await
+                .unwrap();
+            assert!(matches!(reconnected.next().await, None | Some(Err(_))));
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = exchange => {},
+                result = channel.listen(tx) => panic!("Slack listener exited: {result:?}"),
+            }
+        })
+        .await
+        .expect("Slack listener did not probe, reconnect, and deliver within the test deadline");
     }
 
     #[test]
@@ -7576,6 +9028,15 @@ mod tests {
     #[test]
     fn extract_slack_ts_from_unprefixed_id() {
         assert_eq!(extract_slack_ts("unknown_format"), "unknown_format");
+    }
+
+    #[test]
+    fn extract_slack_ts_passes_through_an_id_with_a_multibyte_first_char() {
+        // The reaction tool forwards model-written ids. With no `_` before the
+        // dot the parser skips one byte, which here would split a character.
+        assert_eq!(extract_slack_ts("slack_é.1"), "slack_é.1");
+        assert_eq!(extract_slack_ts("slack_日本.123"), "slack_日本.123");
+        assert_eq!(extract_slack_ts("slack_C1_é.1"), "é.1");
     }
 
     #[test]
@@ -8138,6 +9599,94 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&("thread-one".to_string(), String::new())],
             "finalization must clear exactly the finalized turn's thread: {calls:?}"
+        );
+    }
+
+    /// The final `chat.update` overwrites the draft's reasoning quote with the
+    /// answer. If that request fails outright the draft must not be left
+    /// holding the reasoning: finalization falls through to delete+send so the
+    /// draft-only promise holds even on the failure path.
+    #[tokio::test]
+    async fn finalize_draft_removes_the_draft_when_the_final_edit_fails() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "ts": "draft-ts",
+            })))
+            .mount(&server)
+            .await;
+        // The final edit request itself fails at the transport layer.
+        server
+            .register(
+                Mock::given(method("POST"))
+                    .and(path("/chat.update"))
+                    .respond_with_err(|_: &Request| {
+                        std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset")
+                    }),
+            )
+            .await;
+
+        let ch = test_slack_channel(&server, tmp.path()).with_streaming(true, 1);
+        let draft = ch
+            .send_draft(&SendMessage::new("...", "C123").in_thread(Some("thread-one".to_string())))
+            .await
+            .unwrap()
+            .unwrap();
+        // Materialize the draft so `finalize_draft` has a real ts to clean up.
+        ch.update_draft("C123", &draft, "Received").await.unwrap();
+
+        // A failed final edit must fall through to the delete+send fallback and
+        // still deliver the answer, rather than bail with `?` and leave the
+        // reasoning-bearing draft on screen. `chat.delete` routes through the
+        // mockable api base, so the fallback's cleanup is observable here.
+        Mock::given(method("POST"))
+            .and(path("/chat.delete"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+            })))
+            .mount(&server)
+            .await;
+
+        ch.finalize_draft("C123", &draft, "the final answer", false)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/chat.postMessage")
+            .collect();
+        assert_eq!(
+            posts.len(),
+            2,
+            "the draft materialization plus the fallback fresh send",
+        );
+        assert!(
+            String::from_utf8_lossy(&posts.last().unwrap().body).contains("the final answer"),
+            "the fallback must deliver the answer as a fresh message",
+        );
+
+        let deletes: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/chat.delete")
+            .collect();
+        assert_eq!(
+            deletes.len(),
+            1,
+            "the failed final edit must delete the reasoning-bearing draft",
+        );
+        let delete_body: serde_json::Value =
+            serde_json::from_slice(&deletes[0].body).expect("chat.delete body is JSON");
+        assert_eq!(
+            delete_body.get("ts").and_then(|v| v.as_str()),
+            Some("draft-ts"),
+            "chat.delete must target the real draft ts",
         );
     }
 
@@ -8877,6 +10426,8 @@ mod tests {
                 sender: tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -8931,6 +10482,8 @@ mod tests {
                 sender: approve_tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
         assert_eq!(
@@ -8994,6 +10547,8 @@ mod tests {
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
             approvals.insert(
@@ -9002,6 +10557,8 @@ mod tests {
                     sender: wrong_tx,
                     destination: "C_OTHER".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
             approvals.insert(
@@ -9010,6 +10567,8 @@ mod tests {
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
         }
@@ -9048,6 +10607,345 @@ mod tests {
         );
     }
 
+    /// Drive the production polling ingress against a mocked Slack API and
+    /// collect whatever reaches agent dispatch within a short window after the
+    /// first `conversations.history` poll has been served.
+    async fn poll_bot_posts_through_ingress(
+        auth_test_body: serde_json::Value,
+        history_messages: serde_json::Value,
+    ) -> Vec<ChannelMessage> {
+        // Wildcard peers: the allowlist must not be what saves us here.
+        poll_bot_posts_through_ingress_with_peers(
+            auth_test_body,
+            history_messages,
+            vec!["*".into()],
+        )
+        .await
+    }
+
+    /// Same as [`poll_bot_posts_through_ingress`], but with an explicit peer
+    /// allowlist, so tests can prove the allowlist sees the posting app's
+    /// `bot_id` and not a `user` a hybrid `bot_message` may also carry.
+    async fn poll_bot_posts_through_ingress_with_peers(
+        auth_test_body: serde_json::Value,
+        history_messages: serde_json::Value,
+        peers: Vec<String>,
+    ) -> Vec<ChannelMessage> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth.test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(auth_test_body))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/conversations.history"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": history_messages
+            })))
+            .mount(&server)
+            .await;
+
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec!["C_ORIGIN".into()],
+            "slack_test_alias",
+            Arc::new(move || peers.clone()),
+        )
+        .with_api_base_url(server.uri())
+        .with_allow_bot_messages(true);
+
+        let (tx, mut inbound_rx) = tokio::sync::mpsc::channel(8);
+        let listener = zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
+
+        // The polling receiver sleeps before its first fetch, so the window has
+        // to outlast one cycle. Wait on the delivery channel rather than
+        // sampling the mock server: a spin here competes for CPU with the rest
+        // of the suite and perturbs timing-sensitive tests elsewhere.
+        let mut delivered = Vec::new();
+        if let Ok(Some(first)) =
+            tokio::time::timeout(Duration::from_secs(9), inbound_rx.recv()).await
+        {
+            delivered.push(first);
+            while let Ok(Some(next)) =
+                tokio::time::timeout(Duration::from_millis(200), inbound_rx.recv()).await
+            {
+                delivered.push(next);
+            }
+        }
+
+        listener.abort();
+        let _ = listener.await;
+
+        // Checked once, after the listener stops: an empty `delivered` only
+        // means "nothing was admitted" if the ingress actually ran.
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| request.url.path() == "/conversations.history"),
+            "test must drive the production polling ingress"
+        );
+        delivered
+    }
+
+    #[tokio::test]
+    async fn polling_ingress_drops_own_userless_bot_echo_when_auth_test_lacks_bot_id() {
+        // `auth.test` answers without `bot_id`, so the channel does not know
+        // its own app identity. With the opt-in on and wildcard peers, our own
+        // userless `bot_message` echo must still never start a turn.
+        let delivered = poll_bot_posts_through_ingress(
+            serde_json::json!({ "ok": true, "user_id": "U_BOT" }),
+            serde_json::json!([
+                {
+                    "ts": "9999999999.000002",
+                    "subtype": "bot_message",
+                    "bot_id": "B_SELF",
+                    "text": "4"
+                },
+                {
+                    "ts": "9999999999.000001",
+                    "subtype": "bot_message",
+                    "bot_id": "B_WORKFLOW",
+                    "text": "<@U_BOT> what is 2+2?"
+                }
+            ]),
+        )
+        .await;
+
+        assert!(
+            delivered.is_empty(),
+            "no userless bot post may be admitted while own bot_id is unknown, got {:?}",
+            delivered.iter().map(|m| &m.sender).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_ingress_drops_our_own_hybrid_echo_when_auth_test_has_no_user_id() {
+        // `auth.test` answers with our `bot_id` but no usable `user_id`, so
+        // `bot_user_id` is empty and the own-user comparison matches nothing.
+        // Our own echo arrives as a `bot_message` carrying both fields; under
+        // wildcard peers it must still not start a turn. The foreign post in
+        // the same batch is the positive control.
+        let delivered = poll_bot_posts_through_ingress(
+            serde_json::json!({ "ok": true, "bot_id": "B_SELF" }),
+            serde_json::json!([
+                {
+                    "ts": "9999999999.000002",
+                    "subtype": "bot_message",
+                    "user": "U_SELF",
+                    "bot_id": "B_SELF",
+                    "text": "4"
+                },
+                {
+                    "ts": "9999999999.000001",
+                    "subtype": "bot_message",
+                    "user": "U_APP",
+                    "bot_id": "B_WORKFLOW",
+                    "text": "<@U_BOT> what is 2+2?"
+                }
+            ]),
+        )
+        .await;
+
+        let senders: Vec<&str> = delivered.iter().map(|m| m.sender.as_str()).collect();
+        assert!(
+            !senders.contains(&"U_SELF"),
+            "our own hybrid echo must never reach dispatch, got {senders:?}"
+        );
+        assert_eq!(
+            senders,
+            vec!["B_WORKFLOW"],
+            "only the foreign bot post should be admitted, attributed to its bot_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_ingress_rejects_hybrid_bot_message_whose_bot_id_is_not_allowlisted() {
+        // The peer allowlist carries the posting app's `user` entry but not
+        // its `bot_id`. A `bot_message` is authorized by the posting app's
+        // `bot_id`, so the allowlisted `user` must not admit it.
+        let delivered = poll_bot_posts_through_ingress_with_peers(
+            serde_json::json!({ "ok": true, "user_id": "U_BOT", "bot_id": "B_SELF" }),
+            serde_json::json!([
+                {
+                    "ts": "9999999999.000001",
+                    "subtype": "bot_message",
+                    "user": "U_APP",
+                    "bot_id": "B_UNTRUSTED",
+                    "text": "<@U_BOT> deploy now"
+                }
+            ]),
+            vec!["U_APP".into()],
+        )
+        .await;
+
+        assert!(
+            delivered.is_empty(),
+            "a hybrid bot_message whose bot_id is not allowlisted must not reach dispatch, got {:?}",
+            delivered.iter().map(|m| &m.sender).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_ingress_rejects_hybrid_bot_message_without_bot_id() {
+        // A `bot_message` that carries a `user` but no `bot_id` cannot be
+        // attributed to an allowlisted app, so it is rejected even when the
+        // `user` is on the peer allowlist.
+        let delivered = poll_bot_posts_through_ingress_with_peers(
+            serde_json::json!({ "ok": true, "user_id": "U_BOT", "bot_id": "B_SELF" }),
+            serde_json::json!([
+                {
+                    "ts": "9999999999.000001",
+                    "subtype": "bot_message",
+                    "user": "U_APP",
+                    "text": "<@U_BOT> deploy now"
+                }
+            ]),
+            vec!["U_APP".into()],
+        )
+        .await;
+
+        assert!(
+            delivered.is_empty(),
+            "a hybrid bot_message without a bot_id must not reach dispatch, got {:?}",
+            delivered.iter().map(|m| &m.sender).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_ingress_admits_hybrid_bot_message_under_its_bot_id() {
+        // Positive control for the attribution rule: with the posting app's
+        // `bot_id` allowlisted, a hybrid `bot_message` starts a turn and is
+        // attributed to the `bot_id`, not the `user` it also carries.
+        let delivered = poll_bot_posts_through_ingress_with_peers(
+            serde_json::json!({ "ok": true, "user_id": "U_BOT", "bot_id": "B_SELF" }),
+            serde_json::json!([
+                {
+                    "ts": "9999999999.000001",
+                    "subtype": "bot_message",
+                    "user": "U_APP",
+                    "bot_id": "B_APP",
+                    "text": "<@U_BOT> deploy finished"
+                }
+            ]),
+            vec!["B_APP".into()],
+        )
+        .await;
+
+        let senders: Vec<&str> = delivered.iter().map(|m| m.sender.as_str()).collect();
+        assert_eq!(
+            senders,
+            vec!["B_APP"],
+            "the hybrid bot post should be admitted under its bot_id, got {senders:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_ingress_keeps_the_opt_in_scoped_to_bot_message() {
+        // Opted in, identity known, wildcard peers: a userless `file_share`
+        // carrying a foreign `bot_id` passes the base subtype gate but is not
+        // what the operator opted into, so it must not start a turn. The
+        // `bot_message` in the same batch still does.
+        let delivered = poll_bot_posts_through_ingress(
+            serde_json::json!({ "ok": true, "user_id": "U_BOT", "bot_id": "B_SELF" }),
+            serde_json::json!([
+                {
+                    "ts": "9999999999.000002",
+                    "subtype": "file_share",
+                    "bot_id": "B_WORKFLOW",
+                    "text": "<@U_BOT> here is a file"
+                },
+                {
+                    "ts": "9999999999.000001",
+                    "subtype": "bot_message",
+                    "bot_id": "B_WORKFLOW",
+                    "text": "<@U_BOT> what is 2+2?"
+                }
+            ]),
+        )
+        .await;
+
+        let texts: Vec<&str> = delivered.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            texts.len(),
+            1,
+            "only the bot_message should be admitted, got {texts:?}"
+        );
+        assert!(
+            texts[0].contains("what is 2+2?"),
+            "the admitted message should be the bot_message, got {texts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_ingress_drops_own_userless_bot_echo_when_auth_test_bot_id_is_blank() {
+        // Separate from the missing-field control: `auth.test` answers, but
+        // with a whitespace-only `bot_id`. That is not a usable identity, so
+        // admission must fail closed exactly as it does for an absent one.
+        let delivered = poll_bot_posts_through_ingress(
+            serde_json::json!({ "ok": true, "user_id": "U_BOT", "bot_id": "   " }),
+            serde_json::json!([
+                {
+                    "ts": "9999999999.000002",
+                    "subtype": "bot_message",
+                    "bot_id": "B_SELF",
+                    "text": "4"
+                },
+                {
+                    "ts": "9999999999.000001",
+                    "subtype": "bot_message",
+                    "bot_id": "B_WORKFLOW",
+                    "text": "<@U_BOT> what is 2+2?"
+                }
+            ]),
+        )
+        .await;
+
+        assert!(
+            delivered.is_empty(),
+            "a blank auth.test bot_id must not admit userless bot posts, got {:?}",
+            delivered.iter().map(|m| &m.sender).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_ingress_admits_foreign_bot_and_drops_own_echo_when_bot_id_is_known() {
+        // Positive control for the fail-closed rule: once `auth.test` supplies
+        // `bot_id`, the foreign app's post starts a turn and our own echo does not.
+        let delivered = poll_bot_posts_through_ingress(
+            serde_json::json!({ "ok": true, "user_id": "U_BOT", "bot_id": "B_SELF" }),
+            serde_json::json!([
+                {
+                    "ts": "9999999999.000002",
+                    "subtype": "bot_message",
+                    "bot_id": "B_SELF",
+                    "text": "4"
+                },
+                {
+                    "ts": "9999999999.000001",
+                    "subtype": "bot_message",
+                    "bot_id": "B_WORKFLOW",
+                    "text": "<@U_BOT> what is 2+2?"
+                }
+            ]),
+        )
+        .await;
+
+        let senders: Vec<&str> = delivered.iter().map(|m| m.sender.as_str()).collect();
+        assert_eq!(
+            senders,
+            vec!["B_WORKFLOW"],
+            "exactly the foreign bot post should reach dispatch"
+        );
+    }
+
     #[tokio::test]
     async fn socket_mode_interactive_ingress_suppresses_rejected_approval_replies() {
         use zeroclaw_api::channel::ChannelApprovalResponse;
@@ -9071,6 +10969,8 @@ mod tests {
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
             approvals.insert(
@@ -9079,6 +10979,8 @@ mod tests {
                     sender: wrong_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
             approvals.insert(
@@ -9087,6 +10989,8 @@ mod tests {
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
         }
@@ -9190,6 +11094,89 @@ mod tests {
         assert!(SlackChannel::try_parse_approval_block_action(&envelope).is_none());
     }
 
+    #[tokio::test]
+    async fn socket_mode_block_action_command_requires_allowed_user() {
+        let channel = SlackChannel::new(
+            "xoxb-test".to_string(),
+            Some("C_ORIGIN".to_string()),
+            vec![],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_OPERATOR".to_string()]),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+        let unauthorized = serde_json::json!({
+            "type": "interactive",
+            "payload": {
+                "type": "block_actions",
+                "user": { "id": "U_ATTACKER" },
+                "channel": { "id": "C_ORIGIN" },
+                "actions": [{
+                    "action_id": "zeroclaw_config_model",
+                    "selected_option": { "value": "evil-model" }
+                }]
+            }
+        });
+        assert!(
+            channel
+                .handle_socket_mode_interactive(&unauthorized, &tx, "U_BOT")
+                .await
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "unauthorized user block_actions must not enqueue commands"
+        );
+
+        let missing_user = serde_json::json!({
+            "type": "interactive",
+            "payload": {
+                "type": "block_actions",
+                "channel": { "id": "C_ORIGIN" },
+                "actions": [{
+                    "action_id": "zeroclaw_config_model",
+                    "selected_option": { "value": "evil-model" }
+                }]
+            }
+        });
+        assert!(
+            channel
+                .handle_socket_mode_interactive(&missing_user, &tx, "U_BOT")
+                .await
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "block_actions without user.id must not enqueue commands"
+        );
+
+        let authorized = serde_json::json!({
+            "type": "interactive",
+            "payload": {
+                "type": "block_actions",
+                "user": { "id": "U_OPERATOR" },
+                "channel": { "id": "C_ORIGIN" },
+                "actions": [{
+                    "action_id": "zeroclaw_config_model",
+                    "selected_option": { "value": "good-model" }
+                }]
+            }
+        });
+        assert!(
+            channel
+                .handle_socket_mode_interactive(&authorized, &tx, "U_BOT")
+                .await
+        );
+        let msg = rx
+            .recv()
+            .await
+            .expect("authorized operator command enqueued");
+        assert_eq!(msg.sender, "U_OPERATOR");
+        assert_eq!(msg.content, "/model good-model");
+    }
+
     #[test]
     fn socket_mode_approval_card_shows_the_batch_position_on_both_surfaces() {
         // Socket Mode is the documented supervised-mode path, and it renders
@@ -9202,6 +11189,7 @@ mod tests {
             "shell",
             "ls -la",
             Some((2, 3)),
+            false,
         );
         let expected = crate::util::approval_position_line(Some((2, 3)));
         assert!(!expected.is_empty(), "helper should render a 2-of-3 line");
@@ -9229,9 +11217,11 @@ mod tests {
             "shell",
             "ls -la",
             Some((1, 1)),
+            false,
         );
-        let none =
-            super::build_socket_mode_approval_body("C123", "ab12cd", "shell", "ls -la", None);
+        let none = super::build_socket_mode_approval_body(
+            "C123", "ab12cd", "shell", "ls -la", None, false,
+        );
         assert_eq!(
             single, none,
             "a one-call batch renders exactly as an unpositioned card"

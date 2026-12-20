@@ -94,6 +94,31 @@ Substitute the alias name in place of `home` to match your config. For multiple 
 
 These lines are shell bridges into typed config, not a general rule that constructors read provider-native env vars. Runtime code should receive the resolved value from `Config` unless the integration family explicitly documents a native env bridge.
 
+### Native OpenAI STT credential bridge
+
+The legacy `[transcription.openai]` provider also accepts `TRANSCRIPTION_API_KEY`
+and `OPENAI_API_KEY`. During config loading, a non-empty
+`TRANSCRIPTION_API_KEY` fills a missing `[transcription.openai].api_key`; if it
+is unset or blank, `OPENAI_API_KEY` is tried. A non-empty configured key wins
+over these native aliases. The bridge only applies when
+`[transcription.openai]` already exists; setting either native alias alone does
+not enable OpenAI transcription. Add an empty table to opt in:
+
+```toml
+[transcription.openai]
+```
+
+When the table exists, the canonical
+`ZEROCLAW_transcription__openai__api_key` schema-mirror override is applied
+first and keeps its usual override precedence.
+
+The bridge writes the selected value into the typed `Config` before the
+transcription manager is built. The value is treated as a secret, marked as an
+env override, and masked from config saves. These aliases apply to the legacy
+`[transcription.openai]` section; typed
+`[providers.transcription.openai.<alias>]` entries use the standard
+schema-mirror variable instead.
+
 ## OAuth and CLI-path fields
 
 A handful of fields live as schema fields, reachable via the standard mapping:
@@ -101,6 +126,6 @@ A handful of fields live as schema fields, reachable via the standard mapping:
 1. **MiniMax OAuth refresh flow**: `[providers.models.minimax.<alias>] oauth_refresh_token = "..."` (with optional `oauth_client_id`); region selection is the typed `endpoint` enum (`cn` / `intl`). The runtime exchanges the refresh token for a short-lived access token at provider construction time.
 2. **Qwen OAuth refresh flow**: `[providers.models.qwen.<alias>] oauth_refresh_token = "..."` (with optional `oauth_client_id` and `oauth_resource_url`).
 3. **Gemini OAuth**: `[providers.models.gemini.<alias>] oauth_client_id` and `oauth_client_secret`; optional `oauth_project` pins a Code Assist GCP project ID.
-4. **KiloCLI / Gemini CLI / Grok Build CLI process settings**: `[providers.models.kilocli.<alias>] binary_path`, `[providers.models.gemini_cli.<alias>] binary_path`, and `[providers.models.grok_cli.<alias>]` fields `binary_path`, required absolute `working_directory`, optional `extra_args`, and `max_acp_stdout_bytes`. Grok Build aliases may also list environment variable names in `env_passthrough` (tool credentials and the optional `XAI_API_KEY` auth bridge); values are resolved only when the child is spawned and are not stored in config. Authentication uses the CLI login cache by default. The exact name `XAI_API_KEY` is the documented native bridge for API-key auth when explicitly listed; other `XAI_*` and all `GROK_*` names are rejected.
+4. **KiloCLI / Grok Build CLI process settings**: `[providers.models.kilocli.<alias>] binary_path` and `[providers.models.grok_cli.<alias>]` fields `binary_path`, required absolute `working_directory`, optional `extra_args`, and `max_acp_stdout_bytes`. Grok Build aliases may also list environment variable names in `env_passthrough` (tool credentials and the optional `XAI_API_KEY` auth bridge); values are resolved only when the child is spawned and are not stored in config. Authentication uses the CLI login cache by default. For API-key auth, set the typed alias `api_key` or list the exact name `XAI_API_KEY`, not both; other `XAI_*` and all `GROK_*` names are rejected.
 5. **Transcription / TTS keys**: `[transcription].api_key`, `[providers.tts.openai.<alias>].api_key`, `[providers.tts.elevenlabs.<alias>].api_key`, `[providers.tts.google.<alias>].api_key`.
 6. **Notion / WhatsApp**: `[notion].api_key`, `[channels.whatsapp.<alias>].ws_url` (test/proxy WebSocket override).

@@ -32,7 +32,7 @@ struct MetricCounters {
     steps_skipped: u64,
     human_approvals: u64,
     timeout_auto_approvals: u64,
-    /// EPIC G: deterministic `kind = capability` steps executed via the registry.
+    /// Deterministic `kind = capability` steps executed via the registry.
     capability_executed: u64,
 }
 
@@ -178,7 +178,7 @@ impl SopMetricsCollector {
         entry.1 += 1;
     }
 
-    /// EPIC G: record a deterministic capability step execution (global + per-SOP).
+    /// Record a deterministic capability step execution (global + per-SOP).
     pub fn record_capability_executed(&self, sop_name: &str) {
         let Ok(mut state) = self.inner.write() else {
             ::zeroclaw_log::record!(
@@ -386,7 +386,8 @@ impl SopMetricsCollector {
         }
 
         if let Some(sop_key) = best_key {
-            let suffix = &rest[sop_key.len() + 1..]; // skip "sop_name."
+            // skip "sop_name."
+            let suffix = rest.strip_prefix(sop_key)?.strip_prefix('.')?;
             if let Some(counters) = state.per_sop.get(sop_key) {
                 return resolve_metric(counters, suffix);
             }
@@ -427,7 +428,7 @@ impl SopMetricsCollector {
                 }
             }
             if let Some(sop_key) = best_key {
-                let suffix = &rest[sop_key.len() + 1..];
+                let suffix = rest.strip_prefix(sop_key)?.strip_prefix('.')?;
                 (state.per_sop.get(sop_key)?, suffix)
             } else {
                 // No matching SOP name prefix — treat as global metric
@@ -704,6 +705,7 @@ mod tests {
             run_id: run_id.into(),
             sop_name: sop_name.into(),
             initiating_agent: None,
+            memory_owner: None,
             trigger_event: make_event(),
             frame_marker_id: format!("marker-{run_id}"),
             status,
@@ -718,6 +720,7 @@ mod tests {
             revision: 0,
             revision_base: 0,
             decided_mode: None,
+            decisions: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1281,6 +1284,7 @@ mod tests {
             run_id: "r1".into(),
             sop_name: "test-sop".into(),
             initiating_agent: None,
+            memory_owner: None,
             trigger_event: make_event(),
             frame_marker_id: "marker-r1".into(),
             status: SopRunStatus::Running,
@@ -1295,6 +1299,7 @@ mod tests {
             revision: 0,
             revision_base: 0,
             decided_mode: None,
+            decisions: std::collections::BTreeMap::new(),
         };
         audit.log_run_start(&run).await.unwrap();
 
@@ -1398,6 +1403,7 @@ mod tests {
             run_id: "r1".into(),
             sop_name: "test-sop".into(),
             initiating_agent: None,
+            memory_owner: None,
             trigger_event: make_event(),
             frame_marker_id: "marker-r1".into(),
             status: SopRunStatus::Running,
@@ -1412,6 +1418,7 @@ mod tests {
             revision: 0,
             revision_base: 0,
             decided_mode: None,
+            decisions: std::collections::BTreeMap::new(),
         };
         audit.log_run_start(&running_run).await.unwrap();
 

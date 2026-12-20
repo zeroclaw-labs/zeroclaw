@@ -97,7 +97,6 @@ impl Tool for MemoryRecallTool {
             });
         }
 
-        #[allow(clippy::cast_possible_truncation)]
         let limit = args
             .get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -180,6 +179,7 @@ mod tests {
             *self.last_query.lock().unwrap() = Some(query.to_string());
             if is_recent_recall_query(query) {
                 Ok(vec![MemoryEntry {
+                    principal_id: None,
                     id: "recent".into(),
                     key: "recent".into(),
                     content: "recent memory".into(),

@@ -23,7 +23,7 @@ pub struct AcpChannel {
     rpc: Arc<RpcOutbound>,
     /// How long to wait for a `session/request_permission` response before
     /// giving up and returning an error. Callers that never respond (crash,
-    /// network drop, user closes IDE) would otherwise park `execute_tool_call`
+    /// network drop, user closes IDE) would otherwise park `request_approval_attributed`
     /// forever and hold the session slot against `max_sessions`.
     approval_timeout: Duration,
     client_caps: ElicitationCapabilities,
@@ -205,12 +205,7 @@ fn build_approval_raw_input(
                 return json!({ "path": path, "oldText": old_text, "newText": new_text });
             }
             "file_write" => {
-                let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
-                let new_text = args
-                    .get("content")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                return json!({ "path": path, "newText": new_text });
+                return args.clone();
             }
             _ => {}
         }
@@ -223,39 +218,24 @@ fn build_approval_content(
     raw_arguments: &Option<serde_json::Value>,
     fallback_summary: &str,
 ) -> serde_json::Value {
-    if let Some(args) = raw_arguments {
-        match tool_name {
-            "file_edit" => {
-                let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
-                let old_text = args
-                    .get("old_string")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let new_text = args
-                    .get("new_string")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                return json!([{
-                    "type": "diff",
-                    "path": path,
-                    "oldText": old_text,
-                    "newText": new_text,
-                }]);
-            }
-            "file_write" => {
-                let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
-                let new_text = args
-                    .get("content")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                return json!([{
-                    "type": "diff",
-                    "path": path,
-                    "newText": new_text,
-                }]);
-            }
-            _ => {}
-        }
+    if let Some(args) = raw_arguments
+        && tool_name == "file_edit"
+    {
+        let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
+        let old_text = args
+            .get("old_string")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let new_text = args
+            .get("new_string")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        return json!([{
+            "type": "diff",
+            "path": path,
+            "oldText": old_text,
+            "newText": new_text,
+        }]);
     }
     json!([{
         "type": "content",
@@ -425,6 +405,11 @@ impl Channel for AcpChannel {
         _recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        // ACP clients choose their own rendering; this bridge cannot attest
+        // that proposed prompt content is displayed literally and inertly.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let is_edit_tool = matches!(request.tool_name.as_str(), "file_edit" | "file_write");
         let mut options = vec![
             json!({
@@ -554,6 +539,36 @@ mod tests {
     fn make_rpc() -> (Arc<RpcOutbound>, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel::<String>(16);
         (Arc::new(RpcOutbound::new(tx)), rx)
+    }
+
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let (rpc, mut receiver) = make_rpc();
+        let channel = AcpChannel::new(
+            "acp",
+            "strict-test",
+            rpc,
+            Duration::from_secs(30),
+            ElicitationCapabilities::default(),
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -748,7 +763,7 @@ mod tests {
         assert!(msg.contains("timed out"), "unexpected error: {msg}");
     }
 
-    // -- Elicitation-path tests (Task 5) ---------------------------------
+    // -- Elicitation-path tests ---------------------------------
 
     fn form_caps() -> ElicitationCapabilities {
         ElicitationCapabilities {
@@ -1000,6 +1015,7 @@ mod tests {
             arguments_summary: "git status --short".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1052,6 +1068,7 @@ mod tests {
             arguments_summary: "git commit".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1083,6 +1100,7 @@ mod tests {
             arguments_summary: "git push".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
         let line = rx.recv().await.unwrap();
@@ -1119,6 +1137,7 @@ mod tests {
                 "new_string": "let x = 2;"
             })),
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1195,6 +1214,7 @@ mod tests {
                 "new_string": "let x = 2;"
             })),
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1244,6 +1264,7 @@ mod tests {
                 "new_string": "b"
             })),
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1283,6 +1304,7 @@ mod tests {
             arguments_summary: "edit foo.rs".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1324,8 +1346,13 @@ mod tests {
         let request = ChannelApprovalRequest {
             tool_name: "file_write".to_string(),
             arguments_summary: "write bar.rs".to_string(),
-            raw_arguments: None,
+            raw_arguments: Some(json!({
+                "path": "bar.rs",
+                "content": "aGVsbG8=",
+                "encoding": "base64"
+            })),
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1339,6 +1366,12 @@ mod tests {
             has_reject_edit,
             "file_write approval must offer reject-with-edit"
         );
+        let tool_call = &req["params"]["toolCall"];
+        assert_eq!(tool_call["rawInput"]["content"], "aGVsbG8=");
+        assert_eq!(tool_call["rawInput"]["encoding"], "base64");
+        assert!(tool_call["rawInput"].get("newText").is_none());
+        assert_eq!(tool_call["content"][0]["type"], "content");
+        assert_eq!(tool_call["content"][0]["content"]["text"], "write bar.rs");
 
         let id = req["id"].as_str().unwrap().to_string();
         rpc_for_resp.dispatch_response(

@@ -58,7 +58,7 @@ pub struct IMessageChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     poll_interval_secs: u64,
 }
@@ -108,10 +108,7 @@ fn is_valid_imessage_target(target: &str) -> bool {
     }
 
     // Email: simple validation (contains @ with chars on both sides)
-    if let Some(at_pos) = target.find('@') {
-        let local = &target[..at_pos];
-        let domain = &target[at_pos + 1..];
-
+    if let Some((local, domain)) = target.split_once('@') {
         // Local part: non-empty, alphanumeric + common email chars
         let local_valid = !local.is_empty()
             && local

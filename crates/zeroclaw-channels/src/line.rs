@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
-use zeroclaw_config::schema::{Config, LineDmPolicy, LineGroupPolicy};
+#[cfg(test)]
+use zeroclaw_config::schema::Config;
+use zeroclaw_config::schema::{LineDmPolicy, LineGroupPolicy};
 use zeroclaw_runtime::i18n;
 use zeroclaw_runtime::security::pairing::PairingGuard;
 
@@ -20,6 +22,8 @@ const MAX_LINE_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
 const LINE_SENDER_NAME_MAX_CHARS: usize = 20;
 
 pub struct LineChannel {
+    #[cfg(test)]
+    persistence_waiting: Option<Arc<tokio::sync::Notify>>,
     /// Long-lived channel access token — used for both Reply and Push APIs.
     channel_access_token: String,
     /// Channel secret — used to verify the `X-Line-Signature` header.
@@ -32,9 +36,9 @@ pub struct LineChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
-    persist: Option<Arc<parking_lot::RwLock<Config>>>,
+    persist: Option<zeroclaw_runtime::LiveConfigAuthority>,
     /// Pairing guard — `Some` when `dm_policy = Pairing`.
     pairing: Option<Arc<PairingGuard>>,
     /// TCP port the embedded webhook server listens on.
@@ -54,7 +58,7 @@ pub struct LineChannel {
     /// Base URL for the LINE Content API (audio/file downloads). Overrideable in tests.
     content_api_base_url: String,
     /// Optional transcription manager for voice/audio messages.
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
 }
 
 /// Response from `GET /v2/bot/info`.
@@ -73,6 +77,9 @@ struct BotInfo {
 // ---------------------------------------------------------------------------
 
 struct LineState {
+    #[cfg(test)]
+    persistence_waiting: Option<Arc<tokio::sync::Notify>>,
+    persistence_cancel: tokio_util::sync::CancellationToken,
     tx: tokio::sync::mpsc::Sender<ChannelMessage>,
     channel_secret: String,
     bot_user_id: String,
@@ -83,8 +90,8 @@ struct LineState {
     /// Resolves the configured peer allowlist at message-time. Reads
     /// canonical state, no cache.
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
-    /// Optional pairing-persist handle for the `/bind` flow.
-    persist: Option<Arc<parking_lot::RwLock<Config>>>,
+    /// Optional pairing-persist authority for the `/bind` flow.
+    persist: Option<zeroclaw_runtime::LiveConfigAuthority>,
     pairing: Option<Arc<PairingGuard>>,
     pending_tokens: Arc<RwLock<HashMap<String, String>>>,
     /// HTTP client and credentials for downloading audio content.
@@ -97,7 +104,7 @@ struct LineState {
     /// Fetched icon URL from `/v2/bot/info`, shared with the channel handle.
     sender_icon: Arc<parking_lot::RwLock<Option<String>>>,
     /// Optional transcription manager — `None` when transcription is disabled.
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
 }
 
 async fn send_loading_indicator(
@@ -228,14 +235,11 @@ fn is_line_user_allowed(state: &LineState, user_id: &str) -> bool {
     crate::allowlist::is_user_allowed(&peers, user_id, crate::allowlist::Match::Sensitive)
 }
 
-/// Persist a newly-paired LINE userId into `peer_groups.line_<alias>.external_peers`
-/// via the shared Config handle. Mirrors telegram/wechat's `persist_allowed_identity`.
-/// No-op-with-warn when `state.persist` is unset (test fixtures).
 /// The conflict message when a matching `ignore` denies `user_id`.
 ///
 /// Asked before `try_pair`, because pairing consumes the one-time code.
 fn line_pairing_deny_conflict(state: &LineState, user_id: &str) -> Option<String> {
-    let config = state.persist.as_ref()?;
+    let config = state.persist.as_ref()?.live_handle();
     let cfg = config.read();
     crate::identity_persist::external_peer_deny_conflict(
         &cfg,
@@ -246,8 +250,10 @@ fn line_pairing_deny_conflict(state: &LineState, user_id: &str) -> Option<String
     )
 }
 
+/// Persist a newly-paired LINE userId through the live-config authority.
+/// No-op-with-warn when `state.persist` is unset (test fixtures).
 async fn persist_line_paired_identity(state: &LineState, user_id: &str) -> anyhow::Result<()> {
-    let Some(config) = &state.persist else {
+    let Some(authority) = &state.persist else {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -261,17 +267,28 @@ async fn persist_line_paired_identity(state: &LineState, user_id: &str) -> anyho
     if normalized.is_empty() {
         anyhow::bail!("Cannot persist empty LINE userId");
     }
-    // Through the shared writer, which selects its target group by the
-    // `channel` field the runtime reader authorizes by rather than by the
-    // `peer_groups` map key.
-    crate::identity_persist::persist_external_peer(
-        Some(config),
+    let persistence = crate::identity_persist::persist_external_peer_with_cancellation(
+        Some(authority),
         "line",
         &state.alias,
         &normalized,
         |entry, user| entry == user,
-    )
-    .await
+        Some(&state.persistence_cancel),
+    );
+    #[cfg(test)]
+    if let Some(waiting) = &state.persistence_waiting {
+        use std::future::Future;
+        tokio::pin!(persistence);
+        return std::future::poll_fn(|cx| {
+            let result = persistence.as_mut().poll(cx);
+            if result.is_pending() {
+                waiting.notify_one();
+            }
+            result
+        })
+        .await;
+    }
+    persistence.await
 }
 
 async fn handle_webhook(
@@ -389,7 +406,7 @@ async fn handle_webhook(
                 }
             }
 
-            if !is_line_user_allowed(&*state, user_id) {
+            if !is_line_user_allowed(&state, user_id) {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -408,7 +425,7 @@ async fn handle_webhook(
         if !is_group
             && msg_type != "text"
             && !matches!(state.dm_policy, LineDmPolicy::Open)
-            && !is_line_user_allowed(&*state, user_id)
+            && !is_line_user_allowed(&state, user_id)
         {
             ::zeroclaw_log::record!(
                 DEBUG,
@@ -504,7 +521,7 @@ async fn handle_webhook(
             match state.dm_policy {
                 LineDmPolicy::Open => {}
                 LineDmPolicy::Allowlist => {
-                    if !is_line_user_allowed(&*state, user_id) {
+                    if !is_line_user_allowed(&state, user_id) {
                         ::zeroclaw_log::record!(
                             WARN,
                             ::zeroclaw_log::Event::new(
@@ -519,7 +536,7 @@ async fn handle_webhook(
                     }
                 }
                 LineDmPolicy::Pairing => {
-                    if !is_line_user_allowed(&*state, user_id) {
+                    if !is_line_user_allowed(&state, user_id) {
                         // Try pairing bind
                         if let Some(code) = LineChannel::extract_bind_code(text) {
                             // Pairing is the authorization handshake; show loading during bind.
@@ -579,7 +596,7 @@ async fn handle_webhook(
                                 match guard.reserve_pair(code, user_id).await {
                                     Ok(Some(reservation)) => {
                                         if let Err(e) =
-                                            persist_line_paired_identity(&*state, user_id).await
+                                            persist_line_paired_identity(&state, user_id).await
                                         {
                                             // Reply with the failure message
                                             // rather than the success one: the
@@ -838,6 +855,8 @@ impl LineChannel {
         };
 
         Self {
+            #[cfg(test)]
+            persistence_waiting: None,
             channel_access_token: token,
             channel_secret: secret,
             dm_policy,
@@ -857,12 +876,12 @@ impl LineChannel {
         }
     }
 
-    /// Wire the shared `Config` handle so `persist_line_paired_identity`
-    /// can write a newly-paired userId into `peer_groups.line_<alias>.external_peers`
-    /// and save. Long-running daemon sets this from the orchestrator; tests
-    /// and one-shot callers leave it unset (pairing then doesn't survive).
-    pub fn with_persistence(mut self, config: Arc<parking_lot::RwLock<Config>>) -> Self {
-        self.persist = Some(config);
+    /// Wire the daemon generation's live-config authority for pairing writes.
+    pub fn with_persistence_authority(
+        mut self,
+        authority: zeroclaw_runtime::LiveConfigAuthority,
+    ) -> Self {
+        self.persist = Some(authority);
         self
     }
 
@@ -913,7 +932,7 @@ impl LineChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -923,7 +942,7 @@ impl LineChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         _config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -1052,14 +1071,21 @@ impl LineChannel {
                 .nth(chunk_limit)
                 .map_or(remaining.len(), |(i, _)| i);
 
-            let split_at = remaining[..hard_end]
+            // `hard_end` comes from `char_indices` and `split_at` sits just
+            // past an ASCII newline or space, so both are char boundaries.
+            // The fallback keeps the whole rest as the last chunk.
+            let window = remaining.get(..hard_end).unwrap_or(remaining);
+            let split_at = window
                 .rfind('\n')
-                .or_else(|| remaining[..hard_end].rfind(' '))
+                .or_else(|| window.rfind(' '))
                 .map(|p| p + 1)
                 .unwrap_or(hard_end);
 
-            chunks.push(format!("{}\n(continued)", &remaining[..split_at]));
-            remaining = remaining[split_at..].trim_start();
+            let (chunk, rest) = remaining
+                .split_at_checked(split_at)
+                .unwrap_or((remaining, ""));
+            chunks.push(format!("{chunk}\n(continued)"));
+            remaining = rest.trim_start();
         }
 
         chunks
@@ -1160,7 +1186,13 @@ impl LineChannel {
         bot_user_id: String,
         tx: tokio::sync::mpsc::Sender<ChannelMessage>,
     ) -> anyhow::Result<()> {
+        // Axum requests can outlive the listener during graceful shutdown.
+        let persistence_cancel = tokio_util::sync::CancellationToken::new();
+        let _persistence_guard = persistence_cancel.clone().drop_guard();
         let state = Arc::new(LineState {
+            #[cfg(test)]
+            persistence_waiting: self.persistence_waiting.clone(),
+            persistence_cancel,
             tx,
             channel_secret: self.channel_secret.clone(),
             bot_user_id,
@@ -1311,6 +1343,66 @@ mod tests {
             empty_resolver(),
             8444,
         )
+    }
+
+    #[test]
+    fn authority_persistence_preserves_live_handle_identity() {
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(Config::default());
+        let channel = make_channel().with_persistence_authority(authority.clone());
+        let stored = channel.persist.as_ref().expect("authority is stored");
+
+        assert!(authority.live_handle().same_storage(&stored.live_handle()));
+        assert_eq!(authority.config_epoch(), stored.config_epoch());
+    }
+
+    #[tokio::test]
+    async fn paired_identity_save_failure_does_not_publish_line_peer() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let blocked_parent = temp.path().join("not-a-directory");
+        std::fs::write(&blocked_parent, "file").unwrap();
+        let mut config = Config::default();
+        config
+            .channels
+            .line
+            .insert("line_test_alias".to_string(), Default::default());
+        config.config_path = blocked_parent.join("config.toml");
+        config.data_dir = temp.path().join("data");
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
+        let channel = make_channel().with_persistence_authority(authority.clone());
+        let (tx, _rx) = mpsc::channel(1);
+        let state = LineState {
+            persistence_waiting: None,
+            persistence_cancel: tokio_util::sync::CancellationToken::new(),
+            tx,
+            channel_secret: channel.channel_secret.clone(),
+            bot_user_id: "bot-user".to_string(),
+            dm_policy: channel.dm_policy.clone(),
+            group_policy: channel.group_policy.clone(),
+            alias: channel.alias.clone(),
+            peer_resolver: Arc::clone(&channel.peer_resolver),
+            persist: channel.persist.clone(),
+            pairing: channel.pairing.clone(),
+            pending_tokens: Arc::clone(&channel.pending_tokens),
+            client: channel.client.clone(),
+            channel_access_token: channel.channel_access_token.clone(),
+            api_base_url: channel.api_base_url.clone(),
+            content_api_base_url: channel.content_api_base_url.clone(),
+            sender_name_resolver: Arc::clone(&channel.sender_name_resolver),
+            sender_icon: Arc::clone(&channel.sender_icon),
+            transcription_manager: channel.transcription_manager.clone(),
+        };
+
+        persist_line_paired_identity(&state, "line-user")
+            .await
+            .expect_err("save failure must reject paired identity");
+
+        assert!(
+            authority
+                .live_handle()
+                .read()
+                .channel_external_peers("line", "line_test_alias")
+                .is_empty()
+        );
     }
 
     /// Compute a valid `X-Line-Signature` for `body` signed with `secret`.
@@ -2347,6 +2439,7 @@ mod tests {
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
                 url: format!("{}/v1/transcribe", api_server.uri()),
                 bearer_token: Some("test-token".to_string()),
+                model: None,
                 max_audio_bytes: 25 * 1024 * 1024,
                 timeout_secs: 300,
             }),
@@ -2405,6 +2498,7 @@ mod tests {
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
                 url: format!("{}/v1/transcribe", api_server.uri()),
                 bearer_token: Some("test-token".to_string()),
+                model: None,
                 max_audio_bytes: 25 * 1024 * 1024,
                 timeout_secs: 300,
             }),
@@ -2477,6 +2571,7 @@ mod tests {
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
                 url: format!("{}/v1/transcribe", api_server.uri()),
                 bearer_token: Some("test-token".to_string()),
+                model: None,
                 max_audio_bytes: 25 * 1024 * 1024,
                 timeout_secs: 300,
             }),
@@ -2740,6 +2835,7 @@ mod tests {
             assemblyai: None,
             google: None,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: format!("{}/v1/transcribe", api_server.uri()),
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 25 * 1024 * 1024,
@@ -3108,6 +3204,106 @@ mod tests {
 
     // ---- Bind Reply Feedback ------------------------------------------------
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn retired_listener_rejects_in_flight_webhook_pairing() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let api_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/bot/message/reply"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&api_server)
+            .await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config
+            .channels
+            .line
+            .insert("line_test_alias".into(), Default::default());
+        config.config_path = temp.path().join("config.toml");
+        config.data_dir = temp.path().join("data");
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
+        let mut channel = LineChannel::new(
+            "tok".into(),
+            "secret".into(),
+            LineDmPolicy::Pairing,
+            LineGroupPolicy::Open,
+            "line_test_alias",
+            empty_resolver(),
+            0,
+        )
+        .with_api_base_url(&api_server.uri())
+        .with_persistence_authority(authority.clone());
+        let code = channel.pairing.as_ref().unwrap().pairing_code().unwrap();
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        channel.persistence_waiting = Some(Arc::clone(&waiting));
+        let guard = authority.begin_config_commit().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, _rx) = mpsc::channel(1);
+        let server = zeroclaw_spawn::spawn!(async move {
+            channel
+                .listen_with_listener(listener, "bot".into(), tx)
+                .await
+        });
+        let request = zeroclaw_spawn::spawn!(async move {
+            post_signed(
+                port,
+                "secret",
+                &dm_event("line-user", &format!("/bind {code}"), "rt-retired"),
+            )
+            .await
+        });
+
+        let pending = tokio::time::timeout(Duration::from_secs(5), waiting.notified()).await;
+        server.abort();
+        let _ = server.await;
+        if pending.is_err() {
+            request.abort();
+            panic!("webhook did not reach pairing persistence");
+        }
+        let mut request = request;
+        let settled = tokio::time::timeout(Duration::from_secs(5), &mut request).await;
+        if settled.is_err() {
+            request.abort();
+            let _ = request.await;
+        }
+        assert_eq!(
+            settled
+                .expect("retired request must settle while lock remains held")
+                .unwrap(),
+            200
+        );
+        drop(guard);
+        assert!(
+            authority
+                .live_handle()
+                .read()
+                .channel_external_peers("line", "line_test_alias")
+                .is_empty()
+        );
+        assert!(!temp.path().join("config.toml").exists());
+        let requests = api_server.received_requests().await.unwrap();
+        let reply = requests
+            .iter()
+            .find(|request| request.url.path() == "/v2/bot/message/reply")
+            .expect("persistence rejection must send a failure reply");
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["replyToken"], "rt-retired");
+        assert_eq!(
+            body["messages"][0]["text"],
+            zeroclaw_runtime::i18n::get_required_cli_string("channel-line-bind-not-saved")
+        );
+        assert_ne!(
+            body["messages"][0]["text"],
+            zeroclaw_runtime::i18n::get_required_cli_string("channel-line-bind-success")
+        );
+        api_server.verify().await;
+    }
+
     #[tokio::test]
     async fn webhook_bind_success_sends_paired_reply() {
         use wiremock::matchers::{method, path};
@@ -3230,7 +3426,7 @@ mod tests {
             0,
         )
         .with_api_base_url(&api_server.uri())
-        .with_persistence(Arc::new(parking_lot::RwLock::new(config)));
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(config));
 
         // The guard is shared into `LineState`, so it outlives the move into
         // the webhook task and still answers for the code afterwards.
@@ -3324,7 +3520,7 @@ mod tests {
             0,
         )
         .with_api_base_url(&api_server.uri())
-        .with_persistence(Arc::new(parking_lot::RwLock::new(config)));
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(config));
 
         let guard = ch.pairing.as_ref().expect("pairing offered").clone();
         let code = guard.pairing_code().expect("a fresh guard issues a code");

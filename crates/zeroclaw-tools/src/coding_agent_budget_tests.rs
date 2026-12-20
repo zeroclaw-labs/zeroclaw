@@ -2,7 +2,6 @@ use crate::claude_code::ClaudeCodeTool;
 use crate::claude_code_runner::ClaudeCodeRunnerTool;
 use crate::codex_cli::CodexCliTool;
 use crate::coding_cli::{CodingCliCommand, CodingCliExecutionError, CodingCliExecutor};
-use crate::gemini_cli::GeminiCliTool;
 use crate::opencode_cli::OpenCodeCliTool;
 use crate::wrappers::RateLimitedTool;
 use async_trait::async_trait;
@@ -14,7 +13,7 @@ use zeroclaw_api::tool::Tool;
 use zeroclaw_config::autonomy::AutonomyLevel;
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::{
-    ClaudeCodeConfig, ClaudeCodeRunnerConfig, CodexCliConfig, GeminiCliConfig, OpenCodeCliConfig,
+    ClaudeCodeConfig, ClaudeCodeRunnerConfig, CodexCliConfig, OpenCodeCliConfig,
 };
 
 #[derive(Debug)]
@@ -61,15 +60,9 @@ fn wrapped_tool<T: Tool + 'static>(inner: T, security: Arc<SecurityPolicy>) -> B
 }
 
 #[cfg(unix)]
-fn write_successful_tmux(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::write(path, "#!/bin/sh\nexit 0\n").expect("write tmux fixture");
-    let mut permissions = std::fs::metadata(path)
-        .expect("tmux fixture metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).expect("make tmux fixture executable");
+fn link_successful_tmux(path: &Path) {
+    let executable = which::which("true").expect("installed true executable");
+    std::os::unix::fs::symlink(executable, path).expect("link tmux fixture");
 }
 
 #[cfg(unix)]
@@ -126,19 +119,6 @@ fn coding_agent_cases(
     cases.push((
         security.clone(),
         wrapped_tool(
-            GeminiCliTool::new_with_executor(
-                security.clone(),
-                GeminiCliConfig::default(),
-                executor.clone(),
-            ),
-            security,
-        ),
-    ));
-
-    let security = policy(autonomy, max_actions_per_hour, workspace);
-    cases.push((
-        security.clone(),
-        wrapped_tool(
             OpenCodeCliTool::new_with_executor(
                 security.clone(),
                 OpenCodeCliConfig::default(),
@@ -156,7 +136,7 @@ fn coding_agent_cases(
 async fn coding_agent_wrappers_charge_one_action_each() {
     let workspace = tempfile::TempDir::new().expect("workspace");
     let tmux_binary = workspace.path().join("tmux");
-    write_successful_tmux(&tmux_binary);
+    link_successful_tmux(&tmux_binary);
 
     for (security, tool) in
         coding_agent_cases(AutonomyLevel::Full, 2, workspace.path(), &tmux_binary)

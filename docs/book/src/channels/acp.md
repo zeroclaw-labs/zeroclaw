@@ -110,7 +110,7 @@ Parts are joined with double newlines in the order they appear. Blob intake is s
   }}
 ← {"jsonrpc":"2.0","method":"session/update","params":{
     "sessionId": "s-ab12cd",
-    "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "shell",
+    "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "git log -1 --oneline",
                "kind": "execute", "status": "pending", "rawInput": {...}}
   }}
 ← {"jsonrpc":"2.0","method":"session/update","params":{
@@ -257,11 +257,23 @@ ZeroClaw automatically persists ACP sessions to SQLite. No configuration is requ
 What is persisted:
 
 - Session metadata: `sessionId`, `workspaceDir`, `created_at`, `last_activity`
-- Full conversation history: every `ConversationMessage` written after each completed `session/prompt` turn, in one atomic transaction per turn
+- Finalized conversation history: the agent's post-turn `ConversationMessage` history, including partial output retained after cancellation or failure, written atomically after the turn reaches a terminal outcome
+
+Standalone `zeroclaw acp` and gateway WebSocket ACP persist terminal turn state. They do not write the in-progress checkpoints described below, so a process exit during a turn can retain only history that was finalized before the exit.
 
 Sessions survive process restarts. A session created in one `zeroclaw acp` invocation can be loaded or resumed in a later one, as long as the same `workspace_dir` is in use (and therefore the same `acp-sessions.db` file).
 
-Sessions are not automatically deleted. Use `session/close` to deactivate a session without deleting it, then `session/load` or `session/resume` to bring it back.
+Sessions are not automatically deleted. `session/close` removes the live owner but retains ACP history so the session can be loaded or resumed.
+
+### ZeroCode / daemon RPC checkpoints
+
+ZeroCode uses the separate [daemon RPC interface](../architecture/rpc-socket.md). For an ACP-mode RPC session, the daemon saves the accepted prompt, assistant text, tool calls, and tool results before sending their corresponding updates to the client. If the process stops during a turn, the next supported RPC resume recovers that checkpoint once and appends an interruption marker to the client-visible transcript.
+
+Provider replay uses a separate safe projection: it keeps partial assistant text, omits the synthetic interruption marker and unmatched or ambiguous native tool exchanges, and limits each persisted tool-result payload to 16 KiB at a UTF-8 boundary plus a truncation marker. Thinking events and approval prompts are not checkpointed. Automatic trimming also stores the owner-selected retained provider context and its checkpoint frontier without deleting or renumbering the original visible transcript.
+
+A completed turn finalizes the visible transcript and retained provider context atomically. If a cancelled or failed turn has no terminal message delta to finalize, the daemon keeps its checkpoint for recovery and removes the live owner rather than discarding the accepted prompt or earlier saved progress. A later supported resume can then recover that checkpoint normally.
+
+Daemon RPC also provides `session/kill`, which records a durable tombstone so the session cannot be resumed, and `session/delete`, which removes the selected ACP history and checkpoint. Both methods first cancel an active turn and wait for its finalization before changing durable state. If the durable operation fails, the RPC returns an error, but cancellation is not undone. An idle live session remains available; hard cancellation can remove an active live owner, leaving its saved history and checkpoint available for recovery once storage is working. These two methods are not served by standalone or gateway WebSocket ACP.
 
 ### `session/load` _(ZeroClaw extension)_
 
@@ -289,6 +301,7 @@ Errors:
 |---|---|
 | `-32000` `SESSION_NOT_FOUND` | No record exists for the given `sessionId` in the store |
 | `-32001` `SESSION_LIMIT_REACHED` | `max_sessions` active sessions already in flight |
+| `-32012` `FORBIDDEN` | The session is killed or the connection lacks access |
 | `-32602` `INVALID_PARAMS` | Session is already active, call `session/close` first |
 | `-32603` `INTERNAL_ERROR` | SQLite read failure |
 
@@ -304,6 +317,24 @@ Restore a previously persisted session **without history replay**. The agent is 
 After `session/resume` returns, the session is active and ready to accept `session/prompt` calls. Same errors as `session/load`. Restore alias selection follows the same dispatchable-owner fallback rules as `session/load`.
 
 **Load vs. resume:** use `session/load` when reconnecting after an unexpected disconnect and the client needs to rebuild its UI from the stored history. Use `session/resume` when the client already has the history (e.g., it stored it locally) and only needs the server-side agent state restored.
+
+### `_zeroclaw/session/list`
+
+List active and closed saved sessions visible to the connection. The list excludes killed sessions and sorts by most recent activity. The method takes no parameters. Each entry includes `sessionId`, `name` (which can be null), `agentAlias`, `workspaceDir`, `messageCount`, `createdAt`, and `lastActivity`.
+
+```json
+→ {"jsonrpc":"2.0","id":8,"method":"_zeroclaw/session/list","params":{}}
+← {"jsonrpc":"2.0","id":8,"result":{"sessions":[]}}
+```
+
+### `_zeroclaw/session/rename`
+
+Set the display name of a saved session. Provide its `sessionId` and a `name` of 1–200 characters after trimming surrounding whitespace. Invalid parameters return `-32602` `INVALID_PARAMS`. A missing, killed, or inaccessible session returns `-32012` `FORBIDDEN`.
+
+```json
+→ {"jsonrpc":"2.0","id":9,"method":"_zeroclaw/session/rename","params":{"sessionId":"s-ab12cd","name":"Release notes"}}
+← {"jsonrpc":"2.0","id":9,"result":{"sessionId":"s-ab12cd","name":"Release notes"}}
+```
 
 ### `session/close` _(ZeroClaw extension)_
 
@@ -417,7 +448,7 @@ This separation ensures that ephemeral coding-assist conversations do not pollut
 - Session store (SQLite): `crates/zeroclaw-infra/src/acp_session_store.rs`
 - Gateway ACP-over-WebSocket endpoint: `crates/zeroclaw-gateway/src/acp.rs`
 - Per-session path enforcement: `crates/zeroclaw-config/src/policy.rs` (`SecurityPolicy::from_config`), `crates/zeroclaw-runtime/src/agent/agent.rs` (`from_config_with_session_cwd_and_mcp`)
-- OS-level sandbox detection/backends: `crates/zeroclaw-runtime/src/security/detect.rs`, `landlock.rs`, `bubblewrap.rs`, `seatbelt.rs`
+- OS-level sandbox detection/backends: `crates/zeroclaw-security/src/security/detect.rs`, `landlock.rs`, `bubblewrap.rs`, `seatbelt.rs`
 
 ## See also
 

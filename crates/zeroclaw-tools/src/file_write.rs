@@ -1,6 +1,16 @@
+use crate::helpers::filesystem_boundary::{
+    FilesystemBoundaryError, create_dir_path_nofollow, open_absolute_dir_nofollow,
+    open_file_nofollow, write_file_atomic,
+};
 use async_trait::async_trait;
+use cap_std::fs::Dir;
 use serde_json::json;
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
+use zeroclaw_api::local_file_diff::{
+    MAX_FILE_DIFF_BYTES, MAX_FILE_DIFF_LINES, current_capture, is_diff_text,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
@@ -152,39 +162,78 @@ impl Tool for FileWriteTool {
         // RateLimitedTool + PathGuardedTool wrappers at registration time
         // (see zeroclaw-runtime::tools::mod).
 
+        // This tool can also be constructed directly, so reject lexical
+        // traversal before resolving or creating any part of the target path.
+        if !self.security.is_path_allowed(path) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(tool_text_arg(
+                    "tool-file-write-error-path-blocked",
+                    "path",
+                    path,
+                )),
+            });
+        }
+
         let full_path = self.security.resolve_tool_path(path);
 
         let Some(parent) = full_path.parent() else {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
-                error: Some("Invalid path: missing parent directory".into()),
+                error: Some(tool_text("tool-file-write-error-missing-parent")),
             });
         };
 
-        // Ensure parent directory exists before canonicalising.
-        tokio::fs::create_dir_all(parent).await?;
+        // Authorize the nearest existing ancestor and the prospective parent
+        // before creating anything. This prevents a denied target from leaving
+        // behind attacker-chosen directories outside the workspace boundary.
+        let mut existing_ancestor = parent;
+        loop {
+            match tokio::fs::symlink_metadata(existing_ancestor).await {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(next) = existing_ancestor.parent() else {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(tool_text("tool-file-write-error-no-existing-parent")),
+                        });
+                    };
+                    existing_ancestor = next;
+                }
+                Err(error) => {
+                    return Err(error.into());
+                }
+            }
+        }
 
-        // Canonicalise parent AFTER creation to detect symlink escapes.
-        let resolved_parent = match tokio::fs::canonicalize(parent).await {
-            Ok(p) => p,
-            Err(e) => {
+        let canonical_ancestor = tokio::fs::canonicalize(existing_ancestor).await?;
+        let missing_suffix = match parent.strip_prefix(existing_ancestor) {
+            Ok(suffix) => suffix,
+            Err(_) => {
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(format!("Failed to resolve file path: {e}")),
+                    error: Some(tool_text_arg(
+                        "tool-file-write-error-parent-binding",
+                        "path",
+                        &parent.display().to_string(),
+                    )),
                 });
             }
         };
-
-        if !self.security.is_resolved_path_allowed(&resolved_parent) {
+        let prospective_parent = canonical_ancestor.join(missing_suffix);
+        if !self.security.is_resolved_path_allowed(&prospective_parent) {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
-                error: Some(
-                    self.security
-                        .resolved_path_violation_message(&resolved_parent),
-                ),
+                error: Some(tool_text_arg(
+                    "tool-file-write-error-path-blocked",
+                    "path",
+                    &prospective_parent.display().to_string(),
+                )),
             });
         }
 
@@ -192,56 +241,237 @@ impl Tool for FileWriteTool {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
-                error: Some("Invalid path: missing file name".into()),
+                error: Some(tool_text("tool-file-write-error-missing-name")),
             });
         };
-
-        let resolved_target = resolved_parent.join(file_name);
-
-        if self.security.is_runtime_config_path(&resolved_target) {
+        let prospective_target = prospective_parent.join(file_name);
+        if !self.security.is_resolved_path_allowed(&prospective_target) {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
-                error: Some(
-                    self.security
-                        .runtime_config_violation_message(&resolved_target),
-                ),
+                error: Some(tool_text_arg(
+                    "tool-file-write-error-path-blocked",
+                    "path",
+                    &prospective_target.display().to_string(),
+                )),
             });
         }
-
-        // If the target already exists and is a symlink, refuse to follow it
-        if let Ok(meta) = tokio::fs::symlink_metadata(&resolved_target).await
-            && meta.file_type().is_symlink()
+        if self.security.is_runtime_config_path(&full_path)
+            || self.security.is_runtime_config_path(&prospective_target)
         {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
-                error: Some(format!(
-                    "Refusing to write through symlink: {}",
-                    resolved_target.display()
+                error: Some(tool_text_arg(
+                    "tool-file-write-error-runtime-config",
+                    "path",
+                    &prospective_target.display().to_string(),
                 )),
             });
         }
 
-        match tokio::fs::write(&resolved_target, &bytes).await {
-            Ok(()) => Ok(ToolResult {
+        let capability_relative = match prospective_parent.strip_prefix(&canonical_ancestor) {
+            Ok(relative) => relative,
+            Err(_) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(tool_text("tool-file-write-error-capability-binding")),
+                });
+            }
+        };
+        let capability_root = canonical_ancestor;
+        let capability_relative = capability_relative.to_path_buf();
+        let file_name = file_name.to_os_string();
+        let display_path = path.to_owned();
+        // Task-local context does not propagate into spawn_blocking. Clone only
+        // the invocation's admitted handle, never a long-lived capture flag.
+        let local_diff_capture = current_capture().filter(|_| {
+            encoding == "utf8"
+                && content.len() <= MAX_FILE_DIFF_BYTES
+                && content.lines().count() <= MAX_FILE_DIFF_LINES
+                && is_diff_text(content)
+        });
+        let canonical_workspace = if local_diff_capture.is_some() {
+            tokio::fs::canonicalize(&self.security.workspace_dir)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let security = self.security.clone();
+        tokio::task::spawn_blocking(move || {
+            let parent_dir = match create_dir_beneath(&capability_root, &capability_relative) {
+                Ok(dir) => dir,
+                Err(error) => match error.downcast_ref::<FilesystemBoundaryError>() {
+                    Some(boundary) if boundary.is_denied() => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(localize_filesystem_boundary(boundary)),
+                        });
+                    }
+                    _ => return Err(error),
+                },
+            };
+
+            // The returned parent handle is the bound authority. Re-resolving
+            // the ambient pathname here would reintroduce a post-mutation race.
+            // Ordinary output retains only this pre-write metadata observation.
+            // It is not an atomic snapshot of what a concurrent writer replaces.
+            let previous_bytes = match parent_dir.symlink_metadata(&file_name) {
+                Ok(meta) if meta.is_symlink() => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(tool_text_arg(
+                            "tool-file-write-error-symlink",
+                            "path",
+                            &prospective_target.display().to_string(),
+                        )),
+                    });
+                }
+                Ok(meta) => Some(meta.len()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+
+            let captured_previous = local_diff_capture.as_ref().and_then(|_| {
+                let workspace = canonical_workspace.as_ref()?;
+                if !prospective_target.starts_with(workspace)
+                    || !security.is_resolved_path_readable(&prospective_target)
+                    || !security.is_file_read_pattern_allowed(&prospective_target)
+                    || excluded_diff_path(&prospective_target)
+                {
+                    return None;
+                }
+                capture_previous_text(&parent_dir, Path::new(&file_name), previous_bytes)
+            });
+
+            if let Err(error) = write_file_atomic(&parent_dir, Path::new(&file_name), &bytes) {
+                if error.is_denied() {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(localize_filesystem_boundary(&error)),
+                    });
+                }
+                return Err(error.into());
+            }
+            // Publish only after a successful replace. Collection failures never
+            // change the authorized write or expose old text in its result.
+            if let (Some(capture), Some(previous), Ok(written)) = (
+                local_diff_capture,
+                captured_previous,
+                std::str::from_utf8(&bytes),
+            ) {
+                capture.record(previous, written.to_owned());
+            }
+            let new_bytes = bytes.len().to_string();
+            let output = match previous_bytes {
+                Some(previous_bytes) => crate::i18n::get_required_tool_string_with_args(
+                    "tool-file-write-result-existing",
+                    &[
+                        ("bytes", &new_bytes),
+                        ("path", &display_path),
+                        ("previous_bytes", &previous_bytes.to_string()),
+                    ],
+                ),
+                None => crate::i18n::get_required_tool_string_with_args(
+                    "tool-file-write-result-absent",
+                    &[("bytes", &new_bytes), ("path", &display_path)],
+                ),
+            };
+            Ok(ToolResult {
                 success: true,
-                output: format!("Written {} bytes to {path}", bytes.len()).into(),
+                output: output.into(),
                 error: None,
-            }),
-            Err(e) => Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("Failed to write file: {e}")),
-            }),
+            })
+        })
+        .await?
+    }
+}
+
+fn excluded_diff_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".env" | ".secret_key" | "credentials.json" | "auth.json" | "id_rsa" | "id_ed25519"
+    ) || name.starts_with(".env.")
+        || matches!(
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("pem" | "key" | "p12" | "pfx")
+        )
+}
+
+fn capture_previous_text(parent: &Dir, leaf: &Path, previous_bytes: Option<u64>) -> Option<String> {
+    let Some(previous_bytes) = previous_bytes else {
+        return Some(String::new());
+    };
+    if previous_bytes > MAX_FILE_DIFF_BYTES as u64 {
+        return None;
+    }
+    let file = open_file_nofollow(parent, leaf).ok()?;
+    let metadata = file.metadata().ok()?;
+    if metadata.len() > MAX_FILE_DIFF_BYTES as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return None;
         }
     }
+    let mut bytes = Vec::new();
+    file.take((MAX_FILE_DIFF_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_FILE_DIFF_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if text.lines().count() > MAX_FILE_DIFF_LINES || !is_diff_text(&text) {
+        return None;
+    }
+    Some(text)
+}
+
+fn create_dir_beneath(root: &Path, relative: &Path) -> anyhow::Result<Dir> {
+    let root = open_absolute_dir_nofollow(root)?;
+    Ok(create_dir_path_nofollow(&root, relative)?)
+}
+
+fn localize_filesystem_boundary(error: &FilesystemBoundaryError) -> String {
+    match error.localization() {
+        Some((key, path)) => {
+            crate::i18n::get_required_tool_string_with_args(key, &[("path", &path)])
+        }
+        None => error.to_string(),
+    }
+}
+
+fn tool_text(key: &str) -> String {
+    crate::i18n::get_required_tool_string(key)
+}
+
+fn tool_text_arg(key: &str, name: &str, value: &str) -> String {
+    crate::i18n::get_required_tool_string_with_args(key, &[(name, value)])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wrappers::{PathGuardedTool, RateLimitedTool};
+    use zeroclaw_api::local_file_diff::{
+        LOCAL_FILE_DIFF_CAPTURE, LocalFileDiff, LocalFileDiffCapture,
+    };
     use zeroclaw_config::autonomy::AutonomyLevel;
     use zeroclaw_config::policy::SecurityPolicy;
 
@@ -292,6 +522,306 @@ mod tests {
         FileWriteTool::new_with_persistence(security, false)
     }
 
+    async fn execute_with_diff_capture(
+        tool: &FileWriteTool,
+        args: serde_json::Value,
+    ) -> (anyhow::Result<ToolResult>, Option<LocalFileDiff>) {
+        let capture = LocalFileDiffCapture::new();
+        let result = LOCAL_FILE_DIFF_CAPTURE
+            .scope(Some(capture.clone()), tool.execute(args))
+            .await;
+        (result, capture.take())
+    }
+
+    #[tokio::test]
+    async fn file_write_local_diff_keeps_previous_text_out_of_result() {
+        let root = tempfile::tempdir().unwrap();
+        let previous = "private-removed-sentinel\nunchanged\n";
+        let written = "replacement\nunchanged\n";
+        std::fs::write(root.path().join("notes.txt"), previous).unwrap();
+        let tool = test_tool(root.path().to_path_buf());
+
+        let (result, diff) =
+            execute_with_diff_capture(&tool, json!({"path": "notes.txt", "content": written}))
+                .await;
+        let result = result.unwrap();
+        assert!(result.success, "error: {:?}", result.error);
+        let diff = diff.unwrap();
+        assert_eq!(diff.previous(), previous);
+        assert_eq!(diff.written(), written);
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("private-removed-sentinel")
+        );
+        assert!(!format!("{result:?}").contains("private-removed-sentinel"));
+        assert!(!format!("{diff:?}").contains("private-removed-sentinel"));
+        assert!(
+            result
+                .output
+                .contains("Previous contents are omitted from this result.")
+        );
+    }
+
+    #[tokio::test]
+    async fn file_write_local_diff_respects_read_patterns() {
+        let root = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: root.path().to_path_buf(),
+            file_read_allowed_patterns: vec!["**/*.md".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = FileWriteTool::new(security);
+        let previous = "private-removed-sentinel";
+        let written = "replacement";
+
+        for (path, preview_allowed) in [("notes.txt", false), ("notes.md", true)] {
+            let target = root.path().join(path);
+            std::fs::write(&target, previous).unwrap();
+            let (result, diff) =
+                execute_with_diff_capture(&tool, json!({"path": path, "content": written})).await;
+            let result = result.unwrap();
+            assert!(result.success, "{path}: {:?}", result.error);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), written);
+            assert_eq!(
+                diff.as_ref().map(LocalFileDiff::previous),
+                preview_allowed.then_some(previous),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn file_write_local_diff_distinguishes_absent_and_empty_files() {
+        let root = tempfile::tempdir().unwrap();
+        let tool = test_tool(root.path().to_path_buf());
+        std::fs::write(root.path().join("empty.txt"), []).unwrap();
+
+        for (path, expected) in [
+            ("nested/new.txt", "Before write: file absent."),
+            ("empty.txt", "Before write: existing file, 0 bytes."),
+        ] {
+            let (result, diff) =
+                execute_with_diff_capture(&tool, json!({"path": path, "content": "new"})).await;
+            let result = result.unwrap();
+            assert!(result.success, "error: {:?}", result.error);
+            assert!(result.output.contains(expected));
+            let diff = diff.unwrap();
+            assert_eq!(diff.previous(), "");
+            assert_eq!(diff.written(), "new");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_write_local_diff_requires_invocation_context() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("notes.txt"), "private-old-sentinel").unwrap();
+        let tool = test_tool(root.path().to_path_buf());
+        assert!(current_capture().is_none());
+        let result = tool
+            .execute(json!({"path": "notes.txt", "content": "first"}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("private-old-sentinel")
+        );
+
+        // An explicitly disabled nested invocation must not use an outer sink.
+        let capture = LocalFileDiffCapture::new();
+        let result = LOCAL_FILE_DIFF_CAPTURE
+            .scope(
+                Some(capture.clone()),
+                LOCAL_FILE_DIFF_CAPTURE.scope(
+                    None,
+                    tool.execute(json!({"path": "notes.txt", "content": "second"})),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert!(capture.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn file_write_local_diff_skips_foreign_readable_and_write_only_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let foreign = root.path().join("foreign");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let foreign = foreign.canonicalize().unwrap();
+        let target = foreign.join("notes.txt");
+
+        for read_allowed in [true, false] {
+            std::fs::write(&target, "private-foreign-sentinel").unwrap();
+            let security = Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Supervised,
+                workspace_dir: workspace.clone(),
+                allowed_roots: if read_allowed {
+                    vec![foreign.clone()]
+                } else {
+                    vec![]
+                },
+                allowed_roots_write_only: if read_allowed {
+                    vec![]
+                } else {
+                    vec![foreign.clone()]
+                },
+                ..SecurityPolicy::default()
+            });
+            assert_eq!(security.is_resolved_path_readable(&target), read_allowed);
+            let tool = FileWriteTool::new(security);
+            let (result, diff) = execute_with_diff_capture(
+                &tool,
+                json!({"path": target.to_string_lossy(), "content": "replacement"}),
+            )
+            .await;
+            let result = result.unwrap();
+            assert!(result.success, "error: {:?}", result.error);
+            assert!(diff.is_none());
+            assert!(
+                !serde_json::to_string(&result)
+                    .unwrap()
+                    .contains("private-foreign-sentinel")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn file_write_local_diff_skips_binary_large_and_control_text() {
+        let root = tempfile::tempdir().unwrap();
+        let tool = test_tool(root.path().to_path_buf());
+        let cases = [
+            (vec![0xff, 0xfe], "new".to_owned()),
+            (b"old\0value".to_vec(), "new".to_owned()),
+            (b"old\x1bvalue".to_vec(), "new".to_owned()),
+            (vec![b'x'; MAX_FILE_DIFF_BYTES + 1], "new".to_owned()),
+            (
+                "x\n".repeat(MAX_FILE_DIFF_LINES + 1).into_bytes(),
+                "new".to_owned(),
+            ),
+            (b"old".to_vec(), "new\0value".to_owned()),
+            (b"old".to_vec(), "new\u{0085}value".to_owned()),
+            (b"old".to_vec(), "x".repeat(MAX_FILE_DIFF_BYTES + 1)),
+            (b"old".to_vec(), "x\n".repeat(MAX_FILE_DIFF_LINES + 1)),
+        ];
+        for (previous, written) in cases {
+            std::fs::write(root.path().join("notes.txt"), previous).unwrap();
+            let (result, diff) =
+                execute_with_diff_capture(&tool, json!({"path": "notes.txt", "content": written}))
+                    .await;
+            let result = result.unwrap();
+            assert!(result.success, "error: {:?}", result.error);
+            assert!(diff.is_none());
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("notes.txt")).unwrap(),
+                written
+            );
+        }
+
+        use base64::Engine;
+        std::fs::write(root.path().join("notes.txt"), "old").unwrap();
+        let (result, diff) = execute_with_diff_capture(
+            &tool,
+            json!({
+                "path": "notes.txt", "content": base64::engine::general_purpose::STANDARD.encode(b"new"),
+                "encoding": "base64"
+            }),
+        )
+        .await;
+        assert!(result.unwrap().success);
+        assert!(
+            diff.is_none(),
+            "even textual base64 writes have no local diff"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_write_local_diff_skips_credential_and_key_files() {
+        let root = tempfile::tempdir().unwrap();
+        let tool = test_tool(root.path().to_path_buf());
+        for path in [
+            ".env",
+            ".env.local",
+            ".ENV.production",
+            ".secret_key",
+            "credentials.json",
+            "auth.json",
+            "id_rsa",
+            "id_ed25519",
+            "cert.pem",
+            "private.key",
+            "identity.p12",
+            "identity.pfx",
+            "CERT.PEM",
+        ] {
+            std::fs::write(root.path().join(path), "private-key-sentinel").unwrap();
+            let (result, diff) =
+                execute_with_diff_capture(&tool, json!({"path": path, "content": "replacement"}))
+                    .await;
+            let result = result.unwrap();
+            assert!(result.success, "{path}: {:?}", result.error);
+            assert!(diff.is_none(), "{path} must not retain previous contents");
+            assert!(
+                !serde_json::to_string(&result)
+                    .unwrap()
+                    .contains("private-key-sentinel")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_write_local_diff_skips_hardlinked_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let outside = root.path().join("outside.txt");
+        std::fs::write(&outside, "private-linked-sentinel").unwrap();
+        std::fs::hard_link(&outside, workspace.join("linked.txt")).unwrap();
+        let tool = test_tool(workspace.clone());
+        let (result, diff) = execute_with_diff_capture(
+            &tool,
+            json!({"path": "linked.txt", "content": "replacement"}),
+        )
+        .await;
+        assert!(result.unwrap().success);
+        assert!(diff.is_none());
+        assert_eq!(
+            std::fs::read_to_string(outside).unwrap(),
+            "private-linked-sentinel"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("linked.txt")).unwrap(),
+            "replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_write_local_diff_failure_has_no_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("occupied")).unwrap();
+        let tool = test_tool(root.path().to_path_buf());
+        let (result, diff) =
+            execute_with_diff_capture(&tool, json!({"path": "occupied", "content": "replacement"}))
+                .await;
+        assert!(!result.unwrap().success);
+        assert!(diff.is_none());
+        assert!(root.path().join("occupied").is_dir());
+    }
+
+    #[test]
+    fn file_write_local_diff_old_read_failure_skips_capture() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = open_absolute_dir_nofollow(&root.path().canonicalize().unwrap()).unwrap();
+        assert!(capture_previous_text(&parent, Path::new("missing.txt"), Some(12)).is_none());
+    }
+
     #[cfg(target_os = "windows")]
     fn absolute_path_outside_workspace() -> &'static str {
         r"C:\Windows\win.ini"
@@ -300,6 +830,41 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     fn absolute_path_outside_workspace() -> &'static str {
         "/etc/evil"
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_write_preserves_special_file_destination() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.path().join("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let result = wrapped_tool(root.path().to_path_buf())
+            .execute(json!({"path": "pipe", "content": "replacement"}))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                tool_text_arg("tool-filesystem-boundary-error-not-regular", "path", "pipe")
+                    .as_str()
+            )
+        );
+        assert!(
+            std::fs::symlink_metadata(root.path().join("pipe"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -332,6 +897,12 @@ mod tests {
             .unwrap();
         assert!(result.success);
         assert!(result.output.contains("8 bytes"));
+        assert!(result.output.contains("Before write: file absent."));
+        assert!(
+            result
+                .output
+                .contains("Previous contents are omitted from this result.")
+        );
 
         let content = tokio::fs::read_to_string(dir.join("out.txt"))
             .await
@@ -339,6 +910,32 @@ mod tests {
         assert_eq!(content, "written!");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn file_write_rejects_directory_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("occupied")).unwrap();
+        let tool = test_tool(dir.path().to_path_buf());
+
+        let result = tool
+            .execute(json!({"path": "occupied", "content": "data"}))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                tool_text_arg(
+                    "tool-filesystem-boundary-error-not-regular",
+                    "path",
+                    "occupied"
+                )
+                .as_str()
+            )
+        );
+        assert!(dir.path().join("occupied").is_dir());
     }
 
     #[tokio::test]
@@ -393,10 +990,11 @@ mod tests {
 
     #[tokio::test]
     async fn file_write_overwrites_existing() {
-        let dir = std::env::temp_dir().join("zeroclaw_test_file_write_overwrite");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        tokio::fs::write(dir.join("exist.txt"), "old")
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        // This unlabelled value would evade credential-pattern redaction.
+        let previous = "private-deleted-value";
+        tokio::fs::write(dir.join("exist.txt"), previous)
             .await
             .unwrap();
 
@@ -406,13 +1004,51 @@ mod tests {
             .await
             .unwrap();
         assert!(result.success);
+        assert!(result.output.contains("Written 3 bytes"));
+        assert!(
+            result
+                .output
+                .contains(&format!("existing file, {} bytes", previous.len()))
+        );
+        assert!(
+            result
+                .output
+                .contains("Previous contents are omitted from this result.")
+        );
+        assert!(!serde_json::to_string(&result).unwrap().contains(previous));
 
         let content = tokio::fs::read_to_string(dir.join("exist.txt"))
             .await
             .unwrap();
         assert_eq!(content, "new");
 
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        // Later mutation cannot rewrite the already returned history evidence.
+        tokio::fs::write(dir.join("exist.txt"), "later content")
+            .await
+            .unwrap();
+        assert!(
+            result
+                .output
+                .contains(&format!("existing file, {} bytes", previous.len()))
+        );
+    }
+
+    #[tokio::test]
+    async fn file_write_empty_existing_file_is_not_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("empty.bin"), []).unwrap();
+        let result = test_tool(temp.path().to_path_buf())
+            .execute(json!({"path": "empty.bin", "content": "AAEC", "encoding": "base64"}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert!(result.output.contains("Written 3 bytes"));
+        assert!(result.output.contains("existing file, 0 bytes"));
+        assert!(!result.output.contains("file absent"));
+        assert_eq!(
+            std::fs::read(temp.path().join("empty.bin")).unwrap(),
+            [0, 1, 2]
+        );
     }
 
     #[tokio::test]
@@ -449,6 +1085,129 @@ mod tests {
             "expected 'Path blocked' error, got: {:?}",
             result.error
         );
+    }
+
+    #[tokio::test]
+    async fn file_write_rejects_exact_forbidden_target_through_production_wrappers() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let target = workspace.join("blocked.txt");
+        tokio::fs::write(&target, "original").await.unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace.clone(),
+            forbidden_paths: vec![target.to_string_lossy().into_owned()],
+            ..SecurityPolicy::default()
+        });
+        let tool = RateLimitedTool::new(
+            PathGuardedTool::new(FileWriteTool::new(security.clone()), security.clone()),
+            security,
+        );
+
+        let result = tool
+            .execute(json!({"path": "blocked.txt", "content": "replaced"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            tokio::fs::read_to_string(&target).await.unwrap(),
+            "original"
+        );
+
+        tokio::fs::remove_file(&target).await.unwrap();
+        let result = tool
+            .execute(json!({"path": "blocked.txt", "content": "created"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn file_write_rejects_parent_before_creating_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside_parent = root.path().join("outside").join("nested");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+
+        let tool = test_tool(workspace);
+        let result = tool
+            .execute(json!({
+                "path": outside_parent.join("blocked.txt").to_string_lossy(),
+                "content": "blocked"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(
+            !root.path().join("outside").exists(),
+            "authorization must happen before parent creation"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_write_rejects_runtime_config_before_creating_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let protected_parent = workspace.join("missing-config-dir");
+        let protected_path = protected_parent.join("config.toml");
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace.clone(),
+            config_path: Some(protected_path.clone()),
+            ..SecurityPolicy::default()
+        });
+        let tool = FileWriteTool::new(security);
+
+        let result = tool
+            .execute(json!({
+                "path": protected_path.to_string_lossy(),
+                "content": "blocked"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(
+            !protected_parent.exists(),
+            "runtime-config rejection must precede parent creation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_write_rejects_runtime_config_through_symlinked_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let real_workspace = root.path().join("real-workspace");
+        let workspace_link = root.path().join("workspace-link");
+        tokio::fs::create_dir_all(&real_workspace).await.unwrap();
+        symlink(&real_workspace, &workspace_link).unwrap();
+        let protected_parent = workspace_link.join("missing-config-dir");
+        let protected_path = protected_parent.join("config.toml");
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace_link,
+            config_path: Some(protected_path.clone()),
+            ..SecurityPolicy::default()
+        });
+        let tool = FileWriteTool::new(security);
+
+        let result = tool
+            .execute(json!({
+                "path": protected_path.to_string_lossy(),
+                "content": "blocked"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(!real_workspace.join("missing-config-dir").exists());
     }
 
     #[tokio::test]
@@ -669,7 +1428,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap_or("")
-                .contains("escapes workspace")
+                .contains("Path blocked by security policy")
         );
         assert!(!outside.join("hijack.txt").exists());
 
@@ -761,6 +1520,53 @@ mod tests {
         assert_eq!(content, "original", "original file must not be modified");
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_write_replaces_hard_link_without_mutating_external_inode() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside.txt");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        std::fs::write(&outside, "outside").unwrap();
+        std::fs::hard_link(&outside, workspace.join("linked.txt")).unwrap();
+        let tool = test_tool(workspace.clone());
+
+        let result = tool
+            .execute(json!({"path": "linked.txt", "content": "workspace"}))
+            .await
+            .unwrap();
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "outside");
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("linked.txt")).unwrap(),
+            "workspace"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_write_preserves_existing_executable_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("script.sh");
+        std::fs::write(&script, "old").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = test_tool(root.path().to_path_buf());
+
+        let result = tool
+            .execute(json!({"path": "script.sh", "content": "new"}))
+            .await
+            .unwrap();
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(
+            std::fs::metadata(script).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 
     #[tokio::test]
