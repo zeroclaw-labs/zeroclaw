@@ -31,13 +31,14 @@ enum PacedOp {
     /// A completed assistant response. Dispatches to `inner.send_final`.
     SendFinal(SendMessage),
     SendPoll(PollRequest),
-    /// A terminal draft write. Dispatches to `inner.finalize_draft` so the
+    /// A terminal draft write. Dispatches to `inner.finalize_draft_with_modality` so the
     /// channel edits the existing draft rather than posting a new message.
     FinalizeDraft {
         recipient: String,
         message_id: String,
         text: String,
         suppress_voice: bool,
+        force_voice: bool,
     },
 }
 
@@ -78,9 +79,16 @@ impl PacedOp {
                 message_id,
                 text,
                 suppress_voice,
+                force_voice,
             } => {
                 inner
-                    .finalize_draft(&recipient, &message_id, &text, suppress_voice)
+                    .finalize_draft_with_modality(
+                        &recipient,
+                        &message_id,
+                        &text,
+                        suppress_voice,
+                        force_voice,
+                    )
                     .await
             }
         }
@@ -214,6 +222,7 @@ impl PacedChannel {
         let recipient_key = op.recipient().to_string();
         let expires_with_caller = EPHEMERAL_PROGRESS.try_with(|_| ()).is_ok();
 
+        let mut dropped = None;
         let (immediate, awaited) = {
             let mut map = self.recipients.lock().await;
             map.evict_if_over_cap();
@@ -279,6 +288,7 @@ impl PacedChannel {
                 if matches!(op, PacedOp::SendPoll(_)) {
                     anyhow::bail!("paced channel queue full: native poll was not sent");
                 }
+                dropped = Some(op);
                 (None, None)
             } else {
                 let (tx, rx) = oneshot::channel();
@@ -303,6 +313,17 @@ impl PacedChannel {
                 (None, Some(rx))
             }
         };
+
+        // Release owned draft resources outside the queue lock.
+        if let Some(PacedOp::FinalizeDraft {
+            recipient,
+            message_id,
+            ..
+        }) = dropped
+        {
+            crate::util::cancel_draft_best_effort(self.inner.as_ref(), &recipient, &message_id)
+                .await;
+        }
 
         if let Some((op, dispatching)) = immediate {
             let result = op.dispatch(&self.inner).await;
@@ -500,6 +521,18 @@ impl Channel for PacedChannel {
         self.inner.update_draft(recipient, message_id, text).await
     }
 
+    async fn prepare_voice_draft(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        force_voice: bool,
+    ) -> Result<()> {
+        self.inner
+            .prepare_voice_draft(recipient, message_id, text, force_voice)
+            .await
+    }
+
     /// Forward the reasoning-bearing draft edit unchanged.
     ///
     /// Drafts are streaming UX, not paced outbound replies. Without this the
@@ -593,6 +626,29 @@ impl Channel for PacedChannel {
             message_id: message_id.to_string(),
             text: text.to_string(),
             suppress_voice,
+            force_voice: false,
+        })
+        .await
+    }
+
+    fn supports_voice_draft_finalization(&self) -> bool {
+        self.inner.supports_voice_draft_finalization()
+    }
+
+    async fn finalize_draft_with_modality(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        suppress_voice: bool,
+        force_voice: bool,
+    ) -> Result<()> {
+        self.paced_dispatch(PacedOp::FinalizeDraft {
+            recipient: recipient.to_owned(),
+            message_id: message_id.to_owned(),
+            text: text.to_owned(),
+            suppress_voice,
+            force_voice,
         })
         .await
     }
@@ -689,6 +745,21 @@ impl Channel for PacedChannel {
             .await
     }
 
+    /// Must be forwarded explicitly: the trait default returns `false`, so
+    /// without this a paced channel would fall back to the plain-text gate
+    /// notice and lose its native prompt and in-place finalization.
+    async fn send_gate_prompt(
+        &self,
+        recipient: &str,
+        prompt: &zeroclaw_api::channel::ChannelGatePrompt,
+    ) -> Result<bool> {
+        self.inner.send_gate_prompt(recipient, prompt).await
+    }
+
+    async fn finalize_gate_prompt(&self, reference: &str, outcome: &str) -> Result<bool> {
+        self.inner.finalize_gate_prompt(reference, outcome).await
+    }
+
     async fn request_choice(
         &self,
         question: &str,
@@ -756,6 +827,9 @@ mod tests {
         sends: AtomicUsize,
         final_sends: AtomicUsize,
         finalize_drafts: AtomicUsize,
+        voice_finalizes: AtomicUsize,
+        cancellations: AtomicUsize,
+        cleanup_fails: std::sync::atomic::AtomicBool,
     }
 
     impl Attributable for CountingChannel {
@@ -775,6 +849,35 @@ mod tests {
         }
         async fn send(&self, _message: &SendMessage) -> Result<()> {
             self.sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn supports_voice_draft_finalization(&self) -> bool {
+            true
+        }
+        async fn finalize_draft_with_modality(
+            &self,
+            recipient: &str,
+            message_id: &str,
+            text: &str,
+            suppress_voice: bool,
+            force_voice: bool,
+        ) -> Result<()> {
+            if force_voice {
+                assert!(!suppress_voice);
+                assert_eq!(message_id, "voice-draft");
+                self.voice_finalizes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            } else {
+                self.finalize_draft(recipient, message_id, text, suppress_voice)
+                    .await
+            }
+        }
+        async fn cancel_draft(&self, _recipient: &str, _message_id: &str) -> Result<()> {
+            self.cancellations.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(
+                !self.cleanup_fails.load(Ordering::SeqCst),
+                "fixture cleanup failure"
+            );
             Ok(())
         }
         async fn send_final(&self, _message: &SendMessage) -> Result<()> {
@@ -974,6 +1077,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let paced = Arc::new(PacedChannel {
             inner: inner.clone(),
@@ -1016,6 +1122,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let paced = Arc::new(PacedChannel {
             inner: inner.clone(),
@@ -1059,6 +1168,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let paced = Arc::new(PacedChannel {
             inner: inner.clone(),
@@ -1114,6 +1226,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let cfg = PacingFixture {
             interval_secs: 0,
@@ -1132,6 +1247,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         // Use 1h to make the wait long enough that we can assert the
@@ -1160,6 +1278,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         // 1h interval again — we only ever send once per recipient, so
@@ -1190,6 +1311,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         let cfg = PacingFixture {
@@ -1220,6 +1344,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         let cfg = PacingFixture {
@@ -1276,6 +1403,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         // 1h floor: the first op fires immediately, so no real time elapses.
@@ -1304,11 +1434,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speech_finalization_preserves_prepared_job_through_pacing() {
+        let counting = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        let paced = PacedChannel::wrap(
+            counting.clone(),
+            &PacingFixture {
+                interval_secs: 3600,
+                depth: 4,
+            },
+        );
+        paced
+            .finalize_draft_with_modality("alice", "voice-draft", "final text", false, true)
+            .await
+            .unwrap();
+        assert_eq!(counting.voice_finalizes.load(Ordering::SeqCst), 1);
+        assert_eq!(counting.final_sends.load(Ordering::SeqCst), 0);
+        assert_eq!(counting.sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn speech_queue_overflow_cancels_owned_draft_without_delivering() {
+        let counting = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        let paced = Arc::new(PacedChannel {
+            inner: counting.clone(),
+            min_interval: Duration::from_secs(3600),
+            queue_depth: 1,
+            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+        });
+        paced
+            .send(&SendMessage::new("first", "alice"))
+            .await
+            .unwrap();
+        let queued_channel = paced.clone();
+        let queued = zeroclaw_spawn::spawn!(async move {
+            queued_channel
+                .send(&SendMessage::new("queued", "alice"))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while paced
+                .recipients
+                .lock()
+                .await
+                .inner
+                .get("alice")
+                .unwrap()
+                .queue
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        paced
+            .finalize_draft_with_modality("alice", "voice-draft", "final", false, true)
+            .await
+            .unwrap();
+        counting.cleanup_fails.store(true, Ordering::SeqCst);
+        paced
+            .finalize_draft_with_modality("alice", "voice-draft", "final", false, true)
+            .await
+            .expect("failed preview cleanup must not trigger a text fallback");
+        paced
+            .finalize_draft("alice", "text-draft", "final", false)
+            .await
+            .unwrap();
+        assert_eq!(counting.cancellations.load(Ordering::SeqCst), 3);
+        assert_eq!(counting.voice_finalizes.load(Ordering::SeqCst), 0);
+        assert_eq!(counting.finalize_drafts.load(Ordering::SeqCst), 0);
+        queued.abort();
+    }
+
+    #[tokio::test]
     async fn final_response_dispatches_to_inner_send_final_not_send() {
         let counting = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         let cfg = PacingFixture {
@@ -1427,6 +1647,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let inner: Arc<dyn Channel> = counting.clone();
         let cfg = PacingFixture {
@@ -1727,6 +1950,9 @@ mod tests {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
         let paced = PacedChannel::wrap(
             inner,
@@ -1878,7 +2104,7 @@ mod tests {
 mod forwarding_tests {
     use super::tests::PacingFixture;
     use super::*;
-    use zeroclaw_api::channel::{AskOutcome, ChannelRoomContext};
+    use zeroclaw_api::channel::{AskOutcome, ChannelGatePrompt, ChannelRoomContext};
 
     struct ContextChannel;
 
@@ -1921,6 +2147,16 @@ mod forwarding_tests {
                 choices.join(","),
                 timeout.as_secs()
             )))
+        }
+        async fn send_gate_prompt(
+            &self,
+            recipient: &str,
+            prompt: &ChannelGatePrompt,
+        ) -> Result<bool> {
+            Ok(recipient == "room1" && prompt.reference == "run-1")
+        }
+        async fn finalize_gate_prompt(&self, reference: &str, outcome: &str) -> Result<bool> {
+            Ok(reference == "run-1" && outcome == "Approved")
         }
     }
 
@@ -1965,5 +2201,26 @@ mod forwarding_tests {
             .await
             .expect("the inner channel answers");
         assert_eq!(outcome, AskOutcome::Answered("Pick|A|7".to_string()));
+    }
+
+    /// Without forwarding, the defaults answer `false` and a paced channel
+    /// loses its native SOP gate prompt.
+    #[tokio::test]
+    async fn gate_prompts_are_forwarded_to_the_inner_channel() {
+        let wrapped = paced(ContextChannel);
+        let prompt = ChannelGatePrompt {
+            title: "SOP approval needed".to_string(),
+            description: "Approve?".to_string(),
+            reference: "run-1".to_string(),
+            choices: Vec::new(),
+            resolved_description: None,
+        };
+        assert!(wrapped.send_gate_prompt("room1", &prompt).await.unwrap());
+        assert!(
+            wrapped
+                .finalize_gate_prompt("run-1", "Approved")
+                .await
+                .unwrap()
+        );
     }
 }

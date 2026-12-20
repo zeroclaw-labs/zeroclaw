@@ -1277,6 +1277,23 @@ cli-config-secret-set = {$path} is set (encrypted secret — value not displayed
 cli-config-secret-unset = {$path} is not set (encrypted secret)
 cli-config-value-prompt = Enter value for {$path}
 cli-config-updated = {$path} updated.
+cli-config-auth-applied = Authorization change applied to the running daemon.
+cli-config-auth-pending = Saved to config.toml, but the running daemon still enforces the previous authorization policy: {$reason}. It applies at the next daemon reload or restart.
+cli-config-auth-rejected = The running daemon rejected this edit; nothing was saved: {$reason}
+cli-config-auth-rejected-hint = Use `zeroclaw config patch` to set fields that are only valid together.
+cli-config-auth-forbidden = The running daemon identified you and refused this edit; nothing was saved: {$reason}
+cli-config-auth-policy-invalid = Nothing was saved: the authorization policy this edit leaves would not compile, so the running daemon's next reload would refuse every principal: {$error}
+cli-config-auth-unknown = The running daemon did not answer; the edit may or may not have been applied. Check with: zeroclaw config get {$path}
+cli-config-auth-patch-test-op = A `test` op on `{$path}` cannot be checked against the running daemon's live configuration, so the patch was not applied; remove the `test` op, or check the value with `zeroclaw config get` first
+cli-config-auth-reason-refused = the daemon refused this caller ({$detail})
+cli-config-auth-reason-version = the running daemon is version {$daemon} and this CLI is {$cli}; restart the daemon
+cli-config-auth-reason-handshake = the daemon handshake failed ({$detail})
+cli-config-auth-reason-unreachable = a daemon may be running, but its endpoint could not be reached ({$detail})
+cli-config-auth-reason-other-daemon = the daemon answering at the socket is not the one for this configuration ({$detail})
+cli-config-auth-reason-owner-unconfirmed = another ZeroClaw process holds this configuration ({$detail}) but no daemon heartbeat confirms it; a daemon that is still starting may not see this edit until its next reload
+cli-config-auth-reason-unverified = the CLI could not verify which process serves the daemon's named pipe ({$detail}), so it did not send the edit
+cli-config-auth-reason-offline = this command writes config.toml directly
+cli-config-auth-reason-not-replayable = this write is one the daemon's config methods do not take, so the CLI wrote config.toml itself
 cli-config-review-hint = Run `zeroclaw config list` to review, then set required fields.
 cli-config-catalog-unavailable-manual = {"  "}⚠ Catalog for {$provider} is unavailable ({$error}); enter the model ID manually.
 model-switch-catalog-failed = Could not load catalog for configured provider profile {$provider}: {$error}
@@ -1492,6 +1509,7 @@ history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor}
 # (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
+turn-session-prompt-list-result-too-large = Session prompt list exceeds the result limit.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.
 channel-runtime-malformed-tool-output = I generated an internal tool-call format error and could not complete this request. Please try again.
@@ -1511,6 +1529,7 @@ channel-runtime-progress-compacting-context = Compacting context
 channel-runtime-progress-finalizing-response = Finalizing response
 channel-runtime-matrix-progress-item-too-large = ⚠️ This line is too large to fit in a single Matrix message. ⚠️
 channel-runtime-new-session = Conversation history cleared. Starting fresh.
+channel-runtime-new-session-failed = Could not reset the conversation. Please try again.
 channel-runtime-stop-sent = Stop signal sent.
 channel-runtime-stop-no-task = No in-flight task for this sender scope.
 channel-runtime-stop-folded-followup = Nothing to stop here: this reply was merged into the earlier message it answers, which is still being processed. Send /stop in that conversation to cancel it.
@@ -1521,6 +1540,9 @@ channel-runtime-agent-scope-rejected = Sender `{ $sender }` is not authorized fo
 channel-runtime-task-deadline = ⚠️ The task reached its processing deadline. Some actions may have completed; verify their state before retrying.
 channel-runtime-no-reply-refused = 🚫 I can't help with that request.
 channel-runtime-no-reply-failed = ⚠️ I couldn't complete that request.
+channel-runtime-session-prompt-load-failed = ⚠️ I couldn't load the persistent session context, so this request was not sent to the model.
+channel-runtime-session-prompt-budget-exceeded = ⚠️ The persistent session context exceeds the system prompt budget, so this request was not sent to the model.
+channel-runtime-checkpoint-incomplete = ⚠️ Conversation results could not be fully saved. Check operation outcomes before retrying; completed actions may be missing from saved history.
 channel-runtime-current-model-status =
     Current model_provider: `{ $provider }`
     Current model: `{ $model }`
@@ -1751,6 +1773,9 @@ cli-agent-error-provider-connection = Cannot reach the selected model provider. 
 cli-agent-error-provider-timeout = The selected model provider timed out. Try again or choose another provider.
 cli-agent-error-provider-generic = The selected model provider failed. Review provider configuration or choose another provider.
 cli-agent-error-provider-refusal = The model's safety system declined this request. Rephrase it, or configure fallback_models on the provider to auto-switch models.
+cli-agent-error-provider-output-limit = The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.
+cli-agent-error-provider-invalid-terminal = The provider sent invalid terminal metadata. The response is incomplete.
+cli-agent-error-provider-partial-response = Partial response:
 cli-doctor-context-window-ok = {$provider_ref}: context window: {$context_window} tokens
 cli-doctor-context-window-zero = {$provider_ref}: context_window is 0 (invalid; set it to the model's real context limit)
 cli-doctor-context-window-unset = {$provider_ref}: no context_window set — will use {$fallback} token fallback when selected; likely far below this model's real limit; set context_window on this profile
@@ -1821,6 +1846,7 @@ tool-error-undeclared-arguments-none-declared =
 # The ASCII shortcut tokens stay aligned with the Rust-owned response parser.
 cli-approval-request = 🔧 Agent wants to execute: {$tool}
 cli-approval-prompt = { "   " }[Y]es / [N]o / [A]lways for {$tool}:{ " " }
+cli-approval-prompt-yesno = { "   " }[Y]es / [N]o:{ " " }
 
 # ── Tool approval (channels, #9409) ──
 # Human-visible copy for the operator-facing tool-approval prompt, shared
@@ -1843,6 +1869,8 @@ channel-approval-tap-instruction = Tap a button below:
 channel-approval-position = Tool call { $index } of { $total }
 channel-approval-reply-instruction-yesno = Reply: "{ $yes_command }", "{ $no_command }", or "{ $always_command }"
 channel-approval-reply-instruction-approve-deny = Reply `{ $approve_command }` / `{ $deny_command }` / `{ $always_command }`.
+channel-approval-reply-instruction-yesno-once = Reply: "{ $yes_command }" or "{ $no_command }"
+channel-approval-reply-instruction-approve-deny-once = Reply `{ $approve_command }` / `{ $deny_command }`.
 channel-approval-group-visibility-warning =
     This is a group chat, so everyone here can see this code and the tool arguments shown above. Only an authorized peer for this channel can answer.
 channel-telegram-approval-ack-approved = Approved
@@ -1851,6 +1879,17 @@ channel-telegram-approval-ack-denied = Denied
 channel-telegram-approval-ack-not-accepted = Approval not accepted
 channel-telegram-approval-ack-unknown = Unknown action
 channel-telegram-approval-ack-already-resolved = Approval already resolved
+channel-zulip-approval-approved = ✅ Approved.
+channel-zulip-approval-approved-session = ✅ Approved for this session.
+channel-zulip-approval-denied = ❌ Denied.
+channel-zulip-approval-expired = ⏱ Expired, denied.
+channel-zulip-approval-unreachable = ❌ Denied (no answer could be received).
+channel-zulip-approval-reminder = An approval is still waiting here ({ $tokens }). React with :{ $approve_emoji }: or :{ $deny_emoji }: on the prompt, or reply `{ $yes_command }` / `{ $no_command }`.
+channel-zulip-gate-choice-approve = approve
+channel-zulip-gate-choice-deny = deny
+channel-zulip-gate-details = Details
+channel-zulip-gate-reply-hint = Or reply `{ $approve_command }` / `{ $deny_command }`.
+channel-zulip-unknown-user = user { $id }
 channel-telegram-model-picker-provider-title = Current: { $provider } / { $model }
     Choose a provider:
 channel-telegram-model-picker-model-title = Choose a model from { $provider }:
@@ -1872,6 +1911,10 @@ channel-discord-approval-btn-allow-once = Allow once
 channel-discord-approval-btn-allow-session = Allow this session
 channel-discord-approval-btn-allow-always = Always allow
 channel-approval-title = Approve { $tool }?
+session-prompt-approval-heading = Approve persistent session-prompt mutation
+session-prompt-context-unavailable = Error: No active chat-session context. This tool is unavailable to auxiliary calls.
+session-prompt-approval-unavailable = the approval surface cannot present the exact session confirmation safely
+session-prompt-approval-delivery-failed = the runtime could not deliver the session confirmation
 channel-approval-opt-allow-once = Allow once
 channel-approval-opt-allow-always = Always allow
 channel-approval-opt-reject = Reject
@@ -1879,6 +1922,7 @@ channel-approval-opt-reject-with-edit = Reject with edit
 # ── Peer-agent delivery ──
 peer-delivery-control-plane-unavailable = in-process peer delivery requires an available durable task store: {$error}
 peer-delivery-registration-failed = peer delivery rejected: {$error}
+peer-delivery-discord-external-peer = target {$target} is a Discord external peer (a user ID), but Discord delivery needs a channel or thread ID, so this send cannot be delivered; bots cannot DM other bots, and peer groups carry no channel mapping. Post in a channel or thread the peer shares with this agent and mention the peer there instead
 peer-delivery-accepted = accepted for in-process delivery to peer agent "{$recipient}" (task_id={$task_id})
 tool-git-operations-error-docker-runtime-write-unsupported = Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.
 
@@ -1921,6 +1965,19 @@ cli-sop-run-unavailable = SOP run unavailable in this session.
 cli-sop-step-owner-principal-mismatch = SOP step refused: this run belongs to a different principal than the one this turn's capabilities act for.
 cli-sop-step-owner-memory-unavailable = SOP step failed: the memory of this run's owner is unavailable ({ $error }).
 
+session-prompt-required-context-over-budget = Persistent session prompts and required host context exceed max_system_prompt_chars ({ $limit }); refusing to dispatch without them
+session-prompt-system-message-missing = Required session prompts have no provider system message
+session-prompt-request-context-changed = Required session prompts are missing or changed in the provider request
+
+session-prompt-approval-description = Approve this one persistent session-prompt mutation. This approval cannot be remembered.
+session-prompt-approval-domain = sqlite chat session prompts
+session-prompt-approval-denied = Session prompt mutation not executed: { $reason }
+session-prompt-approval-binding-failed = the runtime could not bind an exact session confirmation
+session-prompt-approval-manager-unavailable = no approval manager is available
+session-prompt-approval-channel-unavailable = no approval-capable channel is available
+session-prompt-approval-runtime-denial = no operator decision was available, so the runtime denied it by policy. This was not a user's decision.
+session-prompt-approval-not-granted = a one-time operator approval was not granted
+
 channel-runtime-still-working = Still working on your request ({ $seconds } seconds elapsed). No final result yet.
 turn-loop-detected = Repeated tool calls were stopped. Completed work is retained; unresolved actions remain pending.
 
@@ -1955,4 +2012,7 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.
+cli-channels-xmpp-account-live-required = XMPP delivery requires the running account {$account}. Start or reload the daemon and retry.
 cli-log-flush-at-exit-failed = warning: the trace log may be missing events: {$error}
