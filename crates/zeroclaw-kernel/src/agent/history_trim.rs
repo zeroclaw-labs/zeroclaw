@@ -137,6 +137,20 @@ pub fn trim_conversation_to_recent_turns(
     max_turns: usize,
     has_leading_breadcrumb: bool,
 ) -> TurnCountTrimResult<ConversationMessage> {
+    trim_conversation_with_reply_rows(
+        history,
+        max_turns,
+        has_leading_breadcrumb,
+        &mut Default::default(),
+    )
+}
+
+pub(super) fn trim_conversation_with_reply_rows(
+    history: Vec<ConversationMessage>,
+    max_turns: usize,
+    has_leading_breadcrumb: bool,
+    reply_rows: &mut std::collections::BTreeMap<usize, String>,
+) -> TurnCountTrimResult<ConversationMessage> {
     let first_non_system = history
         .iter()
         .position(|message| !is_conversation_system(message));
@@ -161,10 +175,14 @@ pub fn trim_conversation_to_recent_turns(
 
     let mut kept = Vec::new();
     let mut body = Vec::new();
-    for message in history {
+    let mut body_replies = Vec::new();
+    for (index, message) in history.into_iter().enumerate() {
         if is_conversation_system(&message) {
             kept.push(message);
         } else {
+            if let Some(occurrence) = reply_rows.remove(&index) {
+                body_replies.push((body.len(), occurrence));
+            }
             body.push(message);
         }
     }
@@ -183,10 +201,19 @@ pub fn trim_conversation_to_recent_turns(
     let first_kept = boundaries[dropped_turns];
 
     let dropped_messages = first_kept - synthetic_messages;
-    // The breadcrumb is the first body row and stays in front of the kept
-    // turns. It may hold client context that exists nowhere else.
+    // The breadcrumb may carry the only copy of the client's trim context.
     let mut body = body.into_iter();
     kept.extend(body.by_ref().take(synthetic_messages));
+
+    // The Agent inserts a breadcrumb when this history did not already have
+    // one. Otherwise it only updates the retained row in place.
+    let first_retained_row = kept.len() + usize::from(!has_leading_breadcrumb);
+    reply_rows.clear();
+    for (index, occurrence) in body_replies {
+        if let Some(retained) = index.checked_sub(first_kept) {
+            reply_rows.insert(first_retained_row + retained, occurrence);
+        }
+    }
     kept.extend(body.skip(dropped_messages));
     TurnCountTrimResult {
         history: kept,
@@ -983,6 +1010,53 @@ mod tests {
                 if message.role == "assistant" && message.content == "new answer"
         ));
         assert_structural_tool_pairs(&result.history);
+    }
+
+    #[test]
+    fn structured_turn_trim_preserves_context_and_remaps_only_retained_replies() {
+        for had_breadcrumb in [false, true] {
+            let mut history = vec![conversation_system("system")];
+            let original_breadcrumb = breadcrumb_row(&breadcrumb().content, Some("client context"));
+            if had_breadcrumb {
+                history.push(ConversationMessage::Chat(original_breadcrumb.clone()));
+            }
+            let first_turn = history.len();
+            history.extend([
+                conversation_user("old request"),
+                conversation_assistant("old answer"),
+                conversation_user("new request"),
+                conversation_assistant("new answer"),
+            ]);
+            let mut replies = std::collections::BTreeMap::from([
+                (first_turn + 1, "old occurrence".to_owned()),
+                (first_turn + 3, "new occurrence".to_owned()),
+            ]);
+            let mut trim =
+                trim_conversation_with_reply_rows(history, 1, had_breadcrumb, &mut replies);
+            assert!(trim.trimmed);
+            assert_eq!(trim.dropped_messages, 2);
+            assert_eq!(trim.history.len(), 3 + usize::from(had_breadcrumb));
+
+            insert_conversation_breadcrumb(&mut trim.history, had_breadcrumb);
+            assert_eq!(trim.history.len(), 4);
+            let ConversationMessage::Chat(crumb) = &trim.history[1] else {
+                panic!("expected the breadcrumb after the system row");
+            };
+            if had_breadcrumb {
+                assert_eq!(crumb.content, original_breadcrumb.content);
+            } else {
+                assert_eq!(crumb.content, breadcrumb().content);
+            }
+            assert_eq!(
+                replies,
+                std::collections::BTreeMap::from([(3, "new occurrence".to_owned())])
+            );
+            assert!(matches!(
+                &trim.history[3],
+                ConversationMessage::Chat(message)
+                    if message.role == "assistant" && message.content == "new answer"
+            ));
+        }
     }
 
     #[test]

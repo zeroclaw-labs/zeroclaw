@@ -1,6 +1,7 @@
 use crate::ModelProviderRuntimeOptions;
 use crate::auth::AuthService;
 use crate::auth::openai_oauth::extract_account_id_from_jwt;
+use crate::dispatch::{AttemptUsageOutcome, InvalidUsageReason, accounting};
 use crate::multimodal;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
@@ -8,6 +9,7 @@ use crate::traits::{
     ModelProvider, ProviderCapabilities, StreamChunk, StreamError, StreamEvent, StreamOptions,
     StreamResult, TokenUsage, ToolCall as ProviderToolCall,
 };
+use anyhow::Context;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::stream;
@@ -148,10 +150,93 @@ struct ResponsesResponse {
     output_text: Option<String>,
     #[serde(default)]
     usage: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present_responses_status")]
+    status: Option<Value>,
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    incomplete_details: Option<Value>,
+}
+
+pub(super) fn deserialize_present_responses_status<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+pub(super) fn responses_status_error(
+    status: Option<&Value>,
+    error: Option<&Value>,
+    incomplete_details: Option<&Value>,
+) -> Option<ResponsesStreamApiError> {
+    let status = status?;
+    if status.as_str() == Some("completed") {
+        return None;
+    }
+    Some(ResponsesStreamApiError(responses_failure_message(
+        error,
+        incomplete_details,
+    )))
+}
+
+fn responses_failure_message(error: Option<&Value>, incomplete_details: Option<&Value>) -> String {
+    first_nonempty(
+        error
+            .and_then(|value| value.get("message"))
+            .and_then(Value::as_str),
+    )
+    .or_else(|| {
+        first_nonempty(
+            incomplete_details
+                .and_then(|value| value.get("reason"))
+                .and_then(Value::as_str),
+        )
+    })
+    .map_or_else(
+        || "response did not complete".into(),
+        |reason| super::sanitize_api_error(&reason),
+    )
+}
+
+/// Recover independent billing and terminal status when strict decoding fails.
+/// Both callers invoke this only in a scoped String attempt.
+pub(super) fn observe_rejected_responses_json(body: &str) -> Option<ResponsesStreamApiError> {
+    let wire: Value = serde_json::from_str(body).ok()?;
+    crate::dispatch::accounting::observe_responses_string_usage(wire.get("usage"));
+    responses_status_error(
+        wire.get("status"),
+        wire.get("error"),
+        wire.get("incomplete_details"),
+    )
+}
+
+pub(super) async fn responses_api_error(
+    provider: &str,
+    response: reqwest::Response,
+) -> anyhow::Error {
+    if !crate::dispatch::accounting::string_usage_observation_enabled() {
+        return super::api_error(provider, response).await;
+    }
+    let status = response.status();
+    let body = match response.text().await {
+        Ok(body) => {
+            let _ = observe_rejected_responses_json(&body);
+            crate::dispatch::accounting::finish_current_string_attempt_after_completed_response();
+            body
+        }
+        Err(_) => "<failed to read model_provider error body>".to_string(),
+    };
+    super::api_error_from_parts(provider, status, &body)
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ResponsesStreamState {
+    capture_failure: bool,
+    saw_output: bool,
+    response_id: Option<String>,
+    ambiguous_identity: bool,
+    awaiting_terminal: bool,
+    failure_usage: Option<FailureBill>,
     pub(crate) saw_text_delta: bool,
     pub(crate) saw_completion: bool,
     pub(crate) text_accumulator: String,
@@ -161,6 +246,276 @@ pub(crate) struct ResponsesStreamState {
     pub(crate) collected_tool_calls: Vec<ProviderToolCall>,
     pub(crate) output_items: Vec<Value>,
     pub(crate) usage: Option<TokenUsage>,
+}
+
+type FailureBill = Result<AttemptUsageOutcome, &'static str>;
+
+fn failure_warning(result: Option<&FailureBill>) -> Option<Value> {
+    let reason = recovery_issue(result?)?;
+    Some(::serde_json::json!({"phase":"failure_usage","reason":reason}))
+}
+
+fn recovery_issue(result: &FailureBill) -> Option<&'static str> {
+    match result {
+        Err(reason) => Some(reason),
+        Ok(AttemptUsageOutcome::Missing) => Some("empty_counters"),
+        Ok(AttemptUsageOutcome::Invalid {
+            reason: InvalidUsageReason::MissingInput | InvalidUsageReason::MissingOutput,
+            ..
+        }) => Some("partial_counters"),
+        Ok(AttemptUsageOutcome::Invalid { .. }) => Some("invalid_usage"),
+        Ok(AttemptUsageOutcome::OutcomeUnknown { .. }) => Some("unknown_usage"),
+        Ok(AttemptUsageOutcome::Complete(_) | AttemptUsageOutcome::RejectedBeforeGeneration) => {
+            None
+        }
+    }
+}
+
+impl ResponsesStreamState {
+    pub(super) fn with_failure_capture() -> Self {
+        Self {
+            capture_failure: true,
+            ..Self::default()
+        }
+    }
+
+    // Observe billing evidence only. Recovery must not publish post-error output.
+    fn observe_evidence(&mut self, event: &Value, wire: &str, kind: &str) {
+        // Progress cannot supersede a bill or describe a terminal response.
+        let contradictory = !matches!(
+            kind,
+            "response.failed" | "response.incomplete" | "response.completed" | "response.done"
+        ) && (event
+            .pointer("/response/status")
+            .is_some_and(|s| !matches!(s.as_str(), Some("queued" | "in_progress")))
+            || event
+                .pointer("/response/usage")
+                .is_some_and(|v| !v.is_null()));
+        if kind.trim().is_empty()
+            || kind.trim() != kind
+            || event.get("response").is_some_and(|r| !r.is_object())
+            || contradictory
+            || !unambiguous_response_fields(wire)
+        {
+            self.ambiguous_identity = true;
+        }
+        for value in [event.pointer("/response/id"), event.get("response_id")]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = value.as_str().filter(|s| !s.trim().is_empty()) {
+                let first = self.response_id.get_or_insert_with(|| id.to_owned());
+                self.ambiguous_identity |= first != id;
+            } else {
+                self.ambiguous_identity = true;
+            }
+        }
+        if kind.starts_with("response.")
+            && !matches!(
+                kind,
+                "response.created"
+                    | "response.in_progress"
+                    | "response.queued"
+                    | "response.failed"
+                    | "response.incomplete"
+            )
+        {
+            self.saw_output = true;
+        }
+        self.saw_output |= event.pointer("/response/output").is_some_and(|v| {
+            !v.is_null() && !matches!(v.as_array(), Some(items) if items.is_empty())
+        }) || event
+            .pointer("/response/output_text")
+            .is_some_and(|v| !v.is_null() && v != "");
+    }
+
+    fn terminal_usage(&self, event: &Value, kind: &str) -> FailureBill {
+        if self.saw_completion {
+            return Err("unexpected_completion");
+        }
+        if self.ambiguous_identity {
+            return Err("ambiguous_envelope");
+        }
+        let response = event
+            .get("response")
+            .filter(|r| r.is_object())
+            .ok_or("malformed_event")?;
+        if response
+            .get("status")
+            .is_some_and(|s| s.as_str() != kind.strip_prefix("response."))
+        {
+            return Err("invalid_status");
+        }
+        let raw = response.get("usage").ok_or("absent_counters")?;
+        let outcome = accounting::project_string_usage_fields(
+            Some(raw),
+            "input_tokens",
+            "output_tokens",
+            Some("input_tokens_details"),
+        )
+        .ok_or("absent_counters")?;
+        let AttemptUsageOutcome::Complete(ref usage) = outcome else {
+            return Ok(outcome);
+        };
+        let input = usage.input_tokens.ok_or("partial_counters")?;
+        let output = usage.output_tokens.ok_or("partial_counters")?;
+        let invalid_total = raw
+            .get("total_tokens")
+            .is_some_and(|total| total.as_u64() != input.checked_add(output));
+        let invalid_details = raw.get("output_tokens_details").is_some_and(|details| {
+            !details.is_null()
+                && (!details.is_object()
+                    || details
+                        .get("reasoning_tokens")
+                        .is_some_and(|n| !matches!(n.as_u64(), Some(count) if count <= output)))
+        });
+        if invalid_total || invalid_details || (output == 0 && self.saw_output) {
+            return Ok(AttemptUsageOutcome::Invalid {
+                observed: usage.clone(),
+                reason: InvalidUsageReason::MalformedUsage,
+            });
+        }
+        // Only explicit counters on an unsuccessful terminal event can
+        // establish zero here. An overload or an empty body cannot.
+        if input == 0 && output == 0 {
+            return Ok(AttemptUsageOutcome::RejectedBeforeGeneration);
+        }
+        Ok(outcome)
+    }
+
+    pub(super) async fn failure_outcome<B: AsRef<[u8]>, E>(
+        &mut self,
+        remaining: &str,
+        pending_utf8: &[u8],
+        stream: &mut (impl futures_util::Stream<Item = Result<B, E>> + Unpin),
+    ) -> Option<AttemptUsageOutcome> {
+        let result = self.failure_bill(remaining, pending_utf8, stream).await;
+        if let Some(attrs) = failure_warning(result.as_ref()) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_category(::zeroclaw_log::EventCategory::Provider)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(attrs),
+                "OpenAI Responses failure usage unavailable or invalid"
+            );
+        }
+        result?.ok()
+    }
+
+    async fn failure_bill<B: AsRef<[u8]>, E>(
+        &mut self,
+        remaining: &str,
+        pending_utf8: &[u8],
+        stream: &mut (impl futures_util::Stream<Item = Result<B, E>> + Unpin),
+    ) -> Option<FailureBill> {
+        // Decode errors on completed responses use ordinary usage observation.
+        if !self.awaiting_terminal {
+            return self.failure_usage.take();
+        }
+        Some(if self.saw_completion {
+            Err("unexpected_completion")
+        } else if self.ambiguous_identity {
+            Err("ambiguous_envelope")
+        } else {
+            self.scan_failure_tail(remaining, pending_utf8, stream)
+                .await
+        })
+    }
+
+    /// Inspect only bounded failure evidence after an error, never replay the call.
+    async fn scan_failure_tail<B: AsRef<[u8]>, E>(
+        &mut self,
+        remaining: &str,
+        pending_utf8: &[u8],
+        stream: &mut (impl futures_util::Stream<Item = Result<B, E>> + Unpin),
+    ) -> FailureBill {
+        const LIMIT: usize = 1024 * 1024;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut tail = remaining[..remaining.floor_char_boundary(LIMIT)].to_owned();
+        let mut bytes = Vec::new();
+        let mut exhausted = remaining.len() >= LIMIT;
+        if !exhausted {
+            bytes.extend_from_slice(&pending_utf8[..pending_utf8.len().min(LIMIT - tail.len())]);
+        }
+        let mut frames = ResponsesSseFrames::default();
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("timeout");
+            }
+            let (valid, invalid) = match std::str::from_utf8(&bytes) {
+                Ok(s) => (s, false),
+                Err(err) => (
+                    std::str::from_utf8(&bytes[..err.valid_up_to()]).map_err(|_| "invalid_utf8")?,
+                    err.error_len().is_some(),
+                ),
+            };
+            tail.push_str(valid);
+            bytes.drain(..valid.len());
+            while let Some(frame) = frames.next(&tail).map_err(|_| "invalid_frame_offset")? {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("timeout");
+                }
+                if !has_sse_data_field(frame) {
+                    continue;
+                }
+                let data = frame
+                    .split(['\n', '\r'])
+                    .filter_map(|s| s.strip_prefix("data:"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if data.trim() == "[DONE]" {
+                    return Err("done_without_usage");
+                }
+                let event: Value = serde_json::from_str(&data).map_err(|_| "malformed_event")?;
+                let kind = event
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("malformed_event")?;
+                self.observe_evidence(&event, &data, kind);
+                if self.ambiguous_identity {
+                    return Err("ambiguous_envelope");
+                }
+                match kind {
+                    "response.failed" | "response.incomplete" => {
+                        return self.terminal_usage(&event, kind);
+                    }
+                    "response.completed" | "response.done" => return Err("unexpected_completion"),
+                    _ => {}
+                }
+            }
+            if invalid {
+                return Err("invalid_utf8");
+            }
+            if exhausted || tail.len() + bytes.len() == LIMIT {
+                return Err("byte_limit");
+            }
+            match tokio::time::timeout_at(deadline, stream.next())
+                .await
+                .map_err(|_| "timeout")?
+            {
+                None if !bytes.is_empty() => return Err("invalid_utf8"),
+                None => {
+                    let rest = frames
+                        .remaining(&tail)
+                        .map_err(|_| "invalid_frame_offset")?;
+                    return Err(if rest.is_empty() {
+                        "stream_closed"
+                    } else {
+                        "incomplete_frame"
+                    });
+                }
+                Some(Err(_)) => return Err("read_error"),
+                Some(Ok(chunk)) => {
+                    let chunk = chunk.as_ref();
+                    let room = LIMIT - tail.len() - bytes.len();
+                    exhausted = chunk.len() > room;
+                    bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -908,10 +1263,99 @@ impl std::fmt::Display for ResponsesStreamApiError {
 
 impl std::error::Error for ResponsesStreamApiError {}
 
-pub(crate) fn process_responses_stream_event(
+#[derive(Debug, thiserror::Error)]
+#[error("error reading OpenAI Codex response stream: {0}")]
+struct ResponsesBodyReadError(#[source] reqwest::Error);
+
+#[derive(Debug)]
+struct ResponsesDecodeRetryError {
+    stream_err: anyhow::Error,
+    fallback_err: anyhow::Error,
+    retry_label: &'static str,
+}
+
+impl std::fmt::Display for ResponsesDecodeRetryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "OpenAI Codex streaming response decode failed ({}); {} failed ({})",
+            self.stream_err, self.retry_label, self.fallback_err
+        )
+    }
+}
+
+impl std::error::Error for ResponsesDecodeRetryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.fallback_err.as_ref())
+    }
+}
+
+// Value alone keeps the last duplicate key, so a second usage object or
+// counter could turn a charge into a zero. Inspect the original envelope
+// and billing objects only, not provider-generated output or tool inputs.
+fn unambiguous_response_fields(wire: &str) -> bool {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde_json::value::RawValue;
+
+    struct UniqueFields;
+    impl<'de> Visitor<'de> for UniqueFields {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a Responses object with unique fields")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
+            let mut keys = HashSet::new();
+            while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+                if matches!(
+                    key.as_str(),
+                    "response" | "usage" | "input_tokens_details" | "output_tokens_details"
+                ) && value.get().starts_with('{')
+                    && !unambiguous_response_fields(value.get())
+                {
+                    return Ok(false);
+                }
+                if !keys.insert(key) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+    serde_json::Deserializer::from_str(wire)
+        .deserialize_map(UniqueFields)
+        .unwrap_or(false)
+}
+
+fn process_responses_stream_event(
     event: Value,
+    wire: &str,
     state: &mut ResponsesStreamState,
 ) -> anyhow::Result<Vec<StreamEvent>> {
+    let kind = event.get("type").and_then(Value::as_str);
+    if state.capture_failure {
+        state.observe_evidence(&event, wire, kind.unwrap_or_default());
+    }
+    if state.capture_failure
+        && let Some(name @ ("response.failed" | "response.incomplete")) = kind
+    {
+        state.failure_usage = Some(state.terminal_usage(&event, name));
+        // Billing evidence on an explicitly unsuccessful terminal event
+        // does not make its accumulated text a successful Goal response.
+        let response = event.get("response");
+        let message = responses_failure_message(
+            response.and_then(|value| value.get("error")),
+            response.and_then(|value| value.get("incomplete_details")),
+        );
+        return Err(ResponsesStreamApiError(message).into());
+    }
+    if state.capture_failure && kind == Some("error") {
+        state.awaiting_terminal = true;
+        let message =
+            extract_stream_error_message(&event).unwrap_or_else(|| "provider error".to_string());
+        return Err(ResponsesStreamApiError(message).into());
+    }
     if let Some(message) = extract_stream_error_message(&event) {
         return Err(ResponsesStreamApiError(message).into());
     }
@@ -1062,10 +1506,36 @@ pub(crate) fn process_responses_stream_event(
         Some(event_type @ ("response.completed" | "response.done")) => {
             state.saw_completion = true;
             let is_completed = event_type == "response.completed";
-            if let Some(response) = event
-                .get("response")
-                .and_then(|value| serde_json::from_value::<ResponsesResponse>(value.clone()).ok())
-            {
+            let wire = event.get("response");
+            let observe = crate::dispatch::accounting::string_usage_observation_enabled();
+            let terminal_error = if observe {
+                wire.and_then(|response| {
+                    responses_status_error(
+                        response.get("status"),
+                        response.get("error"),
+                        response.get("incomplete_details"),
+                    )
+                })
+            } else {
+                None
+            };
+            if is_completed || terminal_error.is_some() {
+                crate::dispatch::accounting::observe_responses_string_usage(
+                    wire.and_then(|response| response.get("usage")),
+                );
+            }
+            if let Some(error) = terminal_error {
+                return Err(error.into());
+            }
+            let decoded = wire
+                .map(|value| serde_json::from_value::<ResponsesResponse>(value.clone()))
+                .transpose();
+            if observe && is_completed && !matches!(&decoded, Ok(Some(_))) {
+                // A malformed terminal body is a decode error, not a
+                // successful response assembled from preceding deltas.
+                anyhow::bail!("OpenAI Codex could not decode the completed response");
+            }
+            if let Ok(Some(response)) = decoded {
                 if !state.saw_text_delta && state.fallback_text.is_none() {
                     state.fallback_text = extract_responses_text(&response);
                 }
@@ -1093,7 +1563,7 @@ pub(crate) fn process_sse_chunk(
     state: &mut ResponsesStreamState,
 ) -> anyhow::Result<Vec<StreamEvent>> {
     let data_lines: Vec<String> = chunk
-        .lines()
+        .split(['\n', '\r'])
         .filter_map(|line| line.strip_prefix("data:"))
         .map(|line| line.trim().to_string())
         .collect();
@@ -1111,9 +1581,13 @@ pub(crate) fn process_sse_chunk(
     }
 
     if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
-        return process_responses_stream_event(event, state);
+        return process_responses_stream_event(event, trimmed, state);
     }
 
+    // The compatibility parser can return on the first line and skip a
+    // terminal marker in the same record. Never use later billing evidence
+    // across a malformed record, even when the live reader keeps going.
+    state.ambiguous_identity |= state.capture_failure;
     let mut emitted = Vec::new();
     for line in data_lines {
         let line = line.trim();
@@ -1140,7 +1614,7 @@ pub(crate) fn process_sse_chunk(
                 "OpenAI Codex SSE data parse failed: {err}. Payload: {sanitized}"
             ))
         })?;
-        emitted.extend(process_responses_stream_event(event, state)?);
+        emitted.extend(process_responses_stream_event(event, line, state)?);
     }
 
     Ok(emitted)
@@ -1159,7 +1633,11 @@ fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
         process_sse_chunk(remaining, &mut state)?;
     }
 
-    Ok(ResponsesTurnResult {
+    Ok(responses_turn_from_stream(state))
+}
+
+fn responses_turn_from_stream(state: ResponsesStreamState) -> ResponsesTurnResult {
+    ResponsesTurnResult {
         text: if state.saw_text_delta {
             nonempty_preserve(Some(&state.text_accumulator))
         } else {
@@ -1171,7 +1649,7 @@ fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
         ),
         tool_calls: state.collected_tool_calls,
         usage: state.usage,
-    })
+    }
 }
 
 fn ensure_nonempty_responses_turn(
@@ -1276,26 +1754,15 @@ pub(crate) fn append_utf8_stream_chunk(
 }
 
 fn parse_responses_body(body: &str) -> anyhow::Result<ResponsesTurnResult> {
-    let body_trimmed = body.trim_start();
-    let looks_like_sse = body_trimmed.starts_with("event:") || body_trimmed.starts_with("data:");
-    if looks_like_sse {
-        let result = parse_sse_turn(body)?;
-        return ensure_nonempty_responses_turn(result, || {
-            let sanitized = super::sanitize_api_error(body);
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"payload": &sanitized})),
-                "openai_codex: empty SSE stream payload"
-            );
-            anyhow::Error::msg(format!(
-                "No response from OpenAI Codex stream payload: {sanitized}"
-            ))
-        });
+    if looks_like_responses_sse(body) {
+        return ensure_nonempty_sse_turn(parse_sse_turn(body)?, body);
     }
 
+    let observe_string_usage = crate::dispatch::accounting::string_usage_observation_enabled();
     let parsed: ResponsesResponse = serde_json::from_str(body).map_err(|err| {
+        if observe_string_usage && let Some(terminal) = observe_rejected_responses_json(body) {
+            return terminal.into();
+        }
         let sanitized = super::sanitize_api_error(body);
         ::zeroclaw_log::record!(
             ERROR,
@@ -1311,6 +1778,16 @@ fn parse_responses_body(body: &str) -> anyhow::Result<ResponsesTurnResult> {
             "OpenAI Codex JSON parse failed: {err}. Payload: {sanitized}"
         ))
     })?;
+    crate::dispatch::accounting::observe_responses_string_usage(parsed.usage.as_ref());
+    if observe_string_usage
+        && let Some(error) = responses_status_error(
+            parsed.status.as_ref(),
+            parsed.error.as_ref(),
+            parsed.incomplete_details.as_ref(),
+        )
+    {
+        return Err(error.into());
+    }
     let result = responses_turn_from_response(&parsed);
     ensure_nonempty_responses_turn(result, || {
         let sanitized = super::sanitize_api_error(body);
@@ -1325,10 +1802,115 @@ fn parse_responses_body(body: &str) -> anyhow::Result<ResponsesTurnResult> {
     })
 }
 
-async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<ResponsesTurnResult> {
+fn looks_like_responses_sse(body: &str) -> bool {
+    let body = body.trim_start();
+    body.starts_with("event:") || body.starts_with("data:")
+}
+
+fn ensure_nonempty_sse_turn(
+    result: ResponsesTurnResult,
+    body: &str,
+) -> anyhow::Result<ResponsesTurnResult> {
+    ensure_nonempty_responses_turn(result, || {
+        let sanitized = super::sanitize_api_error(body);
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"payload": &sanitized})),
+            "openai_codex: empty SSE stream payload"
+        );
+        anyhow::Error::msg(format!(
+            "No response from OpenAI Codex stream payload: {sanitized}"
+        ))
+    })
+}
+
+#[derive(Default)]
+pub(super) struct ResponsesSseFrames {
+    frame_start: usize,
+    line_start: usize,
+    scanned: usize,
+}
+
+impl ResponsesSseFrames {
+    pub(super) fn next<'a>(&mut self, input: &'a str) -> anyhow::Result<Option<&'a str>> {
+        loop {
+            let unscanned = input
+                .get(self.scanned..)
+                .context("Invalid OpenAI Codex SSE scan offset")?;
+            let Some(delta) = unscanned.find(['\r', '\n']) else {
+                self.scanned = input.len();
+                return Ok(None);
+            };
+            let line_end = self.scanned + delta;
+            let blank = line_end == self.line_start;
+            let ending = unscanned
+                .get(delta..)
+                .context("Invalid OpenAI Codex SSE line boundary")?;
+            if !blank && ending == "\r" {
+                // The next chunk may finish a CRLF, not start a blank line.
+                self.scanned = line_end;
+                return Ok(None);
+            }
+            let next_line = line_end + if ending.starts_with("\r\n") { 2 } else { 1 };
+            let frame = if blank {
+                Some(
+                    input
+                        .get(self.frame_start..line_end)
+                        .context("Invalid OpenAI Codex SSE frame range")?,
+                )
+            } else {
+                None
+            };
+            self.scanned = next_line;
+            self.line_start = next_line;
+            if frame.is_some() {
+                self.frame_start = next_line;
+                return Ok(frame);
+            }
+        }
+    }
+
+    pub(super) fn remaining<'a>(&self, input: &'a str) -> anyhow::Result<&'a str> {
+        input
+            .get(self.frame_start..)
+            .context("Invalid OpenAI Codex SSE frame offset")
+    }
+
+    pub(super) fn compact(&mut self, input: &mut String) {
+        if self.frame_start > 0 {
+            input.drain(..self.frame_start);
+            self.line_start -= self.frame_start;
+            self.scanned -= self.frame_start;
+            self.frame_start = 0;
+        }
+    }
+}
+
+fn has_sse_data_field(frame: &str) -> bool {
+    frame
+        .split(['\n', '\r'])
+        .any(|line| line.starts_with("data:"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttemptCapture {
+    Off,
+    String,
+    Structured,
+}
+
+async fn decode_responses_body(
+    response: reqwest::Response,
+    capture: AttemptCapture,
+) -> anyhow::Result<ResponsesTurnResult> {
     let mut body = String::new();
     let mut pending_utf8 = Vec::new();
     let mut stream = response.bytes_stream();
+    let observe = capture == AttemptCapture::String;
+    let mut sse = None;
+    let mut frames = ResponsesSseFrames::default();
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|err| {
@@ -1342,9 +1924,30 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
                     })),
                 "openai_codex: error reading response stream"
             );
-            anyhow::Error::msg(format!("error reading OpenAI Codex response stream: {err}"))
+            ResponsesBodyReadError(err)
         })?;
-        append_utf8_stream_chunk(&mut body, &mut pending_utf8, &bytes)?;
+        let decoded = append_utf8_stream_chunk(&mut body, &mut pending_utf8, &bytes);
+        if capture != AttemptCapture::Off {
+            let content = body.strip_prefix('\u{feff}').unwrap_or(&body);
+            while let Some(frame) = frames.next(content)? {
+                // Unquoted data fields distinguish SSE from JSON; ignored
+                // fields before the first event need not look like SSE.
+                if sse.is_some() || has_sse_data_field(frame) {
+                    let state = sse.get_or_insert_with(ResponsesStreamState::with_failure_capture);
+                    if let Err(error) = process_sse_chunk(frame, state) {
+                        if let Ok(remaining) = frames.remaining(content)
+                            && let Some(outcome) = state
+                                .failure_outcome(remaining, &pending_utf8, &mut stream)
+                                .await
+                        {
+                            accounting::finish_current_attempt_with_outcome(outcome);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        decoded?;
     }
 
     if !pending_utf8.is_empty() {
@@ -1378,6 +1981,21 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
         )));
     }
 
+    if observe || sse.as_ref().is_some_and(|state| state.saw_completion) {
+        let content = body.strip_prefix('\u{feff}').unwrap_or(&body);
+        if sse.as_ref().is_some_and(|state| !state.saw_completion)
+            || (sse.is_none()
+                && (looks_like_responses_sse(content)
+                    || has_sse_data_field(frames.remaining(content)?)))
+        {
+            anyhow::bail!("OpenAI Codex response ended without a complete SSE terminal event");
+        }
+        if let Some(state) = sse {
+            // Only frames dispatched by the cursor are evidence. EOF does
+            // not turn a buffered partial event into a completion or bill.
+            return ensure_nonempty_sse_turn(responses_turn_from_stream(state), &body);
+        }
+    }
     parse_responses_body(&body)
 }
 
@@ -1544,12 +2162,73 @@ impl OpenAiCodexModelProvider {
         request_builder
     }
 
+    async fn send_responses_attempt(
+        &self,
+        creds: &ResolvedCodexCredentials,
+        request: &ResponsesRequest,
+        capture: AttemptCapture,
+    ) -> anyhow::Result<anyhow::Result<ResponsesTurnResult>> {
+        // Transport/HTTP errors never trigger the body-decode fallback.
+        // Within a successful HTTP response, usage and decode acceptance
+        // are independent; keep both on this physical attempt.
+        let attempt = async {
+            let response = self
+                .responses_request_builder(
+                    &creds.bearer_token,
+                    creds.account_id.as_deref(),
+                    creds.access_token.as_deref(),
+                    creds.use_gateway_api_key_auth,
+                    request,
+                )
+                .json(request)
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(responses_api_error("OpenAI Codex", response).await);
+            }
+            match decode_responses_body(response, capture).await {
+                Err(error) if error.is::<ResponsesBodyReadError>() => Err(error),
+                decoded => Ok(decoded),
+            }
+        };
+        let result = match capture {
+            AttemptCapture::Off => attempt.await,
+            AttemptCapture::String => {
+                crate::dispatch::accounted_string_call(self, &request.model, attempt).await
+            }
+            AttemptCapture::Structured => {
+                crate::dispatch::accounted_response_call(
+                    self,
+                    &request.model,
+                    attempt,
+                    |lease, decoded| {
+                        match decoded {
+                            Ok(turn) => lease.finish_response(turn.usage.clone()),
+                            // Keep a terminal observation if the parser already
+                            // settled this request. Otherwise a retry cannot
+                            // erase the uncertainty of the first request.
+                            Err(_) => lease.set_unknown(),
+                        }
+                    },
+                )
+                .await
+            }
+        };
+        match result {
+            // Leave this physical attempt outcome unknown without taking
+            // away the caller's existing body-decode retry policy.
+            Err(error) if error.is::<ResponsesBodyReadError>() => Ok(Err(error)),
+            result => result,
+        }
+    }
+
     async fn send_responses_request(
         &self,
         input: Vec<Value>,
         instructions: Option<String>,
         tools: Option<Vec<ResponsesToolSpec>>,
         model: &str,
+        capture: AttemptCapture,
         thinking_level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
         call: super::openai_reasoning::ReasoningCall,
     ) -> anyhow::Result<ResponsesTurnResult> {
@@ -1602,21 +2281,17 @@ impl OpenAiCodexModelProvider {
             );
         }
 
-        let request_builder = self.responses_request_builder(
-            &creds.bearer_token,
-            creds.account_id.as_deref(),
-            creds.access_token.as_deref(),
-            creds.use_gateway_api_key_auth,
-            &request,
-        );
-
-        let response = request_builder.json(&request).send().await?;
-
-        if !response.status().is_success() {
-            return Err(super::api_error("OpenAI Codex", response).await);
-        }
-
-        match decode_responses_body(response).await {
+        let capture = match capture {
+            AttemptCapture::String if !accounting::string_usage_observation_enabled() => {
+                AttemptCapture::Off
+            }
+            AttemptCapture::Structured if !accounting::has_open_attempt() => AttemptCapture::Off,
+            mode => mode,
+        };
+        match self
+            .send_responses_attempt(&creds, &request, capture)
+            .await?
+        {
             Ok(result) => Ok(result),
             Err(stream_err) => {
                 if stream_err
@@ -1649,39 +2324,33 @@ impl OpenAiCodexModelProvider {
                 );
 
                 request.stream = retry_streaming;
-                let retry_response = self
-                    .responses_request_builder(
-                        &creds.bearer_token,
-                        creds.account_id.as_deref(),
-                        creds.access_token.as_deref(),
-                        creds.use_gateway_api_key_auth,
-                        &request,
-                    )
-                    .json(&request)
-                    .send()
-                    .await?;
-
-                if !retry_response.status().is_success() {
-                    return Err(super::api_error("OpenAI Codex", retry_response).await);
-                }
-
-                decode_responses_body(retry_response)
-                    .await
+                self.send_responses_attempt(&creds, &request, capture)
+                    .await?
                     .map_err(|fallback_err| {
                         ::zeroclaw_log::record!(
                             ERROR,
-                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                .with_attrs(::serde_json::json!({
-                                    "stream_err": format!("{}", stream_err),
-                                    "fallback_err": format!("{}", fallback_err),
-                                    "retry": retry_label,
-                                })),
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Fail
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "stream_err": format!("{}", stream_err),
+                                "fallback_err": format!("{}", fallback_err),
+                                "retry": retry_label,
+                            })),
                             "openai_codex: stream decode and retry both failed"
                         );
-                        anyhow::Error::msg(format!(
-                            "OpenAI Codex streaming response decode failed ({stream_err}); {retry_label} failed ({fallback_err})"
-                        ))
+                        let error = ResponsesDecodeRetryError {
+                            stream_err,
+                            fallback_err,
+                            retry_label,
+                        };
+                        if capture == AttemptCapture::String {
+                            error.into()
+                        } else {
+                            anyhow::Error::msg(error.to_string())
+                        }
                     })
             }
         }
@@ -1736,6 +2405,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             instructions,
             None,
             model,
+            AttemptCapture::String,
             zeroclaw_api::current_one_shot_native_thinking_level(),
             super::openai_reasoning::ReasoningCall::OneShot,
         )
@@ -1763,6 +2433,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             instructions,
             None,
             model,
+            AttemptCapture::String,
             None,
             super::openai_reasoning::ReasoningCall::OneShot,
         )
@@ -1788,6 +2459,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 instructions,
                 convert_tools(request.tools),
                 model,
+                AttemptCapture::Structured,
                 request.thinking_level,
                 super::openai_reasoning::ReasoningCall::Turn,
             )
@@ -1827,6 +2499,8 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let model = model.to_string();
         let count_tokens = options.count_tokens;
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
+        let delivery = crate::openai::ResponsesRequestDelivery::default();
+        let send_delivery = delivery.clone();
 
         let handle = ::zeroclaw_spawn::spawn!(async move {
             let prepared = match crate::multimodal::prepare_messages_for_provider(
@@ -1840,6 +2514,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             {
                 Ok(prepared) => prepared,
                 Err(err) => {
+                    send_delivery.mark_not_sent();
                     let _ = tx
                         .send(Err(StreamError::ModelProvider(err.to_string())))
                         .await;
@@ -1850,6 +2525,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             let creds = match provider.resolve_credentials().await {
                 Ok(c) => c,
                 Err(err) => {
+                    send_delivery.mark_not_sent();
                     let _ = tx
                         .send(Err(StreamError::ModelProvider(err.to_string())))
                         .await;
@@ -1919,6 +2595,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             crate::openai::run_responses_sse(
                 request_builder,
                 &tx,
+                &send_delivery,
                 count_tokens,
                 provider.stream_idle_bound(),
             )
@@ -1929,6 +2606,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         stream::unfold((rx, guard), |(mut rx, guard)| async move {
             rx.recv().await.map(|event| (event, (rx, guard)))
         })
+        .inspect(move |event| delivery.settle(event))
         .boxed()
     }
 }
@@ -1957,6 +2635,8 @@ mod tests {
 
     enum MockCodexReply {
         Sse(&'static str),
+        SseBody(axum::body::Body),
+        TruncatedSse(&'static str),
         Json(serde_json::Value),
         Status(axum::http::StatusCode, &'static str),
     }
@@ -2031,9 +2711,35 @@ mod tests {
                             MockCodexReply::Sse(body) => (
                                 axum::http::StatusCode::OK,
                                 [(header::CONTENT_TYPE, "text/event-stream")],
-                                body.to_string(),
+                                format!("{body}\n\n"),
                             )
                                 .into_response(),
+                            MockCodexReply::SseBody(body) => {
+                                ([(header::CONTENT_TYPE, "text/event-stream")], body)
+                                    .into_response()
+                            }
+                            MockCodexReply::TruncatedSse(prefix) => {
+                                let prefix_chunks = futures_util::stream::iter([Ok(
+                                    axum::body::Bytes::from_static(prefix.as_bytes()),
+                                )]);
+                                let interruption = futures_util::stream::once(async {
+                                    // Permit a flush cycle so the client reaches
+                                    // the body reader before the wire closes.
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    Err(std::io::Error::other("fixture body interrupted"))
+                                });
+                                let body = axum::body::Body::from_stream(
+                                    prefix_chunks.chain(interruption),
+                                );
+                                (
+                                    [
+                                        (header::CONTENT_TYPE, "text/event-stream".to_string()),
+                                        (header::CONTENT_LENGTH, (prefix.len() + 64).to_string()),
+                                    ],
+                                    body,
+                                )
+                                    .into_response()
+                            }
                             MockCodexReply::Json(body) => Json(body).into_response(),
                             MockCodexReply::Status(status, body) => {
                                 (status, body.to_string()).into_response()
@@ -2524,6 +3230,9 @@ mod tests {
             output: vec![],
             output_text: Some("hello".into()),
             usage: None,
+            status: None,
+            error: None,
+            incomplete_details: None,
         };
         assert_eq!(extract_responses_text(&response).as_deref(), Some("hello"));
     }
@@ -2543,6 +3252,9 @@ mod tests {
             })],
             output_text: None,
             usage: None,
+            status: None,
+            error: None,
+            incomplete_details: None,
         };
         assert_eq!(extract_responses_text(&response).as_deref(), Some("nested"));
     }
@@ -2635,6 +3347,672 @@ mod tests {
 
         assert!(events.is_empty());
         assert!(state.usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_preserves_codex_request_and_text() {
+        let (mut provider, captured, server, _temp_dir, _proxy_guard) =
+            mock_codex_provider(vec![MockCodexReply::Json(serde_json::json!({
+                "output_text": "ok", "output": [],
+                "usage": {"input_tokens": 8, "output_tokens": 3}
+            }))])
+            .await;
+        provider.multimodal.max_images = 1;
+        let dispatch = crate::dispatch::ProviderDispatch::new(std::sync::Arc::new(provider));
+        let scope = crate::dispatch::AccountedChatScope::new_with_string_usage();
+        let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let message = format!("hello [IMAGE:{image}] [IMAGE:{image}]");
+        let text = scope
+            .scope(dispatch.chat_with_system(Some("system"), &message, "gpt-5-codex", Some(0.4)))
+            .await
+            .unwrap();
+        let report = scope.take();
+        server.abort();
+        assert_eq!(text, "ok");
+        assert!(
+            matches!(report.attempts()[0].outcome(), crate::dispatch::AttemptUsageOutcome::Complete(usage)
+            if usage.input_tokens == Some(8) && usage.output_tokens == Some(3))
+        );
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["model"], "gpt-5-codex");
+        assert_eq!(requests[0]["instructions"], "system");
+        assert!(requests[0]["input"].to_string().contains("hello"));
+        assert_eq!(
+            requests[0]["input"]
+                .to_string()
+                .matches("input_image")
+                .count(),
+            1
+        );
+        assert!(requests[0].get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_distinguishes_codex_responses_cache_shapes() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, InvalidUsageReason};
+
+        let (provider, _, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
+            MockCodexReply::Json(serde_json::json!({
+                "output_text":"ok","usage":{"input_tokens":8,"output_tokens":3}
+            })),
+            MockCodexReply::Json(serde_json::json!({
+                "output_text":"ok","usage":{"input_tokens":8,"output_tokens":3,"input_tokens_details":{"cached_tokens":0}}
+            })),
+            MockCodexReply::Sse(r#"data: {"type":"response.completed","response":{"output_text":"ok","usage":{"input_tokens":8,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}"#),
+            MockCodexReply::Sse(r#"data: {"type":"response.completed","response":{"output_text":"ok","usage":{"input_tokens":8,"output_tokens":3,"input_tokens_details":{"cached_tokens":"bad"}}}}"#),
+        ])
+        .await;
+        let dispatch = crate::dispatch::ProviderDispatch::from_ref(&provider);
+        for (index, cache) in [None, Some(0), Some(2), None].into_iter().enumerate() {
+            let scope = AccountedChatScope::new_with_string_usage();
+            assert_eq!(
+                scope
+                    .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+            let report = scope.take();
+            let usage = match report.attempts()[0].outcome() {
+                AttemptUsageOutcome::Complete(usage) if index < 3 => usage,
+                AttemptUsageOutcome::Invalid {
+                    observed: usage,
+                    reason: InvalidUsageReason::MalformedUsage,
+                } if index == 3 => usage,
+                other => panic!("unexpected cache case {index}: {other:?}"),
+            };
+            assert_eq!(
+                (
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens
+                ),
+                (Some(8), Some(3), cache)
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_settles_both_codex_requests_after_decode_retry() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+
+        for first in [
+            MockCodexReply::Json(serde_json::json!({
+                "output":null,"usage":{"input_tokens":12,"output_tokens":3}
+            })),
+            MockCodexReply::Sse(
+                r#"data: {"type":"response.completed","response":{"output":null,"usage":{"input_tokens":12,"output_tokens":3}}}"#,
+            ),
+            MockCodexReply::Sse(concat!(
+                r#"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+                "\n\n",
+                r#"data: {"type":"response.completed","response":{"output":null,"usage":{"input_tokens":12,"output_tokens":3}}}"#,
+            )),
+        ] {
+            let (provider, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
+                first,
+                MockCodexReply::Json(serde_json::json!({
+                    "output_text":"fallback","usage":{"input_tokens":7,"output_tokens":2}
+                })),
+            ])
+            .await;
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            let scope = AccountedChatScope::new_with_string_usage();
+            let result = scope
+                .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+                .await;
+            assert_eq!(result.unwrap(), "fallback");
+            scope.mark_logical_success();
+            let report = scope.take();
+            assert_eq!(report.attempts().len(), 2);
+            assert_eq!(report.rejected_attempts().len(), 1);
+            assert!(report.accepted_route().is_some());
+            for (attempt, (input, output)) in report.attempts().iter().zip([(12, 3), (7, 2)]) {
+                assert!(
+                    matches!(attempt.outcome(), AttemptUsageOutcome::Complete(usage)
+                    if usage.input_tokens == Some(input) && usage.output_tokens == Some(output))
+                );
+            }
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["stream"], true);
+            assert_eq!(requests[1]["stream"], false);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_retains_final_codex_terminal_cause_after_decode_retry() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+
+        for second in [
+            MockCodexReply::Json(serde_json::json!({
+                "status":"failed","output":null,"usage":{"input_tokens":8,"output_tokens":3}
+            })),
+            MockCodexReply::Sse(
+                r#"data: {"type":"response.failed","response":{"usage":{"input_tokens":8,"output_tokens":3}}}"#,
+            ),
+        ] {
+            let (provider, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
+                MockCodexReply::Json(serde_json::json!({
+                    "output":null,"usage":{"input_tokens":12,"output_tokens":4}
+                })),
+                second,
+            ])
+            .await;
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            let scope = AccountedChatScope::new_with_string_usage();
+            let error = scope
+                .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.is::<ResponsesStreamApiError>())
+            );
+            let message = error.to_string();
+            assert!(message.contains("OpenAI Codex JSON parse failed"));
+            assert!(message.contains("response did not complete"));
+            let report = scope.take();
+            assert!(report.accepted_route().is_none());
+            assert_eq!(report.attempts().len(), 2);
+            assert_eq!(report.rejected_attempts().len(), 2);
+            for (attempt, (input, output)) in report.attempts().iter().zip([(12, 4), (8, 3)]) {
+                assert!(
+                    matches!(attempt.outcome(), AttemptUsageOutcome::Complete(usage)
+                    if (usage.input_tokens, usage.output_tokens) == (Some(input), Some(output)))
+                );
+            }
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["stream"], true);
+            assert_eq!(requests[1]["stream"], false);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_rejects_unsuccessful_codex_body_status_without_retry() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+
+        for (reply, expected_error) in [
+            (
+                MockCodexReply::Json(serde_json::json!({
+                    "status":"incomplete","output_text":"partial",
+                    "usage":{"input_tokens":8,"output_tokens":3}
+                })),
+                Some("response did not complete"),
+            ),
+            (
+                MockCodexReply::Json(serde_json::json!({
+                    "status":"in_progress","output_text":"partial",
+                    "usage":{"input_tokens":8,"output_tokens":3}
+                })),
+                Some("response did not complete"),
+            ),
+            (
+                MockCodexReply::Json(serde_json::json!({
+                    "status":{},"output_text":"partial",
+                    "usage":{"input_tokens":8,"output_tokens":3}
+                })),
+                Some("response did not complete"),
+            ),
+            (
+                MockCodexReply::Json(serde_json::json!({
+                    "status":null,"output_text":"partial",
+                    "usage":{"input_tokens":8,"output_tokens":3}
+                })),
+                Some("response did not complete"),
+            ),
+            (
+                MockCodexReply::Json(serde_json::json!({
+                    "status":"failed","output_text":"partial","error":{"message":"native failure"},
+                    "usage":{"input_tokens":8,"output_tokens":3}
+                })),
+                Some("native failure"),
+            ),
+            (
+                MockCodexReply::Json(serde_json::json!({
+                    "status":"failed","output":null,"error":{"message":"native failure"},
+                    "usage":{"input_tokens":8,"output_tokens":3}
+                })),
+                Some("native failure"),
+            ),
+            (
+                MockCodexReply::Sse(concat!(
+                    r#"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+                    "\n\n",
+                    r#"data: {"type":"response.completed","response":{"status":"failed","usage":{"input_tokens":8,"output_tokens":3}}}"#,
+                )),
+                Some("response did not complete"),
+            ),
+            (
+                MockCodexReply::Json(serde_json::json!({
+                    "status":"completed","output_text":"done",
+                    "usage":{"input_tokens":8,"output_tokens":3}
+                })),
+                None,
+            ),
+            (
+                MockCodexReply::Json(serde_json::json!({
+                    "output_text":"done","usage":{"input_tokens":8,"output_tokens":3}
+                })),
+                None,
+            ),
+            (
+                MockCodexReply::Sse(concat!(
+                    "{\n\n",
+                    r#""data: ignored":"inline data: marker","output_text":"done","usage":{"input_tokens":8,"output_tokens":3}}"#,
+                )),
+                None,
+            ),
+        ] {
+            let (provider, captured, server, _temp_dir, _proxy_guard) =
+                mock_codex_provider(vec![reply]).await;
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            let scope = AccountedChatScope::new_with_string_usage();
+            let result = scope
+                .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+                .await;
+            let successful = expected_error.is_none();
+            if let Some(expected) = expected_error {
+                let error = result.unwrap_err();
+                let terminal = error.downcast_ref::<ResponsesStreamApiError>().unwrap();
+                assert_eq!(terminal.0, expected);
+            } else {
+                assert_eq!(result.unwrap(), "done");
+                scope.mark_logical_success();
+            }
+            let report = scope.take();
+            assert_eq!(report.accepted_route().is_some(), successful);
+            assert_eq!(report.rejected_attempts().len(), usize::from(!successful));
+            let [attempt] = report.attempts() else {
+                panic!("expected one physical attempt");
+            };
+            assert!(matches!(
+                attempt.outcome(),
+                AttemptUsageOutcome::Complete(usage)
+                    if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3))
+            ));
+            assert_eq!(captured.lock().unwrap().len(), 1);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_preserves_http_responses_rejection_in_both_adapters() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+        use crate::openai::OpenAiResponsesModelProvider;
+
+        const BODY: &str = r#"{"error":{"message":"hardware quota"},"usage":{"input_tokens":8,"output_tokens":3}}"#;
+        let status = axum::http::StatusCode::TOO_MANY_REQUESTS;
+        let (codex, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
+            MockCodexReply::Status(status, BODY),
+            MockCodexReply::Status(status, BODY),
+        ])
+        .await;
+        let base_url = codex.responses_url.strip_suffix("/responses").unwrap();
+        let openai = OpenAiResponsesModelProvider::builder("fixture")
+            .api_url(base_url)
+            .credential(Some("test-key"))
+            .build();
+        for provider in [&codex as &dyn ModelProvider, &openai] {
+            let dispatch = ProviderDispatch::from_ref(provider);
+            let scope = AccountedChatScope::new_with_string_usage();
+            let error = scope
+                .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("hardware quota"));
+            let report = scope.take();
+            let [attempt] = report.attempts() else {
+                panic!("expected one rejected HTTP request");
+            };
+            assert!(matches!(
+                attempt.outcome(),
+                AttemptUsageOutcome::Complete(usage)
+                    if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3))
+            ));
+            assert_eq!(report.rejected_attempts().len(), 1);
+            assert!(report.accepted_route().is_none());
+        }
+        assert_eq!(captured.lock().unwrap().len(), 2);
+        server.abort();
+    }
+
+    #[test]
+    fn sse_frame_cursor_does_not_treat_split_crlf_as_blank_line() {
+        let mut frames = ResponsesSseFrames::default();
+        let prefix = "{extension}: café\r\ndata: {}";
+        let mut input = format!("{prefix}\r");
+        assert_eq!(frames.next(&input).unwrap(), None);
+        input.push('\n');
+        assert_eq!(frames.next(&input).unwrap(), None);
+        input.push('\r');
+        assert_eq!(
+            frames.next(&input).unwrap(),
+            Some("{extension}: café\r\ndata: {}\r\n")
+        );
+        input.push_str("\ndata: {}\r\r");
+        assert_eq!(frames.next(&input).unwrap(), Some(""));
+        assert_eq!(frames.next(&input).unwrap(), Some("data: {}\r"));
+        assert_eq!(frames.next(&input).unwrap(), None);
+        assert!(frames.remaining(&input).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sse_frame_cursor_rejects_invalid_offsets() {
+        let mut frames = ResponsesSseFrames {
+            scanned: 1,
+            ..Default::default()
+        };
+        assert!(frames.next("é").is_err());
+
+        let mut frames = ResponsesSseFrames {
+            frame_start: 1,
+            line_start: 2,
+            scanned: 2,
+        };
+        assert!(frames.next("é\n").is_err());
+        assert!(frames.remaining("é").is_err());
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_codex_terminal_frame_precedes_reader_completion() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+        use axum::body::{Body, Bytes};
+
+        const FAILED: &str = concat!(
+            "[extension]: ignored\n\n: keepalive\n\n",
+            r#"data: {"type":"response.failed","response":{"error":{"message":"native failure"},"usage":{"input_tokens":8,"output_tokens":3}}}"#,
+            "\n\r\n"
+        );
+        const INCOMPLETE: &str = concat!(
+            "\u{feff}id: 1\r\n",
+            r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":8,"output_tokens":3}}}"#,
+            "\r\r"
+        );
+        let trailing_invalid_utf8 = [FAILED.as_bytes(), &[0xff]].concat();
+        let unterminated_body = futures_util::stream::iter([Ok::<_, std::io::Error>(
+            Bytes::from_static(INCOMPLETE.as_bytes()),
+        )])
+        .chain(futures_util::stream::pending());
+
+        for (reply, reason) in [
+            (
+                MockCodexReply::SseBody(Body::from(trailing_invalid_utf8)),
+                "native failure",
+            ),
+            (MockCodexReply::TruncatedSse(FAILED), "native failure"),
+            (
+                MockCodexReply::SseBody(Body::from_stream(unterminated_body)),
+                "max_output_tokens",
+            ),
+        ] {
+            let (provider, captured, server, _temp_dir, _proxy_guard) =
+                mock_codex_provider(vec![reply]).await;
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            let scope = AccountedChatScope::new_with_string_usage();
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                scope.scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None)),
+            )
+            .await
+            .expect("a framed failure does not need EOF")
+            .unwrap_err();
+            let terminal = err
+                .downcast_ref::<ResponsesStreamApiError>()
+                .unwrap_or_else(|| panic!("expected framed {reason}: {err:#}"));
+            assert_eq!(terminal.0, reason);
+            assert_eq!(captured.lock().unwrap().len(), 1);
+            let report = scope.take();
+            assert_eq!(report.rejected_attempts().len(), 1);
+            assert!(report.accepted_route().is_none());
+            assert!(matches!(
+                report.attempts()[0].outcome(),
+                AttemptUsageOutcome::Complete(usage)
+                    if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3))
+            ));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_codex_eof_does_not_dispatch_an_unfinished_event() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+        use axum::body::Body;
+
+        const DELTA: &str = concat!(
+            "[extension]: ignored\n\n",
+            r#"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+            "\n\n"
+        );
+        const TERMINAL: &str = concat!(
+            r#"data: {"type":"response.completed","response":{"output_text":"partial","usage":{"input_tokens":8,"output_tokens":3}}}"#,
+            "\n"
+        );
+        for (prefix, framed) in [("", false), (DELTA, false), (DELTA, true)] {
+            let body = format!("{prefix}{TERMINAL}{}", if framed { "\n" } else { "" });
+            let mut replies = vec![MockCodexReply::SseBody(Body::from(body))];
+            if !framed {
+                replies.push(MockCodexReply::Json(serde_json::json!({
+                    "output_text":"fallback","usage":{"input_tokens":5,"output_tokens":2}
+                })));
+            }
+            let (provider, captured, server, _temp_dir, _proxy_guard) =
+                mock_codex_provider(replies).await;
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            let scope = AccountedChatScope::new_with_string_usage();
+            let answer = scope
+                .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+                .await
+                .unwrap();
+            assert_eq!(answer, if framed { "partial" } else { "fallback" });
+            scope.mark_logical_success();
+            let report = scope.take();
+            assert!(report.accepted_route().is_some());
+            assert_eq!(report.attempts().len(), if framed { 1 } else { 2 });
+            assert!(report.rejected_attempts().is_empty());
+            if !framed {
+                assert!(matches!(
+                    report.attempts()[0].outcome(),
+                    AttemptUsageOutcome::Missing
+                ));
+            }
+            let expected_usage = if framed {
+                (Some(8), Some(3))
+            } else {
+                (Some(5), Some(2))
+            };
+            assert!(matches!(
+                report.attempts().last().unwrap().outcome(),
+                AttemptUsageOutcome::Complete(usage)
+                    if (usage.input_tokens, usage.output_tokens) == expected_usage
+            ));
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), report.attempts().len());
+            assert_eq!(requests[0]["stream"], true);
+            if !framed {
+                assert_eq!(requests[1]["stream"], false);
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_codex_broken_body_stays_unknown_after_decode_retry() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+
+        let (provider, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
+            MockCodexReply::TruncatedSse("data: {"),
+            MockCodexReply::Json(serde_json::json!({
+                "output_text":"fallback","usage":{"input_tokens":8,"output_tokens":3}
+            })),
+        ])
+        .await;
+        let dispatch = ProviderDispatch::from_ref(&provider);
+        let scope = AccountedChatScope::new_with_string_usage();
+        let response = scope
+            .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+            .await
+            .unwrap();
+        assert_eq!(response, "fallback");
+        scope.mark_logical_success();
+        let report = scope.take();
+        let [interrupted, accepted] = report.attempts() else {
+            panic!("expected interrupted request followed by its ordinary retry");
+        };
+        assert!(matches!(
+            interrupted.outcome(),
+            AttemptUsageOutcome::OutcomeUnknown { observed: None }
+        ));
+        assert!(matches!(
+            accepted.outcome(),
+            AttemptUsageOutcome::Complete(usage)
+                if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3))
+        ));
+        assert!(report.accepted_route().is_some());
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[1]["stream"], false);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn goal_codex_structured_retry_and_reliable_fallback_keep_every_attempt() {
+        use crate::dispatch::{AttemptUsageOutcome, CallAccountingState, ProviderDispatch};
+        use crate::reliable::ReliableModelProvider;
+
+        const BILLED: &str = r#"data: {"type":"response.failed","response":{"error":{"message":"overloaded"},"usage":{"input_tokens":8,"output_tokens":3}}}"#;
+        const ZERO: &str = r#"data: {"type":"response.failed","response":{"error":{"message":"overloaded"},"usage":{"input_tokens":0,"output_tokens":0}}}"#;
+        for (truncated, failed) in [(true, BILLED), (true, ZERO), (false, BILLED), (false, ZERO)] {
+            let mut replies = Vec::new();
+            if truncated {
+                replies.push(MockCodexReply::TruncatedSse("data: {"));
+            }
+            replies.push(MockCodexReply::Sse(failed));
+            replies.push(MockCodexReply::Json(serde_json::json!({
+                "output_text":"fallback","usage":{"input_tokens":15,"output_tokens":3}
+            })));
+            let (primary, captured, server, _temp_dir, _proxy_guard) =
+                mock_codex_provider(replies).await;
+            let mut backup = primary.clone();
+            backup.alias = "backup".into();
+            let reliable = ReliableModelProvider::new(
+                "test",
+                vec![
+                    ("openai_codex.primary".into(), Box::new(primary)),
+                    ("openai_codex.backup".into(), Box::new(backup)),
+                ],
+                0,
+                1,
+            );
+            let outcome = ProviderDispatch::from_ref(&reliable)
+                .chat_accounted_outcome(
+                    ProviderChatRequest {
+                        messages: &[ChatMessage::user("hello")],
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    "gpt-5-codex",
+                    None,
+                )
+                .await;
+            let response = outcome.result.unwrap().response;
+            assert_eq!(response.text.as_deref(), Some("fallback"));
+            let report = outcome.accounting;
+            let attempts = report.attempts();
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), if truncated { 3 } else { 2 });
+            assert_eq!(attempts.len(), requests.len(), "{attempts:?}");
+            assert_eq!(requests[0]["stream"], true);
+            assert_eq!(requests[1]["stream"], !truncated);
+            let attempts = if truncated {
+                assert_eq!(requests[2]["stream"], true);
+                assert_eq!(
+                    report.accounting_state(),
+                    CallAccountingState::OutcomeUnknown
+                );
+                assert_eq!(attempts[0].provider_ref(), "openai_codex.primary");
+                assert!(matches!(
+                    attempts[0].outcome(),
+                    AttemptUsageOutcome::OutcomeUnknown { observed: None }
+                ));
+                &attempts[1..]
+            } else {
+                assert_eq!(report.accounting_state(), CallAccountingState::Complete);
+                attempts
+            };
+            let [rejected, accepted] = attempts else {
+                panic!("expected a failed response and its fallback");
+            };
+            assert_eq!(rejected.provider_ref(), "openai_codex.primary");
+            if failed == ZERO {
+                assert!(matches!(
+                    rejected.outcome(),
+                    AttemptUsageOutcome::RejectedBeforeGeneration
+                ));
+            } else {
+                assert!(matches!(
+                    rejected.outcome(),
+                    AttemptUsageOutcome::Complete(usage)
+                        if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3))
+                ));
+            }
+            assert_eq!(accepted.provider_ref(), "openai_codex.backup");
+            assert_eq!(
+                report.accepted_route().unwrap().provider_ref(),
+                accepted.provider_ref()
+            );
+            assert!(matches!(
+                accepted.outcome(),
+                AttemptUsageOutcome::Complete(usage)
+                    if (usage.input_tokens, usage.output_tokens) == (Some(15), Some(3))
+            ));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_preserves_ordinary_codex_json_status_and_decode_retry() {
+        let (provider, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
+            MockCodexReply::Json(serde_json::json!({
+                "status":"incomplete","output_text":"partial",
+                "usage":{"input_tokens":8,"output_tokens":3}
+            })),
+            MockCodexReply::Json(serde_json::json!({
+                "status":"failed","output":null,
+                "usage":{"input_tokens":8,"output_tokens":3}
+            })),
+            MockCodexReply::Json(serde_json::json!({"output_text":"fallback"})),
+        ])
+        .await;
+        assert_eq!(
+            provider
+                .chat_with_system(None, "hello", "gpt-5-codex", None)
+                .await
+                .unwrap(),
+            "partial"
+        );
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(
+            provider
+                .chat_with_system(None, "hello", "gpt-5-codex", None)
+                .await
+                .unwrap(),
+            "fallback"
+        );
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[1]["stream"], true);
+        assert_eq!(requests[2]["stream"], false);
+        server.abort();
     }
 
     #[tokio::test]
@@ -3115,6 +4493,341 @@ mod tests {
         assert_eq!(requests[1]["stream"], false);
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_retains_codex_stream_failure_usage_without_retry() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+
+        for (event, billed, partial) in [
+            (
+                r#"data: {"type":"response.failed","response":{"error":{"message":"failed"},"usage":{"input_tokens":8,"output_tokens":3}}}"#,
+                true,
+                false,
+            ),
+            (
+                r#"data: {"type":"response.failed","response":{"error":{"message":"failed"}}}"#,
+                false,
+                false,
+            ),
+            (
+                concat!(
+                    r#"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+                    "\n\n",
+                    r#"data: {"type":"response.incomplete","response":{"usage":{"input_tokens":8,"output_tokens":3}}}"#,
+                ),
+                true,
+                true,
+            ),
+            (
+                concat!(
+                    r#"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+                    "\n\n",
+                    r#"data: {"type":"response.failed","response":{"usage":{"input_tokens":8,"output_tokens":3}}}"#,
+                ),
+                true,
+                true,
+            ),
+        ] {
+            let mut replies = vec![MockCodexReply::Sse(event)];
+            if partial {
+                replies.push(MockCodexReply::Sse(event));
+            }
+            let (provider, captured, server, _temp_dir, _proxy_guard) =
+                mock_codex_provider(replies).await;
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            let scope = AccountedChatScope::new_with_string_usage();
+            let error = scope
+                .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+                .await
+                .unwrap_err();
+            assert!(
+                error.downcast_ref::<ResponsesStreamApiError>().is_some(),
+                "{error:#}"
+            );
+            let report = scope.take();
+            assert!(report.accepted_route().is_none());
+            let [attempt] = report.attempts() else {
+                panic!("expected one physical attempt");
+            };
+            if billed {
+                assert!(
+                    matches!(attempt.outcome(), AttemptUsageOutcome::Complete(usage)
+                    if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3)))
+                );
+            } else {
+                assert!(matches!(attempt.outcome(), AttemptUsageOutcome::Missing));
+            }
+            assert_eq!(captured.lock().unwrap().len(), 1);
+            if partial {
+                assert_eq!(
+                    dispatch
+                        .chat_with_system(None, "hello", "gpt-5-codex", None)
+                        .await
+                        .unwrap(),
+                    "partial"
+                );
+                assert_eq!(captured.lock().unwrap().len(), 2);
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_codex_error_event_retains_later_terminal_usage_without_retry() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+        use axum::body::{Body, Bytes};
+
+        const ERROR: &str = "data: {\"type\":\"error\",\"message\":\"overloaded\"}\n\n";
+        const ZERO: &str = concat!(
+            r#"data: {"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}"#,
+            "\n\n"
+        );
+        const BILLED: &str = concat!(
+            r#"data: {"type":"response.failed","response":{"error":{"message":"later failure"},"usage":{"input_tokens":8,"output_tokens":3,"total_tokens":11}}}"#,
+            "\n\n"
+        );
+        const DELTA: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+        let progress = "data: {\"type\":\"response.in_progress\"}\n\n";
+        let late = format!("{progress}{BILLED}");
+        let late_zero = format!("{progress}{ZERO}");
+        let late_delta = format!("{progress}{DELTA}{ZERO}");
+        let inconsistent = ZERO.replace("\"total_tokens\":0", "\"total_tokens\":1");
+        let crlf = ZERO.replace('\n', "\r\n");
+        let wrong_id = ZERO.replace("\"status\"", "\"id\":\"other\",\"status\"");
+        let created = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"first\"}}\n\n";
+        for (prefix, tail, expected) in [
+            ("", ZERO, "zero"),
+            ("", crlf.as_str(), "zero"),
+            (created, wrong_id.as_str(), "unknown"),
+            ("", BILLED, "billed"),
+            ("", late.as_str(), "billed"),
+            ("", late_zero.as_str(), "zero"),
+            ("", late_delta.as_str(), "invalid"),
+            ("", "", "unknown"),
+            ("", "data: [DONE]\n\n", "unknown"),
+            ("", ZERO.trim_end(), "unknown"),
+            ("", inconsistent.as_str(), "invalid"),
+            (DELTA, ZERO, "invalid"),
+        ] {
+            let reply = || {
+                let first = Bytes::from(format!("{prefix}{ERROR}"));
+                let last = Bytes::copy_from_slice(tail.as_bytes());
+                let chunks = stream::iter([Ok::<_, std::io::Error>(first)]).chain(stream::once(
+                    async move {
+                        // Give the server a flush cycle before the billing frame.
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        Ok(last)
+                    },
+                ));
+                MockCodexReply::SseBody(Body::from_stream(chunks))
+            };
+            let (provider, captured, server, _temp_dir, _proxy_guard) =
+                mock_codex_provider(vec![reply(), reply()]).await;
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            for structured in [false, true] {
+                let scope = if structured {
+                    AccountedChatScope::new()
+                } else {
+                    AccountedChatScope::new_with_string_usage()
+                };
+                let error = if structured {
+                    let request = ProviderChatRequest {
+                        messages: &[ChatMessage::user("hello")],
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    };
+                    scope
+                        .scope(dispatch.chat(request, "gpt-5-codex", None))
+                        .await
+                        .unwrap_err()
+                } else {
+                    scope
+                        .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+                        .await
+                        .unwrap_err()
+                };
+                let terminal = error.downcast_ref::<ResponsesStreamApiError>().unwrap();
+                assert_eq!(terminal.0, "overloaded");
+                let report = scope.take();
+                assert!(report.accepted_route().is_none());
+                let [attempt] = report.attempts() else {
+                    panic!("expected one physical attempt");
+                };
+                let actual = match attempt.outcome() {
+                    AttemptUsageOutcome::RejectedBeforeGeneration => "zero",
+                    AttemptUsageOutcome::Complete(usage)
+                        if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3)) =>
+                    {
+                        "billed"
+                    }
+                    AttemptUsageOutcome::Invalid { .. } => "invalid",
+                    AttemptUsageOutcome::Missing if !structured => "unknown",
+                    AttemptUsageOutcome::OutcomeUnknown { observed: None } if structured => {
+                        "unknown"
+                    }
+                    other => panic!("unexpected usage {other:?}, structured={structured}"),
+                };
+                assert_eq!(actual, expected, "structured={structured}, tail={tail}");
+            }
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), 2, "one request per adapter, no retries");
+            assert!(requests.iter().all(|request| request["stream"] == true));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_warnings_require_a_failed_stream() {
+        let mut stream = stream::empty::<Result<Vec<u8>, ()>>();
+        let mut state = ResponsesStreamState::with_failure_capture();
+        let completed = r#"data: {"type":"response.completed","response":{"output":null,"usage":{"input_tokens":12,"output_tokens":3}}}"#;
+        let _ = process_sse_chunk(completed, &mut state);
+        assert!(state.saw_completion);
+        let bill = state.failure_bill("", &[], &mut stream).await;
+        assert_eq!(failure_warning(bill.as_ref()), None);
+
+        let mut state = ResponsesStreamState::with_failure_capture();
+        process_sse_chunk(r#"data: {"type":"error","message":"private"}"#, &mut state).unwrap_err();
+        let bill = state.failure_bill("", &[], &mut stream).await;
+        assert_eq!(
+            failure_warning(bill.as_ref()),
+            Some(serde_json::json!({"phase":"failure_usage","reason":"stream_closed"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_tail_stops_at_first_boundary_with_safe_reason() {
+        let good = "data: {\"type\":\"response.incomplete\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":3}}}\n\n";
+        for (data, reason) in [
+            ("[DONE]", "done_without_usage"),
+            ("private-payload", "malformed_event"),
+            ("{}", "malformed_event"),
+            (r#"{"type":"response.done"}"#, "unexpected_completion"),
+            (r#"{"type":"response.completed"}"#, "unexpected_completion"),
+            (
+                r#"{"type":"response.failed","response":{}}"#,
+                "absent_counters",
+            ),
+            (
+                r#"{"type":"response.failed","response":{"usage":{}}}"#,
+                "empty_counters",
+            ),
+            (
+                r#"{"type":"response.failed","response":{"usage":{"output_tokens":1}}}"#,
+                "partial_counters",
+            ),
+            (
+                r#"{"type":"response.failed","response":{"usage":{"output_tokens":"private"}}}"#,
+                "invalid_usage",
+            ),
+            (
+                r#"{"type":"response.failed","response":{"status":"completed"}}"#,
+                "invalid_status",
+            ),
+            (
+                r#"{"type":"response.failed","type":"response.queued"}"#,
+                "ambiguous_envelope",
+            ),
+            (
+                r#"{"type":"response.in_progress","response":{"id":0}}"#,
+                "ambiguous_envelope",
+            ),
+        ] {
+            let tail = format!("data: {data}\n\n{good}");
+            let mut state = ResponsesStreamState::with_failure_capture();
+            let mut empty = stream::empty::<Result<Vec<u8>, ()>>();
+            assert_eq!(
+                recovery_issue(&state.scan_failure_tail(&tail, &[], &mut empty).await),
+                Some(reason)
+            );
+        }
+        let mut state = ResponsesStreamState::with_failure_capture();
+        for (start, bytes, reason) in [
+            ("", vec![], "stream_closed"),
+            ("data: {", vec![], "incomplete_frame"),
+            ("", vec![Ok(vec![0xff])], "invalid_utf8"),
+            ("", vec![Err(())], "read_error"),
+        ] {
+            assert_eq!(
+                state
+                    .scan_failure_tail(start, &[], &mut stream::iter(bytes))
+                    .await
+                    .unwrap_err(),
+                reason
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_tail_limits_span_all_events_and_reads() {
+        let mut state = ResponsesStreamState::with_failure_capture();
+        let progress = "data: {\"type\":\"response.in_progress\"}\r\n\r\n";
+        let bill = "data: {\"type\":\"response.incomplete\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":3}}}\r\n\r\n";
+        let delayed = stream::unfold((), |()| async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            Some((Ok::<_, ()>(b"data: {\"type\":\"response.queued\"}\n\n"), ()))
+        });
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            state
+                .scan_failure_tail(progress, &[], &mut Box::pin(delayed))
+                .await
+                .unwrap_err(),
+            "timeout"
+        );
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+        // The final CR alone terminates an SSE blank line. Count the
+        // shortest complete prefix so one additional byte truly cuts it off.
+        let pad = 1024 * 1024 - progress.len() - bill.trim_end_matches('\n').len() - 3;
+        for n in [pad, pad + 1] {
+            let tail = format!("{progress}:{}\n\n", "x".repeat(n));
+            let mut chunks = stream::iter([Ok::<_, ()>(bill.as_bytes())]);
+            let result = state.scan_failure_tail(&tail, &[], &mut chunks).await;
+            if n == pad {
+                assert!(matches!(result, Ok(AttemptUsageOutcome::Complete(_))));
+            } else {
+                assert_eq!(result.unwrap_err(), "byte_limit");
+            }
+        }
+        let start =
+            format!("{progress}data: {{\"type\":\"response.output_text.delta\",\"delta\":\"");
+        let end = format!("é\"}}\r\n\r\n{bill}");
+        let mut chunks = stream::iter([Ok::<_, ()>(&end.as_bytes()[1..])]);
+        let result = state
+            .scan_failure_tail(&start, &end.as_bytes()[..1], &mut chunks)
+            .await;
+        assert_eq!(recovery_issue(&result), None);
+        assert!(state.saw_output && state.text_accumulator.is_empty() && !state.saw_completion);
+    }
+
+    #[tokio::test]
+    async fn codex_error_does_not_wait_for_an_open_stream_or_accept_later_success() {
+        let mut state = ResponsesStreamState::with_failure_capture();
+        let error = process_sse_chunk(
+            r#"data: {"type":"error","message":"overloaded"}"#,
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ResponsesStreamApiError>().unwrap().0,
+            "overloaded"
+        );
+        let mut stream = stream::pending::<Result<Vec<u8>, std::io::Error>>();
+        for tail in [
+            "data: {\"type\":\"response.completed\"}\n\n",
+            ": keepalive\n\n",
+        ] {
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                state.failure_outcome(tail, &[], &mut stream),
+            )
+            .await
+            .expect("the original stream error must reach fallback");
+            assert!(outcome.is_none());
+            assert!(!state.saw_completion);
+        }
     }
 
     #[tokio::test]

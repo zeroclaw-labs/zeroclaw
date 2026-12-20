@@ -1792,6 +1792,65 @@ mod tests {
         built_with_counting_tools(calls, &["shell", "file_write"])
     }
 
+    fn real_delegate_for_server(uri: String) -> Arc<dyn Tool> {
+        use std::collections::HashMap;
+        let agents = HashMap::from([(
+            "worker".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "ollama.local".into(),
+                ..Default::default()
+            },
+        )]);
+        let providers = HashMap::from([(
+            "ollama".to_string(),
+            HashMap::from([(
+                "local".to_string(),
+                zeroclaw_config::schema::ModelProviderConfig {
+                    model: Some("fixture-model".into()),
+                    ..Default::default()
+                },
+            )]),
+        )]);
+        let options = zeroclaw_providers::ModelProviderRuntimeOptions {
+            provider_api_url: Some(uri),
+            ..Default::default()
+        };
+        Arc::new(
+            crate::tools::DelegateTool::new_with_options(
+                agents,
+                None,
+                Arc::new(SecurityPolicy::default()),
+                options,
+            )
+            .with_providers_models(providers),
+        )
+    }
+
+    #[test]
+    fn real_delegate_arc_wrappers_preserve_argument_sensitive_child_predicate() {
+        let delegate = real_delegate_for_server("http://127.0.0.1:1".into());
+        let direct = tools::ArcToolRef(delegate.clone());
+        let wrapped = tools::ArcDelegatingTool::boxed(delegate);
+        for tool in [&direct as &dyn Tool, wrapped.as_ref()] {
+            for args in [
+                serde_json::json!({}),
+                serde_json::json!({"action":"delegate"}),
+                serde_json::json!({"action":"{{step[0].result}}"}),
+                serde_json::json!({"action":3}),
+            ] {
+                assert!(tool.may_invoke_agent_child(&args));
+            }
+            for action in [
+                "check_result",
+                "list_results",
+                "cancel_task",
+                "await_sessions",
+            ] {
+                assert!(!tool.may_invoke_agent_child(&serde_json::json!({"action":action})));
+            }
+        }
+    }
+
     async fn assemble_pipeline(
         security: Arc<SecurityPolicy>,
         skills: &[Skill],

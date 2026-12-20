@@ -1568,6 +1568,48 @@ fn project_cli_terminal_completion_error(error: anyhow::Error) -> anyhow::Error 
     anyhow::Error::msg(user_message)
 }
 
+fn goal_child_active() -> bool {
+    crate::goal_accounting::GoalForegroundContext::current()
+        .is_some_and(|context| context.depth() > 0)
+}
+
+fn goal_owned_terminal_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
+        .is_some()
+        || error
+            .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+            .is_some()
+        || error
+            .downcast_ref::<zeroclaw_goal::accounting::GoalOperationFenced>()
+            .is_some()
+}
+
+/// Refuse optional post-turn work after a foreground Goal child is stopped.
+#[doc(hidden)]
+pub fn check_goal_child_continuation() -> anyhow::Result<()> {
+    if let Some(context) = crate::goal_accounting::GoalForegroundContext::current()
+        && context.depth() > 0
+    {
+        if context
+            .deadline()
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            context.token().cancel();
+            return Err(anyhow::Error::new(ToolLoopCancelled).context(
+                zeroclaw_api::turn_stop::TurnStop::recoverable(
+                    zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout,
+                    "Goal child deadline elapsed",
+                ),
+            ));
+        }
+        if context.token().is_cancelled() {
+            return Err(ToolLoopCancelled.into());
+        }
+    }
+    Ok(())
+}
+
 /// Compatibility adapter for [`run_with_capabilities`]: builds the
 /// config-backed capabilities, which reproduce the provider, memory and
 /// observer construction this entry point performed inline.
@@ -2649,7 +2691,8 @@ async fn run_inner(
                         break;
                     }
                     Err(e) => {
-                        if let Some((new_model_provider, new_model)) = is_model_switch_requested(&e)
+                        if !goal_owned_terminal_error(&e)
+                            && let Some((new_model_provider, new_model)) = is_model_switch_requested(&e)
                         {
                             ::zeroclaw_log::record!(
                                 INFO,
@@ -2692,7 +2735,7 @@ async fn run_inner(
                             continue;
                         }
                         // Cron owns its terminal projection and needs the typed cause.
-                        return Err(if origin == TurnOrigin::Cron {
+                        return Err(if origin == TurnOrigin::Cron || goal_child_active() || goal_owned_terminal_error(&e) {
                             e
                         } else {
                             project_cli_terminal_completion_error(e)
@@ -2720,7 +2763,7 @@ async fn run_inner(
                 TOOL_LOOP_COST_TRACKING_CONTEXT
                     .scope(
                         cost_tracking_context.clone(),
-                        crate::ports::skills::skill_port().maybe_create_skill_from_turn(
+                        crate::ports::skills::skill_port().try_create_skill_from_turn(
                             crate::ports::skills::SkillCreationRequest {
                                 config: &config,
                                 agent_alias,
@@ -2734,7 +2777,7 @@ async fn run_inner(
                             },
                         ),
                     )
-                    .await;
+                    .await?;
             }
             // Emit the user-visible response before any background work so the
             // skill-review fork can never delay the user's answer.
@@ -2751,7 +2794,7 @@ async fn run_inner(
                 TOOL_LOOP_COST_TRACKING_CONTEXT
                     .scope(
                         cost_tracking_context.clone(),
-                        crate::ports::skills::skill_port().maybe_review_skills_after_turn(
+                        crate::ports::skills::skill_port().try_review_skills_after_turn(
                             crate::ports::skills::SkillReviewRequest {
                                 config: &config,
                                 agent_alias,
@@ -2768,7 +2811,7 @@ async fn run_inner(
                             },
                         ),
                     )
-                    .await;
+                    .await?;
             }
         } else {
             println!("🦀 ZeroClaw Interactive Mode");
@@ -4536,6 +4579,16 @@ async fn process_message_inner(
 
 #[cfg(test)]
 mod tests {
+    fn assert_no_goal_run_context() {
+        assert!(crate::goal_accounting::GoalForegroundContext::current().is_none());
+        assert!(zeroclaw_api::tool::ToolExecutionContext::current().is_none());
+        assert!(
+            !zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .try_with(Option::is_some)
+                .unwrap_or(false)
+        );
+    }
+
     /// A run over an owner's plane re-assembles its SOP steps under that
     /// owner; a run over shared memory carries none.
     #[test]
@@ -5470,6 +5523,19 @@ mod tests {
                 }
             }
         };
+    }
+
+    #[test]
+    fn child_boundary_does_not_turn_a_child_switch_into_a_parent_switch() {
+        let local = anyhow::Error::new(super::ModelSwitchRequested {
+            model_provider: "mock.target".into(),
+            model: "mock-model".into(),
+        });
+        assert!(super::is_model_switch_requested(&local).is_some());
+        assert!(!super::goal_owned_terminal_error(&local));
+        let child = local.context(zeroclaw_api::tool::GoalChildOperationError);
+        assert!(super::is_model_switch_requested(&child).is_some());
+        assert!(super::goal_owned_terminal_error(&child));
     }
 
     #[test]
@@ -19216,11 +19282,6 @@ This is an example, not an invocation."#;
         );
     }
 
-    /// The skill-review fork reuses the reviewed turn's provider and history.
-    /// When that history holds an image and the provider lacks vision, the
-    /// fork's vision route goes through the turn's binding, for its principal,
-    /// and the configured route behind the counting endpoint is never
-    /// contacted, whether the source refuses the route or serves it.
     use zeroclaw_api::tool::Tool as TestTool;
     use zeroclaw_config::policy::SecurityPolicy as TestPolicy;
 
@@ -23136,11 +23197,56 @@ This is an example, not an invocation."#;
 
         let _hook_lock = observability::HOOK_TEST_LOCK.lock().await;
 
+        struct OrdinaryRunScopeObserver {
+            inner: Arc<CapturingObserver>,
+            task_id: Option<tokio::task::Id>,
+            observed_start: std::sync::atomic::AtomicBool,
+        }
+
+        impl Observer for OrdinaryRunScopeObserver {
+            fn record_event(&self, event: &ObserverEvent) {
+                if matches!(
+                    event,
+                    ObserverEvent::AgentStart { agent_alias, .. }
+                        if agent_alias.as_deref() == Some("run-lifecycle-success-agent")
+                ) {
+                    assert_no_goal_run_context();
+                    assert_eq!(tokio::task::try_id(), self.task_id);
+                    self.observed_start
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.inner.record_event(event);
+            }
+            fn record_metric(&self, metric: &zeroclaw_api::observability_traits::ObserverMetric) {
+                self.inner.record_metric(metric);
+            }
+            fn name(&self) -> &str {
+                "ordinary-run-scope"
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn flush(&self) {
+                self.inner.flush();
+            }
+        }
+
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("test listener should bind");
         let addr = listener.local_addr().expect("listener should have address");
-        let app = Router::new().route("/v1/chat/completions", post(respond_with_done));
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded_requests = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let requests = Arc::clone(&recorded_requests);
+                async move {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    respond_with_done().await
+                }
+            }),
+        );
         let server = zeroclaw_spawn::spawn!(async move {
             axum::serve(listener, app)
                 .await
@@ -23173,10 +23279,16 @@ This is an example, not an invocation."#;
             .insert("default".to_string(), RiskProfileConfig::default());
 
         let capturing = Arc::new(CapturingObserver::default());
-        let observer: Arc<dyn Observer> = capturing.clone();
+        let scope_observer = Arc::new(OrdinaryRunScopeObserver {
+            inner: Arc::clone(&capturing),
+            task_id: tokio::task::try_id(),
+            observed_start: std::sync::atomic::AtomicBool::new(false),
+        });
+        let observer: Arc<dyn Observer> = scope_observer.clone();
         let hook_guard = observability::set_scoped_broadcast_hook(observer);
 
-        let result = super::run(
+        assert_no_goal_run_context();
+        let run_future = super::run(
             config,
             "run-lifecycle-success-agent",
             Some("hello".to_string()),
@@ -23189,8 +23301,26 @@ This is an example, not an invocation."#;
             None,
             TurnOrigin::SubTurn,
             super::AgentRunOverrides::default(),
-        )
-        .await;
+        );
+        assert_no_goal_run_context();
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            !scope_observer
+                .observed_start
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(
+            lifecycle_events_for_alias(&capturing.events.lock(), "run-lifecycle-success-agent"),
+            (0, 0)
+        );
+        let result = run_future.await;
+        assert_no_goal_run_context();
+        assert!(
+            scope_observer
+                .observed_start
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         drop(hook_guard);
         server.abort();

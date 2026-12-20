@@ -60,6 +60,10 @@ pub(crate) async fn record_executed_outcomes(
         // batches interleave call->result per tool. Post-exec only records the
         // outcome to history, logs, hooks, and ordered_results.
 
+        let interrupted = outcome
+            .terminal_error
+            .as_ref()
+            .and_then(crate::agent::goal_delegate::StoppedNotice::from_error);
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(
@@ -71,7 +75,9 @@ pub(crate) async fn record_executed_outcomes(
                 }
             )
             .with_category(::zeroclaw_log::EventCategory::Tool)
-            .with_outcome(if outcome.success {
+            .with_outcome(if interrupted.is_some() {
+                ::zeroclaw_log::EventOutcome::Unknown
+            } else if outcome.success {
                 ::zeroclaw_log::EventOutcome::Success
             } else {
                 ::zeroclaw_log::EventOutcome::Failure
@@ -118,7 +124,13 @@ pub(crate) async fn record_executed_outcomes(
 
         // ── Progress: tool completion ───────────────────────
         send_progress(ctx.on_delta, ProgressEvent::Planning).await;
-        if let (Some(tx), Some(stream_call)) = (ctx.on_delta, stream_call) {
+        if let Some(notice) = interrupted {
+            if let Some(tx) = ctx.on_delta {
+                let _ = tx
+                    .send(StreamDelta::Status(format!("⏸️ {}\n", notice.0)))
+                    .await;
+            }
+        } else if let (Some(tx), Some(stream_call)) = (ctx.on_delta, stream_call) {
             let secs = outcome.duration.as_secs();
             ::zeroclaw_log::record!(
                 DEBUG,

@@ -154,13 +154,21 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
     }
 
     async fn maybe_create_skill_from_turn(&self, request: SkillCreationRequest<'_>) {
+        let _ = self.try_create_skill_from_turn(request).await;
+    }
+
+    async fn try_create_skill_from_turn(
+        &self,
+        request: SkillCreationRequest<'_>,
+    ) -> anyhow::Result<()> {
         let tool_calls = super::creator::extract_tool_calls_from_history(
             request.history,
             request.known_tool_names,
         );
         if tool_calls.len() < 2 {
-            return;
+            return Ok(());
         }
+        zeroclaw_kernel::agent::loop_::check_goal_child_continuation()?;
         let creator = super::creator::SkillCreator::new(
             request.config.agent_workspace_dir(request.agent_alias),
             request.config.skills.skill_creation.clone(),
@@ -204,6 +212,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
                     "Skill creation skipped (duplicate or disabled)"
                 );
             }
+            Err(e) if goal_child_active() => return Err(e),
             Err(e) => ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -213,9 +222,18 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
                 "Skill creation failed"
             ),
         }
+        Ok(())
     }
 
     async fn maybe_review_skills_after_turn(&self, request: SkillReviewRequest<'_>) {
+        let _ = self.try_review_skills_after_turn(request).await;
+    }
+
+    async fn try_review_skills_after_turn(
+        &self,
+        request: SkillReviewRequest<'_>,
+    ) -> anyhow::Result<()> {
+        zeroclaw_kernel::agent::loop_::check_goal_child_continuation()?;
         let review_workspace = request.config.agent_workspace_dir(request.agent_alias);
         let review_config = request.config.skills.skill_improvement.clone();
         let failed_slugs: Vec<String> =
@@ -223,7 +241,8 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
                 .into_iter()
                 .filter_map(|(slug, ok)| if ok { None } else { Some(slug) })
                 .collect();
-        super::review::maybe_run_skill_review(
+        let goal_child = goal_child_active();
+        let result = super::review::try_run_skill_review(
             Some(request.config),
             review_workspace,
             review_config,
@@ -244,7 +263,18 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
             request.bound_capabilities,
         )
         .await;
+        if goal_child {
+            result
+        } else {
+            super::review::log_optional_review_failure(result);
+            Ok(())
+        }
     }
+}
+
+fn goal_child_active() -> bool {
+    crate::goal_accounting::GoalForegroundContext::current()
+        .is_some_and(|context| context.depth() > 0)
 }
 
 pub(crate) fn default_skill_runtime_port() -> Arc<dyn SkillRuntimePort> {

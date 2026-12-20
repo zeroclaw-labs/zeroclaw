@@ -6,6 +6,7 @@ use super::events::StreamDelta;
 use super::redact::scrub_credentials;
 use crate::agent::tool_execution::ToolExecutionOutcome;
 use crate::approval::{ApprovalRequest, ApprovalRequirement, ApprovalResponse};
+use crate::tools::goal_ask_user::event_args;
 use std::time::Duration;
 
 pub(crate) enum ApprovalGateOutcome {
@@ -35,7 +36,7 @@ pub(crate) async fn gate_tool_approval(
     {
         let request = ApprovalRequest {
             tool_name: tool_name.to_string(),
-            arguments: tool_args.clone(),
+            arguments: crate::tools::goal_ask_user::approval_args(tool_name, tool_args),
         };
 
         // Interactive CLI: prompt the operator.
@@ -152,7 +153,12 @@ pub(crate) async fn gate_tool_approval(
         };
 
         let decision_channel = decided_by.unwrap_or_else(|| ctx.channel_name.to_string());
-        mgr.record_decision(tool_name, tool_args, &decision, &decision_channel);
+        mgr.record_decision(
+            tool_name,
+            &event_args(tool_name, tool_args),
+            &decision,
+            &decision_channel,
+        );
 
         if decision == ApprovalResponse::No {
             // This string is fed back to the MODEL, so it states the outcome and
@@ -199,7 +205,7 @@ pub(crate) async fn gate_tool_approval(
                         "model": ctx.model,
                         "iteration": iteration + 1,
                         "tool": tool_name,
-                        "arguments": scrub_credentials(&tool_args.to_string()),
+                        "arguments": scrub_credentials(&event_args(tool_name, tool_args).to_string()),
                         "result": denied,
                         "trace_id": ctx.turn_id,
                         // Operator-facing only. The remedy lives here rather than
@@ -239,6 +245,7 @@ pub(crate) async fn gate_tool_approval(
                 attachments: Vec::new(),
                 success: false,
                 error_reason: Some(denied),
+                terminal_error: None,
                 duration: Duration::ZERO,
                 receipt: None,
                 output_data: None,
@@ -263,7 +270,7 @@ pub(crate) async fn gate_tool_approval(
                         "model": ctx.model,
                         "iteration": iteration + 1,
                         "tool": tool_name,
-                        "arguments": scrub_credentials(&tool_args.to_string()),
+                        "arguments": scrub_credentials(&event_args(tool_name, tool_args).to_string()),
                         "replaced": true,
                         "output": scrub_credentials(replacement),
                         "trace_id": ctx.turn_id,
@@ -275,6 +282,7 @@ pub(crate) async fn gate_tool_approval(
                 attachments: Vec::new(),
                 success: true,
                 error_reason: None,
+                terminal_error: None,
                 duration: Duration::ZERO,
                 receipt: None,
                 output_data: None,
@@ -334,6 +342,7 @@ mod tests {
             channel_name: "test",
             channel_reply_target: Some("operator"),
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -731,6 +740,7 @@ mod tests {
             channel_name: "rpc",
             channel_reply_target: Some("operator"),
             cancellation_token: Some(&cancel),
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
