@@ -83,8 +83,9 @@ agent_topic_prefixes = ["agent:"]
 every message in a topic whose name starts with `agent:` (for example
 `agent: release notes`) reaches the agent without a mention, and the agent
 always answers there; other topics of the same stream still follow
-`mention_only`. Matching is case-insensitive and ignores the `✔ ` Zulip adds
-when a topic is resolved. Each topic is a separate conversation for the agent,
+`mention_only`. Matching is case-insensitive and ignores the ✔ mark Zulip adds
+when a topic is resolved, and a prefix removed from the config stops
+applying without a restart. Each topic is a separate conversation for the agent,
 so one topic per question keeps the history focused.
 
 ## Private certificate authorities

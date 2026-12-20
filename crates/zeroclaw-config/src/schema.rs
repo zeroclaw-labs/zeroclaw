@@ -19738,7 +19738,7 @@ pub struct ZulipConfig {
     pub dm_enabled: Option<bool>,
     /// Topic name prefixes (e.g. `"agent:"`) whose topics belong to the agent:
     /// there every message counts as addressed to the bot, without a mention.
-    /// Case-insensitive; the `✔ ` Zulip adds to resolved topics is ignored.
+    /// Case-insensitive; the ✔ mark Zulip adds to resolved topics is ignored.
     #[tab(Behavior)]
     #[serde(default)]
     pub agent_topic_prefixes: Vec<String>,

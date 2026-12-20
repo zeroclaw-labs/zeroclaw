@@ -840,8 +840,9 @@ pub struct ZulipChannel {
     /// Whether this alias answers direct messages. Several aliases can share
     /// one bot (one per stream): only one of them, or none, should take DMs.
     dm_enabled: bool,
-    /// Lowercased topic prefixes where the agent answers without a mention.
-    agent_topic_prefixes: Vec<String>,
+    /// Topic prefixes where the agent answers without a mention, read from the
+    /// live config on every message.
+    agent_topic_prefixes: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     proxy_url: Option<String>,
     gate_key: [u8; 32],
     /// Messages without a valid marker: avoids refetching them on every ✅/❌.
@@ -875,7 +876,7 @@ impl ZulipChannel {
             stream_ids: Vec::new(),
             mention_only,
             dm_enabled: true,
-            agent_topic_prefixes: Vec::new(),
+            agent_topic_prefixes: Arc::new(Vec::new),
             proxy_url: None,
             // From the config type, so the Rust default cannot drift from the serde one
             approval_timeout_secs: zeroclaw_config::schema::ZulipConfig::default()
@@ -895,12 +896,11 @@ impl ZulipChannel {
     }
 
     #[must_use]
-    pub fn with_agent_topic_prefixes(mut self, prefixes: &[String]) -> Self {
-        self.agent_topic_prefixes = prefixes
-            .iter()
-            .map(|p| p.trim().to_lowercase())
-            .filter(|p| !p.is_empty())
-            .collect();
+    pub fn with_agent_topic_prefixes(
+        mut self,
+        resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.agent_topic_prefixes = resolver;
         self
     }
 
@@ -909,9 +909,10 @@ impl ZulipChannel {
         // Zulip marks resolved topics by prefixing "✔ "
         let topic = topic.trim_start_matches(RESOLVED_TOPIC_PREFIX).trim_start();
         let topic = topic.to_lowercase();
-        self.agent_topic_prefixes
-            .iter()
-            .any(|prefix| topic.starts_with(prefix.as_str()))
+        (self.agent_topic_prefixes)().iter().any(|prefix| {
+            let prefix = prefix.trim().to_lowercase();
+            !prefix.is_empty() && topic.starts_with(&prefix)
+        })
     }
 
     /// Whether a conversation belongs to this alias: one of its streams (or any
@@ -2281,7 +2282,8 @@ mod tests {
 
     #[test]
     fn agent_topic_bypasses_mention_only() {
-        let ch = channel(true).with_agent_topic_prefixes(&["Agente:".into(), " ".into()]);
+        let ch = channel(true)
+            .with_agent_topic_prefixes(Arc::new(|| vec!["Agente:".into(), " ".into()]));
         for topic in ["agente: fatturato", "AGENTE:verbale", "✔ agente: chiuso"] {
             let msg = ch
                 .parse_message(&topic_msg(topic, "quanto abbiamo fatturato?"), &me())
@@ -2292,6 +2294,18 @@ mod tests {
         for topic in ["ops: deploy", "riunione agente: no"] {
             assert!(ch.parse_message(&topic_msg(topic, "ciao"), &me()).is_none());
         }
+    }
+
+    #[test]
+    fn agent_topic_prefixes_follow_the_live_config() {
+        let prefixes = Arc::new(Mutex::new(vec!["agente:".to_string()]));
+        let live = Arc::clone(&prefixes);
+        let ch = channel(true).with_agent_topic_prefixes(Arc::new(move || live.lock().clone()));
+        let msg = topic_msg("agente: verbale", "ciao");
+        assert!(ch.parse_message(&msg, &me()).is_some());
+        // Removing the prefix from the config takes effect without a restart
+        prefixes.lock().clear();
+        assert!(ch.parse_message(&msg, &me()).is_none());
     }
 
     #[test]

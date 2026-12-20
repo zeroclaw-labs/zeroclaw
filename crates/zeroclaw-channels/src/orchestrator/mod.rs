@@ -1909,6 +1909,26 @@ fn matrix_thread_history_key(
     sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
 }
 
+/// Live resolver for a Zulip alias's `agent_topic_prefixes`, so a prefix
+/// removed from the config stops applying without a restart.
+#[cfg(feature = "channel-zulip")]
+fn zulip_agent_topic_prefixes(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    alias: &str,
+) -> Arc<dyn Fn() -> Vec<String> + Send + Sync> {
+    let cfg_arc = config_arc.clone();
+    let alias = alias.to_string();
+    Arc::new(move || {
+        cfg_arc
+            .read()
+            .channels
+            .zulip
+            .get(&alias)
+            .map(|zc| zc.agent_topic_prefixes.clone())
+            .unwrap_or_default()
+    })
+}
+
 /// History key for a Zulip conversation.
 ///
 /// A Zulip topic is free text carried in `reply_target`
@@ -15311,7 +15331,7 @@ fn build_channel_by_id(
                 .with_stream_ids(&zc.stream_ids)?
                 .with_proxy_url(zc.proxy_url.clone())
                 .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
-                .with_agent_topic_prefixes(&zc.agent_topic_prefixes)
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, "default"))
                 .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?
                 .with_approval_timeout_secs(zc.approval_timeout_secs),
             ))
@@ -17061,7 +17081,7 @@ fn collect_configured_channels_with_authority(
         .map(|c| {
             c.with_proxy_url(zc.proxy_url.clone())
                 .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
-                .with_agent_topic_prefixes(&zc.agent_topic_prefixes)
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, alias))
         })
         .and_then(|c| c.with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref()));
         let channel = match built {
