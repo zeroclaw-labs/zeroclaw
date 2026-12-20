@@ -59511,6 +59511,7 @@ allowed_users = []
             risk_profile: "default".into(),
             memory: crate::multi_agent::AgentMemoryConfig {
                 backend: crate::multi_agent::MemoryBackendKind::Postgres,
+                ..Default::default()
             },
             ..AliasedAgentConfig::default()
         };
