@@ -19,6 +19,7 @@ pub enum AliasKind {
 /// fields can point at it (model refs vs TTS vs transcription).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderCategory {
+    ImageGen,
     Models,
     Tts,
     Transcription,
@@ -36,6 +37,7 @@ pub fn alias_kind_for_map_path(path: &str) -> Option<AliasKind> {
             return None;
         }
         let category = match cat {
+            "image_gen" if family == "openai" => ProviderCategory::ImageGen,
             "models" => ProviderCategory::Models,
             "tts" => ProviderCategory::Tts,
             "transcription" => ProviderCategory::Transcription,
@@ -318,7 +320,7 @@ fn delete_provider(
     let entry_path = format!("{section}.{alias}");
     let exists = match category {
         ProviderCategory::Models => cfg.providers.models.find(family, alias).is_some(),
-        ProviderCategory::Tts | ProviderCategory::Transcription => cfg
+        ProviderCategory::ImageGen | ProviderCategory::Tts | ProviderCategory::Transcription => cfg
             .get_map_keys(&section)
             .is_some_and(|keys| keys.iter().any(|k| k == alias)),
     };
@@ -345,6 +347,16 @@ fn delete_provider(
             scrub_model_provider_refs(cfg, &target);
             let removed = cfg.providers.models.remove_alias(family, alias);
             debug_assert!(removed, "existence was checked above");
+        }
+        ProviderCategory::ImageGen => {
+            // A selected profile is a hard reference. Clearing it would silently
+            // send future prompts to the default image service.
+            if !cfg
+                .delete_map_key(&section, alias)
+                .map_err(CascadeError::PostCondition)?
+            {
+                return Err(CascadeError::NotFound(entry_path));
+            }
         }
         ProviderCategory::Tts | ProviderCategory::Transcription => {
             if !cfg
@@ -728,6 +740,7 @@ fn section_path(kind: &AliasKind) -> String {
 
 fn provider_section(category: ProviderCategory) -> &'static str {
     match category {
+        ProviderCategory::ImageGen => "image_gen",
         ProviderCategory::Models => "models",
         ProviderCategory::Tts => "tts",
         ProviderCategory::Transcription => "transcription",
@@ -835,6 +848,14 @@ fn rewrite_provider_refs(
     new: &str,
 ) -> Vec<String> {
     match category {
+        ProviderCategory::ImageGen => {
+            if cfg.image_gen.provider.as_deref() == Some(&format!("{family}.{old}")) {
+                cfg.image_gen.provider = Some(format!("{family}.{new}"));
+                vec!["image_gen.provider".into()]
+            } else {
+                Vec::new()
+            }
+        }
         ProviderCategory::Models => rewrite_model_provider_refs(cfg, family, old, new),
         ProviderCategory::Tts => rewrite_tts_provider_refs(cfg, family, old, new),
         ProviderCategory::Transcription => {
@@ -1072,6 +1093,15 @@ fn collect_provider_refs(
 ) {
     let target = format!("{family}.{alias}");
     match category {
+        ProviderCategory::ImageGen => {
+            if cfg.image_gen.provider.as_deref() == Some(target.as_str()) {
+                sites.push(RefSite::hard(
+                    "image_gen.provider".into(),
+                    ScrubAction::Refuse,
+                    &target,
+                ));
+            }
+        }
         ProviderCategory::Models => {
             for (name, agent) in sorted_agents(cfg) {
                 if agent.model_provider.trim() == target {

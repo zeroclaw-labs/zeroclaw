@@ -383,7 +383,10 @@ can contain at most 16,777,216 pixels and occupy at most 20 MiB after base64
 decoding. The tool bounds JSON before parsing and validates the PNG pixel data
 before saving the attachment under the workspace `images/` directory.
 URL responses, multiple images, edits, and streaming are not supported.
-Omit `image_gen.provider` to retain existing fal.ai behavior and settings.
+Renaming the selected profile through the gateway or RPC also updates
+`image_gen.provider`. To delete it, select another profile first or clear
+`image_gen.provider` to return to fal.ai. Clearing the setting changes where
+future image prompts are sent.
 
 Malformed size or extra parameters and explicit endpoint request rejections
 return an unsuccessful tool result, allowing the agent to correct the request.
