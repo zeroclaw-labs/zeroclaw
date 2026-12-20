@@ -1574,6 +1574,7 @@ mod tests {
         let value = staged.security.trust_daemon_uid.to_string();
         let lock = config
             .data_dir
+            .join(".lifecycle")
             .join("config-lifecycle.lock")
             .display()
             .to_string();
