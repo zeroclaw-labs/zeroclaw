@@ -74,10 +74,7 @@ async fn handle_reindex(config: &Config) -> Result<()> {
     if count == 0 {
         println!(
             "{}",
-            mt(
-                "cli-memory-reindex-zero",
-                "FTS rebuilt. Re-embedded 0 entries."
-            )
+            mt("cli-memory-reindex-zero", "Re-embedded 0 entries.")
         );
     } else {
         println!(
