@@ -813,23 +813,29 @@ pub async fn scope_tool_protocol_prompts<F: std::future::Future>(
     TOOL_PROTOCOL_PROMPTS.scope(Some(prompts), future).await
 }
 
+/// Hide the enclosing turn's prompt variants from a child with its own history.
+pub(crate) async fn without_tool_protocol_prompts<F: std::future::Future>(future: F) -> F::Output {
+    TOOL_PROTOCOL_PROMPTS.scope(None, future).await
+}
+
 /// A live step changes turn IDs even when it borrows the parent history.
 /// Carry the guard with that history, not with every task-local descendant.
 async fn scope_step_protocol<F: std::future::Future>(
     shared_turn: Option<&str>,
     future: F,
 ) -> F::Output {
+    let Some(id) = shared_turn else {
+        return without_tool_protocol_prompts(future).await;
+    };
     if !with_scoped_tool_protocol_prompts(|p| p.goal.is_some()).unwrap_or(false) {
         return future.await;
     }
-    let context = shared_turn.and_then(|id| {
-        with_scoped_tool_protocol_prompts(|prompts| {
-            let mut scoped = prompts.clone();
-            if let Some(goal) = &mut scoped.goal {
-                id.clone_into(&mut goal.turn_id);
-            }
-            Arc::new(scoped)
-        })
+    let context = with_scoped_tool_protocol_prompts(|prompts| {
+        let mut scoped = prompts.clone();
+        if let Some(goal) = &mut scoped.goal {
+            id.clone_into(&mut goal.turn_id);
+        }
+        Arc::new(scoped)
     });
     TOOL_PROTOCOL_PROMPTS.scope(context, future).await
 }
@@ -7190,6 +7196,29 @@ mod surface3_tests {
                 );
                 assert_eq!(request[0].content, expected.content);
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn scoped_protocol_live_step_masks_ordinary_prompts_only_for_own_history() {
+        let prompts = ToolProtocolPrompts::with_max_chars("native".into(), "text".into(), 128);
+        scope_tool_protocol_prompts(Arc::new(prompts), async {
+            scope_step_protocol(Some("same-agent-step"), async {
+                assert_eq!(
+                    with_scoped_tool_protocol_prompts(|p| p.max_chars),
+                    Some(128)
+                );
+            })
+            .await;
+            scope_step_protocol(None, async {
+                assert!(with_scoped_tool_protocol_prompts(|_| ()).is_none());
+            })
+            .await;
+            assert_eq!(
+                with_scoped_tool_protocol_prompts(|p| p.max_chars),
+                Some(128)
+            );
         })
         .await;
     }

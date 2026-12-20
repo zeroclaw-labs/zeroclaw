@@ -37,6 +37,9 @@ pub struct OpenAiModelProvider {
     single_tool_rounds_supported: bool,
     credential: Option<String>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     timeout_secs: u64,
     reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
 }
@@ -47,6 +50,12 @@ struct ChatRequest {
     messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,6 +116,12 @@ struct NativeChatRequest {
     messages: Vec<NativeMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<NativeToolSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -262,6 +277,9 @@ pub struct OpenAiBuilder {
     canonical_base_url: Option<&'static str>,
     single_tool_rounds_supported: bool,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     timeout_secs: Option<u64>,
     reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
 }
@@ -307,6 +325,24 @@ impl OpenAiBuilder {
         self
     }
 
+    /// Set the nucleus sampling `top_p` threshold for API requests.
+    pub fn top_p(mut self, top_p: Option<f64>) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    /// Set the top-K sampling `top_k` token limit for API requests.
+    pub fn top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    /// Set the minimum probability `min_p` threshold for API requests.
+    pub fn min_p(mut self, min_p: Option<f64>) -> Self {
+        self.min_p = min_p;
+        self
+    }
+
     /// Override the HTTP request timeout for LLM API calls. Values of 0
     /// are ignored (the default 120 s is kept) so a stray `Some(0)` from
     /// config cannot silently disable the safety timeout.
@@ -326,6 +362,9 @@ impl OpenAiBuilder {
             reasoning_surface: self.reasoning_surface,
             credential: self.credential,
             max_tokens: self.max_tokens,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             timeout_secs: self.timeout_secs.unwrap_or(120),
         }
     }
@@ -362,6 +401,9 @@ impl OpenAiModelProvider {
             single_tool_rounds_supported: false,
             reasoning_surface: None,
             max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             timeout_secs: None,
         }
     }
@@ -580,6 +622,9 @@ impl ModelProvider for OpenAiModelProvider {
             model: model.to_string(),
             messages,
             temperature: adjusted_temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             max_tokens: self.max_tokens,
             reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
         };
@@ -667,6 +712,9 @@ impl ModelProvider for OpenAiModelProvider {
             model: model.to_string(),
             messages: Self::convert_messages(request.messages),
             temperature: adjusted_temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             tool_choice: tools
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
@@ -774,6 +822,9 @@ impl ModelProvider for OpenAiModelProvider {
             model: model.to_string(),
             messages: Self::convert_messages(messages),
             temperature: adjusted_temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             // See above: omit tool_choice when the tool list is empty.
             tool_choice: native_tools
                 .as_ref()
@@ -870,6 +921,12 @@ struct ResponsesApiRequest {
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1254,6 +1311,9 @@ pub struct OpenAiResponsesModelProvider {
     single_tool_rounds_supported: bool,
     credential: Option<String>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     reasoning_effort: Option<String>,
     reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
     /// HTTP request timeout in seconds for non-streaming LLM API calls.
@@ -1283,6 +1343,9 @@ pub struct OpenAiResponsesBuilder {
     single_tool_rounds_supported: bool,
     credential: Option<String>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     reasoning_effort: Option<String>,
     reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
     timeout_secs: Option<u64>,
@@ -1322,6 +1385,21 @@ impl OpenAiResponsesBuilder {
 
     pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
         self.max_tokens = max_tokens;
+        self
+    }
+
+    pub fn top_p(mut self, top_p: Option<f64>) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    pub fn top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    pub fn min_p(mut self, min_p: Option<f64>) -> Self {
+        self.min_p = min_p;
         self
     }
 
@@ -1370,6 +1448,9 @@ impl OpenAiResponsesBuilder {
             single_tool_rounds_supported: self.single_tool_rounds_supported,
             credential: self.credential,
             max_tokens: self.max_tokens,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             reasoning_effort: self.reasoning_effort,
             reasoning_surface: self.reasoning_surface,
             timeout_secs: self.timeout_secs.unwrap_or(120),
@@ -1430,6 +1511,9 @@ impl OpenAiResponsesModelProvider {
             single_tool_rounds_supported: false,
             credential: None,
             max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             reasoning_effort: None,
             reasoning_surface: None,
             timeout_secs: None,
@@ -1462,6 +1546,9 @@ impl OpenAiResponsesModelProvider {
             tool_choice: has_tools.then(|| "auto".to_string()),
             parallel_tool_calls: has_tools.then_some(true),
             temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             max_output_tokens: self.max_tokens,
             reasoning,
         }
@@ -1852,6 +1939,9 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             .or_else(|| self.reasoning_effort.clone());
         let temperature = profile_temperature(temperature, effort);
         let max_tokens = self.max_tokens;
+        let top_p = self.top_p;
+        let top_k = self.top_k;
+        let min_p = self.min_p;
         let (client, configured_request_id) = self.streaming_client();
         let idle_timeout = super::stream_idle_timeout(self.timeout_secs);
         let alias = ::zeroclaw_log::debug_enabled().then(|| self.alias.clone());
@@ -1879,6 +1969,9 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                 tool_choice: has_tools.then(|| "auto".to_string()),
                 parallel_tool_calls: has_tools.then_some(!single_tool_rounds),
                 temperature,
+                top_p,
+                top_k,
+                min_p,
                 max_output_tokens: max_tokens,
                 reasoning,
             };
@@ -3993,6 +4086,9 @@ mod tests {
                 },
             ],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
             reasoning_effort: None,
         };
@@ -4011,6 +4107,9 @@ mod tests {
                 content: "hello".to_string(),
             }],
             temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
             reasoning_effort: None,
         };
@@ -4543,6 +4642,45 @@ mod tests {
                     .is_some(),
             "unset max_tokens must not surface as a wire-bound integer (skipped via skip_serializing_if)"
         );
+    }
+
+    #[test]
+    fn responses_request_propagates_and_omits_sampling_params() {
+        let provider = OpenAiResponsesModelProvider::builder("custom")
+            .credential(None)
+            .top_p(Some(0.9))
+            .top_k(Some(50))
+            .min_p(Some(0.05))
+            .build();
+        let req = provider.build_request(
+            None,
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+            None,
+            "gpt-5",
+            None,
+            false,
+        );
+        let json = serde_json::to_value(&req).expect("ResponsesApiRequest must serialize");
+        assert_eq!(json["top_p"], serde_json::json!(0.9));
+        assert_eq!(json["top_k"], serde_json::json!(50));
+        assert_eq!(json["min_p"], serde_json::json!(0.05));
+
+        let unset_provider = OpenAiResponsesModelProvider::builder("custom")
+            .credential(None)
+            .build();
+        let unset_req = unset_provider.build_request(
+            None,
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+            None,
+            "gpt-5",
+            None,
+            false,
+        );
+        let unset_json =
+            serde_json::to_value(&unset_req).expect("ResponsesApiRequest must serialize");
+        assert!(unset_json.get("top_p").is_none());
+        assert!(unset_json.get("top_k").is_none());
+        assert!(unset_json.get("min_p").is_none());
     }
 
     #[test]
