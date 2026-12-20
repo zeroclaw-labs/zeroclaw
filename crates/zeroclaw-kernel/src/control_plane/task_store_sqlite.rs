@@ -1611,11 +1611,11 @@ CREATE TABLE IF NOT EXISTS terminal_settlement_intents (
 
         let worker_database = database.clone();
         let worker = std::thread::spawn(move || {
-            let connection = Connection::open(worker_database).unwrap();
+            let connection = &mut Connection::open(worker_database).unwrap();
             connection
                 .busy_handler(Some(signal_migration_lock))
                 .unwrap();
-            migrate_schema_transaction(&connection, |_| {
+            migrate_schema_transaction(connection, |_| {
                 MIGRATION_CALLBACK_CALLED.store(true, Ordering::SeqCst);
                 Ok(())
             })
