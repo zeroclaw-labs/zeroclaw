@@ -1,6 +1,9 @@
 //! Tool implementations for agent-callable capabilities.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod attribution;
+mod config_file;
 pub mod helpers;
 pub(crate) mod i18n;
 pub mod inventory;
@@ -97,6 +100,7 @@ pub mod proxy_config;
 #[cfg(feature = "tools-external")]
 pub mod pushover;
 pub mod reaction;
+pub mod read_image;
 #[cfg(feature = "tool-project-intel")]
 pub mod report_template_tool;
 #[cfg(feature = "tool-project-intel")]
@@ -109,6 +113,8 @@ pub mod sessions;
 #[cfg(feature = "tools-external")]
 pub mod text_browser;
 pub mod tool_search;
+pub mod verifiable_intent;
+pub mod verifiable_intent_tool;
 #[cfg(feature = "tools-external")]
 pub mod weather_tool;
 pub mod web_fetch;
