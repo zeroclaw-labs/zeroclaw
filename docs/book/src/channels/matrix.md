@@ -20,6 +20,14 @@ If Matrix appears connected but there's no reply, validate these first:
 4. Encrypted room can be decrypted: `recovery_key` set (recommended) or keys shared to the bot device.
 5. Daemon was restarted after config changes.
 
+## Store backup and SDK upgrades
+
+Back up the Matrix store and configuration before upgrading to Matrix SDK 0.20.
+Older SDK versions may not read a store opened or migrated by 0.20. To roll back,
+stop the daemon, restore the pre-upgrade store and configuration backup, and then
+start the older binary. The SQLite advisory remediation does not waive
+RUSTSEC-2026-0459.
+
 ## 1. Requirements
 
 Before testing message flow:
