@@ -5370,7 +5370,7 @@ permissions = ["http_client"]
         std::fs::write(&cfg.config_path, "[web_search]\n").unwrap();
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -5436,7 +5436,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -5575,7 +5575,7 @@ permissions = ["http_client"]
         );
 
         let tools = all_tools_with_runtime(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6463,7 +6463,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6521,7 +6521,7 @@ permissions = ["http_client"]
             .to_string();
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6570,7 +6570,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6631,7 +6631,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6682,7 +6682,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6826,7 +6826,7 @@ permissions = ["http_client"]
         );
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6866,7 +6866,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
