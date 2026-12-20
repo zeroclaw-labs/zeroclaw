@@ -36399,10 +36399,15 @@ api_key = "other-key"
 
         async fn chat(
             &self,
-            _request: zeroclaw_providers::ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
             let tool_calls = if self.call_count.fetch_add(1, Ordering::SeqCst) == 0 {
                 vec![zeroclaw_providers::ToolCall {
                     id: "switch-call".to_string(),
@@ -37426,7 +37431,6 @@ api_key = "other-key"
         (Arc::new(runtime_ctx), channel_impl, main_provider_impl)
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn the_reply_intent_precheck_records_its_usage() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -50609,7 +50613,9 @@ api_key = "other-key"
                 ..Default::default()
             },
         );
-        let agent = config.resolved_agent_config("test-agent").unwrap();
+        let mut agent = config.resolved_agent_config("test-agent").unwrap();
+        // Capture only the agent requests whose thinking settings are under test.
+        agent.precheck.enabled = false;
         let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
             channel,
             provider,
