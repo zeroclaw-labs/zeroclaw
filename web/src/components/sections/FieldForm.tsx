@@ -878,10 +878,14 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     const { discardGeneration, reconcileSavedInputs, subscribeToSave } = configDraft;
     const [entries, setEntries] = useState<ListResponseEntry[]>([]);
     const loadVersion = useRef(0);
-    const [fieldErrors, setFieldErrors] = useState<
-      Record<string, ConfigApiError>
-    >({});
-    const [topError, setTopError] = useState<string | null>(null);
+    const [saveFailure, setSaveFailure] = useState<{
+      message: string;
+      field?: ConfigApiError;
+      paths: string[];
+      reportedAt: number;
+    } | null>(null);
+    const [refreshError, setRefreshError] = useState<string | null>(null);
+    const topError = saveFailure?.message ?? refreshError;
     const [loadError, setLoadError] = useState<string | null>(null);
     const [savedAt, setSavedAt] = useState<string | null>(null);
     const [saveWarnings, setSaveWarnings] = useState<ValidationWarning[]>([]);
@@ -963,7 +967,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
 
     const reload = useCallback(async (
       showLoading = true,
-      refreshedBy?: ReadonlySet<string>,
+      save?: { paths: ReadonlySet<string>; submittedAt: number },
       keepBaselineOnError = false,
     ) => {
       const startedAt = ++loadClock.current;
@@ -985,15 +989,24 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           setEntries(nextEntries);
           setLoadError(null);
           baselineCurrent.current = true;
+          if (save) {
+            // The PATCH may have been submitted before more recent feedback.
+            setSaveFailure((failure) =>
+              failure && failure.reportedAt < save.submittedAt &&
+                failure.paths.every((path) => save.paths.has(path))
+                ? null
+                : failure,
+            );
+          }
           // Only an applied server read can prove a staged input is already saved.
-          reconcileSavedInputs(savedDraftInputs(nextEntries), refreshedBy);
+          reconcileSavedInputs(savedDraftInputs(nextEntries), save?.paths);
         }
       } catch (e) {
         if (version !== loadVersion.current) return;
         const message = e instanceof ApiError
           ? `[${e.envelope.code}] ${e.envelope.message}`
           : `${t("fieldform.load_failed_prefix")}${prefix}: ${e instanceof Error ? e.message : String(e)}`;
-        if (keepBaselineOnError && baselineCurrent.current) setTopError(message);
+        if (keepBaselineOnError && baselineCurrent.current) setRefreshError(message);
         else setLoadError(message);
       } finally {
         if (version === loadVersion.current) setLoading(false);
@@ -1002,10 +1015,10 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
 
     useEffect(() => {
       void reload();
-      const unsubscribe = subscribeToSave(async (paths) => {
+      const unsubscribe = subscribeToSave(async (paths, submittedAt) => {
         if ([...paths].some((path) => !prefix || path === prefix ||
             path.startsWith(prefix.endsWith(".") ? prefix : `${prefix}.`))) {
-          await reload(false, paths);
+          await reload(false, { paths, submittedAt });
         }
       });
       return () => {
@@ -1031,8 +1044,8 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     useEffect(() => {
       if (discardGeneration === seenDiscardGeneration.current) return;
       seenDiscardGeneration.current = discardGeneration;
-      setTopError(null);
-      setFieldErrors({});
+      setRefreshError(null);
+      setSaveFailure(null);
       setSavedAt(null);
       void reload(false, undefined, true);
     }, [discardGeneration, reload]);
@@ -1058,8 +1071,8 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       setSaving(true);
       setSavedAt(null);
       setSaveWarnings([]);
-      setTopError(null);
-      setFieldErrors({});
+      setRefreshError(null);
+      setSaveFailure(null);
 
       const ops: PatchOp[] = [];
       const parseStringArrayValue = (
@@ -1131,19 +1144,20 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         return true;
       } catch (e) {
         if (e instanceof ApiError) {
-          const env = e.envelope as ConfigApiError;
-          if (env.path) {
-            setFieldErrors({ [env.path]: env });
-            setTopError(
-              `${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message} (${t("fieldform.field_label")}: ${env.path})`,
-            );
-          } else {
-            setTopError(`${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message}`);
-          }
+          const env = e.envelope;
+          const detail = env.path ? ` (${t("fieldform.field_label")}: ${env.path})` : "";
+          setSaveFailure({
+            message: `${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message}${detail}`,
+            field: env.path ? env : undefined,
+            paths: env.path ? [env.path] : ops.map(({ path }) => path),
+            reportedAt: configDraft.nextSaveSequence(),
+          });
         } else {
-          setTopError(
-            `${t("fieldform.save_failed_prefix")}${e instanceof Error ? e.message : String(e)}`,
-          );
+          setSaveFailure({
+            message: `${t("fieldform.save_failed_prefix")}${e instanceof Error ? e.message : String(e)}`,
+            paths: ops.map(({ path }) => path),
+            reportedAt: configDraft.nextSaveSequence(),
+          });
         }
         return false;
       } finally {
@@ -1438,7 +1452,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         }}
         tombstoned={configDraft.tombstones.has(f.path)}
         onUndoTombstone={() => configDraft.unstageTombstone(f.path)}
-        error={fieldErrors[f.path]}
+        error={saveFailure?.field?.path === f.path ? saveFailure.field : undefined}
         onDelete={
           showDelete || alwaysDeletable ? () => handleDelete(f.path) : undefined
         }

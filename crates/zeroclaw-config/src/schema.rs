@@ -2951,6 +2951,42 @@ pub struct InferenceNetModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── MartLLM ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MartllmEndpoint {
+    #[default]
+    Default,
+}
+
+impl MartllmEndpoint {
+    /// Canonical MartLLM endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `MartllmModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.martllm.com/v1";
+}
+
+impl ModelEndpoint for MartllmEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.martllm"]
+pub struct MartllmModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── OVH ──
 
 #[derive(
@@ -4197,6 +4233,7 @@ impl_default_family_endpoint! {
     LowRefusalModelProviderConfig,
     ObscurifyModelProviderConfig,
     InferenceNetModelProviderConfig,
+    MartllmModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -18329,6 +18366,22 @@ pub enum MatrixStreamMode {
     MultiMessage,
 }
 
+/// Matrix conversation-history boundary for one sender in one room.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MatrixSessionScope {
+    /// One shared history per room and sender; Matrix threads are only reply
+    /// anchors (default).
+    #[default]
+    RoomSender,
+    /// One history per room, sender, and Matrix thread root. Top-level
+    /// messages that do not open a thread keep the room+sender history.
+    RoomSenderThread,
+}
+
 /// Matrix single-message reasoning visibility.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
@@ -18594,6 +18647,16 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default = "default_draft_update_interval_ms")]
     pub draft_update_interval_ms: u64,
+    /// Visibility of the model's reasoning in the Telegram streaming draft.
+    ///
+    /// Only effective when `stream_mode = "partial"`: the other modes have no
+    /// editable draft to carry it. `off` (default) leaves the draft unchanged,
+    /// `status` shows a liveness-only thinking line, and `full` renders the raw
+    /// reasoning text as a collapsed blockquote above the in-progress answer.
+    /// Reasoning is never included in the finalized reply.
+    #[tab(Behavior)]
+    #[serde(default = "default_stream_reasoning_off")]
+    pub stream_reasoning: StreamReasoningMode,
     /// Minimum delay (ms) between successive multi_message narration messages
     /// (and before the approval prompt) for one recipient. Does not apply to the
     /// fixed pacing between physical fragments of a single over-4096-character
@@ -18750,6 +18813,13 @@ pub struct TelegramConfig {
     pub reply_queue_depth_max: u16,
 }
 
+/// Default reasoning visibility for the channels that must not surface
+/// reasoning unless an operator opts in. `StreamReasoningMode` itself
+/// defaults to `Status` for Matrix, so these configs need their own default.
+fn default_stream_reasoning_off() -> StreamReasoningMode {
+    StreamReasoningMode::Off
+}
+
 impl Default for TelegramConfig {
     fn default() -> Self {
         Self {
@@ -18761,6 +18831,7 @@ impl Default for TelegramConfig {
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: false,
             mention_only: false,
+            stream_reasoning: StreamReasoningMode::Off,
             trusted_groups: Vec::new(),
             trusted_dm_users: Vec::new(),
             unauthorized_message: None,
@@ -19149,6 +19220,16 @@ pub struct SlackConfig {
     #[tab(Behavior)]
     #[serde(default = "default_slack_draft_update_interval_ms")]
     pub draft_update_interval_ms: u64,
+    /// Visibility of the model's reasoning in the Slack streaming draft.
+    ///
+    /// Only effective when `stream_drafts = true`; otherwise there is no draft
+    /// to carry it. `off` (default) leaves the draft unchanged, `status` shows a
+    /// liveness-only thinking line, and `full` renders the raw reasoning text as
+    /// a quoted block above the in-progress answer. Reasoning is never included
+    /// in the finalized reply.
+    #[tab(Behavior)]
+    #[serde(default = "default_stream_reasoning_off")]
+    pub stream_reasoning: StreamReasoningMode,
     /// Emoji reaction name (without colons) that cancels an in-flight request.
     /// For example, `"x"` means reacting with `:x:` cancels the task.
     /// Leave unset to disable reaction-based cancellation.
@@ -19722,6 +19803,14 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default = "default_true")]
     pub reply_in_thread: bool,
+    /// Conversation-history boundary. `"room_sender"` (default): one history
+    /// per room and sender, shared across Matrix threads. `"room_sender_thread"`:
+    /// each Matrix thread root gets its own history, interruption scope, and
+    /// reset target; with `reply_in_thread = true` every top-level message
+    /// opens its own thread and therefore its own conversation.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub session_scope: MatrixSessionScope,
     /// Override for the top-level `[channels].ack_reactions`. When
     /// `None`, falls back to the channels-wide default. When set
     /// explicitly (`true`/`false`), takes precedence for this Matrix
@@ -22737,11 +22826,26 @@ pub struct NostrConfig {
     #[serde(default = "default_nostr_relays")]
     pub relays: Vec<String>,
 
+    /// React to each NIP-17 DM on receipt with one gift-wrapped NIP-25
+    /// reaction picked at random, like Telegram's ack. NIP-04 DMs get none.
+    ///
+    /// Unset does not fall back to `[channels].ack_reactions`: not every
+    /// client renders gift-wrapped reactions. Default: off.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub ack_reactions: Option<bool>,
+
     /// Tools excluded from this channel's tool spec. When set, these tools
     /// are not exposed to the model when responding via this channel.
     #[tab(Behavior)]
     #[serde(default)]
     pub excluded_tools: Vec<String>,
+}
+
+impl NostrConfig {
+    pub fn effective_ack_reactions(&self) -> bool {
+        self.ack_reactions.unwrap_or(false)
+    }
 }
 
 impl ChannelConfig for NostrConfig {
@@ -38917,6 +39021,7 @@ auto_save = true
                         api_base_url: default_telegram_api_base_url(),
                         stream_mode: StreamMode::default(),
                         draft_update_interval_ms: default_draft_update_interval_ms(),
+                        stream_reasoning: StreamReasoningMode::Off,
                         multi_message_delay_ms: default_multi_message_delay_ms(),
                         debounce_ms: None,
                         interrupt_on_new_message: false,
@@ -41481,6 +41586,7 @@ default_temperature = 0.7
             api_base_url: default_telegram_api_base_url(),
             stream_mode: StreamMode::Partial,
             draft_update_interval_ms: 500,
+            stream_reasoning: StreamReasoningMode::Off,
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: true,
             mention_only: false,
@@ -41667,6 +41773,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -41708,6 +41815,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -41801,6 +41909,29 @@ access_token = "tok"
         let parsed: MatrixConfig = toml::from_str(toml).unwrap();
         assert!(parsed.approval_typed_instructions);
         assert!(MatrixConfig::default().approval_typed_instructions);
+    }
+
+    #[test]
+    async fn matrix_config_session_scope_defaults_to_room_sender_and_parses_thread() {
+        let base = r#"
+homeserver = "https://matrix.org"
+access_token = "tok"
+"#;
+        let parsed: MatrixConfig = toml::from_str(base).unwrap();
+        assert_eq!(parsed.session_scope, MatrixSessionScope::RoomSender);
+        assert_eq!(
+            MatrixConfig::default().session_scope,
+            MatrixSessionScope::RoomSender
+        );
+
+        let threaded: MatrixConfig =
+            toml::from_str(&format!("{base}session_scope = \"room_sender_thread\"\n")).unwrap();
+        assert_eq!(threaded.session_scope, MatrixSessionScope::RoomSenderThread);
+
+        assert!(
+            toml::from_str::<MatrixConfig>(&format!("{base}session_scope = \"thread\"\n")).is_err(),
+            "unknown session_scope values must be rejected, not silently defaulted"
+        );
     }
 
     #[test]
@@ -41906,6 +42037,7 @@ access_token = "tok"
                     approval_timeout_secs: 300,
                     approval_typed_instructions: true,
                     reply_in_thread: true,
+                    session_scope: MatrixSessionScope::default(),
                     ack_reactions: Some(true),
                     excluded_tools: vec![],
                     reply_min_interval_secs: 0,
@@ -49698,6 +49830,7 @@ high_entropy_tokens = false
                 api_base_url: default_telegram_api_base_url(),
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                stream_reasoning: StreamReasoningMode::Off,
                 multi_message_delay_ms: default_multi_message_delay_ms(),
                 interrupt_on_new_message: false,
                 mention_only: false,
@@ -53230,6 +53363,27 @@ channel = "notion"
     }
 
     #[test]
+    async fn nostr_config_ack_reactions_missing_is_off() {
+        let toml_str = r#"
+            private_key = "nsec1test"
+        "#;
+        let cfg: NostrConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.ack_reactions, None);
+        assert!(!cfg.effective_ack_reactions());
+    }
+
+    #[test]
+    async fn nostr_config_ack_reactions_true_deserializes() {
+        let toml_str = r#"
+            private_key = "nsec1test"
+            ack_reactions = true
+        "#;
+        let cfg: NostrConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.ack_reactions, Some(true));
+        assert!(cfg.effective_ack_reactions());
+    }
+
+    #[test]
     async fn telegram_config_ack_reactions_channel_overrides_top_level() {
         let tg_toml = r#"
             bot_token = "123:ABC"
@@ -53623,6 +53777,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -53675,6 +53830,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -53708,6 +53864,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -53742,6 +53899,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -53787,6 +53945,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 approval_timeout_secs: 300,
                 approval_typed_instructions: true,
                 reply_in_thread: true,
+                session_scope: MatrixSessionScope::default(),
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
@@ -53831,6 +53990,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 approval_timeout_secs: 300,
                 approval_typed_instructions: true,
                 reply_in_thread: true,
+                session_scope: MatrixSessionScope::default(),
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
@@ -53880,6 +54040,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 approval_timeout_secs: 300,
                 approval_typed_instructions: true,
                 reply_in_thread: true,
+                session_scope: MatrixSessionScope::default(),
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
@@ -53997,6 +54158,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -54042,6 +54204,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -54083,6 +54246,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -54131,6 +54295,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             approval_timeout_secs: 300,
             approval_typed_instructions: true,
             reply_in_thread: true,
+            session_scope: MatrixSessionScope::default(),
             ack_reactions: Some(true),
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
@@ -54631,6 +54796,55 @@ stream_tool_arguments = [
         mx.set_prop("channels.matrix.stream_reasoning", "full")
             .unwrap();
         assert_eq!(mx.stream_reasoning, StreamReasoningMode::Full);
+    }
+
+    #[test]
+    async fn stream_reasoning_defaults_to_off_on_telegram_and_slack() {
+        assert_eq!(
+            TelegramConfig::default().stream_reasoning,
+            StreamReasoningMode::Off
+        );
+        assert_eq!(
+            SlackConfig::default().stream_reasoning,
+            StreamReasoningMode::Off
+        );
+    }
+
+    #[test]
+    async fn set_prop_stream_reasoning_telegram_and_slack() {
+        let mut tg = TelegramConfig::default();
+        tg.set_prop("channels.telegram.stream_reasoning", "full")
+            .unwrap();
+        assert_eq!(tg.stream_reasoning, StreamReasoningMode::Full);
+
+        let mut sl = SlackConfig::default();
+        sl.set_prop("channels.slack.stream_reasoning", "status")
+            .unwrap();
+        assert_eq!(sl.stream_reasoning, StreamReasoningMode::Status);
+
+        let err = sl
+            .set_prop("channels.slack.stream_reasoning", "raw")
+            .unwrap_err();
+        assert!(err.to_string().contains("expected one of"));
+    }
+
+    #[test]
+    async fn telegram_and_slack_expose_stream_reasoning_as_an_enum_property() {
+        let tg = TelegramConfig::default();
+        let fields = tg.prop_fields();
+        let by_name: std::collections::HashMap<&str, &crate::traits::PropFieldInfo> =
+            fields.iter().map(|f| (f.name.as_str(), f)).collect();
+        let field = by_name["channels.telegram.stream_reasoning"];
+        assert!(field.is_enum());
+        assert_eq!(field.display_value, "off");
+
+        let sl = SlackConfig::default();
+        let fields = sl.prop_fields();
+        let by_name: std::collections::HashMap<&str, &crate::traits::PropFieldInfo> =
+            fields.iter().map(|f| (f.name.as_str(), f)).collect();
+        let field = by_name["channels.slack.stream_reasoning"];
+        assert!(field.is_enum());
+        assert_eq!(field.display_value, "off");
     }
 
     #[test]

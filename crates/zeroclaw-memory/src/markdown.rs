@@ -6,6 +6,82 @@ use tokio::fs;
 
 const CONTINUATION_INDENT: &str = "  ";
 
+#[derive(Clone, Copy)]
+enum MarkdownEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl MarkdownEncoding {
+    fn detect(bytes: &[u8]) -> Self {
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            Self::Utf16Le
+        } else if bytes.starts_with(&[0xFE, 0xFF]) {
+            Self::Utf16Be
+        } else {
+            Self::Utf8
+        }
+    }
+
+    fn encode(self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf16Le => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            Self::Utf16Be => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        }
+    }
+
+    fn decode(self, bytes: &[u8]) -> anyhow::Result<String> {
+        Ok(match self {
+            Self::Utf8 => {
+                let text = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+                String::from_utf8(text.to_vec())?
+            }
+            Self::Utf16Le => decode_utf16(&bytes[2..], true)?,
+            Self::Utf16Be => decode_utf16(&bytes[2..], false)?,
+        })
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> anyhow::Result<String> {
+    if !bytes.len().is_multiple_of(2) {
+        anyhow::bail!("UTF-16 markdown file has an odd byte length");
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| {
+            if little_endian {
+                u16::from_le_bytes(*chunk)
+            } else {
+                u16::from_be_bytes(*chunk)
+            }
+        })
+        .collect();
+    Ok(String::from_utf16(&units)?)
+}
+
+fn decode_markdown_bytes(bytes: &[u8]) -> anyhow::Result<String> {
+    MarkdownEncoding::detect(bytes).decode(bytes)
+}
+
+fn detect_handle_encoding(file: &mut std::fs::File) -> std::io::Result<MarkdownEncoding> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut bom = [0; 2];
+    let mut read = 0;
+    while read < bom.len() {
+        match file.read(&mut bom[read..])? {
+            0 => break,
+            n => read += n,
+        }
+    }
+    Ok(MarkdownEncoding::detect(&bom[..read]))
+}
+
 fn entry_in_window(
     timestamp: &str,
     since: Option<&DateTime<FixedOffset>>,
@@ -90,13 +166,18 @@ impl MarkdownMemory {
 
         // Never read-modify-write: another handle or process can add a row, or
         // be mid-truncate, between our read and our write. One `write_all` on an
-        // append handle lets the kernel place the row at the current end.
+        // append handle lets the kernel place the row at the current end. The
+        // encoding probe reads only the BOM; existing contents are never copied
+        // or rewritten.
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             use std::fs::OpenOptions;
             use std::io::Write;
 
-            match OpenOptions::new().append(true).open(&path) {
-                Ok(mut file) => return file.write_all(row.as_bytes()),
+            match OpenOptions::new().read(true).append(true).open(&path) {
+                Ok(mut file) => {
+                    let encoding = detect_handle_encoding(&mut file)?;
+                    return file.write_all(&encoding.encode(&row));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
@@ -109,10 +190,11 @@ impl MarkdownMemory {
             // no row is lost and no entry is misread.
             match OpenOptions::new().create_new(true).append(true).open(&path) {
                 Ok(mut file) => file.write_all(first_write.as_bytes()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new()
-                    .append(true)
-                    .open(&path)?
-                    .write_all(row.as_bytes()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
+                    let encoding = detect_handle_encoding(&mut file)?;
+                    file.write_all(&encoding.encode(&row))
+                }
                 Err(e) => Err(e),
             }
         })
@@ -190,7 +272,8 @@ impl MarkdownMemory {
         // The file determines the category. An unrelated log may not be readable.
         let core_path = self.core_path();
         if matches!(category, None | Some(MemoryCategory::Core)) && core_path.exists() {
-            let content = fs::read_to_string(&core_path).await?;
+            let bytes = fs::read(&core_path).await?;
+            let content = decode_markdown_bytes(&bytes)?;
             entries.extend(Self::parse_entries_from_file(
                 &core_path,
                 &content,
@@ -205,7 +288,8 @@ impl MarkdownMemory {
             while let Some(entry) = dir.next_entry().await? {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                    let content = fs::read_to_string(&path).await?;
+                    let bytes = fs::read(&path).await?;
+                    let content = decode_markdown_bytes(&bytes)?;
                     entries.extend(Self::parse_entries_from_file(
                         &path,
                         &content,
@@ -426,6 +510,18 @@ mod tests {
         (tmp, mem)
     }
 
+    fn utf16le_with_bom(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    }
+
+    fn utf16be_with_bom(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFE, 0xFF];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        bytes
+    }
+
     #[tokio::test]
     async fn markdown_name() {
         let (_tmp, mem) = temp_workspace();
@@ -549,14 +645,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn utf16le_daily_log_is_read_without_breaking_core_list() {
+        let (_tmp, mem) = temp_workspace();
+        mem.store("guide", "core entry", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        fs::create_dir_all(mem.memory_dir()).await.unwrap();
+        fs::write(mem.daily_path(), utf16le_with_bom("- 旧日记\n"))
+            .await
+            .unwrap();
+
+        let core = mem.list(Some(&MemoryCategory::Core), None).await.unwrap();
+        assert_eq!(core.len(), 1);
+        assert_eq!(core[0].content, "**guide**: core entry");
+
+        let daily = mem.list(Some(&MemoryCategory::Daily), None).await.unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].content, "旧日记");
+
+        let all = mem.list(None, None).await.unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn store_appends_to_utf16le_daily_log_in_utf16le() {
+        let (_tmp, mem) = temp_workspace();
+        fs::create_dir_all(mem.memory_dir()).await.unwrap();
+        let before = utf16le_with_bom("# Daily Log\n\n- 旧日记\n");
+        fs::write(mem.daily_path(), &before).await.unwrap();
+
+        mem.store("note", "new entry", MemoryCategory::Daily, None)
+            .await
+            .unwrap();
+
+        let bytes = std::fs::read(mem.daily_path()).unwrap();
+        assert!(bytes.starts_with(&before));
+        let appended: Vec<u8> = "\n- **note**: new entry\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(&bytes[before.len()..], appended.as_slice());
+
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        let decoded = String::from_utf16(&units).unwrap();
+        assert!(decoded.contains("旧日记"));
+        assert!(decoded.contains("- **note**: new entry"));
+    }
+
+    #[tokio::test]
+    async fn utf16be_daily_log_is_read_and_appended_in_utf16be() {
+        let (_tmp, mem) = temp_workspace();
+        fs::create_dir_all(mem.memory_dir()).await.unwrap();
+        let before = utf16be_with_bom("# Daily Log\n\n- 旧日记\n");
+        fs::write(mem.daily_path(), &before).await.unwrap();
+
+        mem.store("note", "new entry", MemoryCategory::Daily, None)
+            .await
+            .unwrap();
+
+        let daily = mem.list(Some(&MemoryCategory::Daily), None).await.unwrap();
+        assert_eq!(daily.len(), 2);
+        assert_eq!(daily[0].content, "旧日记");
+        assert_eq!(daily[1].content, "**note**: new entry");
+
+        let bytes = std::fs::read(mem.daily_path()).unwrap();
+        assert!(bytes.starts_with(&before));
+        let appended: Vec<u8> = "\n- **note**: new entry\n"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert_eq!(&bytes[before.len()..], appended.as_slice());
+    }
+
+    #[tokio::test]
+    async fn utf8_bom_daily_log_is_read_and_appended_as_utf8() {
+        let (_tmp, mem) = temp_workspace();
+        fs::create_dir_all(mem.memory_dir()).await.unwrap();
+        let mut before = vec![0xEF, 0xBB, 0xBF];
+        before.extend("# Daily Log\n\n- existing\n".as_bytes());
+        fs::write(mem.daily_path(), &before).await.unwrap();
+
+        mem.store("note", "new entry", MemoryCategory::Daily, None)
+            .await
+            .unwrap();
+
+        let daily = mem.list(Some(&MemoryCategory::Daily), None).await.unwrap();
+        assert_eq!(daily.len(), 2);
+        assert_eq!(daily[0].content, "existing");
+        assert_eq!(daily[1].content, "**note**: new entry");
+
+        let bytes = std::fs::read(mem.daily_path()).unwrap();
+        assert!(bytes.starts_with(&before));
+        assert_eq!(&bytes[before.len()..], b"\n- **note**: new entry\n");
+    }
+
+    #[tokio::test]
     async fn core_list_ignores_unreadable_daily_log() {
         let (_tmp, mem) = temp_workspace();
         mem.store("a", "core fact", MemoryCategory::Core, None)
             .await
             .unwrap();
         fs::create_dir_all(mem.memory_dir()).await.unwrap();
-        // A UTF-16LE log with a BOM is not valid UTF-8.
-        fs::write(mem.daily_path(), b"\xff\xfeX\0").await.unwrap();
+        // A malformed UTF-16LE log remains unreadable.
+        fs::write(mem.daily_path(), b"\xff\xfeX").await.unwrap();
 
         let core = mem.list(Some(&MemoryCategory::Core), None).await.unwrap();
         assert_eq!(core.len(), 1);
