@@ -428,6 +428,32 @@ pub trait SopRuntimePort: Send + Sync {
         continuation: BoxedLiveSopAction,
         outcome: LiveStepOutcome,
     ) -> Result<BoxedLiveSopAction>;
+
+    /// Discharge pending live work after an owned Goal operation stops.
+    fn stop_live_goal_queue(
+        &self,
+        pending: &std::collections::VecDeque<BoxedLiveSopAction>,
+    ) -> Vec<String> {
+        if pending.is_empty() {
+            Vec::new()
+        } else {
+            vec!["SOP runtime port cannot settle queued Goal actions".to_owned()]
+        }
+    }
+
+    /// Settle a stopped step and its queued siblings without advancing the run.
+    /// Return cleanup diagnostics; the caller owns the original error.
+    async fn stop_live_goal_step(
+        &self,
+        _continuation: BoxedLiveSopAction,
+        _outcome: LiveStepOutcome,
+        pending: std::collections::VecDeque<BoxedLiveSopAction>,
+    ) -> Vec<String> {
+        let mut diagnostics =
+            vec!["SOP runtime port cannot settle the active Goal step".to_owned()];
+        diagnostics.extend(self.stop_live_goal_queue(&pending));
+        diagnostics
+    }
 }
 
 /// First-party SOP tool names always owned by [`SopRuntimePort`].

@@ -25,6 +25,7 @@ pub mod announcement;
 pub mod composition;
 pub mod config_application;
 pub mod control_plane;
+pub mod goal_accounting;
 pub mod hooks;
 pub mod identity;
 pub mod live_config_authority;
