@@ -319,9 +319,10 @@ fn shared_release_recipe() -> String {
     body
 }
 
-/// The Stable build gives both Linux ARM64 targets the bounded memory helper
-/// and two build jobs; the GNU-only qualification job has no musl leg.
-const STABLE_ARM64_TARGETS: &str = "(matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl')";
+/// Stable and the manual dist build give Linux ARM64 targets, including the
+/// Android NDK cross-build, the bounded memory helper and two build jobs. The
+/// GNU-only qualification job has no musl or Android leg.
+const STABLE_ARM64_TARGETS: &str = "(matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android')";
 const GNU_ARM64_TARGET: &str = "matrix.target == 'aarch64-unknown-linux-gnu'";
 
 fn assert_release_caller(step: &str, emit_features: &str, arm64_targets: &str) {
@@ -389,15 +390,6 @@ fn assert_arm64_build_memory(job: &str, arm64_targets: &str) {
         emit_features,
         arm64_targets,
     );
-}
-
-fn without_arm64_build_memory(document: &str, arm64_targets: &str) -> String {
-    let mut document = document.to_owned();
-    for step in arm64_build_memory_steps(arm64_targets) {
-        assert_eq!(document.matches(&step).count(), 1);
-        document = document.replacen(&step, "", 1);
-    }
-    document
 }
 
 fn render_release_recipe(body: &str, namespace: &str, context: ReleaseRecipeContext) -> String {
@@ -589,6 +581,279 @@ fn assert_release_trace(
     );
 }
 
+// A release gate should identify the broken invariant. Pinning unrelated
+// workflow text made even routine action updates change the same test.
+fn assert_stable_publication_controls(release: &str) {
+    let concurrency = yaml_block(release, "concurrency:\n");
+    for setting in ["group: promote-release", "cancel-in-progress: false"] {
+        assert!(
+            concurrency.lines().any(|line| line.trim() == setting),
+            "Stable must serialize promotions with {setting}"
+        );
+    }
+    for job in [
+        "release-notes",
+        "validate",
+        "build",
+        "sign-macos-cli",
+        "plugin-smoke",
+        "plugin-smoke-packages",
+        "crates-preflight",
+        "publish",
+        "docker",
+    ] {
+        let block = yaml_block(release, &format!("  {job}:\n"));
+        for line in block.lines().filter(|line| line.starts_with("    ")) {
+            let field = line[4..].split('#').next().unwrap().trim_end();
+            assert!(
+                !field.starts_with("if:"),
+                "{job} must require successful dependencies"
+            );
+            if field.starts_with("continue-on-error:") {
+                assert_eq!(job, "build", "{job} must propagate failures");
+                assert_eq!(
+                    field,
+                    "continue-on-error: ${{ matrix.experimental || false }}"
+                );
+            }
+        }
+    }
+    for (job, gate) in [("publish", "github-releases"), ("docker", "docker")] {
+        let block = yaml_block(release, &format!("  {job}:\n"));
+        let environment = yaml_block(block, "    environment:\n");
+        let expected = format!("      name: {gate}");
+        assert!(
+            environment.lines().any(|line| line == expected),
+            "Stable job {job} must use environment {gate}"
+        );
+    }
+
+    let build = yaml_block(release, "  build:\n");
+    // Only the Android leg may opt out of failure propagation.
+    let matrix = yaml_block(build, "      matrix:\n");
+    for (i, row) in matrix.split("          - os: ").enumerate() {
+        if row
+            .lines()
+            .any(|line| line.trim_start().starts_with("experimental:"))
+        {
+            assert!(
+                i > 0
+                    && row
+                        .lines()
+                        .any(|l| l.trim() == "target: aarch64-linux-android")
+            );
+        }
+    }
+    for line in yaml_block(release, "env:\n").lines().chain(build.lines()) {
+        let Some((name, _)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let name = name.trim().trim_matches(['\'', '"']).to_ascii_uppercase();
+        assert!(
+            !name.ends_with("RUSTFLAGS") && !name.starts_with("CARGO_PROFILE_"),
+            "unreviewed build override: {name}"
+        );
+    }
+    let size = yaml_block(build, "      - name: Check binary size\n");
+    assert!(
+        size.lines().any(|line| line.trim() == r#"run: bash scripts/ci/check_binary_size.sh "target/${{ matrix.target }}/release/${{ matrix.artifact }}" "${{ matrix.target }}""#),
+        "the size check must inspect the actual target binary"
+    );
+    assert!(
+        yaml_block(size, "        env:\n")
+            .lines()
+            .any(|line| line.trim() == r#"BINARY_SIZE_HARD_LIMIT: "83886080""#),
+        "Stable must enforce the 80 MiB limit"
+    );
+    assert!(
+        !size.lines().any(|line| line.starts_with("        if:")
+            || line.starts_with("        continue-on-error:")),
+        "every target must run the size check and propagate its result"
+    );
+    let pos = |step: &str| build.find(step).expect("missing build or package step");
+    let check = pos("      - name: Check binary size\n");
+    assert!(pos("      - name: Build release\n") < check);
+    for package in [
+        "Stage macOS CLI binaries for signing",
+        "Package (Unix)",
+        "Package (Windows)",
+    ] {
+        assert!(
+            check < pos(&format!("      - name: {package}\n")),
+            "size must be checked before {package}"
+        );
+    }
+}
+
+fn assert_stable_action_pins(release: &str) {
+    for line in release.lines() {
+        let field = line.trim_start().trim_start_matches("- ").trim_start();
+        let Some(value) = field.strip_prefix("uses:") else {
+            continue;
+        };
+        let action = value
+            .split_whitespace()
+            .next()
+            .expect("missing action reference");
+        if !action.starts_with("./") {
+            assert!(
+                action.rsplit_once('@').is_some_and(
+                    |(_, sha)| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                ),
+                "pin external action to a full commit: {action}"
+            );
+        }
+    }
+}
+
+// The workflow's default is already checked by release_build_jobs_hold_no_write_token.
+// Check overrides even on a new job. An extra writer needs an explicit review.
+fn assert_stable_write_scopes(release: &str) {
+    let jobs = yaml_block(release, "jobs:\n");
+    for header in jobs
+        .lines()
+        .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
+    {
+        let entry = header.split('#').next().unwrap().trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let name = entry
+            .strip_suffix(':')
+            .expect("expected a block for each Stable job");
+        let block = yaml_block(jobs, &format!("{header}\n"));
+        let Some(permissions) = block
+            .lines()
+            .find(|l| l.trim_start().starts_with("permissions:"))
+        else {
+            continue;
+        };
+        assert_eq!(
+            permissions.split('#').next().unwrap().trim(),
+            "permissions:",
+            "expected a permission mapping for {name}"
+        );
+        let allowed: &[&str] = match name {
+            "publish" => &["contents", "attestations", "id-token"],
+            "deploy-docs" => &["actions"],
+            "docker" => &["packages", "id-token"],
+            "docker-matrix" => &["packages", "id-token", "security-events"],
+            _ => &[],
+        };
+        for line in yaml_block(block, &format!("{permissions}\n")).lines() {
+            let grant = line.split('#').next().unwrap().trim();
+            if grant.is_empty() {
+                continue;
+            }
+            let (scope, access) = grant
+                .split_once(':')
+                .expect("expected a permission mapping");
+            assert!(
+                matches!(access.trim(), "read" | "none")
+                    || (access.trim() == "write" && allowed.contains(&scope.trim())),
+                "unexpected Stable permission in {name}: {grant}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stable_enforces_publication_controls_without_freezing_action_versions() {
+    let release = workflow("release-stable-manual.yml");
+    assert_stable_publication_controls(&release);
+    assert_stable_action_pins(&release);
+    assert_stable_write_scopes(&release);
+    let checkout = release
+        .lines()
+        .find(|s| s.contains("uses: actions/checkout@"))
+        .unwrap();
+    let bumped = release.replacen(
+        checkout,
+        "      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567 # update",
+        1,
+    );
+    assert_ne!(release, bumped);
+    assert_stable_publication_controls(&bumped);
+    assert_stable_action_pins(&bumped);
+    let floating = release.replacen(checkout, "      -  uses: actions/checkout@main", 1);
+    assert!(std::panic::catch_unwind(|| assert_stable_action_pins(&floating)).is_err());
+    let widened = release.replacen("      attestations: write", "      issues: write", 1);
+    assert_ne!(widened, release);
+    assert!(std::panic::catch_unwind(|| assert_stable_write_scopes(&widened)).is_err());
+    let added = format!(
+        "{release}\n  new-job: # new publisher\n    permissions:  # grant\n      packages: write\n"
+    );
+    assert!(std::panic::catch_unwind(|| assert_stable_write_scopes(&added)).is_err());
+}
+
+#[test]
+fn stable_rejects_removed_gates_and_skipped_size_checks() {
+    let release = workflow("release-stable-manual.yml");
+    for (before, after) in [
+        ("cancel-in-progress: false", "cancel-in-progress: true"),
+        (
+            "  release-notes:\n",
+            "  release-notes:\n    continue-on-error: true\n",
+        ),
+        ("  publish:\n", "  publish:\n    if: always()\n"),
+        (
+            "  sign-macos-cli:\n",
+            "  sign-macos-cli:\n    continue-on-error: true\n",
+        ),
+        (
+            "  plugin-smoke:\n",
+            "  plugin-smoke:\n    continue-on-error: true\n",
+        ),
+        (
+            "continue-on-error: ${{ matrix.experimental || false }}",
+            "continue-on-error: true",
+        ),
+        ("  CARGO_TERM_COLOR: always", "  RUSTFLAGS: -Copt-level=0"),
+        (
+            "  build:\n",
+            "  build:\n    env:\n      CARGO_PROFILE_RELEASE_LTO: off\n",
+        ),
+        ("name: github-releases", "name: staging"),
+        ("name: docker\n", "name: staging\n"),
+        ("83886080", "99999999"),
+        (
+            "- name: Check binary size\n",
+            "- name: Check binary size\n        if: false\n",
+        ),
+    ] {
+        let changed = release.replace(before, after);
+        assert_ne!(changed, release, "stale fixture: {before}");
+        assert!(
+            std::panic::catch_unwind(|| assert_stable_publication_controls(&changed)).is_err(),
+            "guard missed {before} -> {after}"
+        );
+    }
+
+    for job in ["publish", "docker"] {
+        let block = yaml_block(&release, &format!("  {job}:\n"));
+        let needs = block
+            .lines()
+            .find(|line| line.starts_with("    needs: ["))
+            .unwrap();
+        let changed = release.replacen(needs, &needs.replace(", plugin-smoke", ""), 1);
+        assert_ne!(release, changed);
+        assert!(
+            std::panic::catch_unwind(|| assert_stable_smoke_dependencies(&changed)).is_err(),
+            "{job} must reject removal of plugin-smoke"
+        );
+    }
+    let build = yaml_block(&release, "  build:\n");
+    for step in arm64_build_memory_steps(STABLE_ARM64_TARGETS) {
+        let changed = build.replacen(&step, "", 1);
+        assert_ne!(build, changed);
+        assert!(
+            std::panic::catch_unwind(|| assert_arm64_build_memory(&changed, STABLE_ARM64_TARGETS))
+                .is_err(),
+            "a missing ARM64 memory step must be rejected"
+        );
+    }
+}
+
 #[test]
 fn immutable_stable_release_recipe_has_real_command_and_failure_baselines() {
     use sha2::{Digest, Sha256};
@@ -597,24 +862,11 @@ fn immutable_stable_release_recipe_has_real_command_and_failure_baselines() {
         format!("{:x}", Sha256::digest(OLD_RELEASE_RECIPE.as_bytes())),
         OLD_RELEASE_RECIPE_SHA256
     );
-    let original = workflow("release-stable-manual.yml");
-    assert_arm64_build_memory(yaml_block(&original, "  build:\n"), STABLE_ARM64_TARGETS);
-    let release = without_arm64_build_memory(&original, STABLE_ARM64_TARGETS);
+    let release = workflow("release-stable-manual.yml");
     let build = yaml_block(&release, "  build:\n");
+    assert_arm64_build_memory(build, STABLE_ARM64_TARGETS);
     let caller = yaml_block(build, "      - name: Build release\n");
     assert_release_caller(caller, "false", STABLE_ARM64_TARGETS);
-    // Pin every byte outside the one reviewed step wrapper. The independent
-    // shared-body gate below inverts the input adapters to the immutable body.
-    let start = release.find("      - name: Build release\n").unwrap();
-    let end = release[start..]
-        .find("      - name: Check binary size\n")
-        .unwrap()
-        + start;
-    let outside = format!("{}{}", &release[..start], &release[end..]);
-    assert_eq!(
-        format!("{:x}", Sha256::digest(outside.as_bytes())),
-        "a255869be9c69062880a6cc9a568e729507e73b43cf2a7a5cacf8120be427957"
-    );
     let matrix = yaml_block(build, "      matrix:\n");
     for context in RELEASE_RECIPE_CONTEXTS {
         let target_line = format!("            target: {}\n", context.target);
@@ -923,6 +1175,33 @@ fn shared_release_recipe_adapter_guards_have_failure_controls() {
         Some(0),
         "Stable's absent output file must expose an unguarded write: {}",
         observed.diagnostics
+    );
+}
+
+#[test]
+fn manual_dist_build_bounds_android_with_linux_arm64() {
+    let manual = workflow("cross-platform-build-manual.yml");
+    let target = workflow("cross-platform-target.yml");
+    let build = yaml_block(&target, "  build:\n");
+    let selector = STABLE_ARM64_TARGETS.replace("matrix.target", "inputs.target");
+    let [prepare, cleanup] = arm64_build_memory_steps(&selector);
+    assert_eq!(build.matches(&prepare).count(), 1);
+    assert_eq!(build.matches(&cleanup).count(), 1);
+    assert_eq!(build.matches("dist_runner_memory.sh").count(), 2);
+    let release = build
+        .find("      - name: Build release\n")
+        .expect("manual dist build step");
+    assert!(build.find(&prepare).unwrap() < release && release < build.find(&cleanup).unwrap());
+    assert!(
+        build.contains(
+            "aarch64-unknown-linux-gnu|aarch64-unknown-linux-musl|aarch64-linux-android)\n                dist_build_jobs=\" --jobs 2\""
+        ),
+        "Android must share the two-job cap with the other Linux ARM64 dist legs"
+    );
+    let qualification = yaml_block(&manual, "  stable-gnu-build:\n");
+    assert!(
+        !qualification.contains("aarch64-linux-android"),
+        "the GNU qualification matrix has no Android leg"
     );
 }
 
@@ -2305,6 +2584,105 @@ fn matrix_targets(job: &str) -> Vec<String> {
         .collect()
 }
 
+/// The release's default token is read-only; only the jobs that publish ask
+/// for more. The jobs that install npm packages or compile crates run
+/// third-party code (install scripts, build scripts, proc macros), so they keep
+/// that read-only token and leave no checkout token in the tree. A compromised
+/// dependency running there has nothing to push, retag or replace assets with.
+#[test]
+fn release_build_jobs_hold_no_write_token() {
+    let release = workflow("release-stable-manual.yml");
+    let grants: Vec<&str> = yaml_block(&release, "permissions:\n")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert_eq!(
+        grants,
+        ["contents: read"],
+        "the release workflow's default token must be read-only"
+    );
+
+    for name in [
+        "web",
+        "build",
+        "sign-macos-cli",
+        "build-desktop",
+        "build-desktop-linux",
+        "build-desktop-windows",
+    ] {
+        let job = yaml_block(&release, &format!("  {name}:\n"));
+        assert!(
+            !job.lines().any(|line| line.starts_with("    permissions:")),
+            "release job `{name}` must keep the read-only default token"
+        );
+        let checkouts = job.matches("uses: actions/checkout@").count();
+        assert!(checkouts > 0, "release job `{name}` has no checkout");
+        assert_eq!(
+            job.matches("persist-credentials: false").count(),
+            checkouts,
+            "every checkout in release job `{name}` must set persist-credentials: false"
+        );
+    }
+}
+
+/// Every `npm ci` and `npm install` the workflows and container builds run has
+/// dependency lifecycle scripts off. Install scripts are how npm worms spread;
+/// `cargo web` gets the same flags from xtask's `npm_install_command`.
+#[test]
+fn npm_installs_in_ci_and_containers_run_no_lifecycle_scripts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<PathBuf> = fs::read_dir(root.join(".github/workflows"))
+        .expect("read .github/workflows")
+        .map(|entry| entry.expect("workflow entry").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "yml" || ext == "yaml")
+        })
+        .collect();
+    files.extend(
+        fs::read_dir(root)
+            .expect("read repository root")
+            .map(|entry| entry.expect("root entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == "Containerfile" || name.starts_with("Dockerfile"))
+            }),
+    );
+    files.sort();
+
+    let mut installs = 0;
+    for path in &files {
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        for (index, line) in text.lines().enumerate() {
+            let command = line.trim_start();
+            if command.starts_with('#') {
+                continue;
+            }
+            for install in ["npm ci", "npm install"] {
+                for (offset, _) in command.match_indices(install) {
+                    let rest = &command[offset + install.len()..];
+                    if !(rest.is_empty() || rest.starts_with(' ')) {
+                        continue;
+                    }
+                    installs += 1;
+                    let invocation = rest.split("&&").next().unwrap_or(rest);
+                    assert!(
+                        invocation.contains("--ignore-scripts"),
+                        "{}:{} runs `{install}` without --ignore-scripts: {}",
+                        path.strip_prefix(root).unwrap_or(path).display(),
+                        index + 1,
+                        command
+                    );
+                }
+            }
+        }
+    }
+    assert!(installs > 0, "found no npm installs to check");
+}
+
 /// The release proves plugin support from the archives it publishes: one
 /// Linux job builds the smoke packages, every archive that carries the plugin
 /// host is executed on a runner of its own platform, and neither the GitHub
@@ -2353,7 +2731,7 @@ fn plugin_execution_smoke_gates_the_release() {
 --archive \"$archive\" \\\n            \
 --evidence \"plugin-smoke-${{ matrix.target }}.md\"\n";
     for required in [
-        "needs: [build, plugin-smoke-packages]",
+        "needs: [build, sign-macos-cli, plugin-smoke-packages]",
         "fail-fast: false",
         "name: zeroclaw-${{ matrix.target }}",
         "name: plugin-smoke-packages",
@@ -2409,16 +2787,68 @@ fn plugin_execution_smoke_gates_the_release() {
         );
     }
     let manual = workflow("cross-platform-build-manual.yml");
-    let rehearsal = yaml_block(&manual, "  plugin-smoke:\n");
-    assert_eq!(
-        matrix_targets(rehearsal),
-        smoke_targets,
-        "the manual workflow must rehearse exactly the release smoke legs"
-    );
-    // Build legs without a smoke leg (ARM32, Android) must not take the
-    // rehearsal down with them: it requires the packages to succeed, not every
-    // build leg, and skips only for a cancelled run, a release-tools-only run,
-    // or failed packages. The invocation is pinned whole, as in the release.
+    let target = workflow("cross-platform-target.yml");
+    let rehearsal = yaml_block(&target, "  plugin-smoke:\n");
+    let caller = yaml_block(&manual, "  build:\n");
+    let rows = yaml_block(caller, "      matrix:\n");
+    let mut actual = matrix_targets(rows);
+    actual.sort_unstable();
+    let mut expected = RELEASE_RECIPE_CONTEXTS.map(|context| context.target);
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "each build must be present exactly once");
+    let mut native = Vec::new();
+    for row in rows.split("          - os: ").skip(1) {
+        let key = |prefix: &str| {
+            row.lines()
+                .find_map(|line| line.trim().strip_prefix(prefix))
+        };
+        if let Some(runner) = key("smoke_os: ") {
+            let triple = key("target: ").unwrap();
+            let expected_os = match triple {
+                "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => "ubuntu-24.04-arm",
+                _ => row.lines().next().unwrap(),
+            };
+            assert_eq!(runner, expected_os, "{triple} must execute natively");
+            native.push(triple);
+        }
+    }
+    assert_eq!(native, smoke_targets, "rehearse the same native targets");
+    for binding in [
+        "needs: [web, plugin-smoke-packages]",
+        "fail-fast: false",
+        "uses: ./.github/workflows/cross-platform-target.yml",
+        "distribution: ${{ inputs.distribution }}",
+        "target: ${{ matrix.target }}",
+        "os: ${{ matrix.os }}",
+        "smoke_os: ${{ matrix.smoke_os || '' }}",
+        "use_cross: ${{ matrix.use_cross || false }}",
+        "cross_compiler: ${{ matrix.cross_compiler || '' }}",
+        "linker_env: ${{ matrix.linker_env || '' }}",
+        "linker: ${{ matrix.linker || '' }}",
+        "web_id: ${{ needs.web.outputs.artifact_id }}",
+        "fixtures_id: ${{ needs.plugin-smoke-packages.outputs.artifact_id }}",
+    ] {
+        assert!(caller.contains(binding), "missing target binding {binding}");
+    }
+    assert!(!manual.contains("\n  plugin-smoke:\n"));
+    assert!(!target.contains("secrets.") && !target.contains(": write"));
+    assert!(!target.contains("continue-on-error"));
+    assert!(target.contains("TARGET: ${{ inputs.target }}"));
+    assert!(target.contains("DISTRIBUTION: ${{ inputs.distribution }}"));
+    let producer = yaml_block(&target, "  build:\n");
+    for required in [
+        "binary_id: ${{ steps.binary.outputs.artifact-id }}",
+        "archive_id: ${{ steps.packaged.outputs.artifact-id }}",
+        "archive_sha256: ${{ steps.packaged.outputs.artifact-digest }}",
+        "attempt: ${{ steps.producer.outputs.attempt }}",
+        "echo \"attempt=$GITHUB_RUN_ATTEMPT\" >> \"$GITHUB_OUTPUT\"",
+        "name: zeroclaw-manual-archive-dist-${{ inputs.target }}",
+        "artifact-ids: ${{ inputs.web_id || 'missing' }}",
+    ] {
+        assert!(producer.contains(required), "missing producer {required}");
+    }
+    // Each target's native job depends on that build alone. The omitted
+    // native runner on Android and ARM32 leaves those three builds intact.
     let rehearsal_invocation = "bash scripts/ci/plugin_artifact_smoke.sh \\\n            \
 --binary \"$binary\" \\\n            \
 --expect host \\\n            \
@@ -2427,9 +2857,10 @@ fn plugin_execution_smoke_gates_the_release() {
 ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
 --evidence \"$SMOKE_EVIDENCE\"\n";
     for required in [
-        "needs: [build, plugin-smoke-packages]",
-        "if: ${{ !cancelled() && inputs.qualification_profile == 'normal' && !inputs.release_tools_only && needs.plugin-smoke-packages.result == 'success' }}",
-        "name: zeroclaw-manual-${{ inputs.distribution }}-${{ matrix.target }}",
+        "needs: [build]",
+        "if: inputs.smoke_os != ''",
+        "runs-on: ${{ inputs.smoke_os || 'ubuntu-latest' }}",
+        "artifact-ids: ${{ inputs.fixtures_id || 'missing' }}",
         rehearsal_invocation,
     ] {
         assert!(
@@ -2448,8 +2879,8 @@ ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
         "raw download, archive download, extraction and evidence conditions must retain their order"
     );
     for binding in [
-        "if: inputs.distribution != 'dist'\n        with:\n          name: zeroclaw-manual-${{ inputs.distribution }}-${{ matrix.target }}\n          path: binary",
-        "if: inputs.distribution == 'dist'\n        with:\n          name: zeroclaw-manual-archive-dist-${{ matrix.target }}\n          path: archive",
+        "if: inputs.distribution != 'dist'\n        with:\n          artifact-ids: ${{ needs.build.outputs.binary_id || 'missing' }}\n          merge-multiple: true\n          digest-mismatch: error\n          path: binary",
+        "if: inputs.distribution == 'dist'\n        with:\n          artifact-ids: ${{ needs.build.outputs.archive_id || 'missing' }}\n          merge-multiple: true\n          digest-mismatch: error\n          skip-decompress: true\n          path: ${{ runner.temp }}/qualification-download",
     ] {
         assert!(
             rehearsal.contains(binding),
@@ -2462,8 +2893,14 @@ ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
     );
     assert!(archive_extraction.starts_with("        if: inputs.distribution == 'dist'\n"));
     assert!(archive_extraction.contains("id: archive"));
-    assert!(archive_extraction.contains("--archive \"archive/zeroclaw-$target.$ext\""));
-    assert!(archive_extraction.contains("--manifest archive/archive-evidence/input-manifest.json"));
+    for field in [
+        "PRODUCER_ATTEMPT: ${{ needs.build.outputs.attempt }}",
+        "ARCHIVE_ID: ${{ needs.build.outputs.archive_id }}",
+        "ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}",
+        "scripts/ci/verify_qualification_download.py",
+    ] {
+        assert!(archive_extraction.contains(field), "missing {field}");
+    }
     // Download/extraction conditions must not make the actual smoke optional
     // or let it ignore a failed control. Scope these checks to that step.
     let rehearsal_smoke = yaml_block(
@@ -2483,8 +2920,8 @@ ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
         "SMOKE_BINARY: ${{ steps.archive.outputs.binary }}",
         "SMOKE_ARCHIVE: ${{ steps.archive.outputs.archive }}",
         "SMOKE_BINARY_NAME: ${{ runner.os == 'Windows' && 'zeroclaw.exe' || 'zeroclaw' }}",
-        "SMOKE_LABEL: ${{ inputs.distribution }} / ${{ matrix.target }}",
-        "SMOKE_EVIDENCE: plugin-smoke-${{ matrix.target }}.md",
+        "SMOKE_LABEL: ${{ inputs.distribution }} / ${{ inputs.target }}",
+        "SMOKE_EVIDENCE: plugin-smoke-${{ inputs.target }}.md",
     ] {
         assert!(rehearsal_smoke.contains(binding));
     }
@@ -2502,7 +2939,11 @@ ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
         "the manual workflow must build the smoke packages the same way"
     );
 
-    let github_release = yaml_block(&release, "  publish:\n");
+    assert_stable_smoke_dependencies(&release);
+}
+
+fn assert_stable_smoke_dependencies(release: &str) {
+    let github_release = yaml_block(release, "  publish:\n");
     let needs = github_release
         .lines()
         .find(|line| line.trim_start().starts_with("needs: ["))
@@ -2511,7 +2952,7 @@ ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
         needs.contains(" plugin-smoke,") || needs.contains(" plugin-smoke]"),
         "the GitHub Release must wait for the plugin smoke"
     );
-    let docker = yaml_block(&release, "  docker:\n");
+    let docker = yaml_block(release, "  docker:\n");
     assert!(
         docker.contains("needs: [validate, build, plugin-smoke]"),
         "the container images repackage smoke-gated archives and must wait for the smoke"
@@ -2607,9 +3048,9 @@ fn crates_io_publisher_is_preflighted_gated_and_resumable() {
     let github_release = yaml_block(&release, "  publish:\n");
     assert!(
         github_release.contains(
-            "needs: [validate, release-notes, build, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]"
+            "needs: [validate, release-notes, build, sign-macos-cli, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]"
         ),
-        "the GitHub Release must wait for the crates.io preflight and the plugin smoke"
+        "the GitHub Release must wait for CLI signing, the crates.io preflight and the plugin smoke"
     );
     assert!(
         !github_release
