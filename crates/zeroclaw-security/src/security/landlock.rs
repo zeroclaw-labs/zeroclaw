@@ -922,6 +922,7 @@ mod tests {
         assert_eq!(LandlockSandbox.name(), "landlock");
     }
 
+    #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
     #[test]
     fn landlock_with_none_workspace() {
         // Nothing to assert on a kernel without Landlock: the backend
@@ -931,13 +932,9 @@ mod tests {
             return;
         }
         // Should work even without a workspace directory
-        let result = LandlockSandbox::with_workspace(None);
-        // On Linux with sandbox-landlock feature, this must succeed.
-        // On other platforms or without the feature, failure is acceptable.
-        if cfg!(all(feature = "sandbox-landlock", target_os = "linux")) {
-            let sandbox = result.expect("landlock should succeed on linux with feature enabled");
-            assert!(sandbox.is_available());
-        }
+        let sandbox = LandlockSandbox::with_workspace(None)
+            .expect("landlock should succeed on linux with feature enabled");
+        assert!(sandbox.is_available());
     }
 
     // ── Parent-process protection ──
