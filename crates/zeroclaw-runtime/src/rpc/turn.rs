@@ -188,7 +188,7 @@ where
                     TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                         cost_context,
                         guard
-                            .turn_streamed_with_steering_state(
+                            .turn_streamed_for_bridge(
                                 &prompt,
                                 event_tx,
                                 Some(cancel_clone),
