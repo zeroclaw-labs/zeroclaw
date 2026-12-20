@@ -102,7 +102,9 @@ RUN mkdir -p src src/bin benches apps/tauri/src apps/zerocode/src apps/zerorelay
         [ "$d" = "crates/zeroclaw-macros/" ] && continue; \
         mkdir -p "${d}src"; \
         printf '' > "${d}src/lib.rs"; \
-    done
+    done \
+    && mkdir -p crates/zeroclaw-infra/benches \
+    && printf 'fn main() {}' > crates/zeroclaw-infra/benches/session_sqlite.rs
 RUN --mount=type=cache,id=zeroclaw-cargo-registry-alpine-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=zeroclaw-cargo-git-alpine-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zeroclaw-target-alpine-${TARGETARCH},target=/app/target,sharing=locked \
