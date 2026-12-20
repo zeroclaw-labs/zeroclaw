@@ -764,6 +764,7 @@ async fn start_matrix_goal_draft_stream(
                     turn_flush_narration,
                     outbound_hooks,
                     outbound_channel,
+                    None,
                     zeroclaw_config::schema::StreamReasoningMode::Off,
                     rx,
                 )
