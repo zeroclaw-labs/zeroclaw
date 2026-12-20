@@ -155,6 +155,7 @@ pub(crate) async fn consume_provider_streaming_response(
         ChatRequest {
             messages,
             tools: request_tools,
+            thinking_level: zeroclaw_api::current_native_thinking_level(),
             thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
                 .try_with(Clone::clone)
                 .ok()
@@ -2142,6 +2143,7 @@ mod tests {
                 messages: &[ChatMessage::user("go")],
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             "mock-model",
             Some(0.0),
@@ -2177,6 +2179,7 @@ mod tests {
                 messages: &[ChatMessage::user("go")],
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             "mock-model",
             Some(0.0),
@@ -2206,6 +2209,7 @@ mod tests {
                 messages: &[ChatMessage::user("go")],
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             "mock-model",
             Some(0.0),
