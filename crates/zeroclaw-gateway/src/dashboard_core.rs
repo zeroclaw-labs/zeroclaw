@@ -2862,6 +2862,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_acp_reconnected_close_and_stop_wait_for_the_original_turn() {
+        let fixture = Fixture::with_config(asking_file_read).await;
+        let addr = serve(fixture.router()).await;
+        let (cookie, _) = fixture.sign_in("alice").await;
+        for method in ["session/close", "session/stop"] {
+            let mut origin = open_scoped_acp(addr, &cookie, Some("support"), None)
+                .await
+                .unwrap();
+            let created = call_acp(&mut origin, 1, "session/new", json!({})).await;
+            let sid = created["result"]["sessionId"].as_str().unwrap();
+            let params = json!({"sessionId":sid});
+            send_acp(
+                &mut origin,
+                2,
+                "session/prompt",
+                json!({"sessionId":sid,"prompt":"please read the note"}),
+            )
+            .await;
+            receive_acp_method(&mut origin, "session/request_permission").await;
+            origin.close(None).await.unwrap();
+            read_to_close(&mut origin).await;
+
+            let mut replacement = open_scoped_acp(addr, &cookie, Some("support"), Some(sid))
+                .await
+                .unwrap();
+            let resume = call_acp(&mut replacement, 3, "session/resume", params.clone()).await;
+            assert!(resume["result"].is_object(), "{resume}");
+            let attached = call_acp(
+                &mut replacement,
+                4,
+                "_zeroclaw/session/reattach",
+                params.clone(),
+            )
+            .await;
+            assert_eq!(attached["result"]["inFlight"], true, "{attached}");
+            let ended = call_acp(&mut replacement, 5, method, params.clone()).await;
+            assert!(ended["result"].is_object(), "{ended}");
+            assert!(
+                fixture.state.session_queue.try_acquire(sid).await.is_ok(),
+                "{method} returned while the original turn still held its permit"
+            );
+            let resumed = call_acp(&mut replacement, 6, "session/resume", params.clone()).await;
+            assert!(resumed["result"].is_object(), "{resumed}");
+            let replay = call_acp(&mut replacement, 7, "_zeroclaw/session/reattach", params).await;
+            assert_eq!(replay["result"]["inFlight"], false, "{replay}");
+            let done = receive_acp_method(&mut replacement, "_zeroclaw/turn_complete").await;
+            assert_eq!(
+                done["params"]["result"]["stopReason"], "cancelled",
+                "{done}"
+            );
+            replacement.close(None).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn scoped_acp_reconnects_at_capacity_and_answers_pending_approval() {
         let fixture = Fixture::with_config(asking_file_read).await;
         let note = fixture
