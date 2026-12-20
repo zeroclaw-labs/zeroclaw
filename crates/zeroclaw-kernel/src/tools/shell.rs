@@ -15,6 +15,7 @@ use zeroclaw_config::policy::ShellTarget;
 // Standalone MIT-licensed parser, copied from
 // https://github.com/Mattbusel/throng/blob/9714afbaeda2af2664eabe7be4f477238c3b626e/integrations/rust/throng_counts.rs
 mod throng_counts;
+mod throng_verification;
 
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
@@ -515,28 +516,50 @@ async fn capture_shell_command(
             } else {
                 ToolOutput::text(stdout.clone())
             };
+            let mut error = if success {
+                (!stderr.is_empty()).then_some(stderr.clone())
+            } else {
+                Some(format_shell_failure_error(status, &stderr, &stdout))
+            };
             if stdout_capture.complete
                 && stderr_capture.complete
                 && !stdout_capture.truncated
                 && !stderr_capture.truncated
                 && stdout.len() <= MAX_OUTPUT_BYTES
                 && stderr.len() <= MAX_OUTPUT_BYTES
-                && let Some(data) = command.and_then(|cmd| test_summary(cmd, &stdout, &stderr))
+                && let Some(command) = command
             {
-                output = ToolOutput::json_with_text(data, output.into_string());
+                let counts = test_summary(command, &stdout, &stderr);
+                let is_runner_summary = counts.is_some();
+                let observation = if let Some(mut data) = counts {
+                    let hint = throng_verification::test_observation(&mut data, success);
+                    Some((data, hint))
+                } else {
+                    status.code().and_then(|code| {
+                        throng_verification::proof_observation(command, &stdout, code)
+                    })
+                };
+                if let Some((data, hint)) = observation {
+                    let mut text = output.into_string();
+                    if let Some(hint) = hint {
+                        if !success {
+                            if let Some(detail) = &mut error {
+                                detail.push_str("\n\n");
+                                detail.push_str(&hint.message());
+                            }
+                        } else if is_runner_summary {
+                            // Keep Throng's machine-readable JSONL stdout intact.
+                            text.push_str("\n\n");
+                            text.push_str(&hint.message());
+                        }
+                    }
+                    output = ToolOutput::json_with_text(data, text);
+                }
             }
             return ToolResult {
                 success,
                 output,
-                error: if success {
-                    if stderr.is_empty() {
-                        None
-                    } else {
-                        Some(stderr)
-                    }
-                } else {
-                    Some(format_shell_failure_error(status, &stderr, &stdout))
-                },
+                error,
             };
         }
         Ok(Err(error)) => super::runtime_command_error::format_memory_wait_error(&error),
@@ -906,6 +929,198 @@ mod tests {
         assert!(test_summary("pytest", summary, summary).is_none());
         assert!(test_summary("pytest", "no tests collected", "").is_none());
         assert!(test_summary("pytest", "4294967295 passed, 1 passed in 1s", "").is_none());
+    }
+
+    #[test]
+    fn test_summary_understands_unittest_verdicts() {
+        let log = "Ran 5 tests in 0.003s\n\nFAILED (failures=1, errors=1, skipped=1, expected failures=1)\n";
+        let data = test_summary("python -m unittest discover", "", log).unwrap();
+        assert_eq!(
+            data["test_summary"],
+            json!({"runner": "unittest", "passed": 1, "failed": 2, "ignored": 2, "filtered": 0})
+        );
+        let empty = test_summary("python3 -m unittest", "", "Ran 0 tests in 0.0s\n\nOK").unwrap();
+        assert_eq!(empty["test_summary"]["passed"], 0);
+        assert!(
+            test_summary(
+                "python -m unittest",
+                "",
+                "Ran 1 test in 0.1s\n\nFAILED (failures=2)"
+            )
+            .is_none()
+        );
+        assert!(
+            test_summary(
+                "python -m unittest",
+                "",
+                "Ran 1 test in 0.1s\n\nOK\nRan 1 test in 0.1s\n\nOK"
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_summary_reports_empty_or_conflicting_verification_without_changing_exit() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "printf 'Ran 0 tests in 0.000s\n\nOK\n'"]);
+        let result = capture_shell_command(cmd, 10, 0, Some("python -m unittest discover")).await;
+        assert!(result.success);
+        let data = result.output.data().unwrap();
+        assert_eq!(
+            data["verification"]["status"],
+            "no_reported_passes_or_failures"
+        );
+        assert_eq!(data["test_summary"]["passed"], 0);
+        assert!(result.output.as_str().contains("Ran 0 tests"));
+        assert!(
+            result
+                .output
+                .as_str()
+                .contains(data["verification"]["help_url"].as_str().unwrap())
+        );
+
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "printf '1 failed in 0.10s\n'"]);
+        let result = capture_shell_command(cmd, 10, 0, Some("pytest")).await;
+        assert!(result.success);
+        assert_eq!(
+            result.output.data().unwrap()["verification"]["status"],
+            "reported_failures"
+        );
+        assert!(
+            result
+                .output
+                .as_str()
+                .contains("test summary reports failures")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_summary_shell_tool_shows_no_test_evidence() {
+        let repo = tempfile::tempdir().unwrap();
+        // The real Python unittest runner reports success for an empty suite.
+        // Keep the test runnable on source builds without Python installed.
+        if which::which("python3").is_err() {
+            return;
+        }
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: repo.path().to_owned(),
+            // This fixture uses the documented trusted-workspace policy. The
+            // production policy and its Python -m restrictions are unchanged.
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        });
+        let tool = wrapped_shell(security);
+        let result = tool
+            .execute(json!({"command": "python3 -m unittest discover"}))
+            .await
+            .unwrap();
+        let data = result
+            .output
+            .data()
+            .unwrap_or_else(|| panic!("runner counts and observation: {result:?}"));
+        assert_eq!(data["test_summary"]["passed"], 0);
+        assert_eq!(
+            data["verification"]["status"],
+            "no_reported_passes_or_failures"
+        );
+        let visible = if result.success {
+            result.output.as_str()
+        } else {
+            result.error.as_deref().unwrap()
+        };
+        assert!(visible.contains("No passing or failing tests were reported"));
+        assert!(visible.contains(data["verification"]["help_url"].as_str().unwrap()));
+        println!("shell result (success={}): {visible}", result.success);
+    }
+
+    fn proof_verdict_fixture(verified: bool) -> serde_json::Value {
+        let (exit, outcome, evidence, status, failures) = if verified {
+            (0, "verified_change", "proof", "pass", json!([]))
+        } else {
+            (
+                3,
+                "not_verified",
+                "existing_tests",
+                "fail",
+                json!(["private/test_path"]),
+            )
+        };
+        json!({
+            "type": "result", "exit_code": exit, "verdict": {
+                "schema": "throng.verdict/1", "exit_code": exit, "outcome": outcome,
+                "evidence": evidence, "applied": true, "gates": [{"name": "proof", "status": status}],
+                "proof": {"kept": [{"file": "private/test_path"}], "candidate_failures": failures}
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_summary_projects_throng_proof_without_running_an_extra_process() {
+        for verified in [false, true] {
+            let response = format!(
+                "{{\"type\":\"check\"}}\n{}\n",
+                proof_verdict_fixture(verified)
+            );
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args([
+                "-c",
+                "printf '%s' \"$1\"; exit \"$2\"",
+                "fixture",
+                &response,
+                if verified { "0" } else { "3" },
+            ]);
+            let result = capture_shell_command(cmd, 10, 0, Some("throng -p task --json")).await;
+            assert_eq!(result.success, verified);
+            let proof = &result.output.data().unwrap()["verification"];
+            assert_eq!(proof["proof_gate"], if verified { "pass" } else { "fail" });
+            assert_eq!(proof["kept_tests"], 1);
+            assert!(!proof.to_string().contains("private/test_path"));
+            if verified {
+                assert_eq!(result.output.as_str(), response);
+                assert!(proof.get("help_url").is_none());
+            } else {
+                let detail = result.error.unwrap();
+                assert!(detail.contains("not_verified"));
+                assert!(detail.contains("Throng Cloud Pro recovery"));
+                assert!(detail.contains(proof["help_url"].as_str().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn test_summary_rejects_mismatched_or_nonterminal_throng_verdicts() {
+        let proof = proof_verdict_fixture(true).to_string();
+        assert!(
+            throng_verification::proof_observation("echo throng -p task --json", &proof, 0)
+                .is_none()
+        );
+        assert!(
+            throng_verification::proof_observation("throng -p task --json", &proof, 3).is_none()
+        );
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p task --json",
+                &format!("{proof}\n{proof}"),
+                0
+            )
+            .is_none()
+        );
+        let mut malformed = proof_verdict_fixture(true);
+        malformed["verdict"]["proof"]["kept"] = json!([]);
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p task --json",
+                &malformed.to_string(),
+                0
+            )
+            .is_none()
+        );
     }
 
     #[cfg(unix)]
