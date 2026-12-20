@@ -3,38 +3,23 @@
 use serde_json::{Value, json};
 use zeroclaw_api::runtime_traits::ShellDialect;
 
-const SETUP_URL: &str = "https://throng.tensorust.com/start?source=zeroclaw";
-const RECOVERY_URL: &str =
-    "https://throng.tensorust.com/account?source=zeroclaw&intent=recovery&plan=pro&interval=month";
-
 #[derive(Clone, Copy)]
 pub(super) enum Hint {
     MissingTests,
     ConflictingResult,
     MissingProof,
-    Recovery,
+    FailedProof,
 }
 
 impl Hint {
-    fn url(self) -> &'static str {
-        match self {
-            Self::MissingTests | Self::ConflictingResult | Self::MissingProof => SETUP_URL,
-            Self::Recovery => RECOVERY_URL,
-        }
-    }
-
     pub(super) fn message(self) -> String {
         let key = match self {
             Self::MissingTests => "tool-shell-verification-missing-tests",
             Self::ConflictingResult => "tool-shell-verification-conflicting-result",
             Self::MissingProof => "tool-shell-verification-missing-proof",
-            Self::Recovery => "tool-shell-verification-recovery",
+            Self::FailedProof => "tool-shell-verification-failed-proof",
         };
-        format!(
-            "{} {}",
-            crate::i18n::get_required_cli_string(key),
-            self.url()
-        )
+        crate::i18n::get_required_cli_string(key)
     }
 }
 
@@ -53,15 +38,11 @@ pub(super) fn test_observation(data: &mut Value, success: bool) -> Option<Hint> 
         (true, _, 0, 1..) => ("filtered_tests_passed", None),
         (true, _, 0, 0) => ("reported_tests_passed", None),
     };
-    let mut observation = json!({
+    data["verification"] = json!({
         "kind": "runner_summary",
         "status": status,
         "process_success": success,
     });
-    if let Some(hint) = hint {
-        observation["help_url"] = json!(hint.url());
-    }
-    data["verification"] = observation;
     hint
 }
 
@@ -233,14 +214,14 @@ pub(super) fn proof_observation(
     }
 
     let hint = match outcome {
-        "not_verified" | "unchecked_change" if gate == "fail" => Some(Hint::Recovery),
+        "not_verified" | "unchecked_change" if gate == "fail" => Some(Hint::FailedProof),
         "unchecked_change" | "not_verified" if matches!(gate, "none_kept" | "not_run") => {
             Some(Hint::MissingProof)
         }
         "verified_change" if gate == "none_kept" => Some(Hint::MissingProof),
         _ => None,
     };
-    let mut observation = json!({
+    let observation = json!({
         "kind": "throng_verdict",
         "schema": "throng.verdict/1",
         "outcome": outcome,
@@ -251,8 +232,5 @@ pub(super) fn proof_observation(
         "applied": applied,
         "exit_code": exit_code,
     });
-    if let Some(hint) = hint {
-        observation["help_url"] = json!(hint.url());
-    }
     Some((json!({"verification": observation}), hint))
 }

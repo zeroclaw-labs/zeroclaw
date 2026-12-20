@@ -983,8 +983,10 @@ mod tests {
             result
                 .output
                 .as_str()
-                .contains(data["verification"]["help_url"].as_str().unwrap())
+                .contains("test runner's discovery configuration")
         );
+        assert!(data["verification"].get("help_url").is_none());
+        assert!(!result.output.as_str().contains("http"));
 
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "printf '1 failed in 0.10s\n'"]);
@@ -1000,6 +1002,12 @@ mod tests {
                 .as_str()
                 .contains("test summary reports failures")
         );
+        assert!(
+            result.output.data().unwrap()["verification"]
+                .get("help_url")
+                .is_none()
+        );
+        assert!(!result.output.as_str().contains("http"));
     }
 
     #[cfg(target_os = "linux")]
@@ -1040,7 +1048,9 @@ mod tests {
             result.error.as_deref().unwrap()
         };
         assert!(visible.contains("No passing or failing tests were reported"));
-        assert!(visible.contains(data["verification"]["help_url"].as_str().unwrap()));
+        assert!(visible.contains("test runner's discovery configuration"));
+        assert!(data["verification"].get("help_url").is_none());
+        assert!(!visible.contains("http"));
         println!("shell result (success={}): {visible}", result.success);
     }
 
@@ -1093,14 +1103,16 @@ mod tests {
             assert_eq!(proof["proof_gate"], if verified { "pass" } else { "fail" });
             assert_eq!(proof["kept_tests"], 1);
             assert!(!proof.to_string().contains("private/test_path"));
+            assert!(proof.get("help_url").is_none());
             if verified {
                 assert_eq!(result.output.as_str(), response);
-                assert!(proof.get("help_url").is_none());
             } else {
                 let detail = result.error.unwrap();
                 assert!(detail.contains("not_verified"));
-                assert!(detail.contains("Throng Cloud Pro recovery"));
-                assert!(detail.contains(proof["help_url"].as_str().unwrap()));
+                assert!(detail.contains("Throng's independent proof tests failed"));
+                assert!(detail.contains("rerun local verification"));
+                assert!(!detail.contains("http"));
+                assert!(!detail.contains("Cloud Pro"));
             }
         }
     }

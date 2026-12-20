@@ -34,12 +34,9 @@ proof gate, outcome and counts. It checks those fields against the process
 exit code and ignores incomplete or malformed reports. No extra command,
 model call, account or network connection is started by ZeroClaw.
 
-For a change that needs independent coverage, the [Throng verification setup](https://throng.tensorust.com/start?source=zeroclaw)
-is optional. Its local verification and first private GitHub repository
-are free. For unresolved runs on connected repositories,
-[Throng Cloud Pro recovery](https://throng.tensorust.com/account?source=zeroclaw&intent=recovery&plan=pro&interval=month)
-adds comparison with the last verified run and eligible retries for $15/month.
-Opening the links and connecting an account are up to the user.
+An empty suite's explanation points to local test discovery. When an explicitly
+selected Throng run fails independent proof, inspect the reported acceptance test
+failures, correct the change and rerun local verification.
 
 The unittest parser and verification evidence handling follow the
 [Throng 0.6.0 runner and verdict contract](https://github.com/Mattbusel/throng/tree/v0.6.0).
