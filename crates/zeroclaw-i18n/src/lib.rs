@@ -378,14 +378,46 @@ fn locale_from_table(table: Option<toml::Table>) -> Option<String> {
     Some(normalize_locale(&locale))
 }
 
-/// Normalize "zh_CN.UTF-8" → "zh-CN".
+/// Normalize "zh_CN.UTF-8" → "zh-CN". A regional tag the registry has no
+/// catalogue for falls back to its language ("fr_FR.UTF-8" → "fr"), as an OS
+/// usually reports the region and the catalogues are per language.
 pub fn normalize_locale(raw: &str) -> String {
-    raw.split('.').next().unwrap_or(raw).replace('_', "-")
+    let tag = raw
+        .split(['.', '@'])
+        .next()
+        .unwrap_or(raw)
+        .replace('_', "-");
+    let known = |code: &str| {
+        available_locales()
+            .iter()
+            .find(|l| l.code.eq_ignore_ascii_case(code))
+            .map(|l| l.code.clone())
+    };
+    known(&tag)
+        .or_else(|| tag.split('-').next().and_then(known))
+        .unwrap_or(tag)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_deadline_falls_back_safely_with_legacy_translation_overrides() {
+        let key = "channel-runtime-task-deadline";
+        for locale in ["es", "fr", "ja", "zh-CN"] {
+            let sources = CliFtlSources {
+                locale: locale.to_string(),
+                builtin: Some("channel-runtime-request-timeout = Legacy built-in retry suggestion"),
+                disk: Some("channel-runtime-request-timeout = Legacy retry suggestion".to_string()),
+            };
+            let message = format_cli_string_with_args(&sources, key, &[]).unwrap();
+            assert_eq!(
+                message,
+                "⚠️ The task reached its processing deadline. Some actions may have completed; verify their state before retrying."
+            );
+        }
+    }
 
     #[test]
     fn english_descriptions_are_embedded() {
@@ -2914,6 +2946,12 @@ mod tests {
     #[test]
     fn channel_runtime_committed_cli_catalogs_format_from_fluent() {
         let cases = [
+            ("channel-runtime-task-deadline", &[][..], [].as_slice()),
+            (
+                "channel-runtime-still-working",
+                &[("seconds", "60")][..],
+                ["60"].as_slice(),
+            ),
             (
                 "channel-runtime-malformed-tool-output",
                 &[][..],
@@ -2954,7 +2992,6 @@ mod tests {
                 ]
                 .as_slice(),
             ),
-            ("channel-runtime-request-timeout", &[][..], [].as_slice()),
             (
                 "channel-runtime-no-reply-refused",
                 &[][..],
@@ -3296,7 +3333,22 @@ mod tests {
 
     #[test]
     fn normalize_locale_strips_encoding() {
-        assert_eq!(normalize_locale("en_US.UTF-8"), "en-US");
+        assert_eq!(normalize_locale("en_US.UTF-8"), "en");
+        assert_eq!(normalize_locale("fr"), "fr");
+    }
+
+    #[test]
+    fn normalize_locale_falls_back_from_region_to_language_catalogue() {
+        assert_eq!(normalize_locale("fr_FR.UTF-8"), "fr");
+        assert_eq!(normalize_locale("es_AR.UTF-8"), "es");
+        assert_eq!(normalize_locale("ja_JP.eucJP"), "ja");
+        assert_eq!(normalize_locale("fr_FR@euro"), "fr");
+        assert_eq!(normalize_locale("es-MX"), "es");
+        // A region with its own catalogue keeps it, in its registry spelling.
+        assert_eq!(normalize_locale("zh_cn.utf8"), "zh-CN");
+        // No catalogue for the language either: left as is (English is used).
+        assert_eq!(normalize_locale("zh_TW.UTF-8"), "zh-TW");
+        assert_eq!(normalize_locale("de_DE.UTF-8"), "de-DE");
         assert_eq!(normalize_locale("zh_CN.utf8"), "zh-CN");
         assert_eq!(normalize_locale("fr"), "fr");
     }
@@ -3317,7 +3369,7 @@ mod tests {
             normalized_env_locale("zh_CN.UTF-8"),
             Some("zh-CN".to_string())
         );
-        assert_eq!(normalized_env_locale("fr_FR"), Some("fr-FR".to_string()));
+        assert_eq!(normalized_env_locale("fr_FR"), Some("fr".to_string()));
         assert_eq!(normalized_env_locale(" ja "), Some("ja".to_string()));
     }
 
@@ -3844,6 +3896,43 @@ mod tests {
                     "{locale}: reply-instruction-approve-deny should preserve {expected:?} verbatim; got {approve_deny:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn telegram_voice_drop_en_wording_fits_audio_uploads() {
+        // The parser accepts audio uploads as well as voice notes, and a
+        // permanent retrieval failure includes files that are too big — the
+        // advice must fit both, not steer a music-file sender to a microphone
+        // or tell them to resend a file Telegram just refused.
+        let en = include_str!("../locales/en/cli.ftl");
+        let notice = |key, args| {
+            format_ftl_message(en, "en", key, args)
+                .unwrap_or_else(|| panic!("en: {key} should format"))
+        };
+        let too_long = notice(
+            "channel-telegram-voice-drop-too-long",
+            &[("limit_secs", "900")],
+        );
+        assert!(too_long.contains("900s limit"), "{too_long}");
+        let unavailable = notice("channel-telegram-voice-drop-file-unavailable", &[]);
+        assert!(
+            unavailable.contains("smaller or shorter"),
+            "retrieval-failure advice must cover the too-big case: {unavailable}"
+        );
+        for notice in [
+            too_long,
+            unavailable,
+            notice("channel-telegram-voice-drop-empty-transcript", &[]),
+        ] {
+            assert!(
+                notice.starts_with("⚠️ Audio message skipped:"),
+                "every notice says what happened up front: {notice}"
+            );
+            assert!(
+                !notice.contains("microphone") && !notice.contains("voice"),
+                "wording must fit audio uploads, not just voice notes: {notice}"
+            );
         }
     }
 

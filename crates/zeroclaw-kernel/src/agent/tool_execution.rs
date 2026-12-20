@@ -411,6 +411,8 @@ pub(crate) struct CompletedToolExecution {
     /// Created by the executor only after `Tool::execute` completes. An
     /// unavailable name returns an outcome without dispatch evidence.
     pub(crate) executed_tool_name: Option<String>,
+    /// Only the repetition guard refuses dispatch with abandonment semantics.
+    pub(crate) loop_refused: bool,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -467,6 +469,7 @@ async fn execute_one_tool_with_provenance(
         DispatchResolution::Unavailable => {
             return Ok(CompletedToolExecution {
                 executed_tool_name: None,
+                loop_refused: false,
                 outcome: unavailable_tool_outcome(
                     call_name,
                     tool_call_id_owned,
@@ -480,6 +483,7 @@ async fn execute_one_tool_with_provenance(
         DispatchResolution::Unknown => {
             return Ok(CompletedToolExecution {
                 executed_tool_name: None,
+                loop_refused: false,
                 outcome: unknown_tool_outcome(
                     call_name,
                     tool_call_id_owned,
@@ -537,7 +541,10 @@ async fn execute_one_tool_with_provenance(
 
     let local_file_diff_capture = may_capture_local_file_diff(tool, dispatch, event_tx.is_some())
         .then(LocalFileDiffCapture::new);
-    let context = ToolExecutionContext::new(cancellation_token.cloned());
+    // The effective turn (including a bounded delegate) owns the identity.
+    // The registry may hold a tool object inherited from a different agent.
+    let context =
+        ToolExecutionContext::new(cancellation_token.cloned()).with_agent_alias(meta.agent_alias);
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
         tx: tx.clone(),
         parent_tool_call_id: event_call_id.clone(),
@@ -548,7 +555,9 @@ async fn execute_one_tool_with_provenance(
     // thread stack (cron_uses_memory_free_8695).
     let execute = scope_parent_turn_events(
         parent_events,
-        Box::pin(context.run(tool.execute_with_context(call_arguments.clone(), &context))),
+        Box::pin(crate::agent::turn::without_tool_protocol_prompts(
+            context.run(tool.execute_with_context(call_arguments.clone(), &context)),
+        )),
     )
     .instrument(tool_span.clone());
     let tool_result = LOCAL_FILE_DIFF_CAPTURE
@@ -786,6 +795,7 @@ async fn execute_one_tool_with_provenance(
     outcome.map(|outcome| CompletedToolExecution {
         outcome,
         executed_tool_name: Some(tool.name().to_owned()),
+        loop_refused: false,
     })
 }
 
@@ -879,6 +889,13 @@ pub(crate) async fn execute_tools_parallel(
 
 // ── Sequential execution ─────────────────────────────────────────────────
 
+pub(crate) struct SequentialLoopGuard {
+    pub(crate) detector: super::loop_detector::LoopDetector,
+    pub(crate) ignore_tools: Vec<String>,
+    pub(crate) refused: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_tools_sequential(
     tool_calls: &[ParsedToolCall],
     dispatch: ToolDispatchContext<'_>,
@@ -887,6 +904,7 @@ pub(crate) async fn execute_tools_sequential(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
+    mut loop_guard: Option<&mut SequentialLoopGuard>,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     let mut slots: Vec<Option<CompletedToolExecution>> = Vec::with_capacity(tool_calls.len());
 
@@ -911,6 +929,34 @@ pub(crate) async fn execute_tools_sequential(
             model_switch_callback: dispatch.model_switch_callback,
             approval: dispatch.approval,
         };
+        // Discovery in an earlier call can change the callable set after
+        // preparation. Recheck at dispatch, against this live resolution.
+        if let Some(guard) = loop_guard.as_deref_mut()
+            && let Some(name) = dispatch_tool_name(&call.name, call_dispatch)
+            && !guard.ignore_tools.contains(&name)
+            && let super::loop_detector::LoopDetectionResult::Block(message) =
+                guard.detector.check_before_call(&name, &call.arguments)
+        {
+            guard.refused = true;
+            let outcome = ToolExecutionOutcome {
+                output: message.clone(),
+                attachments: Vec::new(),
+                success: false,
+                error_reason: Some(message),
+                duration: Duration::ZERO,
+                receipt: None,
+                output_data: None,
+            };
+            if let Some(tx) = event_tx {
+                super::turn::events::emit_tool_call_pair(tx, call, &outcome).await;
+            }
+            slots.push(Some(CompletedToolExecution {
+                outcome,
+                executed_tool_name: None,
+                loop_refused: true,
+            }));
+            continue;
+        }
         let outcome = match execute_one_tool_with_provenance(
             &call.name,
             call.arguments.clone(),
@@ -928,6 +974,14 @@ pub(crate) async fn execute_tools_sequential(
             Err(e) if is_tool_loop_cancelled(&e) => break,
             Err(e) => return Err(e),
         };
+        if let Some(guard) = loop_guard.as_deref_mut()
+            && let Some(name) = outcome.executed_tool_name.as_deref()
+            && !guard.ignore_tools.iter().any(|ignored| ignored == name)
+        {
+            guard
+                .detector
+                .record(name, &call.arguments, &outcome.outcome.output);
+        }
         slots.push(Some(outcome));
     }
 
@@ -1488,6 +1542,63 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn newly_activated_tools_are_checked_before_repeated_dispatch() {
+        let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let target: Arc<dyn Tool> = Arc::new(CountingTool::new("deferred", Arc::clone(&count)));
+        let registry: Vec<Box<dyn Tool>> = vec![Box::new(ActivatingTool {
+            activated: Arc::clone(&activated),
+            activates: "deferred".into(),
+            target,
+        })];
+        let mut calls = vec![parsed_tool_call("activator")];
+        calls.extend((0..4).map(|_| parsed_tool_call("deferred")));
+        calls.push(parsed_tool_call("unknown_after_refusal"));
+        let meta = TurnMeta {
+            parent_agent_alias: None,
+            agent_alias: None,
+            turn_id: "dynamic",
+            channel_name: "test",
+        };
+        let mut guard = super::SequentialLoopGuard {
+            detector: crate::agent::loop_detector::LoopDetector::new(Default::default()),
+            ignore_tools: Vec::new(),
+            refused: false,
+        };
+        let outcomes = super::execute_tools_sequential(
+            &calls,
+            ToolDispatchContext {
+                tools_registry: &registry,
+                activated_tools: Some(&activated),
+                excluded_tools: &[],
+                model_switch_callback: None,
+                approval: None,
+            },
+            &meta,
+            &NoopObserver,
+            None,
+            None,
+            None,
+            Some(&mut guard),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert!(guard.refused);
+        assert!(
+            outcomes.iter().all(Option::is_some),
+            "policy refusals are not cancellation"
+        );
+        assert!(outcomes[4].as_ref().unwrap().loop_refused);
+        assert!(
+            !outcomes[5].as_ref().unwrap().loop_refused,
+            "unknown tools preserve failed-attempt audit semantics"
+        );
+        assert!(outcomes[4].as_ref().unwrap().executed_tool_name.is_none());
+        assert!(!outcomes[4].as_ref().unwrap().outcome.success);
+    }
+
     /// The dispatch context is built once for a whole response, so the exclusion
     /// slice it carries predates anything that response activates. A step that
     /// denies `sop_execute` — every step does, it is a SOP control tool — must
@@ -1533,6 +1644,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
         })
@@ -1544,6 +1656,10 @@ mod tests {
             0,
             "a tool the step denies must not execute, even when a call earlier in \
              the same response activated it"
+        );
+        assert!(
+            !outcomes[1].as_ref().unwrap().loop_refused,
+            "step exclusions preserve failed-attempt audit semantics"
         );
         let second = outcomes[1]
             .as_ref()
@@ -2804,13 +2920,10 @@ mod tests {
         );
     }
 
-    /// Characterization: `scrub_credentials` is a shared best-effort scrubber
-    /// keyed off `name<sep>value` pairs. It does not cover `Authorization:
-    /// Bearer <token>` (the space after `Bearer` breaks the value match). This
-    /// gap predates this change; pinning it keeps the PR's security claim
-    /// precise and makes any future tightening of the regex a visible change.
+    /// The shared scrubber redacts the token after an `Authorization: Bearer`
+    /// scheme word in a failed tool's model-visible output.
     #[tokio::test]
-    async fn failure_output_scrub_leaves_bearer_prefixed_token_but_still_runs() {
+    async fn failure_output_scrub_redacts_bearer_prefixed_token() {
         let tools: Vec<Box<dyn Tool>> = vec![Box::new(ConfigurableFailingTool {
             output: zeroclaw_api::tool::ToolOutput::text(
                 "upstream said: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig ; \
@@ -2840,8 +2953,8 @@ mod tests {
         .expect("execute_one_tool should return an outcome for a failing tool");
 
         assert!(
-            outcome.output.contains("eyJhbGciOiJIUzI1NiJ9.payload.sig"),
-            "known gap: Bearer-prefixed tokens are not covered by the shared scrubber: {}",
+            !outcome.output.contains("eyJhbGciOiJIUzI1NiJ9.payload.sig"),
+            "the Bearer-prefixed token must be scrubbed: {}",
             outcome.output
         );
         assert!(
@@ -2851,12 +2964,10 @@ mod tests {
         );
     }
 
-    /// Characterization: signed-URL query parameters (`sig=`,
-    /// `X-Amz-Signature=`) are not credential key names in the shared
-    /// scrubber, so they pass through. Pre-existing gap; pinned for the same
-    /// reason as the Bearer case above.
+    /// The shared scrubber redacts signed-URL query parameters (`sig=`) in a
+    /// failed tool's model-visible output.
     #[tokio::test]
-    async fn failure_output_scrub_leaves_signed_url_query_params_but_still_runs() {
+    async fn failure_output_scrub_redacts_signed_url_query_params() {
         let tools: Vec<Box<dyn Tool>> = vec![Box::new(ConfigurableFailingTool {
             output: zeroclaw_api::tool::ToolOutput::text(
                 "redirect target: \
@@ -2887,8 +2998,8 @@ mod tests {
         .expect("execute_one_tool should return an outcome for a failing tool");
 
         assert!(
-            outcome.output.contains("sig=aBcD1234eFgH5678iJkL"),
-            "known gap: signed-URL params are not covered by the shared scrubber: {}",
+            !outcome.output.contains("aBcD1234eFgH5678iJkL"),
+            "the signed-URL param must be scrubbed: {}",
             outcome.output
         );
         assert!(
@@ -2943,7 +3054,7 @@ mod tests {
             "precondition: outcome.output must already be scrubbed"
         );
 
-        let tool_calls = vec![ParsedToolCall {
+        let tool_calls = [ParsedToolCall {
             name: "configurable_failing_tool".to_string(),
             arguments: serde_json::json!({}),
             tool_call_id: Some("call-1".to_string()),
@@ -2957,8 +3068,8 @@ mod tests {
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
         let collected = collect_tool_results(
-            ordered,
-            &tool_calls,
+            &ordered,
+            &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut history,
             &mut detector,
             &ignore,
