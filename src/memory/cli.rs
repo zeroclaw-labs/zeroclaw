@@ -74,10 +74,7 @@ async fn handle_reindex(config: &Config) -> Result<()> {
     if count == 0 {
         println!(
             "{}",
-            mt(
-                "cli-memory-reindex-zero",
-                "FTS rebuilt. Re-embedded 0 entries."
-            )
+            mt("cli-memory-reindex-zero", "Re-embedded 0 entries.")
         );
     } else {
         println!(
@@ -310,7 +307,7 @@ fn unsupported_clear_backend_message(backend: &str) -> String {
     #[cfg(not(feature = "agent-runtime"))]
     {
         format!(
-            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite, lucid, or postgres)"
+            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite or postgres)"
         )
     }
 }
