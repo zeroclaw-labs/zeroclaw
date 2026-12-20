@@ -213,6 +213,46 @@ fn parse_tool_calls_from_json_value(value: &serde_json::Value) -> Vec<ParsedTool
     calls
 }
 
+/// Gemini sometimes puts arguments beside `name`. Only recover them from a
+/// complete, explicitly tagged invocation. In bare JSON, `content` can be
+/// assistant text, and fragments recovered from prose are not a whole call.
+fn parse_tagged_json_calls(open_tag: &str, inner: &str) -> Vec<ParsedToolCall> {
+    if open_tag == "<tool_call>"
+        && let Ok(value) = serde_json::from_str(inner.trim())
+    {
+        let mut calls = parse_tool_calls_from_json_value(&value);
+        // Never mix sibling fields into explicit arguments, a declaration,
+        // a tool result, or a call selected from a nested envelope.
+        if has_arguments_signal(&value) || classify_tool_protocol_json_value(&value).is_some() {
+            return calls;
+        }
+        if let ([call], serde_json::Value::Object(mut fields)) = (calls.as_mut_slice(), value) {
+            for key in [
+                "function",
+                "function_call",
+                "tool_calls",
+                "toolcalls",
+                "description",
+                "role",
+            ] {
+                if fields.contains_key(key) {
+                    return calls;
+                }
+            }
+            for key in ["name", "id", "call_id", "tool_call_id", "type"] {
+                fields.remove(key);
+            }
+            call.arguments = serde_json::Value::Object(fields);
+        }
+        return calls;
+    }
+
+    extract_json_values(inner)
+        .iter()
+        .flat_map(parse_tool_calls_from_json_value)
+        .collect()
+}
+
 fn has_non_empty_string(value: &serde_json::Value, key: &str) -> bool {
     value
         .get(key)
@@ -2663,14 +2703,20 @@ fn is_embedded_protocol_object(value: &serde_json::Value) -> bool {
         || has_malformed_tool_protocol_json_signal(value)
 }
 
+/// Whether one embedded object is a protocol shape naming a known tool. An
+/// object can carry both a python stub and an envelope: each shape is judged
+/// on its own, so a stub naming an inactive tool cannot hide a complete
+/// envelope naming an active one.
 fn protocol_object_mentions_known_tool(
     value: &serde_json::Value,
     known_tool_names: &HashSet<String>,
 ) -> bool {
-    if is_embedded_python_tool_stub(value) {
-        return embedded_python_stub_mentions_known_tool(value, known_tool_names);
-    }
-    is_embedded_protocol_object(value) && json_value_mentions_known_tool(value, known_tool_names)
+    let stub_names_known_tool = is_embedded_python_tool_stub(value)
+        && embedded_python_stub_mentions_known_tool(value, known_tool_names);
+    let envelope_names_known_tool = (classify_tool_protocol_json_value(value).is_some()
+        || has_malformed_tool_protocol_json_signal(value))
+        && json_value_mentions_known_tool(value, known_tool_names);
+    stub_names_known_tool || envelope_names_known_tool
 }
 
 /// `None` when the text embeds no protocol object outside `excluded`;
@@ -3113,16 +3159,9 @@ pub fn parse_tool_calls_from_text(response: &str) -> (String, Vec<ParsedToolCall
         let after_open = &remaining[start + open_tag.len()..];
         if let Some(close_idx) = find_close_tag_json_aware(after_open, close_tag) {
             let inner = &after_open[..close_idx];
-            let mut parsed_any = false;
-
-            let json_values = extract_json_values(inner);
-            for value in json_values {
-                let parsed_calls = parse_tool_calls_from_json_value(&value);
-                if !parsed_calls.is_empty() {
-                    parsed_any = true;
-                    calls.extend(parsed_calls);
-                }
-            }
+            let parsed = parse_tagged_json_calls(open_tag, inner);
+            let mut parsed_any = !parsed.is_empty();
+            calls.extend(parsed);
 
             if !parsed_any && let Some(call) = parse_malformed_file_write_call(inner) {
                 calls.push(call);
@@ -4558,6 +4597,22 @@ Done!"#,
     }
 
     #[test]
+    fn an_envelope_beside_an_inactive_python_stub_is_still_detected() {
+        let text = "Running now: {\"tool_calls\":[{\"name\":\"shell\",\"arguments\":{}}],\"tool_name\":\"weather\",\"tool_code\":\"print(weather())\"}";
+        let known: HashSet<String> = HashSet::from(["shell".to_string()]);
+        assert!(
+            embedded_tool_protocol_envelope_mentions_known_tool(text, &known),
+            "the complete shell envelope must be detected despite the inactive stub"
+        );
+        // The stub alone, naming an inactive tool, stays undetected.
+        let stub_only =
+            "Running now: {\"tool_name\":\"weather\",\"tool_code\":\"print(weather())\"}";
+        assert!(!embedded_tool_protocol_envelope_mentions_known_tool(
+            stub_only, &known
+        ));
+    }
+
+    #[test]
     fn tool_result_echo_stays_inert() {
         let text = "The provider then answers with {\"tool_call_id\":\"call_1\",\"content\":\"file contents here\"} on the wire.";
         let (visible, calls) = parse_tool_calls(text);
@@ -5140,6 +5195,51 @@ mod tests {
             parsed.arguments["sub_resource"],
             serde_json::json!("messages")
         );
+    }
+
+    #[test]
+    fn flat_arguments_belong_to_the_explicit_tool_call() {
+        let response = r#"<tool_call>
+{"name":"default_api.file_write","call_id":"a","content":"[1,2]\n</tool_call>","path":"tasks.md"}
+</tool_call>
+<tool_call>{"name":"custom","type":"function","tool_call_id":"b","options":{"limit":2},"enabled":false}</tool_call>"#;
+        let (text, calls) = parse_tool_calls(response);
+        assert!(text.is_empty());
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "file_write");
+        assert_eq!(calls[0].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"path": "tasks.md", "content": "[1,2]\n</tool_call>"})
+        );
+        assert_eq!(calls[1].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(
+            calls[1].arguments,
+            serde_json::json!({"options": {"limit": 2}, "enabled": false})
+        );
+    }
+
+    #[test]
+    fn flat_arguments_do_not_override_explicit_arguments_or_promote_unmarked_json() {
+        for response in [
+            r#"<tool_call>{"name":"file_read","arguments":{},"path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","parameters":{},"path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","id":"a"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","function":{"name":"file_read"},"path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"tool_calls":[{"name":"file_read"}],"path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","description":"example","path":"ignored"}</tool_call>"#,
+            r#"<tool_call>{"name":"file_read","tool_call_id":"a","content":"result","path":"ignored"}</tool_call>"#,
+            r#"{"name":"file_read","path":"ignored"}"#,
+            r#"<tool_call>{"name":"file_read","path":"ignored"}"#,
+            r#"<tool_call>example: {"name":"file_read","path":"ignored"}</tool_call>"#,
+        ] {
+            let (_, calls) = parse_tool_calls(response);
+            assert_eq!(calls.len(), 1, "{response}");
+            assert_eq!(calls[0].arguments, serde_json::json!({}), "{response}");
+        }
+        let (_, calls) =
+            parse_tool_calls(r#"<tools>{"name":"file_read","path":"ignored"}</tools>"#);
+        assert!(calls.is_empty());
     }
 
     #[test]

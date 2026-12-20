@@ -649,6 +649,9 @@ async fn parse_token_response(response: reqwest::Response) -> Result<TokenSet> {
         expires_at,
         token_type: token.token_type,
         scope: token.scope,
+        dpop_private_key_pkcs8: None,
+        oauth_client_id: None,
+        oauth_client_secret: None,
     })
 }
 
@@ -707,6 +710,9 @@ async fn import_codex_auth_profile_inner(
         expires_at,
         token_type: Some("Bearer".to_string()),
         scope: None,
+        dpop_private_key_pkcs8: None,
+        oauth_client_id: None,
+        oauth_client_secret: None,
     };
 
     let account_id = imported

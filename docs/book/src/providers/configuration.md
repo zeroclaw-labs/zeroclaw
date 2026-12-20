@@ -21,7 +21,8 @@ Almost every family also takes the shared fields from `ModelProviderConfig`:
 - `extra_headers`: extra HTTP headers for custom gateways or auth bridges.
 - `fallback_models`: alternate model IDs on the same provider alias.
 - `fallback`: ordered list of other dotted provider aliases to try after this alias fails.
-- `wire_api`, `native_tools`, `provider_extra`, `think`, `thinking_passthrough`, and `chat_template_kwargs`: advanced protocol and request-body overrides.
+- `wire_api`, `provider_extra`, `think`, `thinking_passthrough`, and `chat_template_kwargs`: advanced protocol and request-body overrides.
+- `native_tools`: override native tool support for families using the shared OpenAI-compatible chat-completions builder. Explicit `true` enables native tools and `false` selects text-fallback; unset retains the family default. Groq and Custom chat-completions aliases default to text-fallback, so endpoints and models that accept OpenAI `tools` payloads need `native_tools = true`. Providers using `wire_api = "responses"` ignore this setting and retain native tool support. Hailo-Ollama does not support native tool calling and rejects `true` (see [Custom Providers](./custom.md#native-tool-calling)).
 - `vision`: override the provider's image-input (vision) capability. Leave unset to use the family's built-in default. Set `false` for a text-only model served by a vision-capable family (for example, a text model behind llama.cpp) so image messages route to a configured `[multimodal] vision_model_provider` instead of erroring; set `true` to force it on. Without a configured vision provider, a non-vision turn proceeds with media markers replaced by a placeholder when none of the latest user message's image references pass the existence, data-URI-structure, or remote-fetch-policy checks (a missing file, a malformed data URI, or a remote URL while `multimodal.allow_remote_fetch` is off). A local path counts only when it is absolute, allowed by the agent's filesystem policy (the same check the file tools apply), and exists as a file; paths the policy rejects are never probed. If any reference does pass, the turn still fails with the vision capability error. The resolvability check evaluates at most 16 absolute local-path markers per turn; for those, the policy check and the existence probe run together on a blocking thread, off the async executor. A message with more such markers treats the rest as resolvable without any check, so an oversized message fails toward the capability error instead of a silent degrade.
 - `tool_result_image_policy`: handling for images attached to native `role = "tool"` results sent to compatible chat-completions providers. A tool result's images are declared in an `attachments` array beside the result text in the tool-result carrier, never recovered from the result text itself, so literal marker syntax in a tool's output is just text. Defaults to `"relocate"`: the declared image is kept but moved into a following `role = "user"` message, so endpoints that reject image parts in a tool result (HTTP 400) still receive it with no per-provider config; verified against opencode zen (mimo-v2.5) and llama.cpp. Relocation places a user message directly after a tool message: if a backend's chat template rejects that order, fall back to `"image_url"` or `"omit"`. Set to `"image_url"` to send declared images as `image_url` parts inside the tool message, or to `"omit"` to drop them and append a fixed notice. The policy reads the `attachments` array of native carriers only; a legacy tool result (no array key) passes verbatim under all settings, because it declares nothing and its body is text. This does not change direct user images or OpenAI Responses providers.
 - `cache_passthrough`: opt into Anthropic prompt caching on chat-completions gateways that translate to the Anthropic Messages API. Adds at most two `cache_control` breakpoints per request and surfaces gateway-reported cache reads in token usage. Default `false`, requests unchanged. Requires route qualification before production use; see [Prompt cache passthrough](#prompt-cache-passthrough-chat-completions-gateways).
@@ -258,12 +259,14 @@ output headroom. The fields have separate owners:
 - `runtime_profiles.astra.max_tool_iterations` limits the agentic tool loop, while `max_history_messages` separately bounds retained complete user turns, including their tool exchanges. The channel sender cache retains its separate row-based limit.
 - `runtime.reasoning_effort` is the global provider-facing reasoning level.
   ZeroClaw currently accepts `minimal`, `low`, `medium`, `high`, and `xhigh`.
-  Astra's public API accepts `low`, `medium`, `high`, `xhigh`, and `max`, so use
-  a shared value until [max reasoning support](https://github.com/zeroclaw-labs/zeroclaw/issues/10705)
-  lands.
+  A runtime profile with `thinking.native_thinking = true` can override it
+  per request, including mapping `max` to the model's highest supported
+  effort. Literal global `max` validation remains separate:
+  [#10705](https://github.com/zeroclaw-labs/zeroclaw/issues/10705).
 
-Do not set provider `temperature` for Astra. The Responses adapter forwards a
-configured value and does not repair unsupported sampling parameters. Keep API
+Do not set provider `temperature` for Astra on the global/default path. That
+path forwards a configured value. A successfully mapped profile reasoning
+effort omits optional temperature when reasoning is enabled. Keep API
 validation errors distinct from account, usage-tier, region, or backend access
 restrictions.
 
@@ -289,6 +292,128 @@ active-response steering in
 programmatic tool calling in
 [#10707](https://github.com/zeroclaw-labs/zeroclaw/issues/10707). These are
 proposals until their ZeroClaw implementations and provider routes are verified.
+
+## Per-profile native reasoning effort (OpenAI)
+
+Use the existing thinking configuration to select native effort per runtime
+profile. No configuration migration is required:
+
+```toml
+[runtime_profiles.fast.thinking]
+default_level = "low"
+native_thinking = true
+
+[runtime_profiles.deep.thinking]
+default_level = "max"
+native_thinking = true
+```
+
+Profiles can share the same `openai` provider alias and endpoint. With native
+thinking enabled, the selected level overrides the global reasoning effort for
+that request. Otherwise, the provider's existing global/default behavior stays
+in effect. CLI turns use an inline directive when present, then the profile
+default. Channels use an inline directive, then the session override, then the
+profile default. Resetting a channel session restores its profile default.
+Direct Agent/RPC turns use the profile default resolved
+when the Agent is constructed. Recreate or reconnect existing Agent/RPC
+sessions after changing those defaults. This does not add directives or session
+overrides to that surface.
+
+Mapping takes place after routing and fallback select the actual model:
+
+| Profile level | Native effort |
+| --- | --- |
+| `off` | `none`, or the lowest supported effort |
+| `minimal`, `low`, `medium`, `high` | Matching effort, otherwise the next supported higher effort, capped at the maximum |
+| `max` | Highest supported effort |
+
+All six levels propagate independently of token budgets. Existing prompt and
+temperature selection, other providers' native budgets, and configuration
+serialization retain their behavior. On OpenAI wire requests that successfully
+map to enabled reasoning, the adapter omits optional temperature to avoid an
+unsupported sampling parameter. Mapping to `none` preserves temperature.
+
+This applies to the OpenAI family's Responses API, native Chat Completions and
+Codex subscription route, including OpenAI aliases with endpoint overrides.
+Responses sends `reasoning.effort`; Chat Completions sends `reasoning_effort`.
+Azure, `custom`, other compatible providers and other vendors sharing these
+adapters retain their existing behavior and raw-body override precedence.
+
+Capabilities use exact verified model IDs and documented snapshots. Public API
+sets come from the [OpenAI model documentation](https://developers.openai.com/api/docs/models);
+the native Codex subscription endpoint discovers supported efforts from its
+account-scoped model catalog. If catalog discovery is unavailable or the model
+is absent, it uses the verified subscription sets from the
+[official Codex catalog](https://github.com/openai/codex/blob/6aaf2a86b198bb0ee8f9d995e79155ad5c7f6357/codex-rs/models-manager/models.json).
+Custom Codex endpoints use only the verified subscription sets. The public
+and subscription sets can differ for the same model ID. Catalog entries with
+no recognized fixed effort preserve the configured or default effort. Client
+modes such as `ultra` and `persistent` are excluded from profile-level mapping. Chat Completions with tools maps only verified combinations.
+For models such as GPT-5.4, GPT-5.5, and GPT-5.6 that limit Chat Completions
+tools to `reasoning_effort = "none"`, this is the only mapped effort when
+tools are present. Use `wire_api = "responses"` to combine tools and reasoning.
+See the [OpenAI migration guide](https://developers.openai.com/api/docs/guides/migrate-to-responses#additional-differences).
+On the public API, GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol map `off`
+to `low`. Use Responses for tool calling. See the
+[OpenAI deployment checklist](https://developers.openai.com/api/docs/guides/deployment-checklist).
+The GPT-6.3 Astra mapping uses fixed reasoning levels from the
+[OpenAI model specification](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+and the
+[Codex model catalog](https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/codex-rs/models-manager/models.json).
+Account access is still required independently of the capability mapping.
+
+Unknown/non-reasoning models, undocumented suffixes and unsupported API/tool
+combinations preserve global/default behavior. An INFO diagnostic reports
+`requested_level`, selected provider/model, `effective_effort`, `outcome =
+"unmapped"` and the reason. DEBUG diagnostics report exact/substituted mappings
+and whether a configured global effort was overridden. Diagnostics contain an
+endpoint-override boolean, never the endpoint URL or request content.
+
+The level follows tool rounds, summaries, recovery and streaming requests.
+Independent delegates use their target profile, including its native opt-out;
+bounded delegates inherit the caller level, including background and parallel
+workers. A live SOP step that switches agents uses the executing agent's profile
+level and native-thinking setting. A step on the same agent keeps the caller's
+level. Both keep the caller's native token budget.
+
+Single-call delegates carry only the level through their existing
+call path. They add no prompt, temperature or token-budget policy. Auxiliary
+one-shot calls do not inherit the turn's native level. Direct Agent response
+caching is bypassed for every explicit native override, including budgetless
+levels, to prevent cross-profile reuse. This applies to direct Agent and RPC
+turns even when the selected provider or model ignores the profile's native
+thinking level. A turn that would otherwise hit the response cache can make
+an extra provider request, increasing latency and potentially incurring
+additional token charges.
+
+For RPC and gateway WebSocket sessions, native Anthropic Messages requests
+to Claude Sonnet 5.5 and Opus 5.5 also use the opted-in profile level.
+ZeroClaw sends it as `output_config.effort`. The `off`, `minimal`, and
+`low` levels use `low`, the lowest effort for these models. The
+`medium`, `high`, and `max` levels map directly. These models do not
+accept disabled thinking. See [Anthropic's effort guide](https://platform.claude.com/docs/en/build-with-claude/effort).
+
+This mapping leaves the prompt prefix, sampling temperature, and thinking
+block settings in their existing paths. Models outside this set retain
+their existing request settings. When a buffered request includes a
+server-side fallback outside this set, ZeroClaw leaves effort selection
+to the existing provider policy because the request has one effort value
+for all its candidates. Other routes, including gateway HTTP/SSE, ACP,
+Matrix, CLI, cron, and delegation, keep their existing behavior.
+
+Adding or changing top-level effort can invalidate existing Anthropic
+prompt-cache entries even when the system prefix stays byte-identical.
+Keep the level stable across cached turns where possible.
+
+To roll back per-profile effort, set `native_thinking = false` on the affected
+profile. This restores the global/default wire behavior without changing the
+profile's configured level. Apply the change through the runtime's existing
+reload or restart lifecycle, including recreating existing Agent/RPC sessions.
+The same toggle controls existing native token budgets for other providers.
+For a mixed-provider profile, revert the feature if those budgets must remain
+enabled while restoring the previous OpenAI behavior.
+Reverting the feature also requires reverting Rust
+request-constructor updates described in the [custom-provider guide](./custom.md#rust-request-construction).
 
 ## Container-friendly overrides
 
@@ -337,9 +462,11 @@ used for backward compatibility.
 
 ## Native thinking display (Anthropic)
 
-`agent.thinking.display` controls how Anthropic extended thinking is
-delivered when native thinking is enabled (`agent.thinking.native_thinking
-= true`). Accepted values:
+Set `display` in `[runtime_profiles.<profile>.thinking]` to control how
+Anthropic extended thinking is delivered. Select that profile with
+`runtime_profile` in the agent's `[agents.<alias>]` table. The display
+setting applies when `native_thinking = true` and the selected thinking
+level has a native token budget (`high` or `max`). Accepted values:
 
 - `off` (default): no `display` field is sent; requests are byte-identical
   to earlier ZeroClaw versions and thinking requests use the non-streaming
@@ -355,10 +482,15 @@ delivered when native thinking is enabled (`agent.thinking.native_thinking
 - `summarized`: same streaming behavior, requesting summarized thinking.
 
 ```toml
-[agent.thinking]
+[runtime_profiles.deep.thinking]
+default_level = "high"
 native_thinking = true
 display = "updates"
 ```
+
+Set `runtime_profile = "deep"` in an existing agent entry to use this
+example. If the agent already selects a runtime profile, put the
+thinking settings in that profile instead.
 
 The setting requires an Anthropic account enrolled in the
 `thinking-display-updates` beta; without enrollment the API rejects the

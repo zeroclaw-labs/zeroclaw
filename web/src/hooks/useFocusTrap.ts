@@ -41,7 +41,7 @@ export interface UseFocusTrapOptions {
 }
 
 /**
- * Shared modal focus trap for AgentDrawer / AliasPromptDialog / DoctorFixModal
+ * Shared modal focus trap for AgentDrawer / DoctorFixModal
  * (ui/ConfirmDialog keeps an equivalent effect of its own). While `enabled`:
  *
  * - remembers `document.activeElement` on enable and restores focus to it on

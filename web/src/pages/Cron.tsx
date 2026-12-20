@@ -180,8 +180,10 @@ function RunHistoryPanel({ jobId, refreshKey = 0 }: { jobId: string; refreshKey?
 export default function Cron() {
   const [jobs, setJobs] = useState<CronJob[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [expandedJob, setExpandedJob] = useState<string | null>(null);
   const [triggering, setTriggering] = useState<string | null>(null);
   const [toggling, setToggling] = useState<string | null>(null);
@@ -289,7 +291,7 @@ export default function Cron() {
 
   const fetchJobs = () => {
     setLoading(true);
-    getCronJobs().then(setJobs).catch((err) => setError(err.message)).finally(() => setLoading(false));
+    getCronJobs().then(setJobs).catch((err) => setLoadError(err.message)).finally(() => setLoading(false));
   };
 
   const fetchSettings = () => {
@@ -459,13 +461,19 @@ export default function Cron() {
   };
 
   const handleDelete = async (id: string) => {
+    if (deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
     try {
       await deleteCronJob(id);
       setJobs((prev) => prev.filter((j) => j.id !== id));
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t('cron.delete_error'));
+      const label = t('cron.delete_error');
+      const detail = err instanceof Error ? err.message : '';
+      setDeleteError(detail ? `${label}: ${detail}` : label);
     } finally {
-      setConfirmDelete(null);
+      setConfirmDelete((current) => (current === id ? null : current));
+      setDeleting(false);
     }
   };
 
@@ -540,11 +548,11 @@ export default function Cron() {
     }
   };
 
-  if (error) {
+  if (loadError) {
     return (
       <div className="p-6">
         <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-4 text-sm text-status-error">
-          {t('cron.load_error')}: {error}
+          {t('cron.load_error')}: {loadError}
         </div>
       </div>
     );
@@ -979,6 +987,15 @@ export default function Cron() {
         </div>
       )}
 
+      {deleteError && (
+        <div role="alert" className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error flex items-start justify-between gap-3">
+          <span className="whitespace-pre-wrap break-words">{deleteError}</span>
+          <Button variant="ghost" size="sm" className="shrink-0" onClick={() => setDeleteError(null)} aria-label={t('cron.dismiss')}>
+            <X className="h-4 w-4" />
+          </Button>
+        </div>
+      )}
+
       {/* Inline trigger-error banner — keeps the cron table mounted on failed manual runs */}
       {triggerError && (
         <div role="alert" className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error flex items-start justify-between gap-3">
@@ -1132,7 +1149,8 @@ export default function Cron() {
                             <button
                               type="button"
                               onClick={() => handleDelete(job.id)}
-                              className="text-xs font-medium text-status-error cursor-pointer hover:underline"
+                              disabled={deleting}
+                              className="text-xs font-medium text-status-error cursor-pointer hover:underline disabled:cursor-wait disabled:no-underline disabled:opacity-60"
                             >
                               {t('cron.yes')}
                             </button>
