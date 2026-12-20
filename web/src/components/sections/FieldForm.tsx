@@ -878,6 +878,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     const { discardGeneration, reconcileSavedInputs, subscribeToSave } = configDraft;
     const [entries, setEntries] = useState<ListResponseEntry[]>([]);
     const loadVersion = useRef(0);
+    const pendingSectionReadbacks = useRef(new Map<number, Set<string>>());
     const [saveFailure, setSaveFailure] = useState<{
       message: string;
       field?: ConfigApiError;
@@ -991,6 +992,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           baselineCurrent.current = true;
           if (save) {
             // Both outcomes are ordered by their PATCH submissions, not their responses.
+            for (const [submittedAt, refreshedPaths] of pendingSectionReadbacks.current) {
+              if (submittedAt < save.submittedAt) {
+                for (const path of save.paths) refreshedPaths.add(path);
+              }
+            }
             setSaveFailure((failure) =>
               failure && failure.submittedAt < save.submittedAt &&
                 failure.paths.every((path) => save.paths.has(path))
@@ -1135,6 +1141,8 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
 
       const authority = captureConfigWarningAuthority();
       const submittedAt = configDraft.nextSaveSequence();
+      const refreshedPaths = new Set<string>();
+      pendingSectionReadbacks.current.set(submittedAt, refreshedPaths);
       try {
         const resp = await configDraft.saveOps(ops, (committed) => {
           setSaveWarnings(authority.isCurrent() ? (committed.warnings ?? []) : []);
@@ -1144,24 +1152,29 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         onSaved?.();
         return true;
       } catch (e) {
+        const rejectedPath = e instanceof ApiError ? e.envelope.path : undefined;
+        const paths = rejectedPath ? [rejectedPath] : ops.map(({ path }) => path);
+        // A newer applied readback may have won before this rejection arrived.
+        if (paths.every((path) => refreshedPaths.has(path))) return false;
         if (e instanceof ApiError) {
           const env = e.envelope;
           const detail = env.path ? ` (${t("fieldform.field_label")}: ${env.path})` : "";
           setSaveFailure({
             message: `${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message}${detail}`,
             field: env.path ? env : undefined,
-            paths: env.path ? [env.path] : ops.map(({ path }) => path),
+            paths,
             submittedAt,
           });
         } else {
           setSaveFailure({
             message: `${t("fieldform.save_failed_prefix")}${e instanceof Error ? e.message : String(e)}`,
-            paths: ops.map(({ path }) => path),
+            paths,
             submittedAt,
           });
         }
         return false;
       } finally {
+        pendingSectionReadbacks.current.delete(submittedAt);
         authority.dispose();
         setSaving(false);
       }
