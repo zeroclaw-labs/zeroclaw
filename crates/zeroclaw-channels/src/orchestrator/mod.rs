@@ -10,6 +10,7 @@ pub mod media_pipeline;
 pub mod mqtt;
 #[cfg(test)]
 mod turn_characterization;
+mod turn_deadline;
 mod turn_progress;
 
 // Channel types imported directly from source crates (no shim files)
@@ -127,7 +128,7 @@ use zeroclaw_runtime::agent::execution_tree_budget::ExecutionTreeBudget;
 use zeroclaw_runtime::agent::loop_::{
     LoopKnobs, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs,
     ToolLoop, append_pinned_mcp_section, apply_text_tool_prompt_policy,
-    build_tool_instructions_from_specs, is_model_switch_requested, run_tool_call_loop,
+    build_tool_instructions_from_specs, is_model_switch_requested, is_thinking_status_text,
     scope_session_key, scope_thread_id, scrub_credentials,
 };
 use zeroclaw_runtime::agent::system_prompt::build_skills_prompt_with_effective_tools;
@@ -2807,6 +2808,13 @@ fn normalize_cached_channel_turns(turns: Vec<ChatMessage>) -> Vec<ChatMessage> {
             }
             // Interrupted channel turns can produce consecutive user messages
             // (no assistant persisted yet). Merge instead of dropping.
+            (false, "user")
+                if normalized.last().is_some_and(|previous| {
+                    previous.role == "user" && previous.content.starts_with("[Tool results]\n")
+                }) =>
+            {
+                normalized.push(turn);
+            }
             (false, "user") | (true, "assistant") => {
                 if let Some(last_turn) = normalized.last_mut()
                     && !turn.content.is_empty()
@@ -2836,11 +2844,7 @@ fn provider_ready_cached_turns(turns: Vec<ChatMessage>) -> Vec<ChatMessage> {
     // Strip stale tool_result blocks from cached turns so the LLM never
     // sees a `<tool_result>` without a preceding `<tool_call>`, which
     // causes hallucinated output on subsequent heartbeat ticks or sessions.
-    for turn in &mut turns {
-        if turn.content.contains("<tool_result") {
-            turn.content = strip_tool_result_content(&turn.content);
-        }
-    }
+    strip_orphan_prompt_tool_results(&mut turns);
 
     // Strip [Used tools: ...] prefixes from cached assistant turns so the
     // LLM never sees (and reproduces) this internal summary format.
@@ -4999,6 +5003,45 @@ fn resync_sender_history_after_trim(
     true
 }
 
+/// Runtime-generated user prompts (for example a tools-free closeout) are
+/// part of this turn's delta, not a new inbound boundary. Resync only the
+/// retained base through the original inbound; its tool results are appended
+/// once from the delta below. Prompt-format tool results are not user turns.
+fn channel_history_before_turn_delta<'a>(
+    history: &'a [ChatMessage],
+    delta: &[ChatMessage],
+    memory: Option<(usize, &str)>,
+) -> &'a [ChatMessage] {
+    // Count occurrences in the canonical current-turn delta, rather than
+    // excluding every user message with the same text. An inbound may itself
+    // contain exactly the text of a runtime-generated prompt.
+    let mut generated_users = std::collections::HashMap::<&str, usize>::new();
+    for (index, message) in delta.iter().enumerate() {
+        if message.role == "user" && !is_paired_prompt_tool_result(delta, index) {
+            *generated_users.entry(message.content.as_str()).or_default() += 1;
+        }
+    }
+    let inbound = history.iter().enumerate().rposition(|(index, message)| {
+        let content = memory
+            .filter(|(target_index, _)| *target_index == index)
+            .and_then(|(_, prefix)| message.content.strip_prefix(prefix))
+            .unwrap_or(&message.content);
+        if message.role != "user"
+            || is_paired_prompt_tool_result_with_content(history, index, content)
+        {
+            return false;
+        }
+        if let Some(remaining) = generated_users.get_mut(content)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return false;
+        }
+        true
+    });
+    &history[..inbound.map_or(history.len().min(1), |index| index + 1)]
+}
+
 /// Resync the cache and durable transcript to the tool-call loop's trimmed
 /// `history` working buffer when the loop changed the breadcrumb or dropped
 /// prior turns, and report whether that resync could be confirmed.
@@ -5028,7 +5071,13 @@ fn resync_history_after_trim_or_evict_cache(
     outgoing_user_turn_raw_content: Option<&str>,
     outgoing_user_turn_composed_content: Option<&str>,
 ) -> bool {
-    let last_user_idx = history.iter().rposition(|m| m.role == "user").unwrap_or(0);
+    let last_user_idx = history
+        .iter()
+        .enumerate()
+        .rposition(|(index, message)| {
+            message.role == "user" && !is_paired_prompt_tool_result(history, index)
+        })
+        .unwrap_or(0);
     let retained_prior_turns = if last_user_idx >= 1 {
         &history[1..=last_user_idx]
     } else {
@@ -5106,6 +5155,11 @@ fn resync_history_after_trim_or_evict_cache(
     !reconciled
 }
 
+fn is_paired_prompt_tool_result(history: &[ChatMessage], index: usize) -> bool {
+    history.get(index).is_some_and(|message| {
+        is_paired_prompt_tool_result_with_content(history, index, &message.content)
+    })
+}
 /// Longest reply still taken as quiet: the sentinel and a short reason.
 const QUIET_REPLY_MAX_CHARS: usize = 160;
 
@@ -5119,31 +5173,47 @@ fn is_quiet_reply(response: &str) -> bool {
         && !text.contains('\n')
 }
 
-/// Extract tool-call (assistant with tool_call content) and tool-result
-/// messages from the current turn in the LLM history, excluding the final
-/// assistant text response.  "Current turn" = everything after the last
-/// user-role message.
-fn extract_current_turn_tool_messages(history: &[ChatMessage]) -> Vec<ChatMessage> {
-    // Find the index of the last user message — tool messages for the
-    // current turn come after it.
-    let last_user_idx = history.iter().rposition(|m| m.role == "user").unwrap_or(0);
+fn is_paired_prompt_tool_result_with_content(
+    history: &[ChatMessage],
+    index: usize,
+    content: &str,
+) -> bool {
+    history.get(index).is_some_and(|message| {
+        message.role == "user"
+            && zeroclaw_api::tool_carrier::is_prompt_tool_carrier(content)
+            && index
+                .checked_sub(1)
+                .and_then(|i| history.get(i))
+                .is_some_and(|previous| {
+                    previous.role == "assistant"
+                        && zeroclaw_tool_call_parser::contains_parseable_tool_call(
+                            &previous.content,
+                        )
+                })
+    })
+}
 
-    let tail = &history[last_user_idx + 1..];
-    if tail.is_empty() {
-        return Vec::new();
+fn strip_orphan_prompt_tool_results(history: &mut [ChatMessage]) {
+    for index in 0..history.len() {
+        if history[index].content.contains("<tool_result")
+            && !is_paired_prompt_tool_result(history, index)
+        {
+            history[index].content = strip_tool_result_content(&history[index].content);
+        }
     }
+}
 
-    // Everything except the very last assistant message (which is the
-    // final text response that gets stored separately).
-    let end = if tail.last().is_some_and(|m| m.role == "assistant") {
-        tail.len() - 1
+/// Project a completed canonical turn without duplicating its final reply.
+/// Prompt-mode tool results are user messages; retain them verbatim.
+fn canonical_channel_tool_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let end = if messages.last().is_some_and(|m| m.role == "assistant") {
+        messages.len() - 1
     } else {
-        tail.len()
+        messages.len()
     };
-
-    tail[..end]
+    messages[..end]
         .iter()
-        .filter(|m| m.role == "assistant" || m.role == "tool")
+        .filter(|m| m.role != "system")
         .cloned()
         .collect()
 }
@@ -6976,6 +7046,38 @@ pub(crate) fn remap_confirmed_offset(confirmed_prefix: &str, frame: &str) -> usi
         .map_or(0, |i| i + 2)
 }
 
+/// Edit a streaming draft with the current answer plus the model's reasoning.
+///
+/// A failed edit is logged, never propagated: the draft is best-effort chrome
+/// and the final reply is delivered by `finalize_draft` regardless.
+///
+/// The reasoning is scanned with the configured outbound detector here, on the
+/// joined buffer rather than per delta: a credential split across deltas
+/// matches nothing on its own and only reconstructs once concatenated, so the
+/// complete text must cross the detector before it is rendered.
+async fn edit_draft_with_reasoning(
+    channel: &Arc<dyn Channel>,
+    reply_target: &str,
+    draft_id: &str,
+    answer: &str,
+    reasoning: &str,
+    leak_detection: &zeroclaw_config::schema::LeakDetectionConfig,
+    content_format: OutboundContentFormat,
+) {
+    let reasoning = redact_channel_outbound_leaks(reasoning, leak_detection, content_format);
+    if let Err(e) = channel
+        .update_draft_with_reasoning(reply_target, draft_id, answer, &reasoning)
+        .await
+    {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+            "Draft update failed"
+        );
+    }
+}
+
 /// Pump draft deltas to the channel transport, sanitizing every partial on the
 /// way out.
 ///
@@ -7036,6 +7138,8 @@ async fn run_draft_updater(
         turn_flush_narration,
         outbound_hooks,
         outbound_channel,
+        None,
+        zeroclaw_config::schema::StreamReasoningMode::Off,
         rx,
     )
     .await;
@@ -7058,10 +7162,16 @@ async fn run_draft_updater_with_leak_detection(
     turn_flush_narration: bool,
     outbound_hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     outbound_channel: String,
+    turn_routing: Option<(tools::TurnRoutingHandle, Option<bool>)>,
+    reasoning_mode: zeroclaw_config::schema::StreamReasoningMode,
     mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
     use zeroclaw_runtime::agent::loop_::StreamDelta;
     let mut accumulated = String::new();
+    // A Status/FlushBarrier creates the boundary between assistant text phases.
+    // Derive the current phase from the canonical accumulation rather than
+    // retaining a second text buffer for speculative speech.
+    let mut speech_phase_start = 0;
     // Watermark of narration already run through outbound policy this stream, so
     // a completed turn crosses the (non-idempotent) hook exactly once across the
     // `Status` and `FlushBarrier` events.
@@ -7071,6 +7181,9 @@ async fn run_draft_updater_with_leak_detection(
     // the raw accumulation) so a later turn cannot re-guard or rewrite an earlier
     // one.
     let mut owned_guarded = String::new();
+    // Model reasoning surfaced in the draft when the channel opted in. It is
+    // display-only and never enters the finalized reply.
+    let mut reasoning_buf = String::new();
     while let Some(event) = rx.recv().await {
         match event {
             // A lifecycle event is a typed signal, not assistant text, so it
@@ -7087,6 +7200,31 @@ async fn run_draft_updater_with_leak_detection(
                         "Draft lifecycle update failed"
                     );
                 }
+            }
+            // Reasoning-derived liveness tick. When the channel opted into
+            // reasoning it is rendered in the draft's reasoning slot instead of
+            // the generic legacy tool-status path.
+            StreamDelta::Status(text)
+                if reasoning_mode != zeroclaw_config::schema::StreamReasoningMode::Off
+                    && is_thinking_status_text(&text) =>
+            {
+                reasoning_buf.clear();
+                reasoning_buf.push_str(&text);
+                let visible = redact_channel_outbound_leaks(
+                    &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
+                    &leak_detection,
+                    content_format,
+                );
+                edit_draft_with_reasoning(
+                    &channel,
+                    &reply_target,
+                    &draft_id,
+                    &visible,
+                    &reasoning_buf,
+                    &leak_detection,
+                    content_format,
+                )
+                .await;
             }
             StreamDelta::Status(text) => {
                 // Publish the completed narration turn through outbound policy
@@ -7112,6 +7250,7 @@ async fn run_draft_updater_with_leak_detection(
                     )
                     .await;
                 }
+                speech_phase_start = accumulated.len();
                 let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
                 if let Err(e) = channel
                     .update_draft_progress(&reply_target, &draft_id, &visible)
@@ -7130,6 +7269,7 @@ async fn run_draft_updater_with_leak_detection(
             // Matrix has its own disclosure policy in
             // `run_matrix_single_message_draft_updater`.
             event @ (StreamDelta::ToolStart { .. } | StreamDelta::ToolComplete { .. }) => {
+                speech_phase_start = accumulated.len();
                 if let Some(text) = event.legacy_status() {
                     let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
                     if let Err(e) = channel
@@ -7148,12 +7288,107 @@ async fn run_draft_updater_with_leak_detection(
                     }
                 }
             }
-            // Provider reasoning is opt-in at each channel surface. The
-            // generic draft path has no such presentation policy, so it must
-            // not disclose it merely because the runtime now carries it.
-            StreamDelta::Reasoning(_) => {}
+            // Provider reasoning is opt-in at each channel surface. When the
+            // channel resolved a non-`off` mode the runtime only emits these
+            // deltas for it, and the channel renders them via
+            // `update_draft_with_reasoning`; the default implementation drops
+            // them and re-edits the plain answer.
+            StreamDelta::Reasoning(text) => {
+                if reasoning_mode != zeroclaw_config::schema::StreamReasoningMode::Off {
+                    reasoning_buf.push_str(&scrub_credentials(&zeroclaw_runtime::security::scrub(
+                        &text,
+                    )));
+                    let visible = redact_channel_outbound_leaks(
+                        &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
+                        &leak_detection,
+                        content_format,
+                    );
+                    edit_draft_with_reasoning(
+                        &channel,
+                        &reply_target,
+                        &draft_id,
+                        &visible,
+                        &reasoning_buf,
+                        &leak_detection,
+                        content_format,
+                    )
+                    .await;
+                }
+            }
             StreamDelta::Text(text) => {
                 accumulated.push_str(&text);
+                // Hooks can make non-idempotent decisions about a completed
+                // response. Do not disclose speculative text to a TTS provider
+                // before that decision; finalization will synthesize it instead.
+                // No route uses the sender verdict; an explicit mirror route instead
+                // falls back to the adapter's chat preference, just as final delivery does.
+                use zeroclaw_config::multi_agent::OutputModality;
+                let voice_override = turn_routing.as_ref().and_then(|(routing, sender_voice)| {
+                    let routes = routing.lock().unwrap_or_else(|error| error.into_inner());
+                    match routes.last() {
+                        None => *sender_voice,
+                        Some(route)
+                            if route.channel.as_deref().is_some_and(|ch| !ch.is_empty())
+                                || route
+                                    .recipient
+                                    .as_deref()
+                                    .is_some_and(|r| r != reply_target) =>
+                        {
+                            Some(false)
+                        }
+                        Some(route) => match route.modality {
+                            OutputModality::Text => Some(false),
+                            OutputModality::Voice => Some(true),
+                            OutputModality::Mirror => None,
+                        },
+                    }
+                });
+                if outbound_hooks.is_none() {
+                    let phase = accumulated.get(speech_phase_start..).unwrap_or_default();
+                    let mut speech = if voice_override != Some(false) {
+                        redact_channel_outbound_leaks(
+                            &sanitize_streaming_draft_text(phase, &known_tool_names),
+                            &leak_detection,
+                            content_format,
+                        )
+                    } else {
+                        // An explicit text route also cancels any older speculation.
+                        String::new()
+                    };
+                    // TTS requests cannot be recalled when a later chunk closes a PEM block.
+                    if leak_detection.enabled {
+                        zeroclaw_runtime::security::LeakDetector::hold_unfinished_private_keys(
+                            &mut speech,
+                        );
+                    }
+                    // The display sanitizer trims trailing whitespace, but the
+                    // speech segmenter needs the observed sentence/paragraph
+                    // delimiter. Restore only this structural whitespace, never
+                    // any stripped or redacted content.
+                    if !speech.is_empty() {
+                        speech.truncate(speech.trim_end().len());
+                        speech.push_str(phase.strip_prefix(phase.trim_end()).unwrap_or_default());
+                    }
+                    if let Err(error) = channel
+                        .prepare_voice_draft(
+                            &reply_target,
+                            &draft_id,
+                            &speech,
+                            voice_override == Some(true),
+                        )
+                        .await
+                    {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                            "Voice draft preparation failed"
+                        );
+                    }
+                }
                 let visible = redact_channel_outbound_leaks(
                     &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
                     &leak_detection,
@@ -7163,7 +7398,20 @@ async fn run_draft_updater_with_leak_detection(
                 // retaining the raw accumulation here could reintroduce a
                 // protocol payload during finalization.
                 *streamed_text.lock().unwrap_or_else(|e| e.into_inner()) = visible.clone();
-                if let Err(e) = channel
+                if reasoning_mode != zeroclaw_config::schema::StreamReasoningMode::Off
+                    && !reasoning_buf.is_empty()
+                {
+                    edit_draft_with_reasoning(
+                        &channel,
+                        &reply_target,
+                        &draft_id,
+                        &visible,
+                        &reasoning_buf,
+                        &leak_detection,
+                        content_format,
+                    )
+                    .await;
+                } else if let Err(e) = channel
                     .update_draft(&reply_target, &draft_id, &visible)
                     .await
                 {
@@ -7199,6 +7447,7 @@ async fn run_draft_updater_with_leak_detection(
                     )
                     .await;
                 }
+                speech_phase_start = accumulated.len();
                 StreamDelta::ack_flush_barrier(&ack);
             }
         }
@@ -9042,6 +9291,48 @@ fn matrix_single_message_streaming_enabled(
     matrix_single_message_streaming_enabled_for_config(ctx.prompt_config.as_ref(), msg)
 }
 
+/// Effective reasoning visibility for a message's channel.
+///
+/// Matrix keeps its historical `single_message` gate, which the caller applies.
+/// Telegram and Slack opt in through their per-alias `stream_reasoning` field,
+/// which is only effective while that alias actually streams an editable draft
+/// (`stream_mode = "partial"` / `stream_drafts = true`); with any other mode the
+/// setting is inert. Every other channel is `Off`.
+fn stream_reasoning_for_config(
+    config: &zeroclaw_config::schema::Config,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> zeroclaw_config::schema::StreamReasoningMode {
+    use zeroclaw_config::schema::{StreamMode, StreamReasoningMode};
+    let Some(alias) = msg.channel_alias.as_deref() else {
+        return StreamReasoningMode::Off;
+    };
+    match msg.channel.as_str() {
+        "telegram" => config
+            .channels
+            .telegram
+            .get(alias)
+            .map_or(StreamReasoningMode::Off, |cfg| {
+                if cfg.stream_mode == StreamMode::Partial {
+                    cfg.stream_reasoning
+                } else {
+                    StreamReasoningMode::Off
+                }
+            }),
+        "slack" => config
+            .channels
+            .slack
+            .get(alias)
+            .map_or(StreamReasoningMode::Off, |cfg| {
+                if cfg.stream_drafts {
+                    cfg.stream_reasoning
+                } else {
+                    StreamReasoningMode::Off
+                }
+            }),
+        _ => StreamReasoningMode::Off,
+    }
+}
+
 fn matrix_stream_reasoning_for_config(
     config: &zeroclaw_config::schema::Config,
     msg: &zeroclaw_api::channel::ChannelMessage,
@@ -10566,6 +10857,11 @@ async fn process_channel_message_body(
 
     let matrix_single_message_streaming =
         matrix_single_message_streaming_enabled(ctx.as_ref(), &msg);
+    // Resolve reasoning visibility from the canonical live config, not the
+    // startup snapshot, so a published change reaches the next message without
+    // rebuilding the channels. The channels resolve it live as well; this read
+    // only decides whether the runtime emits reasoning deltas for the turn.
+    let stream_reasoning = stream_reasoning_for_config(&ctx.live_config.read(), &msg);
     let mut matrix_single_message_typing_scope = if matrix_single_message_streaming {
         target_channel.as_ref().map(|channel| {
             start_matrix_single_message_typing_scope(Arc::clone(channel), msg.reply_target.clone())
@@ -10947,6 +11243,13 @@ async fn process_channel_message_body(
     // finalize the same cumulative stream they used for paragraph offsets.
     // Other draft modes still finalize the canonical response unchanged.
     let streamed_draft_text = Arc::new(Mutex::new(String::new()));
+    // Fresh per-turn routing handle, scoped into TURN_ROUTING for the duration of
+    // the tool-call loop below. Allocating per turn (rather than clearing a shared
+    // handle) keeps concurrent same-agent turns from reading each other's routes.
+    let turn_routing: tools::TurnRoutingHandle =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let sender_voice = sender_prefers_voice(&ctx, &msg);
     let draft_updater = if use_draft_streaming {
         // Partial: accumulate text and edit a single draft message.
         if let (Some(rx), Some(draft_id_ref), Some(channel_ref)) = (
@@ -10994,6 +11297,7 @@ async fn process_channel_message_body(
                 let streamed_draft_text = Arc::clone(&streamed_draft_text);
                 let leak_detection = ctx.prompt_config.security.leak_detection.clone();
                 let content_format = turn_outbound_content_format(&ctx, &channel_composite);
+                let draft_routing = (Arc::clone(&turn_routing), sender_voice);
                 Some(zeroclaw_spawn::spawn!(async move {
                     let _lease = draft_lease;
                     run_draft_updater_with_leak_detection(
@@ -11007,6 +11311,8 @@ async fn process_channel_message_body(
                         turn_flush_narration,
                         outbound_hooks,
                         outbound_channel,
+                        Some(draft_routing),
+                        stream_reasoning,
                         rx,
                     )
                     .await;
@@ -11117,10 +11423,7 @@ async fn process_channel_message_body(
     });
     let notify_observer_flag = Arc::clone(&notify_observer);
 
-    enum LlmExecutionResult {
-        Completed(Result<Result<String, anyhow::Error>, tokio::time::error::Elapsed>),
-        Cancelled,
-    }
+    use turn_deadline::Outcome as LlmExecutionResult;
 
     let scale_cap = ctx
         .pacing
@@ -11139,12 +11442,6 @@ async fn process_channel_message_body(
             .with_attrs(::serde_json::json!({"elapsed_before_llm_ms": elapsed_before_llm_ms})),
         "starting LLM call"
     );
-    // Fresh per-turn routing handle, scoped into TURN_ROUTING for the duration of
-    // the tool-call loop below. Allocating per turn (rather than clearing a shared
-    // handle) keeps concurrent same-agent turns from reading each other's routes.
-    let turn_routing: tools::TurnRoutingHandle =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-
     let tool_receipts_collector: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let receipt_scope = ctx.receipt_generator.as_ref().map(|generator| {
@@ -11156,6 +11453,11 @@ async fn process_channel_message_body(
     let mut loop_knobs = LoopKnobs::default();
     if matrix_single_message_streaming {
         loop_knobs.draft_reasoning = matrix_stream_reasoning(ctx.as_ref(), &msg);
+    } else if stream_reasoning != zeroclaw_config::schema::StreamReasoningMode::Off {
+        // `full` needs the runtime to emit raw reasoning deltas; `status`
+        // already rides the default liveness tick, and `off` is enforced by
+        // the channel's own render gate.
+        loop_knobs.draft_reasoning = stream_reasoning;
     }
     let turn_id = uuid::Uuid::new_v4().to_string();
     // This frame owns the turn id and the model-switch retry below, so it
@@ -11200,9 +11502,15 @@ async fn process_channel_message_body(
         ctx.prompt_config
             .effective_max_execution_tree_iterations(&ctx.agent_alias),
     );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_budget_secs);
+    let mut completed_turn_messages = Vec::new();
+    let recovery = zeroclaw_runtime::agent::loop_::ToolLoopRecovery::default();
     let scoped_turn = scope_provider_fallback(Box::pin(async {
         let llm_result = zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
         loop {
+            // TurnState owns synchronization for one invocation. Reusing the
+            // logical-turn aggregate would replay prior results into history.
+            let mut invocation_messages = Vec::new();
             let thread_scope_id = msg
                 .interruption_scope_id
                 .clone()
@@ -11212,7 +11520,7 @@ async fn process_channel_message_body(
             loop_knobs.provider_attempt_allowlist = attempt_allowlist.clone();
             // Cancel only this attempt's work; the received token may be the channel generation.
             let tool_loop_cancel = cancellation_token.child_token();
-            let tool_loop = Box::pin(run_tool_call_loop(ToolLoop {
+            let tool_loop = Box::pin(zeroclaw_runtime::agent::loop_::run_tool_call_loop_with_recovery(ToolLoop {
                 exec: ResolvedAgentExecution::resolve(
                     ResolvedModelAccess {
                         model_provider: active_model_provider.as_ref(),
@@ -11272,7 +11580,7 @@ async fn process_channel_message_body(
                     .map(|_| tool_receipts_collector.as_ref()),
                 event_tx: None,
                 steering: None,
-                new_messages_out: None,
+                new_messages_out: Some(&mut invocation_messages),
                 image_cache: None,
                 memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
                     handle: ctx.memory.as_ref(),
@@ -11314,7 +11622,7 @@ async fn process_channel_message_body(
                     live_config: Some(ctx.live_config.clone()),
                     memory_owner: ctx.memory.principal_scope(),
                 }),
-            }));
+            }, &recovery));
             // Scope this turn's routing handle so concurrent same-agent turns,
             // which share one SendViaTool, never read each other's routes.
             let tool_loop =
@@ -11347,17 +11655,20 @@ async fn process_channel_message_body(
                 attempt_allowlist.clone(),
                 tool_loop,
             );
-            let timed_tool_loop =
-                tokio::time::timeout(Duration::from_secs(timeout_budget_secs), tool_loop);
-            let stop_tool_loop_work = tool_loop_cancel.drop_guard();
-
-            let loop_result = tokio::select! {
-                () = cancellation_token.cancelled() => LlmExecutionResult::Cancelled,
-                result = timed_tool_loop => LlmExecutionResult::Completed(result),
-            };
+            let stop_tool_loop_work = tool_loop_cancel.clone().drop_guard();
+            let loop_result = turn_deadline::run(
+                tool_loop,
+                &cancellation_token,
+                &tool_loop_cancel,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
             drop(stop_tool_loop_work);
+            // The future has ended, including interrupted closeout. Retain its
+            // delta once before any terminal path or model-switch continuation.
+            completed_turn_messages.append(&mut invocation_messages);
 
-            if let LlmExecutionResult::Completed(Ok(Err(ref e))) = loop_result
+            if let LlmExecutionResult::Completed(Err(ref e)) = loop_result
                 && let Some((new_model_provider, new_model)) = is_model_switch_requested(e)
             {
                 ::zeroclaw_log::record!(
@@ -11495,7 +11806,7 @@ async fn process_channel_message_body(
     let progress_ctx = &ctx;
     let progress_msg = &msg;
     let progress_channel = &target_channel;
-    let (llm_result, fallback_info, safeguard_notice) = turn_progress::with_progress(
+    let (mut llm_result, fallback_info, safeguard_notice) = turn_progress::with_progress(
         scope_safeguard_fallback(scoped_turn),
         std::time::Duration::from_secs(progress_secs),
         |elapsed| async move {
@@ -11527,7 +11838,7 @@ async fn process_channel_message_body(
     )
     .await;
 
-    if matches!(llm_result, LlmExecutionResult::Completed(Ok(Ok(_))))
+    if matches!(llm_result, LlmExecutionResult::Completed(Ok(_)))
         && let Some(tx) = delta_tx.as_ref()
     {
         let _ = tx
@@ -11543,14 +11854,28 @@ async fn process_channel_message_body(
         &mut history,
         outgoing_user_turn_composed_content.as_deref(),
     );
+    // The checkpoint owns a separate delta from the provider history. Synthetic
+    // closeout prompts are runtime input, never completed transcript evidence.
+    completed_turn_messages.retain(|message| {
+        message.role != "user"
+            || !zeroclaw_runtime::agent::history_trim::is_max_iteration_summary_prompt(
+                &message.content,
+            )
+    });
 
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
     // `Drop` path supplies the same matched end on panic or early unwind.
-    let history_resync_failed = resync_history_after_trim_or_evict_cache(
+    let mut history_resync_failed = resync_history_after_trim_or_evict_cache(
         ctx.as_ref(),
         &history_key,
-        &history,
+        channel_history_before_turn_delta(
+            &history,
+            &completed_turn_messages,
+            channel_injected_memory_preamble
+                .as_ref()
+                .map(|target| (target.index, target.preamble.as_str())),
+        ),
         history_has_trim_breadcrumb,
         crumb_present_before_loop,
         prior_turns_len_before_loop,
@@ -11615,13 +11940,54 @@ async fn process_channel_message_body(
         typing.pause().await;
     }
 
+    // Commit the runtime-owned delta before outbound hooks or any terminal path.
+    // The final successful reply is saved separately after its delivery policy.
+    let mut checkpoint_failed = false;
+    if !history_resync_failed && ctx.agent_cfg.resolved.keep_tool_context_turns > 0 {
+        let messages = if matches!(&llm_result, LlmExecutionResult::Completed(Ok(_))) {
+            canonical_channel_tool_messages(&completed_turn_messages)
+        } else {
+            completed_turn_messages
+                .iter()
+                .filter(|m| m.role != "system")
+                .cloned()
+                .collect()
+        };
+        if let Err(error) = append_bound_exchange(ctx.as_ref(), &history_key, &messages) {
+            // A partial durable checkpoint must not be followed by a success
+            // reply or a terminal marker that implies all results were saved.
+            // The exchange writer reconciles the cache under the sender lock.
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": format!("{error:#}")})),
+                "channel_transcript_checkpoint_incomplete"
+            );
+            history_resync_failed = true;
+            checkpoint_failed = true;
+            llm_result = LlmExecutionResult::Completed(Err(
+                error.context("channel transcript checkpoint incomplete")
+            ));
+        }
+    }
+
     let reaction_done_emoji = match &llm_result {
-        LlmExecutionResult::Completed(Ok(Ok(_))) => "\u{2705}", // ✅
-        _ => "\u{26A0}\u{FE0F}",                                // ⚠️
+        LlmExecutionResult::Completed(Ok(_)) => "\u{2705}", // ✅
+        _ => "\u{26A0}\u{FE0F}",                            // ⚠️
     };
 
     match llm_result {
         LlmExecutionResult::Cancelled => {
+            if !history_resync_failed && !completed_turn_messages.is_empty() {
+                append_sender_turn(
+                    ctx.as_ref(),
+                    &history_key,
+                    ChatMessage::assistant(
+                        "[Task interrupted. Verify any available tool results and external effects before retrying; do not repeat completed changes.]",
+                    ),
+                );
+            }
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -11655,7 +12021,7 @@ async fn process_channel_message_body(
                 );
             }
         }
-        LlmExecutionResult::Completed(Ok(Ok(response))) if is_quiet_reply(&response) => {
+        LlmExecutionResult::Completed(Ok(response)) if is_quiet_reply(&response) => {
             // The model chose not to answer (`NO_REPLY`, the quiet sentinel
             // cron announcements use). No reply is sent and any draft is
             // withdrawn. The turn still happened: its tool calls are stored as
@@ -11673,11 +12039,6 @@ async fn process_channel_message_body(
                 "reply not sent: the model answered NO_REPLY"
             );
             if !history_resync_failed {
-                if ctx.agent_cfg.resolved.keep_tool_context_turns > 0 {
-                    for tool_msg in extract_current_turn_tool_messages(&history) {
-                        append_sender_turn(ctx.as_ref(), &history_key, tool_msg);
-                    }
-                }
                 // The marker a withheld reply already leaves, not the model's
                 // text: a reason after the sentinel has passed no leak check.
                 append_sender_turn(
@@ -11725,7 +12086,7 @@ async fn process_channel_message_body(
                 }
             }
         }
-        LlmExecutionResult::Completed(Ok(Ok(response))) => {
+        LlmExecutionResult::Completed(Ok(response)) => {
             // ── Hook: on_message_sending (modifying) ─────────
             let mut outbound_response = response;
             if let Some(hooks) = &ctx.hooks {
@@ -11841,30 +12202,6 @@ async fn process_channel_message_body(
                 provider_footer,
             );
 
-            // Persist intermediate tool-call/result messages from this turn
-            // so the model retains concrete "I used tools" examples in
-            // context, preventing drift toward tool-less responses. How many
-            // turns keep those rows on the provider-facing history is decided
-            // per request by the tool loop (`keep_tool_context_turns` counts
-            // turns there); here the key only gates whether they are stored.
-            //
-            // Skipped when the pre-trim resync above could not confirm the
-            // cache matches what's durable: appending onto an evicted cache
-            // would just recreate an unreconciled entry from this turn's
-            // own working buffer. The reply is still delivered to the user
-            // below; only this turn's contribution to the stored transcript
-            // is dropped, and the next turn reloads from the backend.
-            let keep_tool_turns = ctx.agent_cfg.resolved.keep_tool_context_turns;
-            if !history_resync_failed && keep_tool_turns > 0 {
-                // Find tool messages for the current turn: everything after
-                // the last user message up to (but not including) the final
-                // assistant response that matches our delivered text.
-                let tool_messages: Vec<ChatMessage> = extract_current_turn_tool_messages(&history);
-                for tool_msg in tool_messages {
-                    append_sender_turn(ctx.as_ref(), &history_key, tool_msg);
-                }
-            }
-
             if !history_resync_failed {
                 append_sender_turn(
                     ctx.as_ref(),
@@ -11959,8 +12296,7 @@ async fn process_channel_message_body(
                 // verdict follows the message's `voice_origin`. `None` (no
                 // groups configured, or a non-Matrix channel) keeps that
                 // membership fallback intact.
-                let (suppress, force_voice) =
-                    voice_override_from_sender_verdict(sender_prefers_voice(&ctx, &msg));
+                let (suppress, force_voice) = voice_override_from_sender_verdict(sender_voice);
                 (
                     target_channel.clone(),
                     msg.reply_target.clone(),
@@ -11973,7 +12309,8 @@ async fn process_channel_message_body(
                 let is_redirect = turn_route
                     .as_ref()
                     .and_then(|r| r.channel.as_deref())
-                    .is_some();
+                    .is_some()
+                    || delivery_recipient != msg.reply_target;
                 // Preserve the transport result until delivery logging and hooks
                 // distinguish complete, partial, and failed delivery.
                 enum ReplyDelivery {
@@ -12001,11 +12338,11 @@ async fn process_channel_message_body(
                         .await
                         .map(|()| ReplyDelivery::Complete)
                 } else if let Some(ref draft_id) = draft_message_id {
-                    // Same channel with draft. For force-voice routing: cancel the
-                    // draft placeholder and deliver via send_final() so force_voice
-                    // reaches the channel's voice path (finalize_draft has no
-                    // force_voice concept).
-                    if force_voice_override {
+                    // Same-channel voice delivery transfers any prepared audio
+                    // before releasing draft ownership.
+                    if force_voice_override && !channel.supports_voice_draft_finalization() {
+                        // Preserve the legacy path for adapters without prepared
+                        // voice support; optional preview cleanup is best-effort.
                         let _ = channel.cancel_draft(&delivery_recipient, draft_id).await;
                         channel
                             .send_final(
@@ -12036,11 +12373,12 @@ async fn process_channel_message_body(
                             delivered_response.clone()
                         };
                         match channel
-                            .finalize_draft(
+                            .finalize_draft_with_modality(
                                 &delivery_recipient,
                                 draft_id,
                                 &draft_final_response,
                                 suppress,
+                                force_voice_override,
                             )
                             .await
                         {
@@ -12238,9 +12576,10 @@ async fn process_channel_message_body(
                 }
             }
         }
-        LlmExecutionResult::Completed(Ok(Err(e))) => {
-            if zeroclaw_runtime::agent::loop_::is_tool_loop_cancelled(&e)
-                || cancellation_token.is_cancelled()
+        LlmExecutionResult::Completed(Err(e)) => {
+            if !checkpoint_failed
+                && (zeroclaw_runtime::agent::loop_::is_tool_loop_cancelled(&e)
+                    || cancellation_token.is_cancelled())
             {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -12380,8 +12719,9 @@ async fn process_channel_message_body(
                         .with_attrs(error_attributes),
                     "channel_message_error"
                 );
-                let should_rollback_user_turn =
-                    context_window_exceeded.is_none() && should_rollback_failed_user_turn(&e);
+                let should_rollback_user_turn = context_window_exceeded.is_none()
+                    && completed_turn_messages.is_empty()
+                    && should_rollback_failed_user_turn(&e);
                 let rolled_back = should_rollback_user_turn
                     && rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
 
@@ -12398,11 +12738,19 @@ async fn process_channel_message_body(
                     append_sender_turn(
                         ctx.as_ref(),
                         &history_key,
-                        ChatMessage::assistant("[Task failed — not continuing this request]"),
+                        ChatMessage::assistant(
+                            "[Task failed. Verify any available tool results and external effects before retrying; do not repeat completed changes.]",
+                        ),
                     );
                 }
                 if let Some(channel) = target_channel.as_ref() {
-                    let user_msg = channel_user_error_message(&e, &safe_error);
+                    let user_msg = if checkpoint_failed {
+                        zeroclaw_runtime::i18n::get_required_cli_string(
+                            "channel-runtime-checkpoint-incomplete",
+                        )
+                    } else {
+                        channel_user_error_message(&e, &safe_error)
+                    };
                     // Cancel any in-progress draft (don't finalize it with the
                     // error text, which would trigger TTS on the error message)
                     // then deliver the error as a plain suppressed send.
@@ -12415,7 +12763,7 @@ async fn process_channel_message_body(
                 }
             }
         }
-        LlmExecutionResult::Completed(Err(_)) => {
+        LlmExecutionResult::TimedOut => {
             let timeout_msg = format!(
                 "LLM response timed out after {}s (base={}s, max_tool_iterations={})",
                 timeout_budget_secs, ctx.message_timeout_secs, ctx.max_tool_iterations
@@ -12451,7 +12799,9 @@ async fn process_channel_message_body(
                 append_sender_turn(
                     ctx.as_ref(),
                     &history_key,
-                    ChatMessage::assistant("[Task timed out — not continuing this request]"),
+                    ChatMessage::assistant(
+                        "[Task timed out. Verify any available tool results and external effects before retrying; do not repeat completed changes.]",
+                    ),
                 );
             }
             if let Some(channel) = target_channel.as_ref() {
@@ -14181,6 +14531,24 @@ fn slack_thread_context_max_messages_resolver(
     })
 }
 
+#[cfg(feature = "channel-slack")]
+fn slack_stream_reasoning_resolver(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    alias: &str,
+) -> Arc<dyn Fn() -> zeroclaw_config::schema::StreamReasoningMode + Send + Sync> {
+    let cfg_arc = config_arc.clone();
+    let alias = alias.to_string();
+    Arc::new(move || {
+        cfg_arc
+            .read()
+            .channels
+            .slack
+            .get(&alias)
+            .map(|sl| sl.stream_reasoning)
+            .unwrap_or(zeroclaw_config::schema::StreamReasoningMode::Off)
+    })
+}
+
 /// Returned by [`build_channel_by_id`] when no arm claims `channel_id`.
 ///
 /// One-off callers match on this sentinel instead of the error text so the
@@ -14412,6 +14780,7 @@ fn build_channel_by_id(
                     resolved_transcription_manager(&config, &format!("slack.{alias}")),
                 )
                 .with_streaming(sl.stream_drafts, sl.draft_update_interval_ms)
+                .with_stream_reasoning_resolver(slack_stream_reasoning_resolver(config_arc, &alias))
                 .with_cancel_reaction(sl.cancel_reaction.clone())
                 .with_approval_timeout_secs(sl.approval_timeout_secs),
             ))
@@ -16078,6 +16447,9 @@ fn collect_configured_channels_with_authority(
                         resolved_transcription_manager(&config, &format!("slack.{alias}")),
                     )
                     .with_streaming(sl.stream_drafts, sl.draft_update_interval_ms)
+                    .with_stream_reasoning_resolver(slack_stream_reasoning_resolver(
+                        config_arc, alias,
+                    ))
                     .with_cancel_reaction(sl.cancel_reaction.clone())
                     .with_approval_timeout_secs(sl.approval_timeout_secs),
                 ),
@@ -18042,6 +18414,16 @@ pub async fn start_channels_with_authority(
     .await
 }
 
+fn channel_hook_runner(config: &Config) -> Option<Arc<zeroclaw_runtime::hooks::HookRunner>> {
+    if !config.hooks.enabled {
+        return None;
+    }
+    let runner = zeroclaw_runtime::hooks::HookRunner::from_root_config(config);
+    // The runner owns installed handlers; the default enabled flag alone
+    // does not mean outbound content has a hook decision to await.
+    (!runner.is_empty()).then(|| Arc::new(runner))
+}
+
 /// Start supervised channels with an owned config snapshot and the daemon
 /// generation's plugin-webhook route registry.
 pub async fn start_channels_with_plugin_webhooks(
@@ -18754,13 +19136,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             media_pipeline: config.media_pipeline.clone(),
             transcription_config: config.transcription.clone(),
             agent_transcription_provider: agent.transcription_provider.as_str().to_string(),
-            hooks: if config.hooks.enabled {
-                Some(Arc::new(
-                    zeroclaw_runtime::hooks::HookRunner::from_root_config(&config),
-                ))
-            } else {
-                None
-            },
+            hooks: channel_hook_runner(&config),
             non_cli_excluded_tools: Arc::new(risk_profile.excluded_tools.clone()),
             autonomy_level: risk_profile.level,
             tool_call_dedup_exempt: Arc::new(agent.resolved.tool_call_dedup_exempt.clone()),
@@ -21989,6 +22365,51 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn turn_delta_boundary_preserves_inbound_equal_to_generated_prompt() {
+        let history = vec![
+            super::ChatMessage::system("system"),
+            super::ChatMessage::user("same text"),
+            super::ChatMessage::assistant("tool work"),
+            super::ChatMessage::user("same text"),
+            super::ChatMessage::user("same text"),
+        ];
+        let delta = history[2..].to_vec();
+        assert_eq!(
+            super::channel_history_before_turn_delta(&history, &delta, None).len(),
+            2
+        );
+        assert_eq!(
+            super::channel_history_before_turn_delta(&history, &[], None).len(),
+            5
+        );
+    }
+
+    #[test]
+    fn turn_delta_boundary_ignores_memory_prefixed_prompt_tool_result() {
+        let call = super::ChatMessage::assistant(
+            r#"<tool_call>{"name":"shell","arguments":{"command":"true"}}</tool_call>"#,
+        );
+        let result = super::ChatMessage::user(
+            "[Tool results]
+fixture output",
+        );
+        let prefix = "fixture memory\n\n";
+        let delta = [call.clone(), result.clone()];
+        let history = [
+            super::ChatMessage::system("system"),
+            super::ChatMessage::user("original request"),
+            call,
+            super::ChatMessage::user(format!("{prefix}{}", result.content)),
+        ];
+
+        assert!(super::is_paired_prompt_tool_result(&delta, 1));
+        assert_eq!(
+            super::channel_history_before_turn_delta(&history, &delta, Some((3, prefix))).len(),
+            2
+        );
+    }
+
     use super::*;
 
     mod debounce_batches;
@@ -22877,6 +23298,74 @@ pub(crate) mod tests {
         assert!(
             msg.contains("zeroclaw quickstart"),
             "expected `zeroclaw quickstart` reference, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn stream_reasoning_resolves_per_channel_and_respects_the_streaming_gate() {
+        use zeroclaw_config::schema::{
+            SlackConfig, StreamMode, StreamReasoningMode, TelegramConfig,
+        };
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        let mut telegram = TelegramConfig {
+            stream_mode: StreamMode::Partial,
+            stream_reasoning: StreamReasoningMode::Full,
+            ..Default::default()
+        };
+        config
+            .channels
+            .telegram
+            .insert("streaming".to_string(), telegram.clone());
+        telegram.stream_mode = StreamMode::Off;
+        config
+            .channels
+            .telegram
+            .insert("silent".to_string(), telegram);
+
+        let mut slack = SlackConfig {
+            stream_drafts: true,
+            stream_reasoning: StreamReasoningMode::Status,
+            ..Default::default()
+        };
+        config
+            .channels
+            .slack
+            .insert("streaming".to_string(), slack.clone());
+        slack.stream_drafts = false;
+        config.channels.slack.insert("silent".to_string(), slack);
+
+        let msg = |channel: &str, alias: &str| zeroclaw_api::channel::ChannelMessage {
+            channel: channel.to_string(),
+            channel_alias: Some(alias.to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("telegram", "streaming")),
+            StreamReasoningMode::Full
+        );
+        // Without an editable draft the setting is inert.
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("telegram", "silent")),
+            StreamReasoningMode::Off
+        );
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("slack", "streaming")),
+            StreamReasoningMode::Status
+        );
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("slack", "silent")),
+            StreamReasoningMode::Off
+        );
+        // Matrix keeps its own `single_message` gate, applied by the caller.
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("matrix", "single")),
+            StreamReasoningMode::Off
+        );
+        assert_eq!(
+            stream_reasoning_for_config(&config, &msg("discord", "default")),
+            StreamReasoningMode::Off
         );
     }
 
@@ -26289,6 +26778,29 @@ api_key = "anthropic-key"
     }
 
     #[test]
+    fn normalize_cached_channel_turns_preserves_follow_up_after_tool_result() {
+        for result in [
+            ChatMessage {
+                role: "tool".to_string(),
+                content: "finished".to_string(),
+            },
+            ChatMessage::user("[Tool results]\nfinished"),
+        ] {
+            let normalized = normalize_cached_channel_turns(vec![
+                ChatMessage::user("first request"),
+                ChatMessage::assistant("tool call"),
+                result.clone(),
+                ChatMessage::user("follow-up"),
+            ]);
+
+            assert_eq!(normalized.len(), 4);
+            assert_eq!(normalized[2].content, result.content);
+            assert_eq!(normalized[3].role, "user");
+            assert_eq!(normalized[3].content, "follow-up");
+        }
+    }
+
+    #[test]
     fn normalize_cached_channel_turns_merges_consecutive_user_turns() {
         let turns = vec![
             ChatMessage::user("forwarded content"),
@@ -27961,7 +28473,11 @@ api_key = "anthropic-key"
         /// Text handed to `update_draft`, in order, so a test can assert on
         /// what the transport actually received rather than on a sanitizer it
         /// called itself. Progress text lands in `progress_messages`.
+        voice_preparations: tokio::sync::Mutex<Vec<(String, bool)>>,
         draft_updates: tokio::sync::Mutex<Vec<String>>,
+        /// `(answer, reasoning)` pairs handed to
+        /// `update_draft_with_reasoning`, in order.
+        reasoning_updates: tokio::sync::Mutex<Vec<(String, String)>>,
         /// When set, `update_draft`/`finalize_draft` faithfully model the real
         /// Discord/Matrix MultiMessage confirmed-prefix bookkeeping: each
         /// `\n\n`-bounded paragraph is emitted as its own message, a frame that
@@ -28013,7 +28529,9 @@ api_key = "anthropic-key"
                 delivery_events: tokio::sync::Mutex::new(Vec::new()),
                 stall_start_typing: false,
                 stall_stop_typing: false,
+                voice_preparations: tokio::sync::Mutex::new(Vec::new()),
                 draft_updates: tokio::sync::Mutex::new(Vec::new()),
+                reasoning_updates: tokio::sync::Mutex::new(Vec::new()),
                 cumulative_offset: false,
                 multi_confirmed_prefix: std::sync::Mutex::new(String::new()),
                 emitted_paragraphs: tokio::sync::Mutex::new(Vec::new()),
@@ -28505,6 +29023,35 @@ api_key = "anthropic-key"
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len()
+        }
+
+        async fn prepare_voice_draft(
+            &self,
+            _recipient: &str,
+            _message_id: &str,
+            text: &str,
+            force_voice: bool,
+        ) -> anyhow::Result<()> {
+            self.voice_preparations
+                .lock()
+                .await
+                .push((text.to_owned(), force_voice));
+            Ok(())
+        }
+
+        async fn update_draft_with_reasoning(
+            &self,
+            _recipient: &str,
+            _message_id: &str,
+            answer: &str,
+            reasoning: &str,
+        ) -> anyhow::Result<()> {
+            self.reasoning_updates
+                .lock()
+                .await
+                .push((answer.to_string(), reasoning.to_string()));
+            self.draft_updates.lock().await.push(answer.to_string());
+            Ok(())
         }
 
         async fn update_draft(
@@ -58101,6 +58648,35 @@ This is an example JSON object for profile settings."#;
         assert_eq!(resolver(), 8);
     }
 
+    #[cfg(feature = "channel-slack")]
+    #[test]
+    fn slack_stream_reasoning_resolver_tracks_live_alias_config() {
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let mut config = Config::default();
+        config.channels.slack.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::SlackConfig {
+                stream_reasoning: StreamReasoningMode::Status,
+                ..Default::default()
+            },
+        );
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let resolver = slack_stream_reasoning_resolver(&live.handle(), "default");
+
+        assert_eq!(resolver(), StreamReasoningMode::Status);
+        let mut updated = live.snapshot();
+        updated
+            .channels
+            .slack
+            .get_mut("default")
+            .unwrap()
+            .stream_reasoning = StreamReasoningMode::Full;
+        live.publish(live.next_revision().unwrap(), updated)
+            .unwrap();
+        assert_eq!(resolver(), StreamReasoningMode::Full);
+    }
+
     // ── Query classification in channel message processing ─────────
 
     #[tokio::test]
@@ -58799,6 +59375,7 @@ This is an example JSON object for profile settings."#;
                 api_base_url: zeroclaw_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
                 stream_mode: zeroclaw_config::schema::StreamMode::Off,
                 draft_update_interval_ms: 1000,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
@@ -58836,6 +59413,7 @@ This is an example JSON object for profile settings."#;
                 api_base_url: zeroclaw_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
                 stream_mode: zeroclaw_config::schema::StreamMode::Off,
                 draft_update_interval_ms: 1000,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
@@ -61309,6 +61887,615 @@ Done."#;
     /// asserts on the strings handed to `update_draft` and
     /// `update_draft_progress`. Unlike the per-frame tests above, this one
     /// fails if the sanitizer call is ever dropped from the wiring.
+    #[cfg(feature = "channel-telegram")]
+    #[derive(Clone, Copy)]
+    enum SpeechReplyRoutingFixture {
+        PrivateKey,
+        ChatAddressVoicePeer,
+        SenderVoicePeer,
+        ExplicitVoiceRoute,
+    }
+
+    /// Production-boundary proof for Telegram streaming voice preparation.
+    /// The sender-voice case keeps the configured peer distinct from the group
+    /// reply address, while the explicit-route case starts from a text peer and
+    /// routes through the real `send_via` tool.
+    #[cfg(feature = "channel-telegram")]
+    struct SpeechReplyModelProvider {
+        private_key: bool,
+        continue_reply: Arc<tokio::sync::Notify>,
+        explicit_voice_route: bool,
+        stream_calls: AtomicUsize,
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    impl SpeechReplyModelProvider {
+        fn new(
+            continue_reply: Arc<tokio::sync::Notify>,
+            explicit_voice_route: bool,
+            private_key: bool,
+        ) -> Self {
+            Self {
+                private_key,
+                continue_reply,
+                explicit_voice_route,
+                stream_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    impl zeroclaw_api::attribution::Attributable for SpeechReplyModelProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            DummyModelProvider.role()
+        }
+        fn alias(&self) -> &str {
+            "speech-fixture"
+        }
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[async_trait::async_trait]
+    impl ModelProvider for SpeechReplyModelProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("speech fixture requires the streaming path")
+        }
+        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+            zeroclaw_api::model_provider::ProviderCapabilities {
+                native_tool_calling: self.explicit_voice_route,
+                ..Default::default()
+            }
+        }
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+        fn supports_streaming_tool_events(&self) -> bool {
+            self.explicit_voice_route
+        }
+        fn stream_chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+            _: zeroclaw_api::model_provider::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_api::model_provider::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+        > {
+            use futures_util::StreamExt as _;
+            use zeroclaw_api::model_provider::{StreamChunk, StreamEvent, ToolCall};
+            if self.explicit_voice_route
+                && self
+                    .stream_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+            {
+                return futures_util::stream::iter([
+                    Ok(StreamEvent::ToolCall(ToolCall {
+                        id: "speech-route-1".to_string(),
+                        name: "send_via".to_string(),
+                        arguments: r#"{"modality":"voice"}"#.to_string(),
+                        extra_content: None,
+                    })),
+                    Ok(StreamEvent::Final),
+                ])
+                .boxed();
+            }
+            let ready = self.continue_reply.clone();
+            let opener = "The opening sentence is long enough to synthesize before generation has finished. ";
+            let final_text = "The final paragraph completes the response.";
+            let (first, last) = if self.private_key {
+                (
+                    format!(
+                        "{opener}-----BEGIN PRIVATE KEY-----\nsynthetic sample line one\nsynthetic sample line two\n\n"
+                    ),
+                    format!("-----END PRIVATE KEY-----\n{final_text}"),
+                )
+            } else {
+                (opener.to_owned(), final_text.to_owned())
+            };
+            Box::pin(
+                futures_util::stream::once(async move {
+                    Ok(StreamEvent::TextDelta(StreamChunk::delta(first)))
+                })
+                .chain(futures_util::stream::once(async move {
+                    ready.notified().await;
+                    Ok(StreamEvent::TextDelta(StreamChunk::delta(last)))
+                }))
+                .chain(futures_util::stream::once(async { Ok(StreamEvent::Final) })),
+            )
+        }
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_stream_reaches_tts_before_final_and_uploads_one_telegram_voice_note() {
+        assert_speech_reply_through_routing(
+            false,
+            false,
+            SpeechReplyRoutingFixture::ChatAddressVoicePeer,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_stream_recovers_after_speculative_tts_failure() {
+        assert_speech_reply_through_routing(
+            true,
+            false,
+            SpeechReplyRoutingFixture::ChatAddressVoicePeer,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_final_reply_survives_preview_deletion_timeout() {
+        assert_speech_reply_through_routing(
+            false,
+            true,
+            SpeechReplyRoutingFixture::ChatAddressVoicePeer,
+        )
+        .await;
+    }
+
+    /// Telegram peer groups name senders, while a group
+    /// reply is addressed to the chat. A sender configured for voice must still
+    /// start synthesis from the opening stream chunk before generation resumes.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_stream_group_sender_voice_peer_synthesizes_before_paused_generation() {
+        assert_speech_reply_through_routing(
+            false,
+            false,
+            SpeechReplyRoutingFixture::SenderVoicePeer,
+        )
+        .await;
+    }
+
+    /// An explicit voice route can target an otherwise
+    /// text peer, so preparation must honor that route before generation pauses.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_stream_explicit_voice_route_to_text_peer_synthesizes_before_paused_generation()
+    {
+        assert_speech_reply_through_routing(
+            false,
+            false,
+            SpeechReplyRoutingFixture::ExplicitVoiceRoute,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_stream_withholds_open_private_key_from_tts() {
+        assert_speech_reply_through_routing(false, false, SpeechReplyRoutingFixture::PrivateKey)
+            .await;
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    async fn assert_speech_reply_through_routing(
+        fail_first: bool,
+        fail_cleanup: bool,
+        routing_fixture: SpeechReplyRoutingFixture,
+    ) {
+        use wiremock::{
+            Mock, MockServer, Request, ResponseTemplate,
+            matchers::{method, path, path_regex},
+        };
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, OpenAITtsProviderConfig, StreamMode, TtsProviderConfig,
+        };
+        let server = MockServer::start().await;
+        let (tts_tx, mut tts_rx) = tokio::sync::mpsc::unbounded_channel();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .and(path("/speech"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                tts_tx.send(body["input"].as_str().unwrap().to_owned()).ok();
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 && fail_first {
+                    return ResponseTemplate::new(500);
+                }
+                ResponseTemplate::new(200)
+                    .set_body_bytes(crate::tts::speech::tests::silence_wav(2400))
+            })
+            .mount(&server)
+            .await;
+        let (voice_tx, mut voice_rx) = tokio::sync::mpsc::unbounded_channel();
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendVoice$"))
+            .respond_with(move |request: &Request| {
+                voice_tx.send(request.body.clone()).ok();
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"message_id":2}}))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{"message_id":1}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/deleteMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .expect(if fail_cleanup { 1 } else { 0 })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/editMessageText$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true})))
+            .mount(&server)
+            .await;
+        let mut config = Config::default();
+        config.tts.enabled = true;
+        config.agents.insert(
+            "fixture".into(),
+            AliasedAgentConfig {
+                tts_provider: "openai.fixture".into(),
+                channels: vec!["telegram.fixture".into()],
+                ..Default::default()
+            },
+        );
+        config.providers.tts.openai.insert(
+            "fixture".into(),
+            OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("fixture".into()),
+                    uri: Some(format!("{}/speech", server.uri())),
+                    response_format: Some("wav".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        let explicit_voice_route = matches!(
+            routing_fixture,
+            SpeechReplyRoutingFixture::ExplicitVoiceRoute
+        );
+        let private_key = matches!(routing_fixture, SpeechReplyRoutingFixture::PrivateKey);
+        let voice_peers = match routing_fixture {
+            SpeechReplyRoutingFixture::PrivateKey
+            | SpeechReplyRoutingFixture::ChatAddressVoicePeer => {
+                vec!["-1001234567890".to_string()]
+            }
+            SpeechReplyRoutingFixture::SenderVoicePeer => vec!["111".to_string()],
+            SpeechReplyRoutingFixture::ExplicitVoiceRoute => Vec::new(),
+        };
+        let telegram = Arc::new(
+            crate::telegram::TelegramChannel::new(
+                "fixture".into(),
+                "fixture",
+                Arc::new(Vec::new),
+                false,
+            )
+            .with_api_base(server.uri())
+            .with_streaming(
+                if fail_cleanup {
+                    StreamMode::Partial
+                } else {
+                    StreamMode::MultiMessage
+                },
+                0,
+            )
+            .with_fixture_timeout(Duration::from_secs(10))
+            .with_voice_peer_resolver(Arc::new({
+                let voice_peers = voice_peers.clone();
+                move || voice_peers.clone()
+            }))
+            .with_tts(&config),
+        );
+        let continue_reply = Arc::new(tokio::sync::Notify::new());
+        let tools: Vec<Box<dyn Tool>> = if explicit_voice_route {
+            vec![Box::new(tools::SendViaTool::new(
+                Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+                Arc::new(parking_lot::RwLock::new(
+                    HashMap::<String, Arc<dyn Channel>>::new(),
+                )),
+                Arc::new(HashMap::<String, zeroclaw_config::multi_agent::PeerGroupConfig>::new),
+            ))]
+        } else {
+            Vec::new()
+        };
+        let mut ctx = telegram_voice_delivery_ctx(
+            telegram.clone(),
+            Arc::new(SpeechReplyModelProvider::new(
+                continue_reply.clone(),
+                explicit_voice_route,
+                private_key,
+            )),
+            tools,
+        );
+        assert!(
+            config.hooks.enabled,
+            "exercise the default enabled hook configuration"
+        );
+        let context = Arc::get_mut(&mut ctx).unwrap();
+        context.hooks = channel_hook_runner(&config);
+        if private_key {
+            let detection = &mut Arc::make_mut(&mut context.prompt_config)
+                .security
+                .leak_detection;
+            detection.enabled = true;
+            detection.high_entropy_tokens = false;
+        }
+        let (sender, platform_sender_id) = match routing_fixture {
+            SpeechReplyRoutingFixture::PrivateKey
+            | SpeechReplyRoutingFixture::ChatAddressVoicePeer
+            | SpeechReplyRoutingFixture::SenderVoicePeer => ("@alice", "111"),
+            SpeechReplyRoutingFixture::ExplicitVoiceRoute => ("@bob", "222"),
+        };
+        let message = telegram_group_message(sender, platform_sender_id);
+        if matches!(routing_fixture, SpeechReplyRoutingFixture::SenderVoicePeer) {
+            assert!(
+                voice_peers.iter().all(|peer| peer != &message.reply_target),
+                "the configured voice sender must remain distinct from the group reply address"
+            );
+        }
+        let process = zeroclaw_spawn::spawn!(process_channel_message(
+            ctx,
+            message,
+            CancellationToken::new(),
+        ));
+        let opener =
+            "The opening sentence is long enough to synthesize before generation has finished.";
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), tts_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            opener
+        );
+        assert!(
+            !process.is_finished(),
+            "generation must still be paused when synthesis receives the opening sentence"
+        );
+        assert!(
+            voice_rx.try_recv().is_err(),
+            "speculation must never upload a partial voice note"
+        );
+        if private_key {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), tts_rx.recv())
+                    .await
+                    .is_err(),
+                "only the safe prefix may reach TTS while the key is open"
+            );
+        }
+        continue_reply.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), process)
+            .await
+            .unwrap()
+            .unwrap();
+        if fail_first {
+            assert_eq!(tts_rx.recv().await.as_deref(), Some(opener));
+        }
+        let upload = tokio::time::timeout(Duration::from_secs(5), voice_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(upload.windows(4).any(|window| window == b"OggS"));
+        let remaining: Vec<_> = std::iter::from_fn(|| tts_rx.try_recv().ok()).collect();
+        if private_key {
+            let spoken = remaining.join(" ");
+            assert!(
+                !spoken.contains("synthetic") && !spoken.contains("PRIVATE KEY-----"),
+                "{spoken:?}"
+            );
+            assert!(
+                spoken.contains("The final paragraph completes the response."),
+                "{spoken:?}"
+            );
+        } else {
+            assert_eq!(remaining, ["The final paragraph completes the response."]);
+        }
+        assert!(
+            tts_rx.try_recv().is_err(),
+            "the early sentence must be reused"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path().ends_with("/sendVoice"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn speech_preparation_holds_open_pem_until_redacted() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+        let recording = Arc::new(DraftRecordingChannel::new(false, false));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let draft_channel = recording.clone();
+        let task = zeroclaw_spawn::spawn!(run_draft_updater_with_leak_detection(
+            draft_channel,
+            "peer".into(),
+            "draft".into(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig {
+                enabled: true,
+                high_entropy_tokens: false,
+                ..Default::default()
+            },
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            "telegram".into(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        ));
+        for chunk in [
+            "Safe speech. -----BEGIN RSA PRIVATE KEY-----\nsample line one\n",
+            "sample line two\n",
+            "-----END RSA PRIVATE KEY-----\nSafe again.",
+        ] {
+            tx.send(StreamDelta::Text(chunk.into())).await.unwrap();
+        }
+        drop(tx);
+        task.await.unwrap();
+        let drafts = recording.voice_preparations.lock().await;
+        assert_eq!(drafts.len(), 3);
+        assert_eq!(drafts[0].0.trim(), "Safe speech.");
+        assert_eq!(drafts[1].0.trim(), "Safe speech.");
+        assert_eq!(
+            drafts[2].0,
+            "Safe speech. [REDACTED_PRIVATE_KEY]\nSafe again."
+        );
+    }
+
+    #[tokio::test]
+    async fn speech_preparation_reads_live_text_only_and_redirect_routes() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+        let recording = Arc::new(DraftRecordingChannel::new(false, false));
+        let routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+        let channel_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        channel_map.write().insert(
+            "telegram.other".into(),
+            recording.clone() as Arc<dyn Channel>,
+        );
+        let route_tool = tools::SendViaTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            channel_map,
+            Arc::new(|| {
+                HashMap::from([(
+                    "other".into(),
+                    voice_peer_group("telegram.other", &["other-peer"]),
+                )])
+            }),
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let draft_channel = recording.clone();
+        let draft_routing = routing.clone();
+        let task = zeroclaw_spawn::spawn!(run_draft_updater_with_leak_detection(
+            draft_channel,
+            "peer".into(),
+            "draft".into(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            "telegram".into(),
+            Some((draft_routing, None)),
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        ));
+        for (arguments, allowed, forced) in [
+            (None, true, false),
+            (Some(serde_json::json!({"modality": "text"})), false, false),
+            (
+                Some(serde_json::json!({"target": "other", "modality": "voice"})),
+                false,
+                false,
+            ),
+            (Some(serde_json::json!({"modality": "voice"})), true, true),
+        ] {
+            routing.lock().unwrap().clear();
+            if let Some(arguments) = arguments {
+                let result = tools::TURN_ROUTING
+                    .scope(Some(routing.clone()), route_tool.execute(arguments))
+                    .await
+                    .unwrap();
+                assert!(result.success, "{result:?}");
+            }
+            let before = recording.voice_preparations.lock().await.len();
+            tx.send(StreamDelta::Text(
+                "A sufficiently long sentence for speech preparation. ".into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let prepared = recording.voice_preparations.lock().await;
+                    if let Some((text, force_voice)) = prepared.get(before) {
+                        assert_eq!(*force_voice, forced);
+                        assert_eq!(!text.is_empty(), allowed);
+                        break;
+                    }
+                    drop(prepared);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn speech_preparation_uses_default_hook_configuration_and_waits_for_handlers() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+        for hooks_enabled in [false, true] {
+            let recording = Arc::new(DraftRecordingChannel::new(false, false));
+            let channel: Arc<dyn Channel> = recording.clone();
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            for event in [
+                StreamDelta::Text("First narration.".into()),
+                StreamDelta::Status("Tool status is never speech.".into()),
+                StreamDelta::Reasoning("Hidden reasoning is never speech.".into()),
+                StreamDelta::Text(
+                    "<tool_result>{\"private\":1}</tool_result>Safe final response.".into(),
+                ),
+            ] {
+                tx.send(event).await.unwrap();
+            }
+            drop(tx);
+            let mut config = Config::default();
+            assert!(config.hooks.enabled);
+            config.hooks.builtin.command_logger = hooks_enabled;
+            let hooks = channel_hook_runner(&config);
+            run_draft_updater(
+                channel,
+                "peer".into(),
+                "draft".into(),
+                no_tools(),
+                false,
+                hooks,
+                zeroclaw_config::schema::LeakDetectionConfig::default(),
+                String::new(),
+                rx,
+            )
+            .await;
+            let prepared = recording.voice_preparations.lock().await;
+            if hooks_enabled {
+                assert!(
+                    prepared.is_empty(),
+                    "outbound hooks must decide before TTS receives text"
+                );
+            } else {
+                assert_eq!(prepared.len(), 2);
+                assert_eq!(prepared[0].0, "First narration.");
+                assert!(prepared[1].0.contains("Safe final response."));
+                assert!(!prepared[1].0.contains("private"));
+                assert!(!prepared[1].0.contains("First narration"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn draft_updater_never_hands_scratchpad_to_the_transport() {
         let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
@@ -61524,6 +62711,8 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -61604,6 +62793,8 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -61694,6 +62885,8 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -61765,6 +62958,8 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -61836,6 +63031,8 @@ Done."#;
                 false,
                 None,
                 String::new(),
+                None,
+                zeroclaw_config::schema::StreamReasoningMode::Off,
                 rx,
             )
             .await;
@@ -61948,6 +63145,8 @@ Done."#;
                 false,
                 None,
                 String::new(),
+                None,
+                zeroclaw_config::schema::StreamReasoningMode::Off,
                 rx,
             )
             .await;
@@ -62064,6 +63263,8 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -62215,6 +63416,8 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -62302,6 +63505,8 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
             rx,
         )
         .await;
@@ -62397,6 +63602,162 @@ Done."#;
             channel_impl.progress_messages.lock().await.as_slice(),
             ["⏳ shell: pwd".to_string(), "✅ shell (2s)".to_string()],
             "ordinary draft channels preserve the established structured-tool presentation"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_updater_renders_reasoning_only_when_the_channel_opted_in() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("partial answer".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning("step one".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning(" step two".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Full,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            channel_impl.reasoning_updates.lock().await.as_slice(),
+            [
+                ("partial answer".to_string(), "step one".to_string()),
+                (
+                    "partial answer".to_string(),
+                    "step one step two".to_string()
+                ),
+            ],
+            "reasoning accumulates in the draft without rewriting the answer"
+        );
+        // The frame the answer is finalized from never carries reasoning.
+        assert!(
+            channel_impl
+                .draft_updates
+                .lock()
+                .await
+                .iter()
+                .all(|frame| !frame.contains("step one")),
+            "reasoning must never enter the answer frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_updater_keeps_reasoning_private_without_an_opt_in() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("partial answer".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning("private".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert!(
+            channel_impl.reasoning_updates.lock().await.is_empty(),
+            "reasoning stays private until the channel opts in"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_updater_redacts_a_secret_split_across_reasoning_deltas() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("partial answer".to_string()))
+            .await
+            .unwrap();
+        // An AWS key split so that no single delta matches the detector: each
+        // fragment passes the per-delta scrub and only the joined buffer
+        // reconstructs `AKIA` + 16 characters.
+        tx.send(StreamDelta::Reasoning("AKIA".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning("12345678".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Reasoning("90123456".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Full,
+            rx,
+        )
+        .await;
+
+        let updates = channel_impl.reasoning_updates.lock().await.clone();
+        assert!(
+            !updates.is_empty(),
+            "reasoning edits must reach the channel"
+        );
+        assert!(
+            updates
+                .iter()
+                .all(|(_, reasoning)| !reasoning.contains("AKIA1234567890123456")),
+            "a credential split across reasoning deltas must not reach the draft intact: {updates:?}"
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|(_, reasoning)| reasoning.contains("[REDACTED_AWS_CREDENTIAL]")),
+            "the joined reasoning buffer must be scanned by the outbound detector: {updates:?}"
         );
     }
 
@@ -62698,51 +64059,6 @@ Done."#;
     // ── Tests tool context preservation ──────────────
 
     #[test]
-    fn extract_current_turn_tool_messages_returns_intermediate_messages() {
-        let history = vec![
-            ChatMessage::system("sys"),
-            ChatMessage::user("older msg"),
-            ChatMessage::assistant("older reply"),
-            ChatMessage::user("block the iPad"),
-            ChatMessage::assistant("{\"tool_call\": \"shell\"}"),
-            ChatMessage::tool("ok"),
-            ChatMessage::assistant("Done, iPad is blocked."),
-        ];
-
-        let tool_msgs = extract_current_turn_tool_messages(&history);
-        assert_eq!(tool_msgs.len(), 2);
-        assert_eq!(tool_msgs[0].role, "assistant");
-        assert!(tool_msgs[0].content.contains("tool_call"));
-        assert_eq!(tool_msgs[1].role, "tool");
-    }
-
-    #[test]
-    fn extract_current_turn_tool_messages_empty_when_no_tools() {
-        let history = vec![
-            ChatMessage::user("hello"),
-            ChatMessage::assistant("Hi there!"),
-        ];
-
-        let tool_msgs = extract_current_turn_tool_messages(&history);
-        assert!(tool_msgs.is_empty());
-    }
-
-    #[test]
-    fn extract_current_turn_tool_messages_multiple_tool_rounds() {
-        let history = vec![
-            ChatMessage::user("do two things"),
-            ChatMessage::assistant("{\"tool_call\": \"read_skill\"}"),
-            ChatMessage::tool("skill content"),
-            ChatMessage::assistant("{\"tool_call\": \"shell\"}"),
-            ChatMessage::tool("shell output"),
-            ChatMessage::assistant("All done."),
-        ];
-
-        let tool_msgs = extract_current_turn_tool_messages(&history);
-        assert_eq!(tool_msgs.len(), 4);
-    }
-
-    #[test]
     fn normalize_cached_channel_turns_passes_through_tool_messages() {
         let turns = vec![
             ChatMessage::user("block the iPad"),
@@ -62752,7 +64068,12 @@ Done."#;
             ChatMessage::user("next question"),
         ];
 
+        let expected = serde_json::to_value(&turns).unwrap();
         let normalized = normalize_cached_channel_turns(turns);
+        // Native results use the explicit (_, "tool") match arm, independent
+        // of expected user/assistant alternation. Preserve every field, not
+        // merely the number of messages or a prompt-style result wrapper.
+        assert_eq!(serde_json::to_value(&normalized).unwrap(), expected);
         // user, assistant(tool_call), tool, assistant(final), user
         assert_eq!(normalized.len(), 5);
         assert_eq!(normalized[2].role, "tool");
@@ -64668,6 +65989,847 @@ Done."#;
                 "ordinary chat must fall through: {content:?}"
             );
         }
+    }
+
+    #[test]
+    fn channel_recovery_preserves_paired_prompt_results_but_strips_orphans() {
+        let result = "[Tool results]\n[Tool attachments: 0]\n<tool_result name=\"mock_price\">65000</tool_result>";
+        let mut paired = vec![
+            ChatMessage::assistant(tool_call_payload()),
+            ChatMessage::user(result),
+        ];
+        strip_orphan_prompt_tool_results(&mut paired);
+        assert_eq!(paired[1].content, result);
+        let mut orphan = vec![
+            ChatMessage::assistant("ordinary reply"),
+            ChatMessage::user(result),
+        ];
+        strip_orphan_prompt_tool_results(&mut orphan);
+        assert!(!orphan[1].content.contains("65000"));
+    }
+
+    struct RecoveryFailureTool(Arc<AtomicUsize>);
+    impl ::zeroclaw_api::attribution::Attributable for RecoveryFailureTool {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            MockPriceTool.role()
+        }
+        fn alias(&self) -> &str {
+            "mock_price"
+        }
+    }
+    #[async_trait::async_trait]
+    impl Tool for RecoveryFailureTool {
+        fn name(&self) -> &str {
+            "mock_price"
+        }
+        fn description(&self) -> &str {
+            "Synthetic failing operation"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            MockPriceTool.parameters_schema()
+        }
+        async fn execute(&self, _: serde_json::Value) -> anyhow::Result<ToolResult> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some("synthetic failure".into()),
+            })
+        }
+    }
+    struct RecoveryRepeatingProvider;
+    impl ::zeroclaw_api::attribution::Attributable for RecoveryRepeatingProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ToolCallingModelProvider.role()
+        }
+        fn alias(&self) -> &str {
+            "recovery-repeating-provider"
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for RecoveryRepeatingProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(tool_call_payload())
+        }
+        async fn chat_with_history(
+            &self,
+            _: &[ChatMessage],
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(tool_call_payload())
+        }
+    }
+    #[tokio::test]
+    async fn channel_recovery_contains_repeated_failures_before_deadline() {
+        let channel = Arc::new(RecordingChannel::default());
+        let executions = Arc::new(AtomicUsize::new(0));
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel.clone(),
+            Arc::new(RecoveryRepeatingProvider),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(RecoveryFailureTool(executions.clone()))],
+        );
+        {
+            let c = Arc::get_mut(&mut ctx).unwrap();
+            c.max_tool_iterations = 20;
+            c.pacing.loop_detection_enabled = true;
+            c.pacing.loop_detection_max_repeats = 3;
+        }
+        process_channel_message(
+            ctx.clone(),
+            ChannelMessage {
+                id: "repeated-failure".into(),
+                sender: "operator".into(),
+                reply_target: "operator".into(),
+                content: "Perform the synthetic operation.".into(),
+                channel: channel.name().into(),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(executions.load(Ordering::SeqCst), 4);
+        assert!(
+            channel
+                .sent_messages
+                .lock()
+                .await
+                .iter()
+                .any(|m| m.contains("recovery retry failed"))
+        );
+    }
+
+    struct RecoveryCountingTool(Arc<AtomicUsize>);
+    impl ::zeroclaw_api::attribution::Attributable for RecoveryCountingTool {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            MockPriceTool.role()
+        }
+        fn alias(&self) -> &str {
+            "mock_price"
+        }
+    }
+    #[async_trait::async_trait]
+    impl Tool for RecoveryCountingTool {
+        fn name(&self) -> &str {
+            "mock_price"
+        }
+        fn description(&self) -> &str {
+            "Synthetic completed operation"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            MockPriceTool.parameters_schema()
+        }
+        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            MockPriceTool.execute(args).await
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum RecoverySwitchEnd {
+        Complete,
+        Timeout,
+        Error,
+        Cancel,
+    }
+
+    struct RecoverySwitchProvider {
+        native: bool,
+        end: RecoverySwitchEnd,
+        cancellation: CancellationToken,
+        requests: Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl RecoverySwitchProvider {
+        async fn respond(
+            &self,
+            messages: &[ChatMessage],
+            model: &str,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            let index = {
+                let mut requests = self.requests.lock().unwrap();
+                let index = requests.len();
+                requests.push(messages.to_vec());
+                index
+            };
+            assert_eq!(
+                model,
+                if index < 2 {
+                    "test-model"
+                } else {
+                    "switched-model"
+                }
+            );
+            if index == 0 {
+                // Spend part of the one logical-turn deadline before switching.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            if index == 3 {
+                match self.end {
+                    RecoverySwitchEnd::Complete => {}
+                    RecoverySwitchEnd::Timeout => return std::future::pending().await,
+                    RecoverySwitchEnd::Error => {
+                        anyhow::bail!("synthetic terminal provider failure")
+                    }
+                    RecoverySwitchEnd::Cancel => {
+                        self.cancellation.cancel();
+                        return std::future::pending().await;
+                    }
+                }
+            }
+            let call = match index {
+                0 => Some((
+                    "before-switch",
+                    "mock_price",
+                    serde_json::json!({"symbol": "BTC"}),
+                )),
+                1 => Some((
+                    "switch-call",
+                    "model_switch",
+                    serde_json::json!({
+                        "action": "set", "model_provider": "openrouter.default", "model": "switched-model"
+                    }),
+                )),
+                2 => Some((
+                    "after-switch",
+                    "mock_price",
+                    serde_json::json!({"symbol": "BTC", "phase": "after"}),
+                )),
+                _ => None,
+            };
+            let (text, tool_calls) = match call {
+                Some((id, name, arguments)) if self.native => (
+                    None,
+                    vec![zeroclaw_providers::ToolCall {
+                        id: id.into(),
+                        name: name.into(),
+                        arguments: arguments.to_string(),
+                        extra_content: None,
+                    }],
+                ),
+                Some((_, name, arguments)) => (
+                    Some(format!(
+                        "<tool_call>\n{}\n</tool_call>",
+                        serde_json::json!({
+                            "name": name, "arguments": arguments
+                        })
+                    )),
+                    Vec::new(),
+                ),
+                None => (
+                    Some("Used the completed results without repeating operations.".into()),
+                    Vec::new(),
+                ),
+            };
+            Ok(zeroclaw_providers::ChatResponse {
+                text,
+                tool_calls,
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for RecoverySwitchProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ToolCallingModelProvider.role()
+        }
+        fn alias(&self) -> &str {
+            "recovery-switch-provider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for RecoverySwitchProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("fixture expects conversation history")
+        }
+        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+            zeroclaw_api::model_provider::ProviderCapabilities {
+                native_tool_calling: self.native,
+                ..Default::default()
+            }
+        }
+        async fn chat_with_history(
+            &self,
+            messages: &[ChatMessage],
+            model: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(self
+                .respond(messages, model)
+                .await?
+                .text
+                .unwrap_or_default())
+        }
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            self.respond(request.messages, model).await
+        }
+    }
+
+    fn assert_switch_results_once(history: &[ChatMessage], native: bool, after_switch: bool) {
+        let expected_results = if after_switch { 2 } else { 1 };
+        assert_eq!(
+            history
+                .iter()
+                .filter(|m| {
+                    m.role == if native { "tool" } else { "user" } && m.content.contains("65000")
+                })
+                .count(),
+            expected_results,
+            "completed results duplicated or missing: {history:?}"
+        );
+        if native {
+            let ids: &[&str] = if after_switch {
+                &["before-switch", "switch-call", "after-switch"]
+            } else {
+                &["before-switch", "switch-call"]
+            };
+            for id in ids {
+                for role in ["assistant", "tool"] {
+                    assert_eq!(
+                        history
+                            .iter()
+                            .filter(|m| m.role == role && m.content.contains(id))
+                            .count(),
+                        1,
+                        "{role} record {id} duplicated or missing: {history:?}"
+                    );
+                }
+            }
+        } else {
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|m| m.role == "user"
+                        && m.content.starts_with("[Tool results]")
+                        && m.content.contains("65000"))
+                    .count(),
+                expected_results
+            );
+        }
+    }
+
+    async fn assert_channel_recovery_model_switch(native: bool, end: RecoverySwitchEnd) {
+        let channel = Arc::new(RecordingChannel::default());
+        let cancellation = CancellationToken::new();
+        let provider = Arc::new(RecoverySwitchProvider {
+            native,
+            end,
+            cancellation: cancellation.clone(),
+            requests: Mutex::new(Vec::new()),
+        });
+        let executions = Arc::new(AtomicUsize::new(0));
+        let mut config = Config::default();
+        config
+            .providers
+            .models
+            .ensure("openrouter", "default")
+            .unwrap()
+            .model = Some("switched-model".into());
+        let switch_tool = zeroclaw_runtime::tools::ModelSwitchTool::new(
+            Arc::new(SecurityPolicy::default()),
+            Arc::new(config.clone()),
+        );
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel.clone(),
+            provider.clone(),
+            config,
+            Default::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![
+                Box::new(RecoveryCountingTool(executions.clone())),
+                Box::new(switch_tool),
+            ],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let c = Arc::get_mut(&mut ctx).unwrap();
+            c.message_timeout_secs = 3;
+            c.pacing.message_timeout_scale_max = Some(1);
+            c.workspace_dir = Arc::new(tmp.path().to_path_buf());
+            c.session_store = Some(Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap()));
+            // Use the real switch resolution/cache path without network construction.
+            c.provider_cache.lock().unwrap().insert(
+                provider_cache_key("openrouter.default", None, 0),
+                provider.clone(),
+            );
+        }
+        let message = ChannelMessage {
+            id: "switch-first".into(),
+            sender: "operator".into(),
+            reply_target: "operator".into(),
+            content: "Complete the operation, switch models, then finish.".into(),
+            channel: channel.name().into(),
+            ..Default::default()
+        };
+        let started = tokio::time::Instant::now();
+        process_channel_message(ctx.clone(), message.clone(), cancellation).await;
+        assert_eq!(executions.load(Ordering::SeqCst), 2, "{end:?}");
+        {
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 4, "{end:?}");
+            assert_switch_results_once(&requests[2], native, false);
+            assert_switch_results_once(&requests[3], native, true);
+        }
+        if matches!(end, RecoverySwitchEnd::Timeout) {
+            // The cancellation-aware provider settles at the original deadline,
+            // without consuming the optional closeout allowance. Switching must
+            // not restart the budget after the two-second first provider.
+            assert_eq!(started.elapsed(), Duration::from_secs(3));
+        }
+        ctx.conversation_histories.lock().unwrap().clear();
+        process_channel_message(
+            ctx.clone(),
+            ChannelMessage {
+                id: "switch-resume".into(),
+                content: "Use recorded results; do not repeat operations.".into(),
+                ..message
+            },
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_switch_results_once(&requests[4], native, true);
+        if !matches!(end, RecoverySwitchEnd::Complete) {
+            assert_eq!(
+                requests[4]
+                    .iter()
+                    .filter(|m| m.content.contains("do not repeat completed changes"))
+                    .count(),
+                1,
+                "interruption marker must survive one SQLite reload: {:?}",
+                requests[4]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_model_switch_native_completion_keeps_each_result_once() {
+        assert_channel_recovery_model_switch(true, RecoverySwitchEnd::Complete).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_model_switch_prompt_completion_keeps_each_result_once() {
+        assert_channel_recovery_model_switch(false, RecoverySwitchEnd::Complete).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_model_switch_native_interruptions_keep_each_result_once() {
+        for end in [
+            RecoverySwitchEnd::Timeout,
+            RecoverySwitchEnd::Error,
+            RecoverySwitchEnd::Cancel,
+        ] {
+            assert_channel_recovery_model_switch(true, end).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_model_switch_prompt_interruptions_keep_each_result_once() {
+        for end in [
+            RecoverySwitchEnd::Timeout,
+            RecoverySwitchEnd::Error,
+            RecoverySwitchEnd::Cancel,
+        ] {
+            assert_channel_recovery_model_switch(false, end).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_summary_native_result_survives_sqlite_reload_once() {
+        assert_channel_recovery_resume(true, true).await;
+    }
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_summary_prompt_result_survives_sqlite_reload_once() {
+        assert_channel_recovery_resume(false, true).await;
+    }
+
+    struct RecoveryResumeProvider {
+        summarize: bool,
+        calls: AtomicUsize,
+        native: bool,
+        resumed: Mutex<Vec<ChatMessage>>,
+    }
+    impl ::zeroclaw_api::attribution::Attributable for RecoveryResumeProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ToolCallingModelProvider.role()
+        }
+        fn alias(&self) -> &str {
+            "recovery-resume-provider"
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for RecoveryResumeProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("unused".into())
+        }
+        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+            zeroclaw_api::model_provider::ProviderCapabilities {
+                native_tool_calling: self.native,
+                ..Default::default()
+            }
+        }
+        async fn chat_with_history(
+            &self,
+            messages: &[ChatMessage],
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(tool_call_payload()),
+                1 if self.summarize => Ok("Summary of the completed operation.".into()),
+                1 => std::future::pending().await,
+                _ => {
+                    *self.resumed.lock().unwrap() = messages.to_vec();
+                    Ok("Used the retained result; no operation repeated.".into())
+                }
+            }
+        }
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if !self.native {
+                return Ok(zeroclaw_providers::ChatResponse {
+                    text: Some(
+                        self.chat_with_history(request.messages, model, temperature)
+                            .await?,
+                    ),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                });
+            }
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(zeroclaw_providers::ChatResponse {
+                    text: None,
+                    tool_calls: vec![zeroclaw_providers::ToolCall {
+                        id: "completed-operation".into(),
+                        name: "mock_price".into(),
+                        arguments: r#"{"symbol":"BTC"}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                }),
+                1 if self.summarize => Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("Summary of the completed operation.".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                }),
+                1 => std::future::pending().await,
+                _ => {
+                    *self.resumed.lock().unwrap() = request.messages.to_vec();
+                    Ok(zeroclaw_providers::ChatResponse {
+                        text: Some("Used the retained result; no operation repeated.".into()),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                        reasoning_content: None,
+                    })
+                }
+            }
+        }
+    }
+
+    async fn assert_channel_recovery_resume(native: bool, summarize: bool) {
+        let channel = Arc::new(RecordingChannel::default());
+        let provider = Arc::new(RecoveryResumeProvider {
+            summarize,
+            calls: AtomicUsize::new(0),
+            native,
+            resumed: Mutex::new(Vec::new()),
+        });
+        let executions = Arc::new(AtomicUsize::new(0));
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel.clone(),
+            provider.clone(),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(RecoveryCountingTool(executions.clone()))],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let c = Arc::get_mut(&mut ctx).unwrap();
+            c.message_timeout_secs = 1;
+            if summarize {
+                c.max_tool_iterations = 1;
+            }
+            c.pacing.message_timeout_scale_max = Some(1);
+            c.workspace_dir = Arc::new(tmp.path().to_path_buf());
+            c.session_store = Some(Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap()));
+        }
+        let message = ChannelMessage {
+            id: "first".into(),
+            sender: "operator".into(),
+            reply_target: "operator".into(),
+            content: "Perform the synthetic operation.".into(),
+            channel: channel.name().into(),
+            ..Default::default()
+        };
+        process_channel_message(ctx.clone(), message.clone(), CancellationToken::new()).await;
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        if summarize {
+            assert!(
+                channel
+                    .sent_messages
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|m| m.contains("Summary of the completed operation."))
+            );
+        } else {
+            assert!(
+                channel
+                    .sent_messages
+                    .lock()
+                    .await
+                    .iter()
+                    .any(
+                        |m| m.ends_with(&zeroclaw_runtime::i18n::get_required_cli_string(
+                            "channel-runtime-task-deadline"
+                        ))
+                    )
+            );
+        }
+        // Force reload from the session backend rather than reusing the cache.
+        ctx.conversation_histories.lock().unwrap().clear();
+        let followup = ChannelMessage {
+            id: "resume".into(),
+            content: "Resume from completed results; do not repeat changes.".into(),
+            ..message
+        };
+        process_channel_message(ctx.clone(), followup, CancellationToken::new()).await;
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        let history = provider.resumed.lock().unwrap();
+        assert!(
+            history.iter().any(|m| m.content.contains("65000")),
+            "completed result missing: {history:?}"
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|m| m.role == if native { "tool" } else { "user" }
+                    && m.content.contains("65000"))
+                .count(),
+            1,
+            "results duplicated after SQLite reload: {history:?}"
+        );
+        if !summarize {
+            assert!(
+                history
+                    .iter()
+                    .any(|m| m.content.contains("do not repeat completed changes"))
+            );
+        }
+        if native {
+            assert!(
+                history
+                    .iter()
+                    .any(|m| m.role == "tool" && m.content.contains("completed-operation"))
+            );
+        } else {
+            assert!(
+                history
+                    .iter()
+                    .any(|m| m.role == "user" && m.content.starts_with("[Tool results]"))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_resumes_native_results_after_deadline() {
+        assert_channel_recovery_resume(true, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_checkpoint_failure_keeps_cache_and_reload_consistent() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+
+        struct FailOneResult {
+            sqlite: SqliteSessionBackend,
+            failed: AtomicBool,
+            later_appends: AtomicUsize,
+        }
+        impl SessionBackend for FailOneResult {
+            fn load(&self, key: &str) -> Vec<ChatMessage> {
+                self.sqlite.load(key)
+            }
+            fn try_load(&self, key: &str) -> std::io::Result<Vec<ChatMessage>> {
+                self.sqlite.try_load(key)
+            }
+            fn append(&self, key: &str, message: &ChatMessage) -> std::io::Result<()> {
+                if (message.role == "tool" || message.content.starts_with("[Tool results]"))
+                    && !self.failed.swap(true, Ordering::SeqCst)
+                {
+                    return Err(std::io::Error::other(
+                        "synthetic transient result write failure",
+                    ));
+                }
+                if self.failed.load(Ordering::SeqCst) {
+                    self.later_appends.fetch_add(1, Ordering::SeqCst);
+                }
+                self.sqlite.append(key, message)
+            }
+            fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+                self.sqlite.remove_last(key)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                self.sqlite.list_sessions()
+            }
+            fn rewrite_messages(&self, key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+                self.sqlite.rewrite_messages(key, messages)
+            }
+            fn get_session_trim_breadcrumb(&self, key: &str) -> std::io::Result<Option<bool>> {
+                self.sqlite.get_session_trim_breadcrumb(key)
+            }
+            fn set_session_trim_breadcrumb(&self, key: &str, value: bool) -> std::io::Result<()> {
+                self.sqlite.set_session_trim_breadcrumb(key, value)
+            }
+        }
+
+        for native in [true, false] {
+            for summarize in [true, false] {
+                let tmp = tempfile::tempdir().unwrap();
+                let backend = Arc::new(FailOneResult {
+                    sqlite: SqliteSessionBackend::new(tmp.path()).unwrap(),
+                    failed: AtomicBool::new(false),
+                    later_appends: AtomicUsize::new(0),
+                });
+                let channel = Arc::new(RecordingChannel::default());
+                let executions = Arc::new(AtomicUsize::new(0));
+                let provider = Arc::new(RecoveryResumeProvider {
+                    summarize,
+                    native,
+                    calls: AtomicUsize::new(0),
+                    resumed: Mutex::new(Vec::new()),
+                });
+                let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                    channel.clone(),
+                    provider,
+                    Default::default(),
+                    Default::default(),
+                    "test-provider",
+                    None,
+                    Arc::new(NoopObserver),
+                    vec![Box::new(RecoveryCountingTool(executions.clone()))],
+                );
+                {
+                    let c = Arc::get_mut(&mut ctx).unwrap();
+                    c.message_timeout_secs = 1;
+                    if summarize {
+                        c.max_tool_iterations = 1;
+                    }
+                    c.pacing.message_timeout_scale_max = Some(1);
+                    c.workspace_dir = Arc::new(tmp.path().to_path_buf());
+                    c.session_store = Some(backend.clone());
+                }
+                let message = ChannelMessage {
+                    id: "checkpoint-failure".into(),
+                    sender: "operator".into(),
+                    reply_target: "operator".into(),
+                    content: "Perform the synthetic operation.".into(),
+                    channel: channel.name().into(),
+                    ..Default::default()
+                };
+                let key = runtime_conversation_history_key(ctx.as_ref(), &message);
+                process_channel_message(ctx.clone(), message, CancellationToken::new()).await;
+
+                assert_eq!(executions.load(Ordering::SeqCst), 1);
+                assert!(backend.failed.load(Ordering::SeqCst));
+                assert_eq!(
+                    backend.later_appends.load(Ordering::SeqCst),
+                    0,
+                    "closeout must stop writing after the checkpoint fails"
+                );
+                let durable = backend.try_load(&key).unwrap();
+                let cached = ctx
+                    .conversation_histories
+                    .lock()
+                    .unwrap()
+                    .peek(&key)
+                    .cloned()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&cached).unwrap(),
+                    serde_json::to_value(&durable).unwrap()
+                );
+                assert!(durable.iter().all(|m| !m.content.contains("65000")
+                    && !m.content.contains("do not repeat completed changes")));
+                let sent = channel.sent_messages.lock().await;
+                let notice = channel_runtime_cli_string("channel-runtime-checkpoint-incomplete");
+                assert!(
+                    sent.iter().any(|m| m.contains(&notice)),
+                    "native={native} summarize={summarize}: {sent:?}; expected {notice:?}"
+                );
+                assert!(
+                    !sent
+                        .iter()
+                        .any(|m| m.contains("Summary of the completed operation."))
+                );
+                drop(sent);
+
+                // A new backend sees exactly the same accepted rows. The injected
+                // failure is transient: later writes would succeed, so an absent
+                // closeout marker cannot be explained by a permanently broken DB.
+                let reopened = SqliteSessionBackend::new(tmp.path()).unwrap();
+                assert_eq!(
+                    serde_json::to_value(reopened.try_load(&key).unwrap()).unwrap(),
+                    serde_json::to_value(&cached).unwrap()
+                );
+                backend
+                    .append(
+                        &key,
+                        &ChatMessage::assistant("Operator verified the incomplete operation."),
+                    )
+                    .unwrap();
+                assert_eq!(backend.later_appends.load(Ordering::SeqCst), 1);
+                assert_eq!(reopened.try_load(&key).unwrap().len(), cached.len() + 1);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_resumes_prompt_results_after_deadline() {
+        assert_channel_recovery_resume(false, false).await;
     }
 }
 
