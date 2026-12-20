@@ -308,7 +308,7 @@ fn sop_workshop_registered_only_when_procedural_memory_enabled() {
     )));
 
     let tools = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
         "test-agent",
@@ -366,7 +366,7 @@ fn shared_sop_engine_arc_is_observed_by_multiple_registrations() {
     // pattern the daemon uses when wiring gateway, channels, MQTT, and
     // RPC sessions from one engine pair.
     let session_a = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &risk,
         "session-a",
@@ -390,7 +390,7 @@ fn shared_sop_engine_arc_is_observed_by_multiple_registrations() {
     )
     .expect("first tool registry builds");
     let session_b = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &risk,
         "session-b",
@@ -518,7 +518,7 @@ async fn sop_approve_registry_binds_the_calling_agent_alias() {
 
     let build = |agent_alias: &str, memory: Arc<dyn Memory>| {
         all_tools_with_runtime(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &risk,
             agent_alias,
@@ -609,7 +609,7 @@ async fn registered_sop_tools_persist_audit_trail() {
         let sop_engine = Arc::new(std::sync::Mutex::new(engine));
         let sop_audit = Arc::new(crate::sop::SopAuditLogger::new(mem.clone()));
         all_tools_with_runtime(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -1154,7 +1154,7 @@ fn sop_tools_present_when_engine_provided() {
     )));
 
     let tools = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
         "test-agent",
