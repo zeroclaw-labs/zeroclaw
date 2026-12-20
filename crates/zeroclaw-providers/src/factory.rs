@@ -161,6 +161,12 @@ pub(crate) trait CompatFamilySpec {
 
     const PUBLIC_MODEL_LISTING: bool = false;
 
+    /// Drop `reasoning_effort` and `reasoning_effort_passthrough` from the
+    /// caller's runtime options before building the provider. For gateways
+    /// that manage reasoning server-side, so a global reasoning setting cannot
+    /// change the request body.
+    const OMITS_REASONING_EFFORT: bool = false;
+
     /// Build the base compat provider with both catalog consts applied. Use
     /// this from inside `build_compat` overrides so the catalog hooks ride
     /// along with any family-specific modifiers.
@@ -229,6 +235,17 @@ impl<T: CompatFamilySpec> FamilyProviderFactory for T {
         api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
+        let stripped;
+        let opts = if T::OMITS_REASONING_EFFORT {
+            stripped = ModelProviderRuntimeOptions {
+                reasoning_effort: None,
+                reasoning_effort_passthrough: false,
+                ..opts.clone()
+            };
+            &stripped
+        } else {
+            opts
+        };
         if let Some(p) = build_responses_provider_if_requested(
             self.wire_api(),
             alias,
@@ -236,6 +253,7 @@ impl<T: CompatFamilySpec> FamilyProviderFactory for T {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -315,6 +333,15 @@ pub fn apply_compat_options(
     }
     if let Some(mt) = opts.provider_max_tokens {
         b = b.max_tokens(Some(mt));
+    }
+    if opts.top_p.is_some() {
+        b = b.top_p(opts.top_p);
+    }
+    if opts.top_k.is_some() {
+        b = b.top_k(opts.top_k);
+    }
+    if opts.min_p.is_some() {
+        b = b.min_p(opts.min_p);
     }
     if let Some(ref cert_path) = opts.tls_ca_cert_path {
         b = b.tls_ca_cert_path(cert_path);
@@ -396,12 +423,14 @@ fn build_responses_provider_if_requested(
     key: Option<&str>,
     opts: &ModelProviderRuntimeOptions,
     single_tool_rounds_supported: bool,
+    reasoning_surface: Option<crate::openai_reasoning::ReasoningSurface>,
 ) -> Option<Box<dyn ModelProvider>> {
     if wire_api != Some(zeroclaw_config::schema::WireApi::Responses) {
         return None;
     }
     let mut builder = crate::openai::OpenAiResponsesModelProvider::builder(alias)
         .credential(key)
+        .reasoning_surface(reasoning_surface)
         .single_tool_rounds_supported(single_tool_rounds_supported);
     if let Some(url) = base_url {
         builder = builder.api_url(url);
@@ -411,6 +440,15 @@ fn build_responses_provider_if_requested(
     }
     if let Some(mt) = opts.provider_max_tokens {
         builder = builder.max_tokens(Some(mt));
+    }
+    if opts.top_p.is_some() {
+        builder = builder.top_p(opts.top_p);
+    }
+    if opts.top_k.is_some() {
+        builder = builder.top_k(opts.top_k);
+    }
+    if opts.min_p.is_some() {
+        builder = builder.min_p(opts.min_p);
     }
     if let Some(ref effort) = opts.reasoning_effort {
         builder = builder.reasoning_effort(Some(effort.clone()));
@@ -577,16 +615,17 @@ use zeroclaw_config::schema::{
     HuggingfaceModelProviderConfig, HunyuanModelProviderConfig, HyperbolicModelProviderConfig,
     InceptionModelProviderConfig, InferenceNetModelProviderConfig, KiloCliModelProviderConfig,
     KiloModelProviderConfig, LambdaAiModelProviderConfig, LeptonModelProviderConfig,
-    LitellmModelProviderConfig, LlamacppModelProviderConfig, LmstudioModelProviderConfig,
-    LowRefusalModelProviderConfig, ManifestModelProviderConfig, MinimaxModelProviderConfig,
-    MistralModelProviderConfig, MoonshotEndpoint, MoonshotModelProviderConfig,
-    MorphModelProviderConfig, NearaiModelProviderConfig, NebiusModelProviderConfig,
-    NovitaModelProviderConfig, NscaleModelProviderConfig, NvidiaModelProviderConfig,
-    ObscurifyModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
-    OpenRouterModelProviderConfig, OpencodeModelProviderConfig, OsaurusModelProviderConfig,
-    OvhModelProviderConfig, PerplexityModelProviderConfig, QianfanModelProviderConfig,
-    QwenModelProviderConfig, RekaModelProviderConfig, SambanovaModelProviderConfig,
-    SglangModelProviderConfig, SiliconflowModelProviderConfig, StepfunModelProviderConfig,
+    LitellmModelProviderConfig, LlamacppModelProviderConfig, LlmtrModelProviderConfig,
+    LmstudioModelProviderConfig, LowRefusalModelProviderConfig, ManifestModelProviderConfig,
+    MartllmModelProviderConfig, MinimaxModelProviderConfig, MistralModelProviderConfig,
+    MoonshotEndpoint, MoonshotModelProviderConfig, MorphModelProviderConfig,
+    NearaiModelProviderConfig, NebiusModelProviderConfig, NovitaModelProviderConfig,
+    NscaleModelProviderConfig, NvidiaModelProviderConfig, ObscurifyModelProviderConfig,
+    OllamaModelProviderConfig, OpenAIModelProviderConfig, OpenRouterModelProviderConfig,
+    OpencodeModelProviderConfig, OsaurusModelProviderConfig, OvhModelProviderConfig,
+    PerplexityModelProviderConfig, QianfanModelProviderConfig, QwenModelProviderConfig,
+    RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
+    SiliconflowModelProviderConfig, StandardComputeModelProviderConfig, StepfunModelProviderConfig,
     SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
     UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
     VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
@@ -666,6 +705,14 @@ impl CompatFamilySpec for AtlasCloudModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const PUBLIC_MODEL_LISTING: bool = true;
 }
+impl CompatFamilySpec for StandardComputeModelProviderConfig {
+    const DISPLAY: &'static str = "Standard Compute";
+    const DEFAULT_URL: &'static str = "https://api.stdcmpt.com/v1";
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const MODELS_DEV_KEY: Option<&'static str> = Some("standardcompute");
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
 impl CompatFamilySpec for CheaperInferenceModelProviderConfig {
     const DISPLAY: &'static str = "Cheaper Inference";
     const DEFAULT_URL: &'static str =
@@ -698,11 +745,33 @@ impl CompatFamilySpec for InferenceNetModelProviderConfig {
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
 }
+impl CompatFamilySpec for MartllmModelProviderConfig {
+    const DISPLAY: &'static str = "MartLLM";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::ZEROROUTER_DEFAULT_URL;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for LlmtrModelProviderConfig {
+    const DISPLAY: &'static str = "LLMTR";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::LLMTR_DEFAULT_URL;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    /// Public `GET /v1/models` returns `data[].id` plus `context_length`.
+    /// A successful listing is not an API-key check.
+    const PUBLIC_MODEL_LISTING: bool = true;
+    const SERVES_MODEL_CONTEXT_CATALOG: bool = true;
+    /// The gateway enables reasoning server-side. A caller's
+    /// `reasoning_effort` or `reasoning_effort_passthrough` is dropped here so
+    /// it never reaches the request body.
+    const OMITS_REASONING_EFFORT: bool = true;
+    // Chat completions only. `wire_api` stays the trait default (`None`), so a
+    // stored `responses` value cannot select `POST /v1/responses`.
 }
 impl CompatFamilySpec for SyntheticModelProviderConfig {
     const DISPLAY: &'static str = "Synthetic";
@@ -1056,6 +1125,7 @@ impl FamilyProviderFactory for XaiModelProviderConfig {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -1239,6 +1309,9 @@ impl FamilyProviderFactory for OpenRouterModelProviderConfig {
         let mut b = crate::openrouter::OpenRouterModelProvider::builder(alias)
             .credential(key)
             .max_tokens(opts.provider_max_tokens)
+            .top_p(opts.top_p)
+            .top_k(opts.top_k)
+            .min_p(opts.min_p)
             .tool_result_image_policy(opts.tool_result_image_policy);
         if let Some(t) = opts.provider_timeout_secs {
             b = b.timeout_secs(t);
@@ -1314,7 +1387,10 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
         // Codex variant routing: OAuth subscription auth → Codex responses protocol.
         if self.base.requires_openai_auth {
             return Ok(Box::new(
-                crate::openai_codex::OpenAiCodexModelProvider::new(alias, opts, key)?,
+                crate::openai_codex::OpenAiCodexModelProvider::new(alias, opts, key)?
+                    .with_reasoning_surface(
+                        crate::openai_reasoning::ReasoningSurface::Subscription,
+                    ),
             ));
         }
         // Responses wire protocol with standard API key — full streaming tool calls.
@@ -1334,12 +1410,14 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
                     crate::openai::BASE_URL | crate::openai::RESPONSES_URL
                 )
             }),
+            Some(crate::openai_reasoning::ReasoningSurface::PublicApi),
         ) {
             return Ok(p);
         }
         // Fallback: chat_completions wire (explicit opt-in or legacy unset configs).
         let mut b = crate::openai::OpenAiModelProvider::builder(alias)
             .credential(key)
+            .reasoning_surface(crate::openai_reasoning::ReasoningSurface::PublicApi)
             .single_tool_rounds_supported(
                 api_url.is_none_or(|url| url.trim_end_matches('/') == crate::openai::BASE_URL),
             );
@@ -1351,6 +1429,15 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
         }
         if let Some(mt) = opts.provider_max_tokens {
             b = b.max_tokens(Some(mt));
+        }
+        if opts.top_p.is_some() {
+            b = b.top_p(opts.top_p);
+        }
+        if opts.top_k.is_some() {
+            b = b.top_k(opts.top_k);
+        }
+        if opts.min_p.is_some() {
+            b = b.min_p(opts.min_p);
         }
         Ok(Box::new(b.build()))
     }
@@ -2010,6 +2097,7 @@ impl FamilyProviderFactory for LlamacppModelProviderConfig {
             Some(llama_cpp_key),
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -2082,7 +2170,10 @@ impl FamilyProviderFactory for OvhModelProviderConfig {
             .max_tokens(
                 opts.provider_max_tokens
                     .filter(|&max_tokens| max_tokens > 0),
-            );
+            )
+            .top_p(opts.top_p)
+            .top_k(opts.top_k)
+            .min_p(opts.min_p);
         if let Some(timeout_secs) = opts.provider_timeout_secs {
             builder = builder.timeout_secs(timeout_secs);
         }
@@ -2124,6 +2215,7 @@ impl FamilyProviderFactory for CustomModelProviderConfig {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -2171,6 +2263,7 @@ impl FamilyProviderFactory for zeroclaw_config::schema::ModelProviderConfig {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -2295,6 +2388,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test-model",
@@ -2365,6 +2459,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: Some(&tools),
+                        thinking_level: None,
                         thinking: None,
                     },
                     "claude-sonnet-4-5",
@@ -2432,6 +2527,168 @@ mod tests {
                 "default options keep the pre-TTL native wire form: {native_default}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sampling_params_reach_wire_for_custom_chat_responses_and_compat_families() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use zeroclaw_config::schema::{
+            Config, CustomModelProviderConfig, LlamacppModelProviderConfig, ModelProviderConfig,
+            WireApi,
+        };
+
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let captured_chat = Arc::clone(&captured);
+        let captured_resp = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let captured = Arc::clone(&captured_chat);
+                    async move {
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(("/chat/completions".to_string(), body));
+                        Json(serde_json::json!({
+                            "choices": [{"message": {"content": "ok"}}]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/responses",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let captured = Arc::clone(&captured_resp);
+                    async move {
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(("/responses".to_string(), body));
+                        Json(serde_json::json!({
+                            "output": [{
+                                "type": "message",
+                                "content": [{"type": "output_text", "text": "ok"}]
+                            }]
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{addr}");
+
+        let mut cfg = Config::default();
+        cfg.providers.models.custom.insert(
+            "chat".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    api_key: Some("k".into()),
+                    top_p: Some(0.9),
+                    top_k: Some(40),
+                    min_p: Some(0.05),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.models.custom.insert(
+            "resp".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    api_key: Some("k".into()),
+                    wire_api: Some(WireApi::Responses),
+                    top_p: Some(0.85),
+                    top_k: Some(20),
+                    min_p: Some(0.08),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.models.llamacpp.insert(
+            "local".to_string(),
+            LlamacppModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    top_p: Some(0.95),
+                    top_k: Some(0),
+                    min_p: Some(0.02),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let custom_chat_opts = crate::provider_runtime_options_for_alias(&cfg, "custom", "chat");
+        let custom_chat = dispatch_family_factory(
+            Some(&cfg),
+            "custom",
+            "chat",
+            Some("k"),
+            Some(&base_url),
+            &custom_chat_opts,
+        )
+        .unwrap();
+        custom_chat
+            .chat_with_system(None, "hi", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        let custom_resp_opts = crate::provider_runtime_options_for_alias(&cfg, "custom", "resp");
+        let custom_resp = dispatch_family_factory(
+            Some(&cfg),
+            "custom",
+            "resp",
+            Some("k"),
+            Some(&base_url),
+            &custom_resp_opts,
+        )
+        .unwrap();
+        custom_resp
+            .chat_with_system(None, "hi", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        let llama_opts = crate::provider_runtime_options_for_alias(&cfg, "llamacpp", "local");
+        let llama = dispatch_family_factory(
+            Some(&cfg),
+            "llamacpp",
+            "local",
+            None,
+            Some(&base_url),
+            &llama_opts,
+        )
+        .unwrap();
+        llama
+            .chat_with_system(None, "hi", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        server.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+
+        assert_eq!(requests[0].0, "/chat/completions");
+        assert_eq!(requests[0].1["top_p"], serde_json::json!(0.9));
+        assert_eq!(requests[0].1["top_k"], serde_json::json!(40));
+        assert_eq!(requests[0].1["min_p"], serde_json::json!(0.05));
+
+        assert_eq!(requests[1].0, "/responses");
+        assert_eq!(requests[1].1["top_p"], serde_json::json!(0.85));
+        assert_eq!(requests[1].1["top_k"], serde_json::json!(20));
+        assert_eq!(requests[1].1["min_p"], serde_json::json!(0.08));
+
+        assert_eq!(requests[2].0, "/chat/completions");
+        assert_eq!(requests[2].1["top_p"], serde_json::json!(0.95));
+        assert_eq!(requests[2].1["top_k"], serde_json::json!(0));
+        assert_eq!(requests[2].1["min_p"], serde_json::json!(0.02));
     }
 
     #[test]
@@ -2762,6 +3019,24 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        deprecated,
+        reason = "the test still pins the deprecated get_default_url shim"
+    )]
+    fn standardcompute_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, StandardComputeEndpoint};
+        assert_eq!(
+            <StandardComputeModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            StandardComputeEndpoint::default().uri(),
+            "schema StandardComputeEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            get_default_url("standardcompute"),
+            Some("https://api.stdcmpt.com/v1")
+        );
+    }
+
+    #[test]
     fn bf16_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{Bf16Endpoint, ModelEndpoint};
         assert_eq!(
@@ -2796,6 +3071,20 @@ mod tests {
         assert_eq!(
             InferenceNetEndpoint::default().uri(),
             "https://api.inference.net/v1"
+        );
+    }
+
+    #[test]
+    fn martllm_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{MartllmEndpoint, ModelEndpoint};
+        assert_eq!(
+            <MartllmModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            MartllmEndpoint::default().uri(),
+            "schema MartllmEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            MartllmEndpoint::default().uri(),
+            "https://api.martllm.com/v1"
         );
     }
 
@@ -2970,6 +3259,267 @@ mod tests {
             authorized.load(Ordering::SeqCst),
             0,
             "public ZeroRouter catalog requests must omit Authorization"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn llmtr_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{
+            LLMTR_DEFAULT_URL, LLMTR_EXAMPLE_MODEL, LlmtrEndpoint, ModelEndpoint,
+        };
+        assert_eq!(
+            <LlmtrModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            LlmtrEndpoint::default().uri(),
+            "schema LlmtrEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(LlmtrEndpoint::default().uri(), LLMTR_DEFAULT_URL);
+        assert_eq!(LLMTR_DEFAULT_URL, "https://llmtr.com/v1");
+        assert_eq!(LLMTR_EXAMPLE_MODEL, "minimax/minimax-m3.1-flash");
+        assert!(
+            !LlmtrModelProviderConfig::default()
+                .fallback_auth_ready(None, &ModelProviderRuntimeOptions::default()),
+            "a public model list must not count as a configured API key"
+        );
+        assert!(LlmtrModelProviderConfig::default().fallback_auth_ready(
+            Some("llmtr-test-key"),
+            &ModelProviderRuntimeOptions::default(),
+        ));
+    }
+
+    #[tokio::test]
+    async fn llmtr_chat_route_keeps_model_ids_and_omits_reasoning() {
+        use axum::body::Bytes;
+        use axum::extract::State;
+        use axum::http::{HeaderMap, Method, StatusCode, Uri};
+        use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
+        use zeroclaw_config::schema::LLMTR_EXAMPLE_MODEL;
+
+        #[derive(Clone)]
+        struct AppState {
+            hits: Arc<Mutex<Vec<Hit>>>,
+        }
+
+        #[derive(Clone, Debug)]
+        struct Hit {
+            method: String,
+            path: String,
+            auth: Option<String>,
+            body: Option<serde_json::Value>,
+        }
+
+        async fn llmtr_fixture(
+            State(state): State<AppState>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> (StatusCode, Json<serde_json::Value>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body).ok();
+            state.hits.lock().expect("hit lock").push(Hit {
+                method: method.to_string(),
+                path: uri.path().to_string(),
+                auth,
+                body: parsed,
+            });
+            let catalog = serde_json::json!({
+                "object": "list",
+                "data": [
+                    {
+                        "id": "minimax/minimax-m3.1-flash",
+                        "object": "model",
+                        "context_length": 1_000_000,
+                        "pricing": {
+                            "prompt": "0.00000015",
+                            "completion": "0.0000006",
+                            "input_cache_read": "0.000000015"
+                        },
+                        "top_provider": {
+                            "context_length": 1_000_000,
+                            "max_completion_tokens": 524288
+                        },
+                        "supported_endpoints": ["/v1/chat/completions"],
+                        "supported_operations": ["CHAT_COMPLETIONS"]
+                    },
+                    {
+                        "id": "llmtr/namespace/kept-intact",
+                        "object": "model"
+                    }
+                ]
+            });
+            match (method.as_str(), uri.path()) {
+                ("GET", "/v1/models") => (StatusCode::OK, Json(catalog)),
+                ("POST", "/v1/chat/completions") => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "choices": [{
+                            "message": {"role": "assistant", "content": "ok"}
+                        }]
+                    })),
+                ),
+                _ => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "unexpected llmtr route"})),
+                ),
+            }
+        }
+
+        let hits = Arc::new(Mutex::new(Vec::<Hit>::new()));
+        let app = Router::new().fallback(llmtr_fixture).with_state(AppState {
+            hits: Arc::clone(&hits),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind llmtr fixture");
+        let addr = listener.local_addr().expect("llmtr fixture address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve llmtr fixture");
+        });
+        let base = format!("http://{addr}/v1");
+
+        let catalog_provider = LlmtrModelProviderConfig::default()
+            .create_provider(
+                "home",
+                None,
+                Some(&base),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("keyless llmtr catalog client");
+        assert_eq!(
+            catalog_provider.default_base_url(),
+            Some(zeroclaw_config::schema::LLMTR_DEFAULT_URL)
+        );
+        assert_eq!(catalog_provider.default_wire_api(), "chat_completions");
+        assert_eq!(
+            catalog_provider
+                .list_models()
+                .await
+                .expect("public model ids"),
+            vec![
+                "llmtr/namespace/kept-intact".to_string(),
+                "minimax/minimax-m3.1-flash".to_string(),
+            ]
+        );
+        let priced = catalog_provider
+            .list_models_with_pricing()
+            .await
+            .expect("public model pricing");
+        let minimax = priced
+            .iter()
+            .find(|model| model.id == "minimax/minimax-m3.1-flash")
+            .expect("example model id preserved");
+        let pricing = minimax
+            .pricing
+            .as_ref()
+            .expect("catalog pricing is parsed, not invented");
+        assert_eq!(pricing.prompt.as_deref(), Some("0.00000015"));
+        assert_eq!(pricing.completion.as_deref(), Some("0.0000006"));
+        assert_eq!(pricing.input_cache_read.as_deref(), Some("0.000000015"));
+
+        let window = crate::fetch_context_window(
+            "llmtr",
+            &ModelProviderConfig {
+                model: Some(LLMTR_EXAMPLE_MODEL.to_string()),
+                uri: Some(base.clone()),
+                ..ModelProviderConfig::default()
+            },
+        )
+        .await;
+        assert_eq!(window, Some(1_000_000));
+
+        let chat = LlmtrModelProviderConfig {
+            base: ModelProviderConfig {
+                wire_api: Some(WireApi::Responses),
+                ..ModelProviderConfig::default()
+            },
+        }
+        .create_provider(
+            "home",
+            Some("llmtr-test-key"),
+            Some(&base),
+            &ModelProviderRuntimeOptions {
+                provider_max_tokens: Some(64),
+                wire_api: Some("responses".into()),
+                reasoning_effort: Some("high".into()),
+                reasoning_effort_passthrough: true,
+                ..ModelProviderRuntimeOptions::default()
+            },
+        )
+        .expect("llmtr chat provider");
+        assert_eq!(
+            chat.default_wire_api(),
+            "chat_completions",
+            "llmtr must not follow an automatic Responses route"
+        );
+        for model in [LLMTR_EXAMPLE_MODEL, "llmtr/namespace/kept-intact", "o3"] {
+            let text = chat
+                .simple_chat("ping", model, None)
+                .await
+                .expect("one chat completion");
+            assert_eq!(text, "ok");
+        }
+
+        let seen = hits.lock().expect("hit lock").clone();
+        assert!(
+            seen.iter().all(|hit| !hit.path.contains("responses")),
+            "llmtr fixture saw a Responses route: {seen:?}"
+        );
+        let listings: Vec<_> = seen
+            .iter()
+            .filter(|hit| hit.method == "GET" && hit.path == "/v1/models")
+            .collect();
+        assert!(
+            listings.len() >= 3,
+            "expected public catalog and context-window reads, saw {seen:?}"
+        );
+        assert!(
+            listings.iter().all(|hit| hit.auth.is_none()),
+            "keyless GET /models must not send Authorization: {listings:?}"
+        );
+        let chats: Vec<_> = seen
+            .iter()
+            .filter(|hit| hit.method == "POST" && hit.path == "/v1/chat/completions")
+            .collect();
+        assert_eq!(chats.len(), 3, "expected three chat posts, saw {seen:?}");
+        let mut models = Vec::new();
+        for hit in chats {
+            assert_eq!(hit.auth.as_deref(), Some("Bearer llmtr-test-key"));
+            let body = hit.body.as_ref().expect("chat body");
+            let model = body
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .expect("model field")
+                .to_string();
+            models.push(model);
+            assert_eq!(
+                body.get("max_tokens").and_then(serde_json::Value::as_u64),
+                Some(64)
+            );
+            assert_ne!(
+                body.get("max_tokens").and_then(serde_json::Value::as_u64),
+                Some(524288)
+            );
+            assert!(body.get("reasoning").is_none(), "{body}");
+            assert!(body.get("reasoning_effort").is_none(), "{body}");
+            assert!(body.get("thinking").is_none(), "{body}");
+            assert!(body.get("tools").is_none(), "{body}");
+        }
+        models.sort();
+        assert_eq!(
+            models,
+            vec![
+                "llmtr/namespace/kept-intact".to_string(),
+                "minimax/minimax-m3.1-flash".to_string(),
+                "o3".to_string(),
+            ]
         );
 
         server.abort();
@@ -4074,6 +4624,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn minimax_default_flash_chat_serializes_model_without_injecting_reasoning_effort() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use serde_json::Value;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_route = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    move |State(captured): State<Arc<Mutex<Vec<Value>>>>,
+                          Json(body): Json<Value>| async move {
+                        captured.lock().unwrap().push(body);
+                        Json(serde_json::json!({"choices":[{"message":{"content":"ok"}}]}))
+                    },
+                ),
+            )
+            .with_state(captured_route);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = MinimaxModelProviderConfig::default()
+            .create_provider(
+                "intl",
+                Some("test-key"),
+                Some(&format!("http://{address}")),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            provider
+                .chat_with_system(None, "hello", "MiniMax-M3.1-Flash", None)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        server.abort();
+        let body = captured.lock().unwrap().pop().unwrap();
+        assert_eq!(body["model"], "MiniMax-M3.1-Flash");
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "hello");
+    }
+
     #[test]
     fn compat_family_factory_defaults_to_chat_completions_without_wire_api() {
         let cfg = OpencodeModelProviderConfig::default();
@@ -4208,7 +4807,7 @@ mod tests {
     /// the bar is evidence that `GET {base}/models` really returns
     /// `data[].id` with a per-model `context_length`, not that the family
     /// speaks the OpenAI-compatible chat wire.
-    const PROBEABLE_FAMILIES: [&str; 9] = [
+    const PROBEABLE_FAMILIES: [&str; 10] = [
         "together",
         "groq",
         "fireworks",
@@ -4218,6 +4817,7 @@ mod tests {
         "novita",
         "nebius",
         "crusoe",
+        "llmtr",
     ];
 
     /// The families the hand-written probe list in `fetch_context_window` used
