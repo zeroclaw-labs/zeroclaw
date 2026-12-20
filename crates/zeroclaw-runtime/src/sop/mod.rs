@@ -2373,8 +2373,22 @@ pub fn validate_sop(sop: &Sop) -> Vec<String> {
         // The Markdown parser keeps unrecognized bullets in the step body.
         // Match the lowercase spelling of its config keys so labels like
         // "Note:" are left as prose.
-        for line in step.body.lines() {
-            let Some(bullet) = line.trim().strip_prefix("- ").map(str::trim) else {
+        let mut fence = None;
+        for line in step.body.lines().map(str::trim) {
+            if let Some((marker, len)) = fence {
+                if line.len() >= len && line.trim_start_matches(marker).is_empty() {
+                    fence = None;
+                }
+                continue;
+            }
+            if let Some(marker @ ('`' | '~')) = line.chars().next() {
+                let len = line.len() - line.trim_start_matches(marker).len();
+                if len >= 3 {
+                    fence = Some((marker, len));
+                }
+                continue;
+            }
+            let Some(bullet) = line.strip_prefix("- ").map(str::trim) else {
                 continue;
             };
             if let Some((key, _)) = bullet.split_once(':')
@@ -4255,6 +4269,33 @@ mod tests {
         assert!(warnings[0].contains("capability-input"), "{warnings:?}");
         assert!(warnings[1].contains("toolz"), "{warnings:?}");
         assert!(sop.steps[0].body.contains("- Note: Keep this text."));
+    }
+
+    #[test]
+    fn validate_sop_ignores_unknown_step_bullets_in_fenced_code() {
+        let mut step = titled_step(1, "Collect");
+        step.body = r#"
+   ````yaml
+   - name: example
+   ```
+   - short: still fenced
+   ~~~~
+   - mismatched: still fenced
+   ````text
+   - trailing: still fenced
+   `````
+   - toolz: shell
+   ~~~yaml
+   - name: another example
+   ~~~
+   - retryz: 3
+"#
+        .into();
+
+        let warnings = validate_sop(&authoring_sop(vec![step]));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("toolz"), "{warnings:?}");
+        assert!(warnings[1].contains("retryz"), "{warnings:?}");
     }
 
     #[test]
