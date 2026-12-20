@@ -152,7 +152,7 @@ Modern channel instances are configured under `[channels.<type>.<alias>]`, with 
 
 {{#config-where channels}}
 
-Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through the gateway, zerocode, or `zeroclaw config set` (masked), never in plaintext. The `channels` entry on an agent binds a channel alias to that agent. Field names differ per channel; `zeroclaw config schema` is the authoritative list. Fields that recur across many channels:
+Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through the gateway, zerocode, or `zeroclaw config set` (masked), never in plaintext. A secret field reserves the prefixes `enc2:` and `enc:` for stored ciphertext: a value that begins with either is decrypted at load, so a literal credential that happens to begin that way is not used as written and normally stops the config from loading, with or without encryption at rest. Store such a credential in 1Password and set the field to its `op://vault/item/field` reference instead; the reference resolves to the exact literal. The `channels` entry on an agent binds a channel alias to that agent. Field names differ per channel; `zeroclaw config schema` is the authoritative list. Fields that recur across many channels:
 
 | Key | What it does |
 |---|---|
@@ -163,7 +163,7 @@ Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through
 | `draft_update_interval_ms` | Streaming edit cadence (default 500 ms) |
 | `approval_timeout_secs` | Seconds to wait for operator approval on `always_ask` tools before auto-denying |
 
-Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups`, which admits every member of a listed group without replacing the sender allowlist.
+Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups` and `trusted_dm_users`, which admit members of listed groups or topics, or listed direct-message senders, without replacing the sender allowlist or granting approval authority. When a group has only topic entries, those topics become the group's complete allowlist and all other messages in that group are ignored; the exact `"*"` group wildcard admits every group and topic.
 
 ### Model fallback notices
 

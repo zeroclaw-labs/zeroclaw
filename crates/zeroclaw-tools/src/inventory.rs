@@ -459,6 +459,11 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         tier: ToolTier::Optional,
         compilation: BuiltinToolCompilation::Always,
     },
+    BuiltinToolSpec {
+        name: "read_image",
+        tier: ToolTier::Optional,
+        compilation: BuiltinToolCompilation::Always,
+    },
     // Browser.
     BuiltinToolSpec {
         name: "browser_open",
@@ -668,6 +673,7 @@ pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSe
             "email_search" | "email_read" => {
                 config.channels.email.values().any(|email| email.enabled)
             }
+            "git_forge" => config.channels.git.values().any(|git| git.enabled),
             "delegate" => !config.agents.is_empty(),
             "sop_list" | "sop_status" | "sop_advance" | "sop_execute" | "sop_approve" => {
                 config.sop.runtime_enabled()
