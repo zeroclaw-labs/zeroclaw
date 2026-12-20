@@ -100,7 +100,10 @@ impl Tool for MemoryPurgeTool {
             match self.memory.purge_session(sid).await {
                 Ok(count) => {
                     total_purged += count;
-                    output_parts.push(format!("Purged {count} memories from session '{sid}'"));
+                    output_parts.push(crate::i18n::get_required_tool_string_with_args(
+                        "tool-memory-purge-session",
+                        &[("count", &count.to_string()), ("session_id", sid)],
+                    ));
                 }
                 Err(e) => {
                     // The namespace deletion, if requested, has already committed.
@@ -315,7 +318,7 @@ mod tests {
         let tool = MemoryPurgeTool::new(mem.clone(), test_security());
         let result = tool.execute(json!({"session_id": "sess-x"})).await.unwrap();
         assert!(result.success);
-        assert!(result.output.contains("2 memories"));
+        assert_eq!(result.output, "Purged 2 memories from session 'sess-x'");
 
         assert_eq!(mem.count().await.unwrap(), 1);
     }

@@ -144,7 +144,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, or Perplexity |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, Perplexity, or DeepSeek |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -388,6 +388,19 @@ not change the default provider and is not used as an automatic fallback. This
 key is separate from any `[providers.models.perplexity.<alias>]` model
 provider key.
 
+### DeepSeek provider
+
+Select the provider in `config.toml`. If you list optional tools individually, include `web_search_tool` in `[tools].optional`.
+
+```toml
+[web_search]
+search_provider = "deepseek"
+```
+
+Set `[web_search].deepseek_api_key` through ZeroClaw's secret configuration or inject it with `ZEROCLAW_web_search__deepseek_api_key`. Reload a running daemon to apply the provider selection.
+
+ZeroClaw sends search queries of up to 128 Unicode characters to DeepSeek, which charges for successful searches that return results. See the [DeepSeek Search and Fetch guide](https://api-docs.deepseek.com/guides/search/) for billing details.
+
 Additional first-party built-ins, included in full but not in minimal:
 
 | Tool | Notes |
@@ -412,7 +425,7 @@ Selected tools also retain these prerequisites:
 
 Enable `deferred_builtin_tools` on the agent's runtime profile through the ZeroCode Config editor to reduce the built-in tool catalog sent to the model. It defaults to `false`, which preserves eager schema loading. The setting is independent of MCP's `deferred_loading` option.
 
-When enabled, permitted `shell`, `file_read`, `file_write`, `file_edit`, `memory_recall`, and `memory_store` schemas remain visible. Other enabled built-ins appear in a compact discovery list. The model uses `tool_search` with keywords or `select:<tool_name>` to retrieve full definitions. Selected schemas appear in subsequent native-tool requests; text providers receive the definition in the search result.
+When enabled, permitted `shell`, `file_read`, `file_write`, `file_edit`, `memory_recall`, and `memory_store` schemas remain visible. Other enabled built-ins appear in a compact discovery list. The model uses `tool_search` with keywords or `select:<tool_name>` to retrieve full definitions. Selected schemas appear in subsequent native-tool requests; text providers receive the definition in the search result. A selected tool stays in the discovery list, so selection alone does not change the system prompt; the list changes only when the admitted catalog or access policy changes.
 
 Discovery never grants permission or changes tool approval. Agent policy, principal restrictions, and caller allowlists still apply, including after a session narrows its tools. Built-in executables stay in the existing scoped registry, so memory routing does not retain a separate stale tool instance. If policy does not admit `tool_search`, remaining built-in schemas stay eager. Tool-listing endpoints still list the complete admitted registry.
 
