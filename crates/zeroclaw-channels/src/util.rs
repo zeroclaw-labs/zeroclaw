@@ -1,3 +1,34 @@
+/// Preview cleanup is optional and bounded. It must not turn a dropped final
+/// into an error that the orchestrator could retry through another modality.
+pub(crate) async fn cancel_draft_best_effort(
+    channel: &dyn zeroclaw_api::channel::Channel,
+    recipient: &str,
+    message_id: &str,
+) {
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        channel.cancel_draft(recipient, message_id),
+    )
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            ::zeroclaw_log::record!(WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&error.to_string())})),
+                "Draft preview cleanup failed"
+            );
+        }
+        Err(_) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "Draft preview cleanup timed out"
+            );
+        }
+    }
+}
+
 #[cfg(any(
     test,
     feature = "channel-discord",
@@ -2195,6 +2226,9 @@ mod tests {
             let ws_alias = root.path().join("ws-symlink");
             std::os::unix::fs::symlink(&ws, &ws_alias).unwrap();
             let aliased_abs = ws_alias.join("sub/report.txt");
+            // On macOS the temporary root may itself use /var -> /private/var.
+            // Exercise the promised canonical spelling, not a third alias.
+            let canonical_inside = std::fs::canonicalize(&inside).unwrap();
             assert_eq!(
                 read_workspace_attachment_limited(
                     Some(&ws_alias),
@@ -2206,9 +2240,13 @@ mod tests {
                 b"hello"
             );
             assert_eq!(
-                read_workspace_attachment_limited(Some(&ws_alias), inside.to_str().unwrap(), 64)
-                    .unwrap()
-                    .bytes,
+                read_workspace_attachment_limited(
+                    Some(&ws_alias),
+                    canonical_inside.to_str().unwrap(),
+                    64
+                )
+                .unwrap()
+                .bytes,
                 b"hello"
             );
 

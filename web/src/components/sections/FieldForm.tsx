@@ -934,7 +934,17 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       [schema],
     );
 
+    // Monotonic clock so a list request that started before a successful
+    // enable-toggle can still apply, while the just-saved pill is preserved.
+    const loadClock = useRef(0);
+    const enabledOverride = useRef<{
+      path: string;
+      value: string;
+      savedAt: number;
+    } | null>(null);
+
     const reload = async (background = false) => {
+      const startedAt = ++loadClock.current;
       const requestId = ++reloadSequence.current;
       refreshInFlightRef.current = true;
       if (!background) {
@@ -944,11 +954,22 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       try {
         const resp = await listProps(prefix);
         if (requestId !== reloadSequence.current) return;
-        setEntries(resp.entries);
+        const override = enabledOverride.current;
+        let nextEntries = resp.entries;
+        if (override && startedAt < override.savedAt) {
+          nextEntries = nextEntries.map((e) =>
+            e.path === override.path
+              ? { ...e, populated: true, value: override.value }
+              : e,
+          );
+        } else if (override && startedAt >= override.savedAt) {
+          enabledOverride.current = null;
+        }
+        setEntries(nextEntries);
         setTopError(null);
         const seed: Record<string, string> = {};
         const commentSeed: Record<string, string> = {};
-        for (const e of resp.entries) {
+        for (const e of nextEntries) {
           const staged = sharedDraftsRef.current[e.path];
           const savedInput = defaultInputValue(e);
           if (
@@ -999,6 +1020,33 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       };
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [prefix, configDraft.saveAllVersion]);
+
+    // Discard-all clears the shared store but leaves this form's local draft
+    // and comment maps untouched. Without a reset, the inputs stay dirty and a
+    // later section Save would persist the discarded values. Reset
+    // local state from the last loaded `entries` immediately so a failed
+    // refresh cannot leave discarded edits saveable, then refresh from the
+    // server in the background (entries can predate a Save all; a load may
+    // still be in flight). A background refresh must not set `loading`, or
+    // the form would unmount every FieldRow and flash a spinner.
+    const seenDiscardGeneration = useRef(configDraft.discardGeneration);
+    useEffect(() => {
+      if (configDraft.discardGeneration === seenDiscardGeneration.current) {
+        return;
+      }
+      seenDiscardGeneration.current = configDraft.discardGeneration;
+      const restored: Record<string, string> = {};
+      for (const e of entries) {
+        restored[e.path] = defaultInputValue(e);
+      }
+      setDraft(restored);
+      setComments({});
+      setTopError(null);
+      setFieldErrors({});
+      setSavedAt(null);
+      void reload(true);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [configDraft.discardGeneration]);
 
     const actionableEntries = useMemo(() => {
       if (!scopeActionsToIncludedPaths || !includePath) return entries;
@@ -1439,6 +1487,17 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                 enabled={entryValue(enabledEntry) === "true"}
                 onChange={(next) => {
                   const nextStr = next ? "true" : "false";
+                  // Do not bump reloadSequence or start a new list request:
+                  // an in-flight Discard all (or section Save) GET must still
+                  // finish so other fields update and loading can clear. A
+                  // GET that started before this save would otherwise restore
+                  // the old pill; remember the saved value and re-apply it
+                  // when that response arrives.
+                  enabledOverride.current = {
+                    path: enabledEntry.path,
+                    value: nextStr,
+                    savedAt: ++loadClock.current,
+                  };
                   setEntries((prev) =>
                     prev.map((e) =>
                       e.path === enabledEntry.path
