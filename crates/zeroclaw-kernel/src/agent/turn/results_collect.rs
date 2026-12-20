@@ -38,14 +38,14 @@ pub(crate) struct CollectedResults {
     pub(crate) tool_results: String,
     /// Concatenated non-ignored outputs feeding the identical-output hash.
     pub(crate) detection_relevant_output: String,
-    pub(crate) loop_stopped: bool,
+    /// Detector stop retained alongside results for ordinary closeout or Goal pairing.
+    pub(crate) loop_stop: Option<TurnStop>,
 }
 
 /// Collect this round's tool results (upstream loop body, results-collection
-/// section): feed the loop detector (Warning/Block append system messages;
-/// Break bails), resolve each result's attachments (the tool's declarations
-/// alone), truncate, append receipts, and build the per-call and XML result
-/// forms.
+/// section): feed the loop detector and retain any stop alongside results;
+/// the caller owns closeout or pairing. Resolve declared attachments,
+/// truncate, append receipts, and build the per-call and XML result forms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_tool_results(
     ordered_results: &[Option<(String, Option<String>, ToolExecutionOutcome)>],
@@ -59,10 +59,12 @@ pub(crate) fn collect_tool_results(
     iteration: usize,
     turn_id: &str,
 ) -> Result<CollectedResults> {
+    use crate::agent::loop_detector::LoopDetectionResult;
+
     let mut tool_results = String::new();
     let mut individual_results: Vec<ToolRoundResult> = Vec::new();
     let mut detection_relevant_output = String::new();
-    let mut loop_stopped = false;
+    let mut loop_stop = None;
     // Use enumerate *before* filter_map so result_index stays aligned with
     // tool_calls even when some ordered_results entries are None.
     for (result_index, (tool_name, tool_call_id, outcome)) in ordered_results
@@ -109,10 +111,14 @@ pub(crate) fn collect_tool_results(
                     // Equal output from different arguments is ambiguous (empty
                     // searches and successful silent commands). Keep that advisory;
                     // only an exact-repeat preflight refusal ends the tool phase.
-                    loop_stopped |= matches!(
-                        loop_detector.check_before_call(&call.name, args),
-                        crate::agent::loop_detector::LoopDetectionResult::Block(_)
-                    );
+                    if loop_stop.is_none()
+                        && matches!(
+                            loop_detector.check_before_call(&call.name, args),
+                            LoopDetectionResult::Block(_)
+                        )
+                    {
+                        loop_stop = Some(LoopDetectionResult::Block(msg.clone()));
+                    }
                     // Retain the actual outcome for the tools-free closeout.
                     // We still continue the loop so the LLM sees the block feedback.
                     append_or_merge_system_message(
@@ -135,7 +141,9 @@ pub(crate) fn collect_tool_results(
                             })),
                         "loop_detector_circuit_breaker"
                     );
-                    loop_stopped = true;
+                    if !matches!(loop_stop, Some(LoopDetectionResult::Break(_))) {
+                        loop_stop = Some(LoopDetectionResult::Break(msg.clone()));
+                    }
                     append_or_merge_system_message(history, format!("[Loop Detection] {msg}"));
                 }
             }
@@ -194,7 +202,12 @@ pub(crate) fn collect_tool_results(
         individual_results,
         tool_results,
         detection_relevant_output,
-        loop_stopped,
+        loop_stop: loop_stop.and_then(|reason| match reason {
+            LoopDetectionResult::Block(reason) | LoopDetectionResult::Break(reason) => {
+                Some(TurnStop::close_out(TurnStopCode::LoopDetector, reason))
+            }
+            _ => None,
+        }),
     })
 }
 
@@ -277,6 +290,7 @@ mod tests {
             } else {
                 Some(output.to_string())
             },
+            terminal_error: None,
             duration: Duration::from_millis(1),
             receipt: None,
             output_data: None,
@@ -515,8 +529,7 @@ mod tests {
 
     #[test]
     fn loop_detector_break_carries_a_typed_stop() {
-        // Identical tool + identical args is the unambiguous pattern; it still
-        // breaks, and the bail now carries its code.
+        // Identical calls stop the loop while retaining their results.
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
         let mut history: Vec<ChatMessage> = Vec::new();
@@ -530,7 +543,7 @@ mod tests {
             });
             ordered.push(Some(("shell".to_string(), None, outcome("same", true))));
         }
-        let err = collect_tool_results(
+        let collected = collect_tool_results(
             &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut history,
@@ -541,11 +554,65 @@ mod tests {
             "test-model",
             0,
             "turn-test",
+        )
+        .expect("completed tool outcomes must be retained");
+        assert_eq!(
+            collected.loop_stop.unwrap().code,
+            TurnStopCode::LoopDetector
         );
-        let collected = err.expect("completed tool outcomes must be retained");
-        assert!(collected.loop_stopped);
         assert_eq!(collected.individual_results.len(), 6);
         assert!(collected.tool_results.contains("same"));
+    }
+
+    #[test]
+    fn deferred_loop_break_preserves_every_completed_goal_tool_result() {
+        let mut detector = LoopDetector::new(LoopDetectorConfig::default());
+        let mut history = Vec::new();
+        let tool_calls: Vec<_> = (0..6)
+            .map(|i| ParsedToolCall {
+                name: "fixture_tool".into(),
+                arguments: serde_json::json!({}),
+                tool_call_id: Some(format!("call-{i}")),
+            })
+            .collect();
+        let ordered: Vec<_> = tool_calls
+            .iter()
+            .zip(0..)
+            .map(|(call, i)| {
+                Some((
+                    call.name.clone(),
+                    call.tool_call_id.clone(),
+                    outcome(&format!("executed output {i}"), true),
+                ))
+            })
+            .collect();
+        let collected = collect_tool_results(
+            &ordered,
+            &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
+            &mut history,
+            &mut detector,
+            &HashSet::new(),
+            10_000,
+            None,
+            "test-model",
+            0,
+            "turn-test",
+        )
+        .expect("the detector must not interrupt this already-executed batch");
+        let stop = collected.loop_stop.expect("the detector must still stop");
+        assert_eq!(stop.code, TurnStopCode::LoopDetector);
+        assert!(stop.detail.contains("5 times consecutively"));
+        assert_eq!(collected.individual_results.len(), tool_calls.len());
+        for (i, (actual, call)) in collected
+            .individual_results
+            .iter()
+            .zip(tool_calls)
+            .enumerate()
+        {
+            assert_eq!(actual.tool_call_id, call.tool_call_id);
+            assert_eq!(actual.output, format!("executed output {i}"));
+            assert!(collected.tool_results.contains(&actual.output));
+        }
     }
 
     #[test]
@@ -592,7 +659,10 @@ mod tests {
             "turn-test",
         )
         .expect("failed outcomes preserved");
-        assert!(collected.loop_stopped);
+        assert_eq!(
+            collected.loop_stop.unwrap().code,
+            TurnStopCode::LoopDetector
+        );
         assert_eq!(collected.individual_results.len(), 4);
         assert!(collected.detection_relevant_output.is_empty());
     }
@@ -622,7 +692,7 @@ mod tests {
         )
         .expect("silent results retained");
         assert!(
-            !collected.loop_stopped,
+            collected.loop_stop.is_none(),
             "different commands with equal output do not prove a loop"
         );
         assert_eq!(collected.individual_results.len(), 8);
@@ -652,7 +722,7 @@ mod tests {
             "turn-test",
         )
         .unwrap();
-        assert!(!collected.loop_stopped);
+        assert!(collected.loop_stop.is_none());
         assert_eq!(collected.individual_results.len(), 4);
         assert!(matches!(
             detector.check_before_call(&call.name, &call.arguments),

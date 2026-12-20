@@ -111,6 +111,7 @@ async fn record_duplicate_tool_call(
         attachments: Vec::new(),
         success: false,
         error_reason: Some(duplicate),
+        terminal_error: None,
         duration: Duration::ZERO,
         receipt: None,
         output_data: None,
@@ -267,6 +268,7 @@ pub(crate) async fn prepare_tool_calls(
                         attachments: Vec::new(),
                         success: false,
                         error_reason: Some(reason),
+                        terminal_error: None,
                         duration: Duration::ZERO,
                         receipt: None,
                         output_data: None,
@@ -511,6 +513,7 @@ pub(crate) async fn prepare_tool_calls(
                     attachments: Vec::new(),
                     success: false,
                     error_reason: Some(message),
+                    terminal_error: None,
                     duration: Duration::ZERO,
                     receipt: None,
                     output_data: None,
@@ -539,7 +542,10 @@ pub(crate) async fn prepare_tool_calls(
         );
 
         // ── Progress: tool start ────────────────────────────
-        send_progress(ctx.on_delta, ProgressEvent::RunningTool).await;
+        let defer_start = crate::goal_accounting::GoalForegroundContext::is_participating();
+        if !defer_start {
+            send_progress(ctx.on_delta, ProgressEvent::RunningTool).await;
+        }
         let stream_call = ctx.on_delta.map(|_| StreamToolCall {
             arguments: Arc::new(tool_args.clone()),
             tool_provenance: crate::agent::tool_execution::resolved_tool_provenance(
@@ -548,7 +554,8 @@ pub(crate) async fn prepare_tool_calls(
                 &tool_name,
             ),
         });
-        if let (Some(tx), Some(stream_call)) = (ctx.on_delta, stream_call.as_ref()) {
+        if !defer_start && let (Some(tx), Some(stream_call)) = (ctx.on_delta, stream_call.as_ref())
+        {
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -685,6 +692,7 @@ mod tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: Some(on_delta),
             event_tx: None,
             hooks: None,
@@ -743,6 +751,7 @@ mod tests {
                     output_data: None,
                     success: true,
                     error_reason: None,
+                    terminal_error: None,
                     duration: Duration::ZERO,
                     receipt: None,
                 },
@@ -1035,6 +1044,7 @@ mod tests {
                     output_data: None,
                     success: true,
                     error_reason: None,
+                    terminal_error: None,
                     duration: Duration::ZERO,
                     receipt: None,
                 },
@@ -1115,6 +1125,7 @@ mod tests {
                         output_data: None,
                         success: false,
                         error_reason: Some("failed or refused".into()),
+                        terminal_error: None,
                         duration: Duration::ZERO,
                         receipt: None,
                     },
