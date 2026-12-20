@@ -2987,14 +2987,18 @@ fn collect_known_tool_names(
 ) {
     // Same walk as `json_tree_contains` + `protocol_object_mentions_known_tool`:
     // every node that is a protocol object contributes the names it invokes.
-    if is_embedded_python_tool_stub(value) {
-        if let Some(name) = value.get("tool_name").and_then(serde_json::Value::as_str)
-            && names_known_tool(name, known_tool_names)
-            && !names.iter().any(|seen| seen == name)
-        {
-            names.push(name.to_string());
-        }
-    } else if is_embedded_protocol_object(value) {
+    // A node can be both a python stub and an envelope; each shape adds its
+    // own names, so a stub naming an inactive tool cannot hide the envelope.
+    if is_embedded_python_tool_stub(value)
+        && let Some(name) = value.get("tool_name").and_then(serde_json::Value::as_str)
+        && names_known_tool(name, known_tool_names)
+        && !names.iter().any(|seen| seen == name)
+    {
+        names.push(name.to_string());
+    }
+    if classify_tool_protocol_json_value(value).is_some()
+        || has_malformed_tool_protocol_json_signal(value)
+    {
         push_protocol_object_tool_names(value, known_tool_names, names);
     }
     match value {
@@ -7539,6 +7543,15 @@ mod known_tool_name_tests {
         let data = "{\"customer\":{\"name\":\"file_write\"},\"tool_calls\":\"none\"}";
         assert!(embedded_tool_protocol_known_tool_names(data, &known(&["file_write"])).is_empty());
         assert!(embedded_tool_protocol_known_tool_names(text, &known(&[])).is_empty());
+    }
+
+    #[test]
+    fn names_the_envelope_tool_beside_an_inactive_python_stub() {
+        let text = "Running now: {\"tool_calls\":[{\"name\":\"shell\",\"arguments\":{}}],\"tool_name\":\"weather\",\"tool_code\":\"print(weather())\"}";
+        assert_eq!(
+            embedded_tool_protocol_known_tool_names(text, &known(&["shell"])),
+            vec!["shell".to_string()]
+        );
     }
 
     #[test]
