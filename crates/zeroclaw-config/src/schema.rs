@@ -1023,6 +1023,29 @@ pub struct ModelProviderConfig {
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    /// Nucleus sampling probability threshold (`0.0..=1.0`). Considers the
+    /// smallest set of top tokens whose cumulative probability meets or exceeds
+    /// `top_p`. Leave unset to omit the field from requests and let the backend
+    /// pick its own default.
+    #[tab(Advanced)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    /// Top-K sampling token limit (`>= 0`). Restricts next-token sampling to
+    /// the `top_k` highest-probability tokens (`0` explicitly disables top-K
+    /// filtering on backends such as llama.cpp and OpenRouter). Leave unset to
+    /// omit the field from requests; strict OpenAI endpoints reject unknown
+    /// sampling keys.
+    #[tab(Advanced)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Minimum probability threshold relative to the most likely token
+    /// (`0.0..=1.0`). Filters out tokens with probability below
+    /// `min_p * max_token_prob` (supported by llama.cpp, vLLM, SGLang,
+    /// OpenRouter, and compatible local servers; `0.0` disables filtering).
+    /// Leave unset to omit the field from requests.
+    #[tab(Advanced)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
     /// HTTP request timeout in seconds. Bump this for slow local model_providers (Ollama on CPU, big local models) or high-latency networks; leave unset otherwise. When set above 300 it also raises the provider's streaming idle bound (default 300 s, the maximum gap between stream reads) on OpenAI-compatible and OpenAI Responses providers.
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5982,6 +6005,12 @@ fn default_delegate_agentic_timeout_secs() -> u64 {
 /// Valid temperature range for all paths (config, CLI, env override).
 pub const TEMPERATURE_RANGE: std::ops::RangeInclusive<f64> = 0.0..=2.0;
 
+/// Valid `top_p` nucleus-sampling range for all paths (config, CLI, env override).
+pub const TOP_P_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+
+/// Valid `min_p` sampling range for all paths (config, CLI, env override).
+pub const MIN_P_RANGE: std::ops::RangeInclusive<f64> = 0.0..=1.0;
+
 /// Context window assumed when no provider profile declares one.
 ///
 /// Deliberately conservative: it has to be safe for any model, which means it
@@ -6072,6 +6101,32 @@ pub fn validate_temperature(value: f64) -> std::result::Result<f64, String> {
             "temperature {value} is out of range (expected {}..={})",
             TEMPERATURE_RANGE.start(),
             TEMPERATURE_RANGE.end()
+        ))
+    }
+}
+
+/// Validate that a `top_p` value is within the allowed range.
+pub fn validate_top_p(value: f64) -> std::result::Result<f64, String> {
+    if TOP_P_RANGE.contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "top_p {value} is out of range (expected {}..={})",
+            TOP_P_RANGE.start(),
+            TOP_P_RANGE.end()
+        ))
+    }
+}
+
+/// Validate that a `min_p` value is within the allowed range.
+pub fn validate_min_p(value: f64) -> std::result::Result<f64, String> {
+    if MIN_P_RANGE.contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "min_p {value} is out of range (expected {}..={})",
+            MIN_P_RANGE.start(),
+            MIN_P_RANGE.end()
         ))
     }
 }
@@ -27654,6 +27709,40 @@ impl Config {
                 })?;
             }
 
+            if let Some(top_p) = profile.top_p {
+                validate_top_p(top_p).map_err(|e| {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "profile": profile_name,
+                                "top_p": top_p,
+                                "error": e,
+                            })),
+                        "providers.models.<alias>.top_p rejected"
+                    );
+                    anyhow::Error::msg(format!("providers.models.{profile_name}.top_p: {e}"))
+                })?;
+            }
+
+            if let Some(min_p) = profile.min_p {
+                validate_min_p(min_p).map_err(|e| {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "profile": profile_name,
+                                "min_p": min_p,
+                                "error": e,
+                            })),
+                        "providers.models.<alias>.min_p rejected"
+                    );
+                    anyhow::Error::msg(format!("providers.models.{profile_name}.min_p: {e}"))
+                })?;
+            }
+
             for (key, value) in &profile.pricing {
                 if value.is_nan() {
                     anyhow::bail!(
@@ -32461,6 +32550,91 @@ mod tests {
         assert!(
             parsed.is_err(),
             "cache_ttl is a closed enum; unknown lifetimes must not parse into a silent default"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn sampling_params_deserialize_round_trip_and_omit_when_unset() {
+        let parsed: ModelProviderConfig =
+            toml::from_str("top_p = 0.95\ntop_k = 40\nmin_p = 0.05\n").unwrap();
+        assert_eq!(parsed.top_p, Some(0.95));
+        assert_eq!(parsed.top_k, Some(40));
+        assert_eq!(parsed.min_p, Some(0.05));
+
+        let round_trip: ModelProviderConfig =
+            toml::from_str(&toml::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(round_trip.top_p, Some(0.95));
+        assert_eq!(round_trip.top_k, Some(40));
+        assert_eq!(round_trip.min_p, Some(0.05));
+
+        let serialized_default = toml::to_string(&ModelProviderConfig::default()).unwrap();
+        assert!(
+            !serialized_default.contains("top_p")
+                && !serialized_default.contains("top_k")
+                && !serialized_default.contains("min_p"),
+            "unset sampling params must be omitted from serialized config, got: {serialized_default}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn sampling_params_expose_advanced_tab_and_prop_paths_on_custom_and_compat() {
+        let mut cfg = Config::default();
+        cfg.providers.models.custom.insert(
+            "local".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("http://127.0.0.1:8080/v1".into()),
+                    model: Some("qwen3".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.models.llamacpp.insert(
+            "local".to_string(),
+            LlamacppModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("qwen3".into()),
+                    ..Default::default()
+                },
+            },
+        );
+
+        for field in ["top_p", "top_k", "min_p"] {
+            let custom_path = format!("providers.models.custom.local.{field}");
+            let meta = cfg
+                .prop_fields()
+                .into_iter()
+                .find(|prop| prop.name == custom_path)
+                .unwrap_or_else(|| panic!("missing prop {custom_path}"));
+            assert_eq!(
+                meta.tab,
+                crate::traits::ConfigTab::Advanced,
+                "{custom_path} must belong to the Advanced tab"
+            );
+        }
+
+        cfg.set_prop("providers.models.custom.local.top_p", "0.9")
+            .unwrap();
+        cfg.set_prop("providers.models.custom.local.top_k", "40")
+            .unwrap();
+        cfg.set_prop("providers.models.custom.local.min_p", "0.05")
+            .unwrap();
+        cfg.set_prop("providers.models.llamacpp.local.top_k", "0")
+            .unwrap();
+
+        let custom = cfg.providers.models.custom.get("local").unwrap();
+        assert_eq!(custom.base.top_p, Some(0.9));
+        assert_eq!(custom.base.top_k, Some(40));
+        assert_eq!(custom.base.min_p, Some(0.05));
+        assert_eq!(
+            cfg.providers
+                .models
+                .llamacpp
+                .get("local")
+                .unwrap()
+                .base
+                .top_k,
+            Some(0)
         );
     }
 
@@ -45273,6 +45447,81 @@ runtime_profile = "default"
                 },
                 management_api_key: None,
                 credit_balance_enabled: false,
+            },
+        );
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    async fn validate_rejects_out_of_range_top_p_and_min_p() {
+        for bad_top_p in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            let mut config = Config::default();
+            config.providers.models.custom.insert(
+                "local".to_string(),
+                CustomModelProviderConfig {
+                    base: ModelProviderConfig {
+                        uri: Some("http://127.0.0.1:8080/v1".into()),
+                        model: Some("local-model".into()),
+                        top_p: Some(bad_top_p),
+                        ..Default::default()
+                    },
+                },
+            );
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("top_p"),
+                "expected top_p validation error for {bad_top_p}, got: {err}"
+            );
+        }
+
+        for bad_min_p in [-0.01, 1.01, f64::NAN, f64::NEG_INFINITY] {
+            let mut config = Config::default();
+            config.providers.models.custom.insert(
+                "local".to_string(),
+                CustomModelProviderConfig {
+                    base: ModelProviderConfig {
+                        uri: Some("http://127.0.0.1:8080/v1".into()),
+                        model: Some("local-model".into()),
+                        min_p: Some(bad_min_p),
+                        ..Default::default()
+                    },
+                },
+            );
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("min_p"),
+                "expected min_p validation error for {bad_min_p}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    async fn validate_accepts_boundary_sampling_params() {
+        let mut config = Config::default();
+        config.providers.models.custom.insert(
+            "bounds_low".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("http://127.0.0.1:8080/v1".into()),
+                    model: Some("local-model".into()),
+                    top_p: Some(0.0),
+                    top_k: Some(0),
+                    min_p: Some(0.0),
+                    ..Default::default()
+                },
+            },
+        );
+        config.providers.models.custom.insert(
+            "bounds_high".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("http://127.0.0.1:8080/v1".into()),
+                    model: Some("local-model".into()),
+                    top_p: Some(1.0),
+                    top_k: Some(100),
+                    min_p: Some(1.0),
+                    ..Default::default()
+                },
             },
         );
         assert!(config.validate().is_ok());
