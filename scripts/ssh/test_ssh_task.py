@@ -21,6 +21,30 @@ loader.exec_module(module)
 
 
 class OpenSshEnvironmentTests(unittest.TestCase):
+    def test_client_local_logs_do_not_replace_remote_stderr_or_status(self):
+        from unittest.mock import MagicMock
+        peer = MagicMock()
+        real_call = subprocess.call
+        local = b'PRIVATE_SERVICE_CONFIG'
+        for code in [42, 255]:
+            with self.subTest(code=code), tempfile.TemporaryFile() as remote:
+                def execute(argv):
+                    diagnostic = argv[argv.index('-E') + 1]
+                    return real_call(['/bin/sh', '-c',
+                        'head -c 200000 /dev/zero > "$1"; '
+                        'printf PRIVATE_SERVICE_CONFIG >> "$1"; '
+                        'printf REMOTE_STDERR >&2; exit "$2"',
+                        'fixture', diagnostic, str(code)], stderr=remote)
+                with patch.dict(os.environ, {'ZEROCLAW_SSH_TASK': 'a' * 32}), \
+                     patch.object(module.socket, 'socket', return_value=peer), \
+                     patch.object(module, 'read_message', return_value={'path': '/synthetic/mux'}), \
+                     patch.object(module.subprocess, 'call', side_effect=execute):
+                    self.assertEqual(module.client(['alias', 'true']), code)
+                remote.seek(0)
+                output = remote.read()
+                self.assertEqual(output, b'REMOTE_STDERR')
+                self.assertNotIn(local, output)
+
     def test_openssh_path_omits_only_the_task_wrapper(self):
         with tempfile.TemporaryDirectory() as directory:
             wrappers = pathlib.Path(directory) / 'wrappers'
@@ -39,7 +63,7 @@ class FakeMaster:
 
     def __init__(self, command, **kwargs):
         self.command, self.returncode = command, (255 if self.fail else None)
-        self.stderr = io.BytesIO()
+        self.stderr = io.BytesIO(b'PRIVATE_SERVICE_CONFIG' if self.fail else b'')
         self.pid = len(self.starts) + 1
         self.starts.append(self)
         if not self.fail:
@@ -52,6 +76,14 @@ class FakeMaster:
 
 
 class TaskTransportTests(unittest.TestCase):
+    def test_failed_setup_never_returns_the_private_diagnostic_tail(self):
+        FakeMaster.fail = True
+        with self.assertRaises(RuntimeError) as error:
+            self.pool.acquire('failed-private-log', [], 'alias')
+        self.assertEqual(str(error.exception),
+                         'SSH connection failed; not retried in this task')
+        self.assertNotIn('PRIVATE_SERVICE_CONFIG', str(error.exception))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.clock = 100.0

@@ -187,9 +187,8 @@ class Pool:
             finally:
                 entry['ready'].set()
             if entry['failed']:
-                detail = entry['log'].detail()
                 self.stop(entry)
-                raise RuntimeError(translate('SSH connection failed; not retried in this task: ') + detail)
+                raise RuntimeError(translate('SSH connection failed; not retried in this task'))
         else:
             if not entry['ready'].wait(timeout=18):
                 raise RuntimeError(translate('SSH connection setup did not complete'))
@@ -372,11 +371,21 @@ def client(args):
             raise RuntimeError(response['error'])
         # Fail closed if the master disappears. Never fall back to a new TCP
         # connection, another identity, password authentication or trust bypass.
-        return subprocess.call([SSH, '-S', response['path'],
+        # OpenSSH local diagnostics may contain private service configuration.
+        # Keep them in a drained parent-owned pipe; remote stderr remains inherited.
+        reader_fd, writer_fd = os.pipe()
+        log = BoundedLog()
+        log.attach(os.fdopen(reader_fd, 'rb'))
+        try:
+            return subprocess.call([SSH, '-E', f'/proc/{os.getpid()}/fd/{writer_fd}',
+                                '-S', response['path'],
                                 '-o', 'ControlMaster=no', '-o', 'ControlPersist=no', '-o', 'ForkAfterAuthentication=no',
                                 '-o', 'ProxyCommand=/usr/bin/false',
                                 '-o', 'BatchMode=yes', '-o', 'ForwardAgent=no',
                                 *options, '--', host, *commands])
+        finally:
+            os.close(writer_fd)
+            log.close()
 
 
 if __name__ == '__main__':
