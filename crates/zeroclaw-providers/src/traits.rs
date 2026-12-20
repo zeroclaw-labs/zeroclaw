@@ -16,6 +16,10 @@ impl SharedProviderError {
     pub(crate) fn from_boxed(source: Box<dyn std::error::Error + Send + Sync + 'static>) -> Self {
         Self(std::sync::Arc::from(source))
     }
+
+    pub(crate) fn is_same_failure(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl std::fmt::Display for SharedProviderError {

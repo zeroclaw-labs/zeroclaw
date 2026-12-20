@@ -193,7 +193,7 @@ impl Tool for CronUpdateTool {
                                 "channel": {
                                     "type": "string",
                                     "pattern": cron::cron_delivery_channel_pattern(),
-                                    "description": "Channel to deliver output to. Use '<type>.<alias>' (e.g. 'telegram.work'); a bare type resolves only while that type has one configured instance. Supported types: telegram, discord, slack, mattermost, matrix, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email. Unlike cron_add, this patch is never filled in from the current conversation."
+                                    "description": "Channel to deliver output to. Use '<type>.<alias>' (e.g. 'telegram.work'); a bare type resolves only while that type has one configured instance. Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email. Unlike cron_add, this patch is never filled in from the current conversation."
                                 },
                                 "to": {
                                     "type": "string",
@@ -395,6 +395,51 @@ mod tests {
 
         assert!(result.success, "{:?}", result.error);
         assert!(result.output.contains("\"enabled\": false"));
+    }
+
+    #[tokio::test]
+    async fn xmpp_delivery_survives_add_update_and_store_reload() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let security = test_security(&cfg);
+        let add =
+            crate::tools::cron_add::CronAddTool::new(cfg.clone(), security.clone(), TEST_AGENT);
+        let created = add
+            .execute(json!({
+                "schedule": { "kind": "cron", "expr": "*/5 * * * *" },
+                "job_type": "shell",
+                "command": "echo ok",
+                "delivery": {
+                    "mode": "announce",
+                    "channel": "xmpp.work",
+                    "to": "alice@example.org"
+                }
+            }))
+            .await
+            .unwrap();
+        assert!(created.success, "{:?}", created.error);
+        let jobs = cron::list_jobs(&cfg).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].delivery.channel.as_deref(), Some("xmpp.work"));
+        assert_eq!(jobs[0].delivery.to.as_deref(), Some("alice@example.org"));
+
+        let update = CronUpdateTool::new(cfg.clone(), security, TEST_AGENT);
+        let updated = update
+            .execute(json!({
+                "job_id": jobs[0].id,
+                "patch": { "delivery": {
+                    "mode": "announce",
+                    "channel": "xmpp.personal",
+                    "to": "bob@example.org"
+                } }
+            }))
+            .await
+            .unwrap();
+        assert!(updated.success, "{:?}", updated.error);
+        let stored = cron::get_job(&cfg, &jobs[0].id).unwrap();
+        assert_eq!(stored.delivery.mode, "announce");
+        assert_eq!(stored.delivery.channel.as_deref(), Some("xmpp.personal"));
+        assert_eq!(stored.delivery.to.as_deref(), Some("bob@example.org"));
     }
 
     #[tokio::test]
@@ -856,6 +901,10 @@ mod tests {
         assert!(channel.is_match("wechat"));
         assert!(channel.is_match("signal"));
         assert!(channel.is_match("email"));
+        assert!(channel.is_match("xmpp"));
+        assert!(channel.is_match("xmpp.work"));
+        assert!(!channel.is_match("xmpp."));
+        assert!(!channel.is_match("xmpp.work.extra"));
         assert!(
             channel.is_match("telegram.work"),
             "cron_update must accept the aliased form its description recommends"
