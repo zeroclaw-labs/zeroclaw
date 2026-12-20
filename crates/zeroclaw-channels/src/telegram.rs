@@ -264,6 +264,33 @@ const TELEGRAM_IDLE_POLL_TIMEOUT_SECS: u64 = 30;
 const TELEGRAM_PENDING_MEDIA_GROUP_POLL_TIMEOUT_SECS: u64 = 1;
 const TELEGRAM_POLL_LIMIT: usize = 100;
 
+/// Per-request deadline for a `getUpdates` exchange, covering connect, response
+/// headers, and the response body. It exceeds the 30s idle long-poll so a
+/// healthy poll is never cut off, and stays below `POLL_HEALTH_STALE_AFTER`
+/// so a blackholed request becomes an explicit poll error before the health
+/// signal merely goes stale.
+const TELEGRAM_POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Per-request deadline for the startup Bot API exchanges (`getMe` and
+/// `setMyCommands`) that run before `listen()` enters its main poll loop.
+const TELEGRAM_STARTUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Per-request deadline for a `getFile` file-path lookup. A timeout or body
+/// read failure is transient so the update stays unacknowledged and retried.
+const TELEGRAM_FILE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Per-request deadline for a Telegram CDN download. Generous enough for
+/// attachments and voice notes, while still bounding connect, headers, and
+/// response body so a stalled download cannot hold the listener offset.
+const TELEGRAM_FILE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Per-request deadline for best-effort UI and notice Bot API exchanges made
+/// while `listen()` is processing an update (`sendChatAction`, callback
+/// acknowledgements/edits, model-picker keyboard edits, and unauthorized
+/// notices). A stalled helper call is logged and skipped instead of blocking
+/// delivery or offset advancement.
+const TELEGRAM_INLINE_API_TIMEOUT: Duration = Duration::from_secs(10);
+
 type MediaGroupKey = (i64, String);
 
 /// Raw, not-yet-dispatched updates for one Telegram media group.
@@ -2363,6 +2390,10 @@ const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 /// Default minimum interval between Telegram draft edits.
 const TELEGRAM_DRAFT_UPDATE_INTERVAL_MS: u64 = 1000;
 
+/// Character cap for the reasoning shown in a partial draft. Bounds the
+/// blockquote so the in-progress answer always keeps room in the message.
+const TELEGRAM_REASONING_DRAFT_MAX_CHARS: usize = 600;
+
 /// Telegram channel — long-polls the Bot API for updates
 pub struct TelegramChannel {
     bot_token: String,
@@ -2446,6 +2477,23 @@ pub struct TelegramChannel {
     /// in production; tests shrink it so a stalled-clear regression does not
     /// have to wait out the real ceiling.
     reaction_clear_timeout: Duration,
+    /// Per-request bound on a `getUpdates` exchange. Always
+    /// [`TELEGRAM_POLL_REQUEST_TIMEOUT`] in production; tests shrink it so a
+    /// blackholed-poll regression does not wait out the production deadline.
+    poll_request_timeout: Duration,
+    /// Per-request bound on startup `getMe`/`setMyCommands` exchanges. Always
+    /// [`TELEGRAM_STARTUP_REQUEST_TIMEOUT`] in production; test-only override.
+    startup_request_timeout: Duration,
+    /// Per-request bound on `getFile` lookups. Always
+    /// [`TELEGRAM_FILE_LOOKUP_TIMEOUT`] in production; test-only override.
+    file_lookup_timeout: Duration,
+    /// Per-request bound on CDN file downloads. Always
+    /// [`TELEGRAM_FILE_DOWNLOAD_TIMEOUT`] in production; test-only override.
+    file_download_timeout: Duration,
+    /// Per-request/outer bound on inline helper exchanges made while
+    /// processing a received update. Always [`TELEGRAM_INLINE_API_TIMEOUT`] in
+    /// production; test-only override.
+    inline_api_timeout: Duration,
     /// In-flight acknowledgement reactions keyed by `(chat_id, message_id)`.
     ///
     /// `try_add_ack_reaction_nonblocking` sends the real `setMessageReaction`
@@ -3639,6 +3687,7 @@ impl TelegramChannel {
             .http_client()
             .post(self.api_url("answerCallbackQuery"))
             .json(&body)
+            .timeout(self.inline_api_timeout)
             .send_without_url()
             .await
         {
@@ -3701,6 +3750,7 @@ impl TelegramChannel {
                 "message_id": message_id,
                 "reply_markup": { "inline_keyboard": [] },
             }))
+            .timeout(self.inline_api_timeout)
             .send_without_url()
             .await
         {
@@ -3777,6 +3827,7 @@ impl TelegramChannel {
                 "text": text,
                 "reply_markup": reply_markup,
             }))
+            .timeout(self.inline_api_timeout)
             .send_without_url()
             .await
         {
@@ -4101,6 +4152,11 @@ impl TelegramChannel {
             approval_timeout_secs: 120,
             voice_drop_notice_timeout: VOICE_DROP_NOTICE_TIMEOUT,
             reaction_clear_timeout: REACTION_CLEAR_TIMEOUT,
+            poll_request_timeout: TELEGRAM_POLL_REQUEST_TIMEOUT,
+            startup_request_timeout: TELEGRAM_STARTUP_REQUEST_TIMEOUT,
+            file_lookup_timeout: TELEGRAM_FILE_LOOKUP_TIMEOUT,
+            file_download_timeout: TELEGRAM_FILE_DOWNLOAD_TIMEOUT,
+            inline_api_timeout: TELEGRAM_INLINE_API_TIMEOUT,
             ack_reactions_in_flight: Mutex::new(HashMap::new()),
         }
     }
@@ -4120,6 +4176,45 @@ impl TelegramChannel {
     #[cfg(test)]
     fn with_reaction_clear_timeout(mut self, timeout: Duration) -> Self {
         self.reaction_clear_timeout = timeout;
+        self
+    }
+
+    /// Shrink the `getUpdates` request bound so a stalled-poll test does not
+    /// wait out the production deadline. Test-only: polls use a fixed ceiling.
+    #[cfg(test)]
+    fn with_poll_request_timeout(mut self, timeout: Duration) -> Self {
+        self.poll_request_timeout = timeout;
+        self
+    }
+
+    /// Shrink the startup `getMe`/`setMyCommands` bound for tests. Test-only.
+    #[cfg(test)]
+    fn with_startup_request_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_request_timeout = timeout;
+        self
+    }
+
+    /// Shrink the `getFile` bound so a stalled-lookup test does not wait out
+    /// the production deadline. Test-only.
+    #[cfg(test)]
+    fn with_file_lookup_timeout(mut self, timeout: Duration) -> Self {
+        self.file_lookup_timeout = timeout;
+        self
+    }
+
+    /// Shrink the CDN download bound so a stalled-download test does not wait
+    /// out the production deadline. Test-only.
+    #[cfg(test)]
+    fn with_file_download_timeout(mut self, timeout: Duration) -> Self {
+        self.file_download_timeout = timeout;
+        self
+    }
+
+    /// Shrink the inline helper bound so a stalled-helper test does not wait
+    /// out the production deadline. Test-only.
+    #[cfg(test)]
+    fn with_inline_api_timeout(mut self, timeout: Duration) -> Self {
+        self.inline_api_timeout = timeout;
         self
     }
 
@@ -4312,6 +4407,91 @@ impl TelegramChannel {
         self
     }
 
+    /// Truncate an HTML-escaped fragment to `budget` bytes without splitting a
+    /// UTF-8 character or leaving a half-written `&entity;` behind for the Bot
+    /// API HTML parser to reject.
+    fn truncate_escaped_html(escaped: &str, budget: usize) -> String {
+        if escaped.len() <= budget {
+            return escaped.to_string();
+        }
+        let mut end = 0;
+        for (idx, ch) in escaped.char_indices() {
+            let next = idx + ch.len_utf8();
+            if next > budget {
+                break;
+            }
+            end = next;
+        }
+        let mut out = escaped.split_at(end).0.to_string();
+        if let Some((prefix, tail)) = out.rsplit_once('&')
+            && !tail.contains(';')
+        {
+            out.truncate(prefix.len());
+        }
+        out
+    }
+
+    /// Render the mid-stream reasoning blockquote above the in-progress answer
+    /// for a partial draft edit.
+    ///
+    /// Reasoning is draft-only chrome: `finalize_draft` rewrites the whole
+    /// message with the final answer, so it never survives into the delivered
+    /// reply. The answer is HTML-escaped rather than Markdown-converted, which
+    /// keeps the draft's literal-Markdown look identical to `update_draft`'s
+    /// plain-text edits. The reasoning is capped first, on the raw text, so
+    /// escaping can never split an entity and the closing tag always survives
+    /// the caller's whole-message truncation.
+    fn reasoning_draft_html(reasoning: &str, answer: &str) -> String {
+        const OPEN: &str = "<blockquote expandable>";
+        const CLOSE: &str = "</blockquote>";
+        let reasoning = Self::escape_html(&crate::util::truncate_with_ellipsis(
+            reasoning.trim_end(),
+            TELEGRAM_REASONING_DRAFT_MAX_CHARS,
+        ));
+        let answer = Self::escape_html(answer);
+        format!("{OPEN}{reasoning}{CLOSE}\n\n{answer}")
+    }
+
+    /// Render the draft's reasoning slot under the mode resolved for this edit.
+    ///
+    /// `full` keeps the raw reasoning blockquote. `status` publishes only the
+    /// liveness thinking line: the runtime's own tick when the turn already runs
+    /// in status mode, otherwise the canonical first-round line. The latter
+    /// matters for a live switch from `full` to `status` mid-turn — the runtime
+    /// keeps emitting raw reasoning deltas for the rest of the turn, so the
+    /// renderer is the boundary that must stop disclosing it.
+    fn reasoning_draft_html_for_mode(
+        mode: zeroclaw_config::schema::StreamReasoningMode,
+        reasoning: &str,
+        answer: &str,
+    ) -> String {
+        use zeroclaw_config::schema::StreamReasoningMode;
+        match mode {
+            StreamReasoningMode::Full => Self::reasoning_draft_html(reasoning, answer),
+            StreamReasoningMode::Status => {
+                let line = Self::reasoning_status_line(reasoning);
+                format!(
+                    "{}\n\n{}",
+                    Self::escape_html(&line),
+                    Self::escape_html(answer)
+                )
+            }
+            StreamReasoningMode::Off => Self::escape_html(answer),
+        }
+    }
+
+    /// Liveness-only line for `stream_reasoning = "status"`.
+    fn reasoning_status_line(reasoning: &str) -> String {
+        // The tick carries its trailing newline; the predicate requires it.
+        if zeroclaw_runtime::agent::loop_::is_thinking_status_text(reasoning) {
+            reasoning.trim_end().to_string()
+        } else {
+            zeroclaw_runtime::agent::loop_::thinking_status_text(0)
+                .trim_end()
+                .to_string()
+        }
+    }
+
     /// Canonical source: `[channels.telegram.<alias>].multi_message_delay_ms`.
     fn resolve_multi_message_delay_ms(&self) -> u64 {
         self.persist
@@ -4326,6 +4506,26 @@ impl TelegramChannel {
                     .map(|tg| tg.multi_message_delay_ms)
             })
             .unwrap_or(DEFAULT_MULTI_MESSAGE_DELAY_MS)
+    }
+
+    /// Canonical source: `[channels.telegram.<alias>].stream_reasoning`.
+    ///
+    /// Resolved live at use time rather than snapshotted into the handle, so a
+    /// published config change reaches the draft without a channel rebuild
+    /// (see AGENTS.md "Single Source Of Truth").
+    fn resolve_stream_reasoning(&self) -> zeroclaw_config::schema::StreamReasoningMode {
+        self.persist
+            .as_ref()
+            .and_then(|config| {
+                config
+                    .live_handle()
+                    .read()
+                    .channels
+                    .telegram
+                    .get(&self.alias)
+                    .map(|tg| tg.stream_reasoning)
+            })
+            .unwrap_or(zeroclaw_config::schema::StreamReasoningMode::Off)
     }
 
     fn new_multi_message_draft_id() -> String {
@@ -5172,12 +5372,19 @@ impl TelegramChannel {
         let emoji = random_telegram_ack_reaction().to_string();
         let body = build_telegram_ack_reaction_request(&chat_id, message_id, &emoji);
         let clear_timeout = self.reaction_clear_timeout;
+        let inline_timeout = self.inline_api_timeout;
         let key = (chat_id.clone(), message_id);
         let state = Arc::new(AckReactionState::default());
         let task_state = Arc::clone(&state);
 
         let handle = zeroclaw_spawn::spawn!(async move {
-            match client.post(&url).json(&body).send_without_url().await {
+            match client
+                .post(&url)
+                .json(&body)
+                .timeout(inline_timeout)
+                .send_without_url()
+                .await
+            {
                 Ok(response) => {
                     if !response.status().is_success() {
                         let status = response.status();
@@ -5575,6 +5782,7 @@ impl TelegramChannel {
             .http_client()
             .post(&url)
             .json(&body)
+            .timeout(self.startup_request_timeout)
             .send_without_url()
             .await
         {
@@ -5921,6 +6129,7 @@ impl TelegramChannel {
         let resp = self
             .http_client()
             .get(self.api_url("getMe"))
+            .timeout(self.startup_request_timeout)
             .send_without_url()
             .await?;
 
@@ -6502,12 +6711,11 @@ impl TelegramChannel {
                             .with_attrs(::serde_json::json!({"conflict": conflict})),
                         "refusing bind before consuming pairing code"
                     );
-                    let _ = self
-                        .send(&SendMessage::new(
-                            "❌ This account is denied by an `ignore` entry in the runtime config. Ask the operator to remove it, then retry with the same code.",
-                            &chat_id,
-                        ))
-                        .await;
+                    self.send_inline_bounded(&SendMessage::new(
+                        "❌ This account is denied by an `ignore` entry in the runtime config. Ask the operator to remove it, then retry with the same code.",
+                        &chat_id,
+                    ))
+                    .await;
                     return;
                 }
 
@@ -6525,12 +6733,11 @@ impl TelegramChannel {
                                     // Durable write landed, so the pairing may
                                     // now consume the code and mint the token.
                                     let _ = reservation.commit();
-                                    let _ = self
-                                        .send(&SendMessage::new(
-                                            "✅ Telegram account bound successfully. You can talk to ZeroClaw now.",
-                                            &chat_id,
-                                        ))
-                                        .await;
+                                    self.send_inline_bounded(&SendMessage::new(
+                                        "✅ Telegram account bound successfully. You can talk to ZeroClaw now.",
+                                        &chat_id,
+                                    ))
+                                    .await;
                                     ::zeroclaw_log::record!(
                                         INFO,
                                         ::zeroclaw_log::Event::new(
@@ -6558,49 +6765,44 @@ impl TelegramChannel {
                                         .with_attrs(::serde_json::json!({"e": e.to_string()})),
                                         "rolled back bind: could not persist allowlist"
                                     );
-                                    let _ = self
-                                        .send(&SendMessage::new(
-                                            "❌ Could not save the binding, so nothing was changed. Your code is still valid; ask the operator to check the config file, then retry.",
-                                            &chat_id,
-                                        ))
-                                        .await;
+                                    self.send_inline_bounded(&SendMessage::new(
+                                        "❌ Could not save the binding, so nothing was changed. Your code is still valid; ask the operator to check the config file, then retry.",
+                                        &chat_id,
+                                    ))
+                                    .await;
                                 }
                             }
                         } else {
                             // Nothing to persist means nothing was bound.
                             drop(reservation);
-                            let _ = self
-                                .send(&SendMessage::new(
-                                    "❌ Could not identify your Telegram account. Ensure your account has a username or stable user ID, then retry.",
-                                    &chat_id,
-                                ))
-                                .await;
+                            self.send_inline_bounded(&SendMessage::new(
+                                "❌ Could not identify your Telegram account. Ensure your account has a username or stable user ID, then retry.",
+                                &chat_id,
+                            ))
+                            .await;
                         }
                     }
                     Ok(None) => {
-                        let _ = self
-                            .send(&SendMessage::new(
-                                "❌ Invalid binding code. Ask operator for the latest code and retry.",
-                                &chat_id,
-                            ))
-                            .await;
+                        self.send_inline_bounded(&SendMessage::new(
+                            "❌ Invalid binding code. Ask operator for the latest code and retry.",
+                            &chat_id,
+                        ))
+                        .await;
                     }
                     Err(lockout_secs) => {
-                        let _ = self
-                            .send(&SendMessage::new(
-                                format!("⏳ Too many invalid attempts. Retry in {lockout_secs}s."),
-                                &chat_id,
-                            ))
-                            .await;
+                        self.send_inline_bounded(&SendMessage::new(
+                            format!("⏳ Too many invalid attempts. Retry in {lockout_secs}s."),
+                            &chat_id,
+                        ))
+                        .await;
                     }
                 }
             } else {
-                let _ = self
-                    .send(&SendMessage::new(
-                        "ℹ️ Telegram pairing is not active. Ask operator to add your user ID to the matching peer_groups.telegram_<alias>.external_peers entry in config.toml.",
-                        &chat_id,
-                    ))
-                    .await;
+                self.send_inline_bounded(&SendMessage::new(
+                    "ℹ️ Telegram pairing is not active. Ask operator to add your user ID to the matching peer_groups.telegram_<alias>.external_peers entry in config.toml.",
+                    &chat_id,
+                ))
+                .await;
             }
             return;
         }
@@ -6672,18 +6874,52 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
     }
 
+    /// Send one best-effort message from the listener's update-processing path
+    /// without letting a stalled Telegram exchange pin delivery or offset
+    /// advancement. Errors were already ignored by this path; a timeout is
+    /// logged so the stall is visible.
+    async fn send_inline_bounded(&self, message: &SendMessage) {
+        match tokio::time::timeout(self.inline_api_timeout, self.send(message)).await {
+            Ok(_) => {}
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "timeout_secs": self.inline_api_timeout.as_secs_f64(),
+                        })),
+                    "Timed out sending Telegram inline message; continuing"
+                );
+            }
+        }
+    }
+
     /// Deliver the unauthorized notice, or its `/bind` hint, as text only.
     ///
     /// The notice is catalogue or operator copy, not agent output, so it
     /// skips the voice routing and attachment interpretation in `send`: a
     /// configured support URL ending in `.pdf`, a literal attachment marker,
     /// or a voice-peer chat still receives the notice as `sendMessage` text.
-    /// Formatting and chunking stay those of every other text reply.
+    /// Formatting and chunking stay those of every other text reply. The
+    /// attempt is bounded so a stalled notice cannot block update delivery.
     async fn send_unauthorized_notice(&self, notice: &str, chat_id: &str) -> anyhow::Result<()> {
-        self.send_text_chunks(notice, chat_id, None, 0)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.source)
+        let attempt = self.send_text_chunks(notice, chat_id, None, 0);
+        match tokio::time::timeout(self.inline_api_timeout, attempt).await {
+            Ok(result) => result.map(|_| ()).map_err(|e| e.source),
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "timeout_secs": self.inline_api_timeout.as_secs_f64(),
+                        })),
+                    "Timed out sending Telegram unauthorized notice; continuing"
+                );
+                anyhow::bail!("Telegram unauthorized notice timed out")
+            }
+        }
     }
 
     /// Get the file path for a Telegram file ID via the Bot API.
@@ -6698,6 +6934,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .get(&url)
             .query(&[("file_id", file_id)])
+            .timeout(self.file_lookup_timeout)
             .send_without_url()
             .await
         {
@@ -6711,19 +6948,29 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         };
 
         let status = resp.status();
-        let body: Option<serde_json::Value> = resp.json_without_token(&self.bot_token).await.ok();
+        // A body read failure (including the request deadline firing while
+        // reading) says nothing about the file id either: keep it transient so
+        // the update is retried instead of acknowledged as permanently lost.
+        let body = match resp.json_without_token(&self.bot_token).await {
+            Ok(body) => body,
+            Err(e) => {
+                return Err(FileLookupError::transient(format!(
+                    "Failed to read Telegram getFile response: {}",
+                    e.without_url()
+                )));
+            }
+        };
 
         // The happy path: a usable file_path regardless of envelope noise.
         if let Some(path) = body
-            .as_ref()
-            .and_then(|b| b.get("result"))
+            .get("result")
             .and_then(|r| r.get("file_path"))
             .and_then(serde_json::Value::as_str)
         {
             return Ok(path.to_string());
         }
 
-        Err(FileLookupError::classify(status, body.as_ref()))
+        Err(FileLookupError::classify(status, Some(&body)))
     }
 
     /// Download a file from the Telegram CDN.
@@ -6732,6 +6979,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let resp = self
             .http_client()
             .get(&url)
+            .timeout(self.file_download_timeout)
             .send_without_url()
             .await
             .context("Failed to download Telegram file")?;
@@ -6740,7 +6988,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             anyhow::bail!("Telegram file download failed: {}", resp.status());
         }
 
-        Ok(resp.bytes().await?.to_vec())
+        Ok(resp
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)?
+            .to_vec())
     }
 
     /// Extract (file_id, duration) from a voice or audio message.
@@ -9159,6 +9411,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("answerCallbackQuery"))
             .json(&answer_body)
+            .timeout(self.inline_api_timeout)
             .send_without_url()
             .await
         {
@@ -9202,6 +9455,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .http_client()
                     .post(self.api_url("editMessageText"))
                     .json(&edit_body)
+                    .timeout(self.inline_api_timeout)
                     .send_without_url()
                     .await
                 {
@@ -9393,12 +9647,25 @@ impl TelegramChannel {
                 "chat_id": &msg.reply_target,
                 "action": "typing"
             });
-            let _ = self
+            if let Err(error) = self
                 .http_client()
                 .post(self.api_url("sendChatAction"))
                 .json(&typing_body)
+                .timeout(self.inline_api_timeout)
                 .send_without_url()
-                .await;
+                .await
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "error": zeroclaw_runtime::security::scrub(&error.to_string()),
+                            "timed_out": error.is_timeout(),
+                        })),
+                    "Telegram sendChatAction failed; continuing with update delivery"
+                );
+            }
         }
 
         tx.send(msg).await.is_ok()
@@ -10048,6 +10315,84 @@ impl Channel for TelegramChannel {
         }
     }
 
+    /// Edit the partial draft with the in-progress answer plus the model's
+    /// reasoning as a collapsed HTML blockquote above it.
+    ///
+    /// A rejected HTML payload falls back to the plain-text edit so a draft is
+    /// never stranded. Both paths share the draft's per-chat edit pacing.
+    async fn update_draft_with_reasoning(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        answer: &str,
+        reasoning: &str,
+    ) -> anyhow::Result<()> {
+        let mode = self.resolve_stream_reasoning();
+        if self.stream_mode != StreamMode::Partial
+            || mode == zeroclaw_config::schema::StreamReasoningMode::Off
+            || reasoning.trim().is_empty()
+        {
+            return self.update_draft(recipient, message_id, answer).await;
+        }
+
+        let (chat_id, _) = Self::parse_reply_target(recipient);
+
+        // Same per-chat pacing as `update_draft`: the reasoning edit spends the
+        // draft's edit budget rather than bypassing it.
+        {
+            let last_edits = self.last_draft_edit.lock();
+            if let Some(last_time) = last_edits.get(&chat_id) {
+                let elapsed = u64::try_from(last_time.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if elapsed < self.draft_update_interval_ms {
+                    return Ok(());
+                }
+            }
+        }
+
+        let message_id_parsed = match message_id.parse::<i64>() {
+            Ok(id) => id,
+            Err(_) => return Ok(()),
+        };
+
+        let html = Self::truncate_escaped_html(
+            &Self::reasoning_draft_html_for_mode(mode, reasoning, answer),
+            TELEGRAM_MAX_MESSAGE_LENGTH,
+        );
+        let body = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id_parsed,
+            "text": html,
+            "parse_mode": "HTML",
+        });
+
+        let resp = self
+            .http_client()
+            .post(self.api_url("editMessageText"))
+            .json(&body)
+            .send_without_url()
+            .await?;
+
+        if resp.status().is_success() {
+            self.last_draft_edit
+                .lock()
+                .insert(chat_id.clone(), std::time::Instant::now());
+            return Ok(());
+        }
+
+        let status = resp.status();
+        let err = resp
+            .text_without_token(&self.bot_token)
+            .await
+            .unwrap_or_default();
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"error": err, "status": status.to_string()})),
+            "editMessageText (reasoning draft) failed; falling back to plain text"
+        );
+        self.update_draft(recipient, message_id, answer).await
+    }
+
     async fn flush_draft_turn(
         &self,
         recipient: &str,
@@ -10289,21 +10634,34 @@ impl Channel for TelegramChannel {
             "parse_mode": "HTML",
         });
 
-        let resp = self
+        // A transport failure is as terminal as a rejected payload: both leave
+        // the reasoning quote on screen, so both must fall through to the
+        // delete+send fallback below rather than bail with `?`.
+        let html_edit = self
             .http_client()
             .post(self.api_url("editMessageText"))
             .json(&body)
             .send_without_url()
-            .await?;
+            .await;
 
-        match Self::classify_edit_message_response(resp, &self.bot_token).await {
-            EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
-            EditMessageResult::Failed(status) => {
+        match html_edit {
+            Ok(resp) => match Self::classify_edit_message_response(resp, &self.bot_token).await {
+                EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
+                EditMessageResult::Failed(status) => {
+                    ::zeroclaw_log::record!(
+                        DEBUG,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({"status": status.to_string()})),
+                        "Telegram finalize_draft HTML edit failed; retrying without parse_mode"
+                    );
+                }
+            },
+            Err(err) => {
                 ::zeroclaw_log::record!(
                     DEBUG,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_attrs(::serde_json::json!({"status": status.to_string()})),
-                    "Telegram finalize_draft HTML edit failed; retrying without parse_mode"
+                        .with_attrs(::serde_json::json!({"error": err.to_string()})),
+                    "Telegram finalize_draft HTML edit request failed; retrying without parse_mode"
                 );
             }
         }
@@ -10315,22 +10673,33 @@ impl Channel for TelegramChannel {
             "text": text,
         });
 
-        let resp = self
+        let plain_edit = self
             .http_client()
             .post(self.api_url("editMessageText"))
             .json(&plain_body)
             .send_without_url()
-            .await?;
+            .await;
 
-        match Self::classify_edit_message_response(resp, &self.bot_token).await {
-            EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
-            EditMessageResult::Failed(status) => {
+        match plain_edit {
+            Ok(resp) => match Self::classify_edit_message_response(resp, &self.bot_token).await {
+                EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
+                EditMessageResult::Failed(status) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"status": status.to_string()})),
+                        "Telegram finalize_draft plain edit failed; attempting delete+send fallback"
+                    );
+                }
+            },
+            Err(err) => {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"status": status.to_string()})),
-                    "Telegram finalize_draft plain edit failed; attempting delete+send fallback"
+                        .with_attrs(::serde_json::json!({"error": err.to_string()})),
+                    "Telegram finalize_draft plain edit request failed; attempting delete+send fallback"
                 );
             }
         }
@@ -10522,9 +10891,24 @@ impl Channel for TelegramChannel {
                 .http_client()
                 .post(&url)
                 .json(&probe)
+                .timeout(self.poll_request_timeout)
                 .send_without_url()
                 .await
             {
+                Err(e) if e.is_timeout() => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error": zeroclaw_runtime::security::scrub(&format!("{}", e)),
+                                "timeout_secs": self.poll_request_timeout.as_secs_f64(),
+                            })),
+                        "startup probe timeout; retrying in 5s"
+                    );
+                    self.record_poll_health(false);
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -10540,6 +10924,23 @@ impl Channel for TelegramChannel {
                 }
                 Ok(resp) => {
                     match resp.json_without_token(&self.bot_token).await {
+                        Err(e) if e.is_timeout() => {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "error": zeroclaw_runtime::security::scrub(&format!("{}", e)),
+                                    "timeout_secs": self.poll_request_timeout.as_secs_f64(),
+                                })),
+                                "startup probe timeout; retrying in 5s"
+                            );
+                            self.record_poll_health(false);
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
                         Err(e) => {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -10657,10 +11058,26 @@ impl Channel for TelegramChannel {
                 .http_client()
                 .post(&url)
                 .json(&body)
+                .timeout(self.poll_request_timeout)
                 .send_without_url()
                 .await
             {
                 Ok(r) => r,
+                Err(e) if e.is_timeout() => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error": zeroclaw_runtime::security::scrub(&format!("{}", e)),
+                                "timeout_secs": self.poll_request_timeout.as_secs_f64(),
+                            })),
+                        "poll timeout: getUpdates request exceeded its deadline; retrying in 5s"
+                    );
+                    self.record_poll_health(false);
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    continue;
+                }
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -10679,6 +11096,21 @@ impl Channel for TelegramChannel {
 
             let data: serde_json::Value = match resp.json_without_token(&self.bot_token).await {
                 Ok(d) => d,
+                Err(e) if e.is_timeout() => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error": zeroclaw_runtime::security::scrub(&format!("{}", e)),
+                                "timeout_secs": self.poll_request_timeout.as_secs_f64(),
+                            })),
+                        "poll timeout: getUpdates response body exceeded its deadline; retrying in 5s"
+                    );
+                    self.record_poll_health(false);
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    continue;
+                }
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -11659,6 +12091,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stream_reasoning_resolves_live_from_canonical_config() {
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let alias = "telegram_test_alias";
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            alias.to_string(),
+            TelegramConfig {
+                bot_token: "fake-token".into(),
+                stream_mode: StreamMode::Partial,
+                stream_reasoning: StreamReasoningMode::Full,
+                ..TelegramConfig::default()
+            },
+        );
+        let authority = LiveConfigAuthority::new(config);
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            alias,
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_streaming(StreamMode::Partial, 750)
+        .with_persistence_authority(authority.clone());
+
+        assert_eq!(ch.resolve_stream_reasoning(), StreamReasoningMode::Full);
+        let mut updated = authority.snapshot_config();
+        updated
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias")
+            .stream_reasoning = StreamReasoningMode::Off;
+        authority.publish_for_test(updated);
+        assert_eq!(
+            ch.resolve_stream_reasoning(),
+            StreamReasoningMode::Off,
+            "the reasoning mode must be read from live config, not a startup copy"
+        );
+    }
+
     impl TelegramChannel {
         fn with_mock_api_base(mut self, api_base: String) -> Self {
             // Mock servers can be pooled across tests whose Tokio runtimes are not.
@@ -11674,6 +12147,69 @@ mod tests {
             );
             self.with_api_base(api_base)
         }
+    }
+
+    /// A failed final `editMessageText` must not leave the reasoning-bearing
+    /// draft on screen: finalization falls through to delete+send so the draft
+    /// is removed even when the edit request itself errors at the transport.
+    #[tokio::test]
+    async fn finalize_draft_deletes_the_draft_when_the_final_edit_request_fails() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        server
+            .register(
+                Mock::given(method("POST"))
+                    .and(path_regex(r"/bot[^/]+/editMessageText$"))
+                    .respond_with_err(|_: &Request| {
+                        std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset")
+                    }),
+            )
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/deleteMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": true,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 99 }
+            })))
+            .mount(&server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "main",
+            Arc::new(|| vec!["test_user".into()]),
+            false,
+        )
+        .with_streaming(StreamMode::Partial, 1000)
+        .with_mock_api_base(server.uri());
+
+        ch.finalize_draft("42", "77", "the final answer", true)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.url.path().ends_with("/deleteMessage")),
+            "a failed final edit must delete the reasoning-bearing draft",
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.url.path().ends_with("/sendMessage")),
+            "the answer must still be delivered after the failed edit",
+        );
     }
 
     #[test]
@@ -17008,6 +17544,168 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_draft_html_wraps_reasoning_in_a_collapsed_blockquote() {
+        assert_eq!(
+            TelegramChannel::reasoning_draft_html("step one\nstep two", "the answer"),
+            "<blockquote expandable>step one\nstep two</blockquote>\n\nthe answer"
+        );
+    }
+
+    #[test]
+    fn reasoning_draft_html_escapes_both_halves() {
+        assert_eq!(
+            TelegramChannel::reasoning_draft_html("<b>raw</b>", "a & b"),
+            "<blockquote expandable>&lt;b&gt;raw&lt;/b&gt;</blockquote>\n\na &amp; b"
+        );
+    }
+
+    #[test]
+    fn reasoning_draft_html_caps_the_reasoning_and_keeps_the_answer() {
+        let long = "x".repeat(TELEGRAM_REASONING_DRAFT_MAX_CHARS + 50);
+        let html = TelegramChannel::reasoning_draft_html(&long, "answer");
+        assert!(html.ends_with("</blockquote>\n\nanswer"), "{html}");
+        assert!(html.contains("...</blockquote>"), "{html}");
+    }
+
+    #[test]
+    fn reasoning_draft_html_for_mode_distinguishes_status_from_full() {
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let full = TelegramChannel::reasoning_draft_html_for_mode(
+            StreamReasoningMode::Full,
+            "the raw reasoning",
+            "the answer",
+        );
+        assert!(full.contains("the raw reasoning"), "{full}");
+
+        let status = TelegramChannel::reasoning_draft_html_for_mode(
+            StreamReasoningMode::Status,
+            "the raw reasoning",
+            "the answer",
+        );
+        assert!(status.contains("\u{1f914} Thinking..."), "{status}");
+        assert!(status.contains("the answer"), "{status}");
+        assert!(
+            !status.contains("the raw reasoning"),
+            "status must never render the supplied reasoning text: {status}"
+        );
+
+        let off = TelegramChannel::reasoning_draft_html_for_mode(
+            StreamReasoningMode::Off,
+            "the raw reasoning",
+            "the answer",
+        );
+        assert_eq!(off, "the answer");
+    }
+
+    #[test]
+    fn reasoning_draft_html_for_mode_keeps_the_runtime_status_line_verbatim() {
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let tick = zeroclaw_runtime::agent::loop_::thinking_status_text(2);
+        let html = TelegramChannel::reasoning_draft_html_for_mode(
+            StreamReasoningMode::Status,
+            &tick,
+            "the answer",
+        );
+        assert!(html.contains("Thinking (round 3)..."), "{html}");
+        assert!(html.ends_with("the answer"), "{html}");
+    }
+
+    /// Regression: a live `full` -> `status` switch kept publishing the raw
+    /// reasoning already buffered for the turn, because the renderer only
+    /// suppressed reasoning under `off`.
+    #[tokio::test]
+    async fn switching_to_status_stops_publishing_buffered_reasoning() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/editMessageText$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 77 },
+            })))
+            .mount(&server)
+            .await;
+
+        let alias = "telegram_status_switch";
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            alias.to_string(),
+            TelegramConfig {
+                bot_token: "fake-token".into(),
+                stream_mode: StreamMode::Partial,
+                stream_reasoning: StreamReasoningMode::Full,
+                ..TelegramConfig::default()
+            },
+        );
+        let authority = LiveConfigAuthority::new(config);
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            alias,
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_streaming(StreamMode::Partial, 1)
+        .with_persistence_authority(authority.clone())
+        .with_mock_api_base(server.uri());
+
+        ch.update_draft_with_reasoning("42", "77", "the answer", "the raw reasoning")
+            .await
+            .unwrap();
+
+        let mut updated = authority.snapshot_config();
+        updated
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias")
+            .stream_reasoning = StreamReasoningMode::Status;
+        authority.publish_for_test(updated);
+        // Spend no wall-clock time on the per-chat edit pacing.
+        ch.last_draft_edit.lock().clear();
+        ch.update_draft_with_reasoning("42", "77", "the answer", "the raw reasoning")
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let edits: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path().ends_with("editMessageText"))
+            .collect();
+        assert_eq!(edits.len(), 2, "one edit per mode");
+        let first: serde_json::Value = serde_json::from_slice(&edits[0].body).unwrap();
+        assert!(
+            first["text"]
+                .as_str()
+                .unwrap()
+                .contains("the raw reasoning")
+        );
+        let second: serde_json::Value = serde_json::from_slice(&edits[1].body).unwrap();
+        let text = second["text"].as_str().unwrap();
+        assert!(text.contains("\u{1f914} Thinking..."), "{text}");
+        assert!(text.contains("the answer"), "{text}");
+        assert!(
+            !text.contains("the raw reasoning"),
+            "the edit after the switch must not republish reasoning: {text}"
+        );
+    }
+
+    #[test]
+    fn truncate_escaped_html_never_splits_a_character_or_an_entity() {
+        // `é` is two bytes, so a one-byte budget yields nothing.
+        assert_eq!(TelegramChannel::truncate_escaped_html("é", 1), "");
+        // A budget landing inside `&amp` drops the half-written entity.
+        assert_eq!(TelegramChannel::truncate_escaped_html("&amp;x", 4), "");
+        // A budget that keeps the whole entity keeps it verbatim.
+        assert_eq!(TelegramChannel::truncate_escaped_html("&amp;x", 5), "&amp;");
+        assert_eq!(TelegramChannel::truncate_escaped_html("abc", 10), "abc");
+    }
+
+    #[test]
     fn telegram_markdown_to_html_escapes_quotes_in_link_href() {
         let rendered = TelegramChannel::markdown_to_telegram_html(
             "[click](https://example.com?q=\"x\"&a='b')",
@@ -19565,8 +20263,11 @@ mod tests {
             "callback returned after {waited:?}, short of the ack timeout"
         );
         assert!(
-            waited < TELEGRAM_MODEL_PICKER_DELIVERY_ACK_TIMEOUT + Duration::from_secs(1),
-            "callback waited {waited:?}, past the ack timeout bound"
+            waited
+                < TELEGRAM_MODEL_PICKER_DELIVERY_ACK_TIMEOUT
+                    + TELEGRAM_INLINE_API_TIMEOUT
+                    + Duration::from_secs(1),
+            "callback waited {waited:?}, past the ack timeout plus the bounded inline answer"
         );
         assert!(
             channel
@@ -19663,8 +20364,11 @@ mod tests {
             "callback returned after {waited:?}, short of the ack timeout"
         );
         assert!(
-            waited < TELEGRAM_MODEL_PICKER_DELIVERY_ACK_TIMEOUT + Duration::from_secs(1),
-            "callback waited {waited:?}, past the ack timeout bound"
+            waited
+                < TELEGRAM_MODEL_PICKER_DELIVERY_ACK_TIMEOUT
+                    + TELEGRAM_INLINE_API_TIMEOUT
+                    + Duration::from_secs(1),
+            "callback waited {waited:?}, past the ack timeout plus the bounded inline answer"
         );
         assert!(
             channel
@@ -25090,6 +25794,1527 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    /// Wait until the listener reports `expected`, panicking at `guard`.
+    async fn wait_for_telegram_health(
+        channel: &TelegramChannel,
+        expected: ListenerHealth,
+        guard: Duration,
+        context: &str,
+    ) {
+        let deadline = tokio::time::Instant::now() + guard;
+        loop {
+            let actual = channel.listener_health();
+            if actual == Some(expected) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "listener health never became {expected:?} ({context}) within {guard:?}; \
+                     last observed {actual:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A parsed HTTP request seen by [`RawTelegramServer`].
+    #[derive(Clone, Debug)]
+    struct RawTelegramRequest {
+        /// Request target without the query string (for example `/botx/getFile`).
+        path: String,
+        body: serde_json::Value,
+    }
+
+    /// What [`RawTelegramServer`] writes back for one request.
+    enum RawTelegramReply {
+        Json(serde_json::Value),
+        JsonAfter {
+            delay: Duration,
+            body: serde_json::Value,
+        },
+        Bytes(Vec<u8>),
+        /// Send no response headers at all.
+        StalledHeaders,
+        /// Send a 200 with `Content-Length` but only `prefix`, then keep the
+        /// connection open so the client blocks reading the response body.
+        StalledBody {
+            prefix: &'static str,
+            content_length: usize,
+        },
+    }
+
+    /// Minimal loopback HTTP server for exchanges a wiremock mock cannot shape
+    /// (partial bodies that never complete) and for asserting request order.
+    ///
+    /// Every response advertises `Connection: close`, so each request arrives
+    /// on its own connection and the handler's request `index` is deterministic.
+    struct RawTelegramServer {
+        api_base: String,
+        requests: Arc<Mutex<Vec<RawTelegramRequest>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl RawTelegramServer {
+        fn requests(&self) -> Vec<RawTelegramRequest> {
+            self.requests.lock().clone()
+        }
+    }
+
+    impl Drop for RawTelegramServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_raw_telegram_server<F>(handler: F) -> RawTelegramServer
+    where
+        F: Fn(usize, &RawTelegramRequest) -> RawTelegramReply + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw Telegram test server");
+        let addr = listener
+            .local_addr()
+            .expect("raw Telegram test server local addr");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(handler);
+        let requests_for_loop = Arc::clone(&requests);
+        let handle = zeroclaw_spawn::spawn!(async move {
+            let mut request_index = 0usize;
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let index = request_index;
+                request_index += 1;
+                let handler = Arc::clone(&handler);
+                let requests = Arc::clone(&requests_for_loop);
+                zeroclaw_spawn::spawn!(async move {
+                    let Some((request, mut stream)) = read_raw_telegram_request(stream).await
+                    else {
+                        return;
+                    };
+                    requests.lock().push(request.clone());
+                    let reply = handler(index, &request);
+                    write_raw_telegram_reply(&mut stream, reply).await;
+                });
+            }
+        });
+        RawTelegramServer {
+            api_base: format!("http://{addr}"),
+            requests,
+            handle,
+        }
+    }
+
+    async fn read_raw_telegram_request(
+        mut stream: tokio::net::TcpStream,
+    ) -> Option<(RawTelegramRequest, tokio::net::TcpStream)> {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 64 * 1024 {
+                return None;
+            }
+        };
+        let headers = std::str::from_utf8(&buf[..header_end]).ok()?;
+        let target = headers.lines().next()?.split_whitespace().nth(1)?;
+        let path = target.split('?').next().unwrap_or(target).to_string();
+        let content_length = headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .next()
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body_end = buf.len().min(header_end + content_length);
+        let body_bytes = &buf[header_end..body_end];
+        let body = if body_bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null)
+        };
+        Some((RawTelegramRequest { path, body }, stream))
+    }
+
+    async fn write_raw_telegram_reply(stream: &mut tokio::net::TcpStream, reply: RawTelegramReply) {
+        use tokio::io::AsyncWriteExt;
+
+        match reply {
+            RawTelegramReply::Json(value) => {
+                let body = serde_json::to_vec(&value).expect("serialize raw Telegram JSON reply");
+                write_raw_http_body(stream, "application/json", &body).await;
+            }
+            RawTelegramReply::JsonAfter { delay, body } => {
+                tokio::time::sleep(delay).await;
+                let body = serde_json::to_vec(&body).expect("serialize delayed Telegram JSON");
+                write_raw_http_body(stream, "application/json", &body).await;
+            }
+            RawTelegramReply::Bytes(body) => {
+                write_raw_http_body(stream, "application/octet-stream", &body).await;
+            }
+            RawTelegramReply::StalledHeaders => {
+                std::future::pending::<()>().await;
+            }
+            RawTelegramReply::StalledBody {
+                prefix,
+                content_length,
+            } => {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {content_length}\r\nConnection: close\r\n\r\n{prefix}"
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.flush().await;
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    async fn write_raw_http_body(
+        stream: &mut tokio::net::TcpStream,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+        let _ = stream.shutdown().await;
+    }
+
+    fn raw_is_startup_probe(request: &RawTelegramRequest) -> bool {
+        request.path.ends_with("/getUpdates")
+            && request
+                .body
+                .get("timeout")
+                .and_then(serde_json::Value::as_i64)
+                == Some(0)
+    }
+
+    fn raw_is_main_loop_get_updates(request: &RawTelegramRequest) -> bool {
+        request.path.ends_with("/getUpdates")
+            && request
+                .body
+                .get("timeout")
+                .and_then(serde_json::Value::as_i64)
+                == Some(30)
+    }
+
+    async fn raw_expect_main_loop_offset(
+        server: &RawTelegramServer,
+        offset: i64,
+        guard: Duration,
+        context: &str,
+    ) {
+        let deadline = tokio::time::Instant::now() + guard;
+        loop {
+            let seen: Vec<i64> = server
+                .requests()
+                .iter()
+                .filter(|request| raw_is_main_loop_get_updates(request))
+                .filter_map(|request| {
+                    request
+                        .body
+                        .get("offset")
+                        .and_then(serde_json::Value::as_i64)
+                })
+                .collect();
+            if seen.contains(&offset) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "raw main loop did not request offset {offset} ({context}) within \
+                     {guard:?}; observed offsets {seen:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    #[test]
+    fn telegram_timeout_constants_preserve_poll_health_contract() {
+        assert!(
+            TELEGRAM_POLL_REQUEST_TIMEOUT > Duration::from_secs(TELEGRAM_IDLE_POLL_TIMEOUT_SECS),
+            "the poll request deadline must leave the server's 30s idle long-poll room"
+        );
+        assert!(
+            TELEGRAM_POLL_REQUEST_TIMEOUT
+                > Duration::from_secs(TELEGRAM_PENDING_MEDIA_GROUP_POLL_TIMEOUT_SECS)
+        );
+        assert!(
+            TELEGRAM_POLL_REQUEST_TIMEOUT < POLL_HEALTH_STALE_AFTER,
+            "a timed-out poll must report Unhealthy before the health signal merely goes stale"
+        );
+        assert!(
+            TELEGRAM_FILE_DOWNLOAD_TIMEOUT > TELEGRAM_POLL_REQUEST_TIMEOUT,
+            "a legitimate CDN download must get a more generous deadline than polling"
+        );
+        for timeout in [
+            TELEGRAM_STARTUP_REQUEST_TIMEOUT,
+            TELEGRAM_FILE_LOOKUP_TIMEOUT,
+            TELEGRAM_INLINE_API_TIMEOUT,
+        ] {
+            assert!(timeout > Duration::ZERO);
+        }
+    }
+
+    #[tokio::test]
+    async fn listen_stalled_get_updates_headers_times_out_and_recovers() {
+        let uid = 20_000;
+        let update = telegram_text_update(uid, 101, 555, "alice", "after stalled headers");
+        let offset_zero_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls = Arc::clone(&offset_zero_polls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    let attempt = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if attempt == 0 {
+                        return RawTelegramReply::StalledHeaders;
+                    }
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [update.clone()]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_poll_request_timeout(Duration::from_millis(200)),
+        );
+        assert_eq!(ch.listener_health(), Some(ListenerHealth::Pending));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        wait_for_telegram_health(
+            &ch,
+            ListenerHealth::Unhealthy,
+            Duration::from_secs(2),
+            "stalled getUpdates headers must time out",
+        )
+        .await;
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out waiting for retry after stalled getUpdates headers")
+            .expect("channel closed before delivering the retried update");
+        assert_eq!(msg.content, "after stalled headers");
+
+        raw_expect_main_loop_offset(
+            &server,
+            uid + 1,
+            LISTEN_HANG_GUARD,
+            "past the retried update",
+        )
+        .await;
+        wait_for_telegram_health(
+            &ch,
+            ListenerHealth::Healthy,
+            Duration::from_secs(2),
+            "a completed poll restores health",
+        )
+        .await;
+
+        let requests = server.requests();
+        let offset_zero_polls: Vec<&RawTelegramRequest> = requests
+            .iter()
+            .filter(|request| raw_is_main_loop_get_updates(request))
+            .filter(|request| {
+                request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    == Some(0)
+            })
+            .collect();
+        assert!(
+            offset_zero_polls.len() >= 2,
+            "a timed-out poll must be retried at the same offset, saw {} request(s)",
+            offset_zero_polls.len()
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.ends_with("/getUpdates")
+                    && request
+                        .body
+                        .get("timeout")
+                        .and_then(serde_json::Value::as_i64)
+                        == Some(0)),
+            "startup probe should have completed before the main loop"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_stalled_get_updates_body_times_out_and_recovers() {
+        let uid = 20_100;
+        let update = telegram_text_update(uid, 102, 555, "alice", "after stalled body");
+        let offset_zero_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls = Arc::clone(&offset_zero_polls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    let attempt = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if attempt == 0 {
+                        return RawTelegramReply::StalledBody {
+                            prefix: "{\"ok\":true,\"result\":[",
+                            content_length: 1024,
+                        };
+                    }
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [update.clone()]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_poll_request_timeout(Duration::from_millis(200)),
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        wait_for_telegram_health(
+            &ch,
+            ListenerHealth::Unhealthy,
+            Duration::from_secs(2),
+            "stalled getUpdates body must time out",
+        )
+        .await;
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out waiting for retry after a stalled getUpdates body")
+            .expect("channel closed before delivering the retried update");
+        assert_eq!(msg.content, "after stalled body");
+
+        raw_expect_main_loop_offset(
+            &server,
+            uid + 1,
+            LISTEN_HANG_GUARD,
+            "past the update retried after its body stalled",
+        )
+        .await;
+        wait_for_telegram_health(
+            &ch,
+            ListenerHealth::Healthy,
+            Duration::from_secs(2),
+            "a completed retry poll restores health",
+        )
+        .await;
+
+        let held_polls = server
+            .requests()
+            .iter()
+            .filter(|request| raw_is_main_loop_get_updates(request))
+            .filter(|request| {
+                request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    == Some(0)
+            })
+            .count();
+        assert!(
+            held_polls >= 2,
+            "a poll timing out while reading the body must retry at the same offset, saw {held_polls}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_healthy_slow_get_updates_under_deadline_is_not_aborted() {
+        let uid = 20_200;
+        let update = telegram_text_update(uid, 103, 555, "alice", "slow but healthy");
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    return RawTelegramReply::JsonAfter {
+                        delay: Duration::from_millis(150),
+                        body: serde_json::json!({
+                            "ok": true,
+                            "result": [update.clone()]
+                        }),
+                    };
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_poll_request_timeout(Duration::from_millis(600)),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out waiting for a healthy delayed poll")
+            .expect("channel closed before delivering the delayed update");
+        assert_eq!(msg.content, "slow but healthy");
+        raw_expect_main_loop_offset(
+            &server,
+            uid + 1,
+            LISTEN_HANG_GUARD,
+            "past the delayed update",
+        )
+        .await;
+        wait_for_telegram_health(
+            &ch,
+            ListenerHealth::Healthy,
+            Duration::from_secs(2),
+            "healthy delayed poll",
+        )
+        .await;
+
+        let offset_zero_polls = server
+            .requests()
+            .iter()
+            .filter(|request| raw_is_main_loop_get_updates(request))
+            .filter(|request| {
+                request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    == Some(0)
+            })
+            .count();
+        assert_eq!(
+            offset_zero_polls, 1,
+            "a healthy poll completing inside the deadline must not be retried as a timeout"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_startup_probe_timeout_retries_and_enters_main_loop() {
+        let uid = 20_300;
+        let update = telegram_text_update(uid, 104, 555, "alice", "after startup timeout");
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probes = Arc::clone(&probe_calls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    let attempt = probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if attempt == 0 {
+                        return RawTelegramReply::StalledHeaders;
+                    }
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [update.clone()]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_poll_request_timeout(Duration::from_millis(200)),
+        );
+        assert_eq!(ch.listener_health(), Some(ListenerHealth::Pending));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        wait_for_telegram_health(
+            &ch,
+            ListenerHealth::Unhealthy,
+            Duration::from_secs(2),
+            "stalled startup probe must time out rather than stay Pending",
+        )
+        .await;
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out waiting for the main loop after the startup probe retried")
+            .expect("channel closed before delivering the main-loop update");
+        assert_eq!(msg.content, "after startup timeout");
+        raw_expect_main_loop_offset(
+            &server,
+            uid + 1,
+            LISTEN_HANG_GUARD,
+            "past the first main-loop update",
+        )
+        .await;
+        wait_for_telegram_health(
+            &ch,
+            ListenerHealth::Healthy,
+            Duration::from_secs(2),
+            "startup probe and main poll succeeded",
+        )
+        .await;
+
+        let requests = server.requests();
+        let probes = requests
+            .iter()
+            .filter(|request| raw_is_startup_probe(request))
+            .count();
+        assert!(
+            probes >= 2,
+            "the startup probe must be retried, saw {probes}"
+        );
+        assert!(
+            requests.iter().any(raw_is_main_loop_get_updates),
+            "the listener must enter the main long-poll loop after the probe retry"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_get_me_timeout_continues_start_and_poll() {
+        let uid = 20_400;
+        let update = telegram_text_update(uid, 105, 555, "alice", "after getMe timeout");
+        let get_me_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_me = Arc::clone(&get_me_calls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/getMe") {
+                let attempt = get_me.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    return RawTelegramReply::StalledHeaders;
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": {"id": 12345, "username": "testbot"}
+                }));
+            }
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [update.clone()]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                true,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_startup_request_timeout(Duration::from_millis(200)),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out waiting for getMe to time out and polling to proceed")
+            .expect("channel closed before delivering the update after getMe timed out");
+        assert_eq!(msg.content, "after getMe timeout");
+        raw_expect_main_loop_offset(&server, uid + 1, LISTEN_HANG_GUARD, "past getMe timeout")
+            .await;
+        wait_for_telegram_health(
+            &ch,
+            ListenerHealth::Healthy,
+            Duration::from_secs(2),
+            "polling proceeded after getMe timeout",
+        )
+        .await;
+
+        let requests = server.requests();
+        let get_me_requests = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/getMe"))
+            .count();
+        assert!(
+            get_me_requests >= 2,
+            "expected a timed-out getMe followed by a later lookup, saw {get_me_requests}"
+        );
+        assert!(
+            requests.iter().any(raw_is_startup_probe),
+            "startup probe must run after a getMe timeout"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_set_my_commands_timeout_enters_main_loop() {
+        let uid = 20_500;
+        let update = telegram_text_update(uid, 106, 555, "alice", "after setMyCommands timeout");
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/setMyCommands") {
+                return RawTelegramReply::StalledHeaders;
+            }
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [update.clone()]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_startup_request_timeout(Duration::from_millis(200)),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out waiting for polling to start after setMyCommands timeout")
+            .expect("channel closed before delivering the update after setMyCommands timed out");
+        assert_eq!(msg.content, "after setMyCommands timeout");
+        raw_expect_main_loop_offset(
+            &server,
+            uid + 1,
+            LISTEN_HANG_GUARD,
+            "past setMyCommands timeout",
+        )
+        .await;
+        wait_for_telegram_health(
+            &ch,
+            ListenerHealth::Healthy,
+            Duration::from_secs(2),
+            "polling proceeded after setMyCommands timeout",
+        )
+        .await;
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.path.ends_with("/setMyCommands")),
+            "register_bot_commands must still have attempted setMyCommands"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn get_file_path_timeout_and_body_read_error_are_transient() {
+        const TOKEN: &str = "123456:GETFILE-TIMEOUT-TOKEN";
+
+        for label in ["stalled headers", "stalled body"] {
+            let server = spawn_raw_telegram_server(move |_, _| match label {
+                "stalled headers" => RawTelegramReply::StalledHeaders,
+                _ => RawTelegramReply::StalledBody {
+                    prefix: "{\"ok\":true,",
+                    content_length: 512,
+                },
+            })
+            .await;
+
+            let ch = TelegramChannel::new(
+                TOKEN.into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["*".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_file_lookup_timeout(Duration::from_millis(150));
+
+            let started = Instant::now();
+            let err = tokio::time::timeout(Duration::from_secs(2), ch.get_file_path("file-1"))
+                .await
+                .unwrap_or_else(|_| panic!("getFile did not time out during {label}"))
+                .expect_err("stalled getFile must fail");
+            assert_eq!(
+                err.kind,
+                FileLookupFailure::Transient,
+                "a timed-out getFile ({label}) must stay retryable, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains(TOKEN),
+                "getFile timeout leaked the bot token during {label}: {err}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "getFile timeout during {label} took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn listen_get_file_timeout_holds_offset_then_recovers() {
+        let uid = 20_600;
+        let doc = telegram_document_update(uid, 110, 555, "alice", "stalled-file", "held.pdf");
+        let lookup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lookups = Arc::clone(&lookup_calls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [doc.clone()]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            if request.path.ends_with("/getFile") {
+                let attempt = lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    return RawTelegramReply::StalledHeaders;
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": {"file_path": "documents/held.pdf"}
+                }));
+            }
+            if request.path.starts_with("/file/") {
+                return RawTelegramReply::Bytes(b"pdf bytes".to_vec());
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_workspace_dir(workspace.path().to_path_buf())
+            .with_file_lookup_timeout(Duration::from_millis(150)),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out waiting for a retried attachment after getFile timeout")
+            .expect("channel closed before delivering the retried attachment");
+        assert!(
+            msg.content.contains("held.pdf"),
+            "unexpected content: {}",
+            msg.content
+        );
+
+        let held_polls = server
+            .requests()
+            .iter()
+            .filter(|request| raw_is_main_loop_get_updates(request))
+            .filter(|request| {
+                request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    == Some(0)
+            })
+            .count();
+        assert!(
+            held_polls >= 2,
+            "a getFile timeout must hold the offset for a retry, saw {held_polls} poll(s) at 0"
+        );
+        raw_expect_main_loop_offset(
+            &server,
+            uid + 1,
+            LISTEN_HANG_GUARD,
+            "past the getFile whose first lookup timed out",
+        )
+        .await;
+        assert!(
+            lookup_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "getFile should have been retried after timing out"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_download_file_stalled_headers_and_body_retry_same_offset_then_recover() {
+        let uid = 20_700;
+        let doc = telegram_document_update(uid, 111, 555, "alice", "download-stall", "later.pdf");
+        let download_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let downloads = Arc::clone(&download_calls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [doc.clone()]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            if request.path.ends_with("/getFile") {
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": {"file_path": "documents/later.pdf"}
+                }));
+            }
+            if request.path.starts_with("/file/") {
+                let attempt = downloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return match attempt {
+                    0 => RawTelegramReply::StalledHeaders,
+                    1 => RawTelegramReply::StalledBody {
+                        prefix: "partial",
+                        content_length: 4096,
+                    },
+                    _ => RawTelegramReply::Bytes(b"pdf bytes".to_vec()),
+                };
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_workspace_dir(workspace.path().to_path_buf())
+            .with_file_download_timeout(Duration::from_millis(150)),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out waiting for the download retried after header and body stalls")
+            .expect("channel closed before delivering the recovered attachment");
+        assert!(
+            msg.content.contains("later.pdf"),
+            "unexpected content: {}",
+            msg.content
+        );
+
+        let held_polls = server
+            .requests()
+            .iter()
+            .filter(|request| raw_is_main_loop_get_updates(request))
+            .filter(|request| {
+                request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    == Some(0)
+            })
+            .count();
+        assert!(
+            held_polls >= 3,
+            "stalled headers and stalled body must each retry at the same offset, saw {held_polls}"
+        );
+        raw_expect_main_loop_offset(
+            &server,
+            uid + 1,
+            LISTEN_HANG_GUARD,
+            "past the attachment after download recovery",
+        )
+        .await;
+        assert!(
+            download_calls.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "expected three download attempts (headers stall, body stall, success)"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_stalled_send_chat_action_does_not_block_delivery_or_offset() {
+        let uid = 20_800;
+        let first = telegram_text_update(uid, 120, 555, "alice", "first after typing timeout");
+        let second =
+            telegram_text_update(uid + 1, 121, 555, "alice", "second after typing timeout");
+        let typing_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let typings = Arc::clone(&typing_calls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/sendChatAction") {
+                typings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return RawTelegramReply::StalledHeaders;
+            }
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [first.clone(), second.clone()]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_inline_api_timeout(Duration::from_millis(150)),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let msg1 = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out: a stalled sendChatAction blocked the first update")
+            .expect("channel closed before first update");
+        let msg2 = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out: a stalled sendChatAction blocked the second update")
+            .expect("channel closed before second update");
+        assert_eq!(msg1.content, "first after typing timeout");
+        assert_eq!(msg2.content, "second after typing timeout");
+        raw_expect_main_loop_offset(
+            &server,
+            uid + 2,
+            LISTEN_HANG_GUARD,
+            "past updates with stalled sendChatAction",
+        )
+        .await;
+        assert!(
+            typing_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "both updates should have attempted sendChatAction"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_stalled_unauthorized_notice_does_not_block_next_update_or_offset() {
+        let uid_unauthorized = 20_900;
+        let unauthorized = telegram_text_update(uid_unauthorized, 130, 777, "mallory", "hello");
+        let authorized = telegram_text_update(
+            uid_unauthorized + 1,
+            131,
+            777,
+            "alice",
+            "after stalled notice",
+        );
+        let notice_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notices = Arc::clone(&notice_calls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/sendMessage") {
+                notices.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return RawTelegramReply::StalledHeaders;
+            }
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [unauthorized.clone(), authorized.clone()]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_inline_api_timeout(Duration::from_millis(150)),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out: a stalled unauthorized notice blocked the next update")
+            .expect("channel closed before delivering the authorized update");
+        assert_eq!(msg.sender, "alice");
+        assert_eq!(msg.content, "after stalled notice");
+        raw_expect_main_loop_offset(
+            &server,
+            uid_unauthorized + 2,
+            LISTEN_HANG_GUARD,
+            "past unauthorized and authorized updates",
+        )
+        .await;
+        assert!(
+            notice_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the unauthorized sender should have been sent a notice"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn listen_stalled_callback_answer_and_edit_do_not_block_next_update_or_offset() {
+        let uid_unknown = 21_000;
+        let uid_pending = 21_001;
+        let uid_text = 21_002;
+        let callback_unknown = telegram_callback_update(
+            uid_unknown,
+            "cb-timeout-answer",
+            "missing-approval",
+            "approve",
+        );
+        let mut callback_pending = telegram_callback_update(
+            uid_pending,
+            "cb-timeout-edit",
+            "approval-timeout",
+            "approve",
+        );
+        // The approval rewrite only has a card to edit when the callback
+        // carries the prompt's message id, as Telegram's real update does.
+        callback_pending["callback_query"]["message"]["message_id"] = serde_json::json!(77);
+        let text = telegram_text_update(uid_text, 140, 555, "alice", "after stalled callbacks");
+        let answer_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answers = Arc::clone(&answer_calls);
+        let edit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let edits = Arc::clone(&edit_calls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/answerCallbackQuery") {
+                let attempt = answers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    return RawTelegramReply::StalledHeaders;
+                }
+                return RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}));
+            }
+            if request.path.ends_with("/editMessageText") {
+                edits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return RawTelegramReply::StalledHeaders;
+            }
+            if request.path.ends_with("/getUpdates") {
+                if raw_is_startup_probe(request) {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": []
+                    }));
+                }
+                let offset = request
+                    .body
+                    .get("offset")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                if offset == 0 {
+                    return RawTelegramReply::Json(serde_json::json!({
+                        "ok": true,
+                        "result": [
+                            callback_unknown.clone(),
+                            callback_pending.clone(),
+                            text.clone()
+                        ]
+                    }));
+                }
+                return RawTelegramReply::Json(serde_json::json!({
+                    "ok": true,
+                    "result": []
+                }));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["alice".to_string()]),
+                false,
+            )
+            .with_mock_api_base(server.api_base.clone())
+            .with_inline_api_timeout(Duration::from_millis(150)),
+        );
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "approval-timeout".to_string(),
+            crate::util::PendingApproval {
+                sender,
+                destination: "-2001".to_string(),
+                tool_name: "shell".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
+            },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = Arc::clone(&ch);
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let msg = tokio::time::timeout(LISTEN_HANG_GUARD, rx.recv())
+            .await
+            .expect("timed out: stalled callback ack/edit blocked the next update")
+            .expect("channel closed before delivering the text update");
+        assert_eq!(msg.content, "after stalled callbacks");
+        raw_expect_main_loop_offset(
+            &server,
+            uid_text + 1,
+            LISTEN_HANG_GUARD,
+            "past callback and text updates",
+        )
+        .await;
+        assert!(
+            answer_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "both callbacks should have attempted answerCallbackQuery"
+        );
+        assert!(
+            edit_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the resolved approval callback should have attempted editMessageText"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn model_picker_inline_helpers_are_bounded_including_body_reads() {
+        let server = spawn_raw_telegram_server(|_, request| {
+            if request.path.ends_with("/answerCallbackQuery")
+                || request.path.ends_with("/editMessageReplyMarkup")
+                || request.path.ends_with("/editMessageText")
+            {
+                RawTelegramReply::StalledBody {
+                    prefix: "{\"ok\":true,",
+                    content_length: 512,
+                }
+            } else {
+                RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+            }
+        })
+        .await;
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".to_string()]),
+            false,
+        )
+        .with_mock_api_base(server.api_base.clone())
+        .with_inline_api_timeout(Duration::from_millis(150));
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            ch.answer_model_picker_callback("cb-1", "pick".to_string()),
+        )
+        .await
+        .expect("answerCallbackQuery body timeout must be bounded");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            ch.disable_model_picker_keyboard_at(555, 77),
+        )
+        .await
+        .expect("editMessageReplyMarkup body timeout must be bounded");
+        let edited = tokio::time::timeout(
+            Duration::from_secs(2),
+            ch.edit_model_picker_message_at(
+                555,
+                77,
+                "picker".to_string(),
+                serde_json::json!({"inline_keyboard": []}),
+            ),
+        )
+        .await
+        .expect("editMessageText body timeout must be bounded");
+        assert!(
+            !edited,
+            "a picker edit whose body read timed out must report failure"
+        );
+
+        let paths: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        for suffix in [
+            "/answerCallbackQuery",
+            "/editMessageReplyMarkup",
+            "/editMessageText",
+        ] {
+            assert!(
+                paths.iter().any(|path| path.ends_with(suffix)),
+                "expected a request to {suffix}, saw {paths:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ack_reaction_add_is_bounded_by_inline_timeout() {
+        let reaction_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reactions = Arc::clone(&reaction_calls);
+        let server = spawn_raw_telegram_server(move |_, request| {
+            if request.path.ends_with("/setMessageReaction") {
+                let attempt = reactions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    return RawTelegramReply::StalledHeaders;
+                }
+                return RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}));
+            }
+            RawTelegramReply::Json(serde_json::json!({"ok": true, "result": true}))
+        })
+        .await;
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".to_string()]),
+            false,
+        )
+        .with_mock_api_base(server.api_base.clone())
+        .with_inline_api_timeout(Duration::from_millis(150))
+        .with_reaction_clear_timeout(Duration::from_secs(1));
+
+        let started = Instant::now();
+        ch.try_add_ack_reaction_nonblocking("-100200300".to_string(), 42);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            ch.remove_reaction("-100200300", "telegram_-100200300_42", "\u{1F440}"),
+        )
+        .await
+        .expect("a stalled ack add must time out instead of hanging remove_reaction");
+        assert!(
+            result.is_ok(),
+            "the clear should succeed after the ack add times out, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "ack add bound exceeded: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            reaction_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "expected a timed-out add followed by the clear"
+        );
     }
 
     /// A transient failure downloading an attachment (`getFile` 500) must
