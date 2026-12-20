@@ -608,12 +608,10 @@ pub fn detect_version(value: &toml::Value) -> Result<u32> {
                          current layout then drops it with a notice. If the whole file is \
                          older, add `schema_version = 1` or `schema_version = 2` instead"
                     ),
-                    None => format!(
-                        "Rewrite the older settings in the released V4 layout and add \
+                    None => "Rewrite the older settings in the released V4 layout and add \
                          `schema_version = 4` as the first line, or, if the whole file is \
                          older, add `schema_version = 1` or `schema_version = 2` instead; \
-                         `zeroclaw config migrate` then applies the V4 → V5 migration"
-                    ),
+                         `zeroclaw config migrate` then applies the V4 → V5 migration".to_string(),
                 };
                 anyhow::bail!(
                     "config has no `schema_version` and mixes layouts: {current}, but {legacy}. \
