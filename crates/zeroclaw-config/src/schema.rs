@@ -19677,6 +19677,8 @@ pub struct ZulipConfig {
     #[serde(default)]
     pub dm_enabled: Option<bool>,
     /// Per-channel proxy URL; overrides the global `[proxy]` setting.
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     #[tab(Advanced)]
     #[serde(default)]
     pub proxy_url: Option<String>,
