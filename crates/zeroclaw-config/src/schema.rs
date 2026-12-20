@@ -57857,6 +57857,10 @@ allowed_users = []
                 "rate_limit_max_keys",
                 "how many client keys the rate limiter tracks",
             ),
+            (
+                "gateway.paired_token_users",
+                "maps SHA-256 hashes of pairing tokens to roster principal IDs",
+            ),
             ("max_auth_lifetime_secs", "a duration"),
             ("token_ttl_secs", "a duration"),
             (
