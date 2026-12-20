@@ -19574,8 +19574,11 @@ mod tests {
         let provider = DelegateCallThenFinalModelProvider::new("leaf");
         let middle_config = bounded_agent_config(&config, "middle");
         let outer_context = ToolExecutionContext::default().with_agent_alias(Some("caller"));
+        // Production enters through Tool::execute, whose future is boxed.
+        // Match that boundary when calling the internal helper directly, so
+        // the generic context scope does not inline the child loop on this thread.
         let result = outer_context
-            .run(tool.execute_agentic(
+            .run(Box::pin(tool.execute_agentic(
                 "middle",
                 &middle_config,
                 "custom.local",
@@ -19583,7 +19586,7 @@ mod tests {
                 &provider,
                 "descend",
                 None,
-            ))
+            )))
             .await
             .unwrap();
         assert!(result.success, "got: {:?}", result.error);
