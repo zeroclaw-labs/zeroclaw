@@ -27620,19 +27620,24 @@ api_key = "anthropic-key"
         let crumb = ChatMessage::user(breadcrumb_text());
         let question = ChatMessage::assistant("Please choose an option.");
         let answer = ChatMessage::user("Choose the first option.");
-        for (label, initial, flag, cap, expected_flag) in [
+        // Own the breadcrumb while the cache can hold it alongside a turn.
+        // Eviction at cap one lowers only the in-memory record; matching
+        // text never establishes ownership.
+        for (label, initial, flag, cap, expected, expected_flag) in [
             (
-                "owned eviction",
+                "owned breadcrumb pinned at cap 2",
                 vec![crumb.clone(), question.clone()],
                 Some(true),
                 2,
-                Some(false),
+                vec![crumb.clone(), answer.clone()],
+                Some(true),
             ),
             (
                 "owned retention",
                 vec![crumb.clone(), question.clone()],
                 Some(true),
                 3,
+                vec![crumb.clone(), question.clone(), answer.clone()],
                 Some(true),
             ),
             (
@@ -27640,21 +27645,32 @@ api_key = "anthropic-key"
                 vec![crumb.clone(), question.clone()],
                 Some(false),
                 2,
+                vec![question.clone(), answer.clone()],
                 Some(false),
             ),
             (
-                "identical genuine successor",
+                "identical genuine successor evicted behind owned breadcrumb",
                 vec![crumb.clone(), crumb.clone()],
                 Some(true),
                 2,
-                Some(false),
+                vec![crumb.clone(), answer.clone()],
+                Some(true),
             ),
             (
                 "absent provenance",
                 vec![crumb.clone(), question.clone()],
                 None,
                 2,
+                vec![question.clone(), answer.clone()],
                 None,
+            ),
+            (
+                "cap 1 evicts owned breadcrumb",
+                vec![crumb.clone(), question.clone()],
+                Some(true),
+                1,
+                vec![answer.clone()],
+                Some(false),
             ),
         ] {
             let tmp = TempDir::new().unwrap();
@@ -27690,7 +27706,6 @@ api_key = "anthropic-key"
             .expect("authorized append must succeed");
             let mut durable = initial;
             durable.push(answer.clone());
-            let expected = durable[durable.len().saturating_sub(cap)..].to_vec();
             assert_eq!(
                 serde_json::to_value(&returned).unwrap(),
                 serde_json::to_value(&expected).unwrap(),
@@ -27704,7 +27719,7 @@ api_key = "anthropic-key"
             assert_eq!(
                 ctx.history_crumb_flags.lock().unwrap().peek(key).copied(),
                 expected_flag,
-                "{label}: ownership must follow eviction, not matching text"
+                "{label}: ownership must follow the retained owned row, not matching text"
             );
             assert_eq!(
                 serde_json::to_value(store.try_load(key).unwrap()).unwrap(),
