@@ -12159,18 +12159,26 @@ mod tool_lifecycle_abandonment_tests {
 
     #[tokio::test]
     async fn ordinary_turn_does_not_enter_the_goal_dispatch_gate() {
-        let accounting = Arc::new(GateAccounting::default());
-        let observer = GateObserver::default();
-        let token = CancellationToken::new();
-        let (_result, _) = run_goal_gate_fixture(
-            None,
-            Arc::clone(&accounting.sequence),
-            Some(token),
-            true,
-            &observer,
-        )
-        .await;
-        assert_eq!(*accounting.sequence.lock().unwrap(), ["hook", "provider"]);
+        for cancel_in_hook in [false, true] {
+            let accounting = Arc::new(GateAccounting::default());
+            let observer = GateObserver::default();
+            let (result, _) = run_goal_gate_fixture(
+                None,
+                Arc::clone(&accounting.sequence),
+                Some(CancellationToken::new()),
+                cancel_in_hook,
+                &observer,
+            )
+            .await;
+            let sequence = accounting.sequence.lock().unwrap();
+            if cancel_in_hook {
+                assert!(is_tool_loop_cancelled(&result.unwrap_err()));
+                assert_eq!(sequence.as_slice(), ["hook"]);
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(sequence.as_slice(), ["hook", "provider"]);
+            }
+        }
     }
 
     struct GoalFenceHook {

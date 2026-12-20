@@ -14392,11 +14392,10 @@ mod tests {
                 assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
                 let requests = provider.requests.lock().unwrap();
                 assert_eq!(requests.len(), 4);
-                assert_eq!(
+                assert!(
                     requests.last().unwrap().iter().any(|row| {
                         row.role == "user" && row.content.contains("Do not retry tools")
                     }),
-                    true,
                     "Goal closeout must follow this slice's tool ownership policy"
                 );
             } else {
