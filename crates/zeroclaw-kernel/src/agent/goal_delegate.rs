@@ -14,6 +14,15 @@ use zeroclaw_tools::pipeline::PipelineDelegatePause;
 #[error("Delegate stopped at an operator pause")]
 pub(crate) struct StoppedNotice(pub String);
 
+impl StoppedNotice {
+    pub(crate) fn from_error(error: &anyhow::Error) -> Option<&Self> {
+        if error.chain().len() != 1 {
+            return None;
+        }
+        error.downcast_ref::<Self>()
+    }
+}
+
 pub(crate) fn child_refusal(error: &anyhow::Error) -> bool {
     error.is::<zeroclaw_api::tool::GoalChildOperationError>()
         && (GoalOperationFenced::defer_model_admission_error(error)

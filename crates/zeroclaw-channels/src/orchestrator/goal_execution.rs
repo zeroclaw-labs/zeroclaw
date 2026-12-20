@@ -12569,13 +12569,9 @@ mod tests {
                 second: std::time::Duration::from_millis(second_delay_ms),
             }));
             ctx.hooks = Some(Arc::new(hooks));
-            let expires = if goal {
-                // Goal keeps the original parent deadline across the model
-                // switch; ordinary turns retain their per-attempt timeout.
-                700 + second_delay_ms > 1000
-            } else {
-                second_delay_ms > 1000
-            };
+            // Both hosts retain the original channel-turn deadline across
+            // the switch. A second provider does not reset its budget.
+            let expires = 700 + second_delay_ms > 1000;
             let timeout_text =
                 zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-task-deadline");
             let mut expected_timeout = timeout_text.clone();
@@ -13047,7 +13043,7 @@ mod tests {
         let sent = channel.sent.lock().await;
         let messages: Vec<_> = sent.iter().map(|row| row.content.as_str()).collect();
         let timeout_text =
-            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-request-timeout");
+            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-task-deadline");
         let pause_text =
             zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused-turn-timeout");
         if streaming.is_none() || requests_tool {
@@ -14925,7 +14921,7 @@ mod tests {
         );
         if sop || delegate_timeout {
             assert!(messages[original].starts_with(
-                &zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-request-timeout")
+                &zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-task-deadline")
             ));
             assert!(messages[original].contains("Tool execution cancelled"));
         }
@@ -17051,9 +17047,6 @@ mod tests {
         assert_eq!(*channel.messages.lock().await, sent);
     }
 
-    // Detail of the native loop closeout stop, whose constructor is private.
-    const MATRIX_GOAL_LOOP_STOP: &str = "Repeated tool calls were stopped by the loop detector";
-
     #[tokio::test]
     async fn matrix_goal_policy_keeps_ordinary_loop_break_and_error_delivery() {
         for goal in [false, true] {
@@ -17070,11 +17063,37 @@ mod tests {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let context =
                 matrix_policy_context(backend, channel.clone(), provider.clone(), calls.clone());
-            let diagnostic = if goal {
+            if goal {
                 let (_control_plane_dir, result, _) = run_matrix_policy_goal(context).await;
-                let reason = "Repeated tool call refused before dispatch";
-                assert!(format!("{:#}", result.unwrap_err()).contains(reason));
-                reason
+                let error = result.unwrap_err();
+                let error = zeroclaw_goal::control::GoalLocalStop::native_error(&error);
+                let diagnostic = "Repeated tool call refused before dispatch";
+                let stop = zeroclaw_api::turn_stop::turn_stop(error)
+                    .expect("Goal loop stop keeps its native typed stop");
+                assert_eq!(
+                    stop.code,
+                    zeroclaw_api::turn_stop::TurnStopCode::LoopDetector
+                );
+                assert_eq!(stop.class, zeroclaw_api::turn_stop::TurnStopClass::CloseOut);
+                assert!(format!("{error:#}").contains(diagnostic));
+                let messages = channel.messages.lock().await;
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|text| text.contains(diagnostic))
+                        .count(),
+                    1
+                );
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+                let requests = provider.requests.lock().unwrap();
+                assert_eq!(requests.len(), 3);
+                assert_eq!(
+                    requests.last().unwrap().iter().any(|row| {
+                        row.role == "user" && row.content.contains("Do not retry tools")
+                    }),
+                    false,
+                    "Goal closeout must follow this slice's tool ownership policy"
+                );
             } else {
                 super::super::process_channel_message(
                     context,
@@ -17089,29 +17108,20 @@ mod tests {
                     tokio_util::sync::CancellationToken::new(),
                 )
                 .await;
-                "Repeated tool calls were stopped by the loop detector"
-            };
-            assert_eq!(
-                channel
-                    .messages
-                    .lock()
-                    .await
-                    .iter()
-                    .filter(|text| text.contains(diagnostic))
-                    .count(),
-                1,
-                "ordinary core error must render once, goal={goal}"
-            );
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-            let requests = provider.requests.lock().unwrap();
-            assert_eq!(requests.len(), if goal { 3 } else { 4 });
-            assert_eq!(
-                requests.last().unwrap().iter().any(|row| {
-                    row.role == "user" && row.content.contains("Do not retry tools")
-                }),
-                !goal,
-                "only the ordinary loop attempts a summary after refusal"
-            );
+                // Ordinary channel recovery now treats repeated successes as
+                // advisory. It keeps polling until the model returns a reply.
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 8);
+                assert_eq!(provider.requests.lock().unwrap().len(), 9);
+                let messages = channel.messages.lock().await;
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|text| text.contains("policy candidate"))
+                        .count(),
+                    1
+                );
+                assert!(messages.iter().all(|text| !text.contains("⚠️ Error:")));
+            }
         }
     }
 
@@ -17394,7 +17404,7 @@ mod tests {
             zeroclaw_goal::control::GoalExecutionOutcome::PausedForLocalStop
         );
         let timeout_text =
-            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-request-timeout");
+            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-task-deadline");
         assert_eq!(provider.0.requests.lock().unwrap().len(), 1);
         assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(verifier.received_requests().await.unwrap().is_empty());
