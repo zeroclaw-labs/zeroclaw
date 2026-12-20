@@ -152,7 +152,7 @@ Modern channel instances are configured under `[channels.<type>.<alias>]`, with 
 
 {{#config-where channels}}
 
-Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through the gateway, zerocode, or `zeroclaw config set` (masked), never in plaintext. The `channels` entry on an agent binds a channel alias to that agent. Field names differ per channel; `zeroclaw config schema` is the authoritative list. Fields that recur across many channels:
+Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through the gateway, zerocode, or `zeroclaw config set` (masked), never in plaintext. A secret field reserves the prefixes `enc2:` and `enc:` for stored ciphertext: a value that begins with either is decrypted at load, so a literal credential that happens to begin that way is not used as written and normally stops the config from loading, with or without encryption at rest. Store such a credential in 1Password and set the field to its `op://vault/item/field` reference instead; the reference resolves to the exact literal. The `channels` entry on an agent binds a channel alias to that agent. Field names differ per channel; `zeroclaw config schema` is the authoritative list. Fields that recur across many channels:
 
 | Key | What it does |
 |---|---|
@@ -163,7 +163,7 @@ Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through
 | `draft_update_interval_ms` | Streaming edit cadence (default 500 ms) |
 | `approval_timeout_secs` | Seconds to wait for operator approval on `always_ask` tools before auto-denying |
 
-Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups`, which admits every member of a listed group without replacing the sender allowlist.
+Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups` and `trusted_dm_users`, which admit members of listed groups or topics, or listed direct-message senders, without replacing the sender allowlist or granting approval authority. When a group has only topic entries, those topics become the group's complete allowlist and all other messages in that group are ignored; the exact `"*"` group wildcard admits every group and topic.
 
 ### Model fallback notices
 
@@ -188,6 +188,23 @@ zeroclaw config set channels.model_fallback_notice redacted
 The orchestrator reads the current live config when it delivers the reply, so a published mode change can affect a turn already in progress. Saving a file alone does not update a running daemon's live config. Use the existing config publication and reload paths described in [Config lifecycle](../architecture/config-lifecycle.md#saved-vs-applied); standalone CLI writes take effect on the next load or reload.
 
 These notices are added only to outbound delivery. Stored assistant history keeps the model's response without the notice, so later turns do not receive this delivery metadata as conversation content. Attribution must identify a successful fallback to a different model before a notice is added; same-family, same-model profile changes remain indistinguishable in the current attribution record.
+
+### Provider fallback footer
+
+When a reply is served by a different provider than the one requested, channel delivery tells the audience, naming both providers and the served model. `channels.provider_fallback_footer` decides where that notice goes:
+
+| Value | What the audience gets |
+|---|---|
+| `inline` (default) | The notice appended to the reply, after a `---` line. |
+| `separate` | The reply on its own, then the notice as a second message right behind it, in the same thread. The reply can be forwarded or copied without the notice. |
+
+```bash
+zeroclaw config set channels.provider_fallback_footer separate
+```
+
+With `separate`, the notice is sent only after the reply was delivered, is never voiced, and is not stored in the conversation history. If sending it fails, the failure is logged and the turn is unaffected. The model-naming line the channel footer adds beside a server-side safeguard notice follows the same setting.
+
+This setting affects channel delivery only: agent turns (gateway web chat, ZeroCode, RPC sessions, scheduled jobs) are unchanged, as are `channels.model_fallback_notice` (same-family fallback, above) and the safeguard notices. Like `model_fallback_notice`, it is global, has no per-channel override, and is read from the live config when the reply is delivered.
 
 ## Streaming capability
 

@@ -1075,7 +1075,8 @@ fn sanitize_error_message(message: &str) -> String {
         while end > 0 && !sanitized.is_char_boundary(end) {
             end -= 1;
         }
-        format!("{}...", &sanitized[..end])
+        let head = sanitized.split_at_checked(end).map_or("", |(head, _)| head);
+        format!("{head}...")
     }
 }
 
@@ -1162,7 +1163,8 @@ fn format_schema_hint(schema: &serde_json::Value) -> Option<String> {
             // Use char boundary to avoid panic on multi-byte UTF-8.
             let short = if desc.len() > 80 {
                 let end = desc.floor_char_boundary(77);
-                format!("{}...", &desc[..end])
+                let head = desc.split_at_checked(end).map_or("", |(head, _)| head);
+                format!("{head}...")
             } else {
                 desc.to_string()
             };
