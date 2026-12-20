@@ -1,8 +1,7 @@
 //! Reusable mouse interaction helpers for the TUI.
 //! Pure geometry + timing utilities. No pane-specific logic lives here.
 
-#[cfg(not(test))]
-use std::io::Write;
+use std::io::{self, Write};
 use std::time::Instant;
 
 use ratatui::layout::Rect;
@@ -43,7 +42,7 @@ pub(crate) fn list_click_index(
     scroll_offset: usize,
     item_count: usize,
 ) -> Option<usize> {
-    // The List block has a 1-cell top border.
+    // The list reserves one row at the top and bottom for its frame or insets.
     let inner_top = list_area.y + 1;
     let inner_bottom = list_area.y + list_area.height.saturating_sub(1);
     if mouse_row < inner_top || mouse_row >= inner_bottom {
@@ -52,6 +51,41 @@ pub(crate) fn list_click_index(
     let row_in_list = (mouse_row - inner_top) as usize;
     let idx = scroll_offset + row_in_list;
     if idx < item_count { Some(idx) } else { None }
+}
+
+/// Resolve a click against the rendered list body, excluding its heading,
+/// insets and rows that have scrolled out of view.
+pub(crate) fn visible_list_index(
+    col: u16,
+    row: u16,
+    inner: Rect,
+    offset: usize,
+    count: usize,
+) -> Option<usize> {
+    if !in_rect(col, row, inner) {
+        return None;
+    }
+    let index = offset.saturating_add(usize::from(row - inner.y));
+    (index < count).then_some(index)
+}
+
+/// Resolve a click inside a framed or inset panel list (`panel_area`),
+/// excluding its top heading, bottom inset, left inset, and right scroll-track
+/// column.
+pub(crate) fn panel_list_click_index(
+    col: u16,
+    row: u16,
+    panel_area: Rect,
+    offset: usize,
+    count: usize,
+) -> Option<usize> {
+    visible_list_index(
+        col,
+        row,
+        panel_area.inner(ratatui::layout::Margin::new(1, 1)),
+        offset,
+        count,
+    )
 }
 
 /// Compute a new selection index after a scroll event, clamped to
@@ -99,85 +133,66 @@ pub(crate) fn tab_click_index(
     None
 }
 
-pub(crate) fn mode_bar_click(
-    mouse_col: u16,
-    mouse_row: u16,
-    bar_area: Rect,
-    labels: &[(&str, &str)],
-) -> Option<u8> {
-    if !in_rect(mouse_col, mouse_row, bar_area) {
-        return None;
-    }
-    let mut x = bar_area.x as usize;
-    for (i, (key, label)) in labels.iter().enumerate() {
-        let w = crate::display_width::display_width(key)
-            + crate::display_width::display_width(label)
-            + 1; // +1 for trailing " "
-        if (mouse_col as usize) >= x && (mouse_col as usize) < x + w {
-            return Some((i + 1) as u8);
-        }
-        x += w;
-    }
-    None
-}
-
 // ── Double-click tracker ─────────────────────────────────────────
 
 const DOUBLE_CLICK_MS: u128 = 400;
 
-pub(crate) struct DoubleClickTracker {
-    last_col: u16,
-    last_row: u16,
-    last_time: Instant,
+pub(crate) struct DoubleClickTracker<T = ()> {
+    last_click: Option<(u16, u16, T, Instant)>,
+}
+
+impl<T: PartialEq> DoubleClickTracker<T> {
+    pub(crate) fn new() -> Self {
+        Self { last_click: None }
+    }
+
+    /// Two clicks must hit the same cell and the same item. The item can
+    /// change after scrolling even when the pointer has stayed still.
+    pub(crate) fn click_target(&mut self, col: u16, row: u16, target: T) -> bool {
+        let now = Instant::now();
+        let is_double =
+            self.last_click
+                .as_ref()
+                .is_some_and(|(last_col, last_row, last_target, last_time)| {
+                    col == *last_col
+                        && row == *last_row
+                        && target == *last_target
+                        && now.duration_since(*last_time).as_millis() < DOUBLE_CLICK_MS
+                });
+        self.last_click = if is_double {
+            None
+        } else {
+            Some((col, row, target, now))
+        };
+        is_double
+    }
 }
 
 impl DoubleClickTracker {
-    pub(crate) fn new() -> Self {
-        Self {
-            last_col: u16::MAX,
-            last_row: u16::MAX,
-            last_time: Instant::now(),
-        }
-    }
-
-    /// Record a click. Returns `true` if it forms a double-click
-    /// (same cell, within 400ms of the previous click).
     pub(crate) fn click(&mut self, col: u16, row: u16) -> bool {
-        let now = Instant::now();
-        let is_double = col == self.last_col
-            && row == self.last_row
-            && now.duration_since(self.last_time).as_millis() < DOUBLE_CLICK_MS;
-        self.last_col = col;
-        self.last_row = row;
-        self.last_time = now;
-        if is_double {
-            // Reset so a third click doesn't count as another double.
-            self.last_col = u16::MAX;
-            true
-        } else {
-            false
-        }
+        self.click_target(col, row, ())
     }
 }
 
 // ── Clipboard (OSC 52) ──────────────────────────────────────────
 
-/// Copy `text` to the system clipboard via OSC 52.
+/// Request clipboard delivery of `text` via OSC 52.
 ///
 /// Works in most modern terminals (iTerm2, kitty, alacritty, WezTerm,
 /// foot, tmux with `set-clipboard on`). Terminals that don't support
 /// OSC 52 silently ignore the sequence.
 #[cfg(not(test))]
-pub(crate) fn copy_osc52(text: &str) {
-    let encoded = base64_encode(text.as_bytes());
-    // OSC 52 ; c ; <base64> ST
-    let seq = format!("\x1b]52;c;{encoded}\x07");
-    let _ = std::io::stdout().write_all(seq.as_bytes());
-    let _ = std::io::stdout().flush();
+pub(crate) fn copy_osc52(text: &str) -> io::Result<()> {
+    let mut output = std::io::stdout().lock();
+    write_osc52(&mut output, text)
 }
 
-#[cfg(test)]
-pub(crate) fn copy_osc52(_text: &str) {}
+pub(crate) fn write_osc52(output: &mut impl Write, text: &str) -> io::Result<()> {
+    let encoded = base64_encode(text.as_bytes());
+    // OSC 52 ; c ; <base64> BEL
+    write!(output, "\x1b]52;c;{encoded}\x07")?;
+    output.flush()
+}
 
 /// Minimal base64 encoder. Standard alphabet, with padding.
 pub(crate) fn base64_encode(input: &[u8]) -> String {
@@ -208,8 +223,50 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{help_hint_click, mode_bar_click, tab_click_index};
+    use super::{help_hint_click, tab_click_index, write_osc52};
     use ratatui::layout::Rect;
+    use std::io::{self, Write};
+
+    #[test]
+    fn osc52_encodes_text_for_terminal_clipboard_request() {
+        let mut output = Vec::new();
+        write_osc52(&mut output, "hello").unwrap();
+        assert_eq!(output, b"\x1b]52;c;aGVsbG8=\x07");
+    }
+
+    #[test]
+    fn osc52_propagates_write_and_flush_failures() {
+        struct FailingWriter {
+            fail_on_flush: bool,
+        }
+
+        impl Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail_on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "write fixture"))
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush fixture"))
+            }
+        }
+
+        for fail_on_flush in [false, true] {
+            let error = write_osc52(&mut FailingWriter { fail_on_flush }, "sample").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(
+                error.to_string(),
+                if fail_on_flush {
+                    "flush fixture"
+                } else {
+                    "write fixture"
+                }
+            );
+        }
+    }
 
     fn bar(width: u16) -> Rect {
         Rect {
@@ -246,21 +303,6 @@ mod tests {
         assert_eq!(tab_click_index(5, 0, bar(20), &labels, 3), None);
     }
 
-    // Regression: mode bar hit-testing must use display columns too. Each
-    // entry is `key` + `label` + a trailing space.
-    #[test]
-    fn mode_bar_click_uses_display_width_for_cjk() {
-        // entry0: key "" + label " 仪表板 " (3 CJK = 6 cols + 2 spaces = 8) + 1
-        //         trailing space = 9 cols -> covers 0..9.
-        // entry1: key "" + label " 聊天 " (2 CJK = 4 + 2 spaces = 6) + 1 = 7
-        //         cols -> covers 9..16.
-        let labels = [("", " 仪表板 "), ("", " 聊天 ")];
-        assert_eq!(mode_bar_click(0, 0, bar(30), &labels), Some(1));
-        assert_eq!(mode_bar_click(8, 0, bar(30), &labels), Some(1));
-        assert_eq!(mode_bar_click(9, 0, bar(30), &labels), Some(2));
-        assert_eq!(mode_bar_click(15, 0, bar(30), &labels), Some(2));
-    }
-
     #[test]
     fn help_hint_click_hits_bottom_left() {
         let area = Rect {
@@ -274,5 +316,17 @@ mod tests {
         assert!(help_hint_click(area.x + 5, bottom, area), "within hint");
         assert!(!help_hint_click(area.x + 20, bottom, area), "past hint");
         assert!(!help_hint_click(area.x, bottom - 1, area), "wrong row");
+    }
+
+    #[test]
+    fn panel_list_click_index_excludes_insets_and_scroll_track() {
+        use super::panel_list_click_index;
+        let area = Rect::new(4, 2, 20, 6);
+        assert_eq!(panel_list_click_index(4, 3, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(23, 3, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(5, 2, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(5, 7, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(5, 3, area, 2, 10), Some(2));
+        assert_eq!(panel_list_click_index(22, 6, area, 2, 10), Some(5));
     }
 }

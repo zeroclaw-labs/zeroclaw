@@ -1,30 +1,98 @@
 //! Non-fatal validation warnings for config that loads and validates
 //! successfully (i.e. `Config::validate()` returns `Ok(())`) but needs user
 //! attention. Warnings may identify a runtime inconsistency, an inert setting,
-//! or a supported configuration that is being deprecated.
+//! a risky trust-boundary choice, or a supported configuration that is being
+//! deprecated.
 
 use serde::{Deserialize, Serialize};
+
+/// Stable code for the withheld `vi_verify` capability notice.
+///
+/// Named here because two channels report this one fact and an operator has to
+/// be able to tell that they are the same fact: `Config::collect_warnings()`
+/// raises the structured warning, and the runtime traces it at each config
+/// application (`warn_verifiable_intent_withheld` in `src/main.rs`).
+///
+/// The prose deliberately differs per surface — the [`ValidationWarning`]
+/// message is the stable English contract for API consumers, `zeroclaw doctor`
+/// renders a localized line through Fluent, and the trace carries an operator
+/// log sentence. The code is what ties them together, which is why it is shared
+/// and the wording is not.
+pub const VERIFIABLE_INTENT_TOOL_WITHHELD: &str = "verifiable_intent_tool_withheld";
+
+/// Stable code for the empty `server_fallback_models` entry notice.
+pub const EMPTY_SERVER_FALLBACK_MODEL: &str = "empty_server_fallback_model";
+
+/// Stable code for `server_fallback_models` entry duplicating primary model notice.
+pub const SERVER_FALLBACK_MODEL_DUPLICATES_PRIMARY: &str =
+    "server_fallback_model_duplicates_primary";
+
+/// Stable code for a disabled audit section, which drops the certificate
+/// issuance and renewal trail without adding any command record.
+pub const SECURITY_AUDIT_DISABLED_DROPS_CERTIFICATE_RECORD: &str =
+    "security_audit_disabled_drops_certificate_record";
+
+/// Stable code for a section that enables an opt-in tool this build was
+/// compiled without. The section has no effect, and the tool's own settings
+/// are not checked; see [`crate::opt_in_tools`].
+pub const TOOL_COMPILED_OUT: &str = "tool_compiled_out";
+
+/// Stable code for an enabled section of a tool that has been removed from
+/// ZeroClaw. `Config::validate()` refuses the same condition as an error; this
+/// is the non-fatal copy for surfaces that read only the warning list, such as
+/// `zeroclaw doctor` and the dashboard, so they can say why the tool is gone.
+pub const TOOL_REMOVED: &str = "tool_removed";
+
+/// Stable code for delegate grants the agent's risk profile can never fire:
+/// its delegation_policy forbids delegation or its tool policy blocks `delegate`.
+pub const DEAD_DELEGATE_GRANTS: &str = "dead_delegate_grants";
+
+/// Stable code for a half-configured email outbound pair: the channel loads and
+/// stays inbound-only even though the operator configured sending.
+pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configured";
+
+/// Stable code for configured knowledge bundles with no runtime consumer.
+pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 
 /// One non-fatal validation issue surfaced after a successful save.
 ///
 /// Stable codes (extend as new warnings are added):
+/// - `empty_server_fallback_model`: `server_fallback_models` contains an empty
+///   string entry, which cannot match any model name and is dropped before the
+///   request is sent.
+/// - `server_fallback_model_duplicates_primary`: `server_fallback_models` contains
+///   the primary model name, which duplicates the requested model and is dropped
+///   before the request is sent.
+/// - `codex_cli_extra_args_security_boundary`: `codex_cli.extra_args` contains
+///   a known Codex CLI argument that can change sandbox, approval, policy,
+///   workspace, feature, trust, or executable-integration boundaries. The
+///   argument remains allowed.
 /// - `memory_semantic_search_without_embedder`: `memory.search_mode` requests
 ///   vector search on sqlite memory, but no effective embedder is configured.
-/// - `whatsapp_chat_policy_inert`: a WhatsApp Web `dm_policy` / `group_policy` /
-///   `self_chat_mode` is set but the transport only consults them under
-///   `mode = "personal"`, so it currently has no effect.
-/// - `whatsapp_empty_group_allowlist_permits_all`: `allowed_groups` is empty in
-///   a configuration where that list is the only group gate, so it permits every
-///   group the linked account belongs to. Raised for `mode = "business"` (which
-///   never consults `group_policy`) and for `mode = "personal"` with
-///   `group_policy = "allowlist"`. Personal mode with `group_policy = "ignore"`
-///   already drops every group message, and `group_policy = "all"` is an explicit
-///   opt-in to open access, so neither is reported.
+/// - `cron_job_contested_claim`: a cron job id is listed in the `cron_jobs` of
+///   more than one enabled agent; without a stored owner the job is refused
+///   rather than run under an arbitrary claimant.
+/// - `whatsapp_chat_policy_inert`: a WhatsApp Web `self_chat_mode` is set but
+///   the transport only consults it under `mode = "personal"`, so it currently
+///   has no effect. `dm_policy` and `group_policy` apply under both modes and
+///   are never reported under this code.
+/// - `whatsapp_empty_group_list_serves_no_group`: `allowed_groups` is empty and
+///   `group_policy` is `"allowlist"`, so the channel answers no group where an
+///   empty list used to admit every group at the identity gate. A migration
+///   notice about lost capability, not a fail-open alarm. `"all"` admits every
+///   group before and after, and `"ignore"` rejects every group before and
+///   after under BOTH modes, so neither is reported.
+/// - `email_smtp_partially_configured`: exactly one of `smtp_host` and
+///   `from_address` is set on an enabled email channel. SMTP needs both, so
+///   the channel loads and reads mail but refuses every outbound send until
+///   the missing half is set, or both are cleared for an inbound-only mailbox.
 /// - `memory_config_knob_inert`: a `[memory]` knob is set to a non-default
 ///   value but has no runtime consumer yet, so it currently has no effect
 ///   (see `validate_memory_semantics` in `schema.rs` for the current list).
-/// - `skills_prompt_injection_mode_full_deprecated`: explicit global full skill
-///   injection remains supported but is deprecated before Schema V4.
+/// - `security_audit_disabled_drops_certificate_record`:
+///   `security.audit.enabled` is `false`, so certificate issuance and renewal
+///   have no audit-log record. Command execution is not audited under either
+///   value, because no production path records tool commands.
 /// - `peer_group_channel_dangling`: a `peer_groups.<name>.channel` dotted
 ///   alias (`<type>.<alias>`) does not resolve to any configured
 ///   `[channels.<type>.<alias>]` block — typically a typo that silently
@@ -34,10 +102,39 @@ use serde::{Deserialize, Serialize};
 ///   config-load tracing) that need the diagnostic even when a config that
 ///   failed `validate()` is still allowed to boot.
 /// - `context_compression_unsupported`: a `runtime_profiles.<alias>.context_compression`
-///   knob (`enabled = true`, or any other field set to a non-default value)
-///   has no runtime consumer — the context compressor was removed —
-///   so it currently has no effect. One warning per non-default field (see
+///   knob that summary compaction does not read (`protect_first_n`,
+///   `protect_last_n`, `max_passes`, `summary_provider`, `identifier_policy`,
+///   `tool_result_trim_exempt`) is set to a non-default value, so it has no
+///   effect. One warning per non-default field (see
 ///   `collect_context_compression_ignored_warnings` in `schema.rs`).
+/// - `context_compression_invalid_threshold`: `context_compression.enabled`
+///   is set but `threshold_ratio` is outside `(0, 1]`, so summary compaction
+///   never runs.
+/// - `knowledge_bundles_unsupported`: one warning per named knowledge bundle
+///   and per agent with a non-empty `knowledge_bundles` list. The runtime
+///   ignores knowledge bundles, so their configured sources have no effect.
+/// - `proxy_conflicts_with_dns_pinned_tools`: the configured proxy scope
+///   selects `http_request` and/or `web_fetch`, whose validated DNS answers
+///   require direct transport and therefore make the selected tool fail.
+/// - `verifiable_intent_tool_withheld`: `verifiable_intent.enabled` is set, but
+///   the `vi_verify` tool is withheld from the model-visible registry until a
+///   credential chain verifier exists, so enabling the section does not enable
+///   credential verification. The runtime also traces this at config load, and
+///   that trace has no sink under `observability.log_persistence = "none"`;
+///   this warning is the channel that survives, since `zeroclaw doctor` and the
+///   config API read the structured list rather than the log.
+/// - `matrix_auth_missing`: `channels.matrix.<alias>.enabled` is set without
+///   `access_token` or `user_id` + `password`. A saved Matrix session can
+///   still restore the login, so this is a warning rather than a validation
+///   error; Quickstart refuses to stage an alias with no auth mode at all.
+/// - `tool_compiled_out`: a `[<tool>]` section is enabled, but this build was
+///   compiled without the tool's `tool-*` feature, so the section has no
+///   effect and its settings are not validated.
+/// - `tool_removed`: a `[<tool>]` section is enabled for a tool ZeroClaw no
+///   longer ships (currently `[gemini_cli]`). `Config::validate()` refuses
+///   this condition; the warning carries the same removal notice and
+///   migration path to surfaces that do not run validation, such as
+///   `zeroclaw doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct ValidationWarning {

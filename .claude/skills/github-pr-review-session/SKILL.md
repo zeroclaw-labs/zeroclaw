@@ -86,44 +86,16 @@ is 1234 ready to merge
 4. If working in queue mode, identify the next PR that needs attention based on
    the handoff.
 
-### Phase 1.5 — Read the architecture review, then verify it (if available)
-
-Check whether `tmp/arch-review-<number>.md` exists for the target PR. If it
-does, read it — the `pr-architecture-check` skill has already run an advisory
-architecture analysis. Treat that artifact as an **unverified lead**, not as
-review text. It is generated output and must not flow into your public review
-unchecked.
-
-If the file exists:
-
-1. **Read every finding** in the artifact.
-2. **Verify each one against the PR diff and the local source.** Confirm the
-   claim is real, is in scope for this PR, and actually matters. Discard
-   anything you cannot substantiate, anything stale, and anything off-topic.
-3. **Summarize only the verified, relevant points in your own reviewer voice**,
-   folded into the normal review body and feedback taxonomy like any finding
-   you raised yourself. Do not paste the artifact verbatim, and do not emit a
-   default mechanical `<details>` dump of the raw arch-review output.
-4. If you choose to keep a collapsible section, it must be **your own summary of
-   the findings you checked** — reviewer-authored, clearly advisory, and scoped
-   to what you confirmed. An unverified copy of the artifact is never
-   acceptable.
-
-The architecture review never speaks for you and never gates the PR: it is
-advisory input you have personally vetted. If the file does not exist, do not
-auto-invoke `pr-architecture-check`.
-
-> **Tip:** If the PR touches core crates (`zeroclaw-api`, `zeroclaw-runtime`,
-> `zeroclaw-gateway`, `zeroclaw-plugins`), consider running `arch-check #<N>`
-> first to get an architecture analysis before starting your review.
-
 ### Phase 2 — Execute the protocol
 
 Follow `docs/book/src/contributing/pr-review-protocol.md` exactly for every PR.
 
 The protocol specifies:
+<!-- >>> generated:review-fetch-state by `cargo generate review-docs` - do not edit <<< -->
 - **What to fetch** (PR metadata, comments, inline threads, formal reviews,
-  diff, RFCs) — run all fetches in a single parallel batch
+  diff, RFCs, current merge state, base drift against `master`, and required
+  checks) — run all fetches in a single parallel batch
+<!-- >>> end generated:review-fetch-state <<< -->
 - **Which foundations documents to read** based on what the PR touches — the
   relevance table is in the protocol; always read at minimum
   `docs/book/src/foundations/fnd-005-contribution-culture.md`
@@ -135,6 +107,12 @@ The protocol specifies:
 - **Template and public-artifact checks** — run the checks defined in the
   protocol before approving
 - **The verdict decision tree** — which flag to use based on review state
+<!-- >>> generated:review-ci-freshness-summary by `cargo generate review-docs` - do not edit <<< -->
+- **CI freshness and base-drift classification** — current GitHub
+  state and the protocol's precedence rules classify base drift and a
+  post-refresh pending `CI Required Gate` rerun as warnings without
+  hiding current failures, evidence gaps, or conflicts
+<!-- >>> end generated:review-ci-freshness-summary <<< -->
 - **The feedback taxonomy** (🔴 / 🟡 / ✅ / 🔵 / 🟢), including the required
   H3 review-body heading format that starts each formal finding with the
   taxonomy emoji

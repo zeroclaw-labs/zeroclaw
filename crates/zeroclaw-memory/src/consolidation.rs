@@ -13,6 +13,7 @@ use crate::traits::{
 use zeroclaw_api::model_provider::ModelProvider;
 use zeroclaw_config::schema::MemoryConfig;
 use zeroclaw_providers::ProviderDispatch;
+use zeroclaw_providers::multimodal::strip_media_markers;
 
 /// Output of consolidation extraction.
 #[derive(Debug, serde::Deserialize)]
@@ -56,15 +57,6 @@ Do not include any text outside the JSON object."#;
 
 const MAX_TYPED_FACTS_PER_TURN: usize = 5;
 
-fn strip_media_markers(text: &str) -> String {
-    // Matches [IMAGE:...], [DOCUMENT:...], [FILE:...], [VIDEO:...], [VOICE:...], [AUDIO:...]
-    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\[(?:IMAGE|DOCUMENT|FILE|VIDEO|VOICE|AUDIO):[^\]]*\]")
-            .expect("media-tag regex must compile")
-    });
-    RE.replace_all(text, "[media attachment]").into_owned()
-}
-
 pub async fn consolidate_turn(
     model_provider: &dyn ModelProvider,
     model: &str,
@@ -89,7 +81,8 @@ pub async fn consolidate_turn(
             .take_while(|&i| i <= 4000)
             .last()
             .unwrap_or(0);
-        format!("{}…", &turn_text[..end])
+        let head = turn_text.split_at_checked(end).map_or("", |(head, _)| head);
+        format!("{head}…")
     } else {
         turn_text.clone()
     };
@@ -179,8 +172,7 @@ pub async fn consolidate_turn(
         }
 
         // A: write-time near-duplicate detection.
-        let candidates = memory.recall(update, 10, None, None, None).await?;
-        let candidates = dedup::core_candidates(candidates);
+        let candidates = consolidation_candidates(memory, update, memory_config).await?;
         match dedup::dedup_gate(&candidates, update, memory_config) {
             DedupAction::Insert => {}
             DedupAction::Reject { dup_of } => {
@@ -273,6 +265,32 @@ pub async fn consolidate_turn(
     Ok(())
 }
 
+async fn consolidation_candidates(
+    memory: &dyn Memory,
+    text: &str,
+    config: &MemoryConfig,
+) -> anyhow::Result<Vec<MemoryEntry>> {
+    use zeroclaw_api::attribution::{MemoryKind as Backend, Role};
+    use zeroclaw_config::schema::MemoryDedupAction;
+
+    // A merge reuses the survivor's key on the bound writer. Read grants
+    // must not supply that key, even when the local row has unrelated content.
+    let entries = if config.dedup_on_write
+        && matches!(config.dedup_action, MemoryDedupAction::Merge)
+        && memory.principal_scope().is_none()
+        && matches!(
+            memory.role(),
+            Role::Memory(Backend::AgentScoped | Backend::AgentScopedMarkdown)
+        ) {
+        memory
+            .recall_for_agents(&[memory.alias()], text, 10, None, None, None)
+            .await?
+    } else {
+        memory.recall(text, 10, None, None, None).await?
+    };
+    Ok(dedup::core_candidates(entries))
+}
+
 /// Store atomic facts extracted from a turn as individual Core memories,
 /// reusing the same policy/dedup/merge/supersede path as the core update.
 /// Only called when `consolidation_extract_facts` is enabled; kind tagging
@@ -319,8 +337,7 @@ async fn store_typed_facts(
         let mem_key = format!("core_fact_{}", uuid::Uuid::new_v4());
         let imp = importance::compute_importance(fact, &MemoryCategory::Core);
 
-        let candidates = memory.recall(fact, 10, None, None, None).await?;
-        let candidates = dedup::core_candidates(candidates);
+        let candidates = consolidation_candidates(memory, fact, memory_config).await?;
         match dedup::dedup_gate(&candidates, fact, memory_config) {
             DedupAction::Insert => {}
             DedupAction::Reject { dup_of } => {
@@ -423,6 +440,7 @@ fn fact_overlaps_primary_update(
     }
 
     let candidate = MemoryEntry {
+        principal_id: None,
         id: "primary_update_candidate".into(),
         key: "primary_update_candidate".into(),
         content: primary.to_string(),
@@ -466,7 +484,10 @@ fn parse_consolidation_response(raw: &str, fallback_text: &str) -> Consolidation
                 .take_while(|&i| i <= 200)
                 .last()
                 .unwrap_or(0);
-            format!("{}…", &fallback_text[..end])
+            let head = fallback_text
+                .split_at_checked(end)
+                .map_or("", |(head, _)| head);
+            format!("{head}…")
         } else {
             fallback_text.to_string()
         };
@@ -852,6 +873,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consolidation_respects_ownership_for_updates_and_facts() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(SqliteMemory::new("sqlite", dir.path())?);
+        let owner = db.ensure_agent_uuid("owner").await?;
+        let peer = db.ensure_agent_uuid("peer").await?;
+        let memory = AgentScopedMemory::new(db.clone(), &owner, [peer.clone()]);
+        let sibling = AgentScopedMemory::new(db.clone(), &peer, []);
+        let notes = [("project", "Cobalt", "Sapphire"), ("tree", "Elm", "Maple")];
+        for (key, local, shared) in notes {
+            memory.store(key, local, MemoryCategory::Core, None).await?;
+            sibling
+                .store(key, shared, MemoryCategory::Core, None)
+                .await?;
+            let hits = memory.recall(shared, 10, None, None, None).await?;
+            assert_eq!(hits[0].agent_id.as_deref(), Some(peer.as_str()));
+        }
+        let provider = ScriptedProvider::new(
+            r#"{"history_entry":"Summary","memory_update":"Sapphire","facts":["Maple"]}"#,
+        );
+        let config = MemoryConfig {
+            consolidation_extract_facts: true,
+            dedup_on_write: true,
+            dedup_action: MemoryDedupAction::Merge,
+            ..MemoryConfig::default()
+        };
+
+        run_consolidation(&provider, &memory, &config).await?;
+        for (key, local, shared) in notes {
+            assert_eq!(db.get_for_agent(key, &owner).await?.unwrap().content, local);
+            assert_eq!(db.get_for_agent(key, &peer).await?.unwrap().content, shared);
+        }
+
+        // Repeating the turn should merge into the newly written, owned rows.
+        run_consolidation(&provider, &memory, &config).await?;
+        let rows = db.list(Some(&MemoryCategory::Core), None).await?;
+        let owned: Vec<_> = rows
+            .iter()
+            .filter(|row| row.agent_id.as_deref() == Some(&owner))
+            .collect();
+        assert_eq!(owned.len(), 4);
+        for (_, _, shared) in notes {
+            assert!(owned.iter().any(|row| row.content == shared));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn typed_consolidation_preserves_kind_and_agent_through_scoped_sqlite() {
         let tmp = tempfile::TempDir::new().unwrap();
         let inner = Arc::new(SqliteMemory::new("test", tmp.path()).unwrap());
@@ -1027,6 +1095,7 @@ mod tests {
         let provider = ScriptedProvider::new(FACT_RESPONSE);
         let memory = RecordingMemory::default();
         memory.recall_entries.lock().push(MemoryEntry {
+            principal_id: None,
             id: "survivor".into(),
             key: "core_survivor".into(),
             content: "Use staged rollout".into(),
@@ -1190,6 +1259,7 @@ mod tests {
         let provider = ScriptedProvider::new(TYPED_RESPONSE);
         let memory = RecordingMemory::default();
         memory.recall_entries.lock().push(MemoryEntry {
+            principal_id: None,
             id: "existing".into(),
             key: "core_existing".into(),
             // Exact duplicate of TYPED_RESPONSE's memory_update.
@@ -1267,24 +1337,6 @@ mod tests {
                 .is_char_boundary(result.history_entry.len())
         );
         assert!(result.history_entry.ends_with('…'));
-    }
-
-    #[test]
-    fn strip_media_markers_replaces_all_marker_kinds() {
-        let text = "see [IMAGE:/a.png] [DOCUMENT:/b.pdf] [FILE:/c.txt] \
-                    [VIDEO:/d.mp4] [VOICE:/e.ogg] [AUDIO:/f.mp3] done";
-        let stripped = strip_media_markers(text);
-        assert_eq!(
-            stripped,
-            "see [media attachment] [media attachment] [media attachment] \
-             [media attachment] [media attachment] [media attachment] done"
-        );
-    }
-
-    #[test]
-    fn strip_media_markers_leaves_other_text_unchanged() {
-        let text = "plain sentence with [NOTE:keep me] and no media tags";
-        assert_eq!(strip_media_markers(text), text);
     }
 }
 
@@ -1478,7 +1530,7 @@ mod consolidate_turn_tests {
         .unwrap();
 
         let prompt = provider.last_prompt().expect("model must be called");
-        assert!(prompt.contains("[media attachment]"));
+        assert!(prompt.contains(zeroclaw_providers::multimodal::MEDIA_PLACEHOLDER));
         assert!(
             !prompt.contains("/home/user/private/cat.png"),
             "local paths must not reach the model"

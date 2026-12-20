@@ -8,21 +8,90 @@ Every outbound channel accepts an optional `reply_min_interval_secs = N` field (
 
 When the floor is active, sends that arrive before the floor elapses enter a bounded FIFO queue. A background worker drains the queue at the floor rate so replies still land in order at the configured cadence. The queue depth defaults to **16** (good for the "agent went briefly bursty" case) and is capped at `REPLY_QUEUE_DEPTH_CEILING` (`1024`). When the queue is full the **newest** send is dropped and a `WARN` is emitted with `channel_alias`, redacted `recipient`, `queue_depth`, `queue_max`, and `dropped_chars`: body content stays out of logs.
 
-Streaming draft updates within a single reply are **not** paced (they would freeze the live preview); only the final `send` (and the terminal `finalize_draft` write) enter the queue. Different recipients are independent: pacing for one peer does not block messages to another. The wrapper retains state for up to `PACING_RECIPIENT_CAP` (1024) distinct peers via idle-state LRU eviction: only rows with no queued work and no in-flight send are reclaimed, so the cap is a target for idle state rather than an unconditional hard bound under an all-active burst.
+Ordinary messages, final replies, terminal draft edits and native polls share the queue. A native poll dropped from a full queue reports a delivery error to the poll tool. Streaming draft updates bypass pacing so the live preview can keep moving. Different recipients are independent: pacing for one peer does not block messages to another. The wrapper retains state for up to `PACING_RECIPIENT_CAP` (1024) distinct peers via idle-state LRU eviction: only rows with no queued work and no in-flight send are reclaimed, so the cap is a target for idle state rather than an unconditional hard bound under an all-active burst.
 
 Use case: paired-identity channels where sub-second replies are an AI-tell. Wire-level coverage exists end-to-end across nine channels (Telegram, Discord, Slack, Mattermost, Webhook, iMessage, Matrix, Signal, WhatsApp); integration tests pin the floor + overflow contract on Telegram and WhatsApp Web.
 
 > **Webhook caveat:** on a synchronous webhook channel the outbound reply is the HTTP response to the caller's request. A non-zero `reply_min_interval_secs` floor can hold that response open for the floor duration, which may exceed the caller's own request timeout. Set the floor only when the webhook caller tolerates a delayed response, or leave it at `0` and pace upstream.
 
-## iMessage (macOS only)
+## iMessage
 
-iMessage is bridged through the Linq Partner API (`[channels.linq.<alias>]`):
+iMessage can use the Linq Partner API (`[channels.linq.<alias>]`) or the experimental direct adapter (`[channels.imessage.<alias>]`).
 
-**macOS-only** and requires either Linq as a third-party relay, or direct AppleScript automation (experimental, requires Full Disk Access and Accessibility grants).
+The direct adapter is **macOS-only**. It sends through AppleScript automation and receives by reading `~/Library/Messages/chat.db`; grant Automation access to control Messages and Full Disk Access to read the database.
 
 ## WeChat personal iLink Bot (微信个人号 iLink)
 
 WeChat personal iLink Bot uses QR-code login against the iLink Bot API for personal WeChat conversations.
+
+Configure it under an alias and bind that alias to an agent:
+
+```toml
+[channels.wechat.default]
+enabled = true
+# `plain` is the default and strips Markdown syntax before sending.
+# Use `native` to send Markdown source unchanged.
+text_format = "native"
+```
+
+`text_format` accepts `plain` or `native` and defaults to `plain` for backward compatibility. The `native` mode is an explicit raw-pass-through option, not a Tencent-compatible Markdown policy: it sends the original Markdown source in the iLink text payload, so Markdown images, H5/H6 headings, and some CJK emphasis may be displayed literally by receiving clients that do not support them. Whether formatting is rendered is determined by the WeChat client/API.
+
+## WeCom (企业微信 / WeChat Work)
+
+Two WeCom variants are implemented. They map to different WeCom products, build features, and config keys, so pick the one that matches how the bot is provisioned:
+
+| | Bot Webhook (群机器人) | AI Bot WebSocket (智能机器人) |
+|---|---|---|
+| Build feature | `channel-wecom` | `channel-wecom-ws` |
+| Config key | `[channels.wecom.<alias>]` | `[channels.wecom_ws.<alias>]` |
+| Message flow | Outbound text only | Bidirectional with streaming drafts |
+| Endpoint | `https://qyapi.weixin.qq.com/cgi-bin/webhook/send` | `wss://openws.work.weixin.qq.com` long connection |
+
+### Bot Webhook (群机器人)
+
+A WeCom **group robot** (群机器人) sends text messages to the group it was created in. Add a robot to the target group from the WeCom client, copy the webhook `key` out of its webhook URL, and configure the channel under the `default` alias:
+
+```toml
+[channels.wecom.default]
+enabled = true
+webhook_key = "<GROUP-BOT-WEBHOOK-KEY>"
+```
+
+Then bind it to an agent with `channels = ["wecom"]`.
+
+This variant is outbound only: WeCom group-robot webhooks expose no callback that ZeroClaw subscribes to, so group messages never reach the agent through it. Use it to push agent notifications into a group. For conversations that start from inbound WeCom messages, use the AI Bot WebSocket variant below.
+
+### AI Bot WebSocket (智能机器人)
+
+The WeCom **AI Bot** (智能机器人) long-connection API gives a bidirectional channel: it receives single-chat and group messages and replies over the same socket, including streaming draft updates. The bot credentials (`bot_id` and `secret`) are issued when the AI Bot is created in the WeCom admin console.
+
+```toml
+[channels.wecom_ws.primary]
+enabled = true
+bot_id = "<AI-BOT-ID>"
+secret = "<AI-BOT-SECRET>"
+
+# Inbound authorization. Empty lists deny everything: without at least one
+# entry no inbound message is accepted. "*" allows any sender and disables
+# the allowlist, so prefer concrete IDs.
+allowed_users = ["<wecom-user-id>"]
+allowed_groups = ["<group-chat-id>"]
+
+# Optional: how the bot is addressed in group text, e.g. "danya" for
+# "@danya say hi". Lets the generic reply-intent precheck recognize that a
+# group message was addressed to the bot.
+bot_name = "<BOT-NAME>"
+```
+
+Then bind it to an agent with `channels = ["wecom_ws.primary"]` (use the alias from the config key).
+
+Defaults worth knowing:
+
+- Downloaded media attachments are decrypted, cached under the channel workspace, and cleaned up after `file_retention_days` (default 7); downloads over `max_file_size_mb` (default 20) are rejected.
+- Replies stream as draft updates by default (`stream_mode = "partial"`); set `stream_mode = "off"` for a single whole-reply delivery. Only `partial` and `off` are supported on this channel; `multi_message` is rejected at startup.
+- The per-channel `proxy_url` and `excluded_tools` fields apply as usual.
+
+Inbound sender IDs may also come from a [peer group](./peer-groups.md) whose `channel` is `wecom_ws` or `wecom_ws.<alias>`, instead of the `allowed_*` lists above.
 
 ## DingTalk
 
@@ -32,13 +101,25 @@ Alibaba's enterprise messenger.
 
 Build with `channel-lark` for either Lark or Feishu. The root `channel-feishu` feature is an alias for `channel-lark`; runtime selection still happens through `use_feishu = true`.
 
+Quickstart asks for the app's `app_id` and `app_secret` before it stages the alias, and offers `use_feishu` so a Feishu (China) app is pointed at `open.feishu.cn` instead of the international `open.larksuite.com` endpoint.
+
 ## QQ
 
-Tencent's consumer messenger. Bot API access requires developer registration.
+Tencent's consumer messenger. Bot API access requires developer registration; `[channels.qq.<alias>]` takes the console's `app_id` and `app_secret`.
+
+Inbound senders are the platform's opaque IDs: `user_openid` on single-chat messages, `member_openid` on group `@`-messages. Authorize them through a [peer group](./peer-groups.md) (`external_peers`); an empty peer set denies everyone, so a connected bot that never answers usually has no peer-group entry for the sender.
+
+Replies to an inbound message are passive (the triggering `msg_id` is echoed), so they need no extra permission. Sends that are not a reply (cron delivery, `zeroclaw channel send`) are active messages and draw on the bot's active-message quota. Address the instance as `qq.<alias>` and the destination as `user:<user_openid>` for a single chat or `group:<group_openid>` for a group, where the group ID comes from the message's `group_openid` rather than the sender's `member_openid`. A bare `--channel-id qq` resolves a `default` alias only.
+
+`zeroclaw channel doctor` probes the bot's own identity (`GET /users/@me`) with the channel's credentials, so a healthy verdict means the API accepts the same token the send and listen paths use, not merely that the app secret still mints one. The probe cannot vet a recipient: the platform exposes no lookup for single-chat peer IDs, so an unusable address surfaces only when a send is attempted.
 
 ## IRC
 
-Classic IRC. Supports SASL, NickServ auth, and multiple channels.
+IRC is a [plugin channel](./overview.md#plugin-channels): install the `irc`
+package from the plugin registry instead of building it in. It connects over
+TLS, supports SASL PLAIN and EXTERNAL, NickServ, and multiple channels. See the
+[`irc` plugin guide](https://github.com/zeroclaw-labs/zeroclaw-plugins/tree/main/plugins/irc) for setup and for moving a former
+`[channels.irc.<alias>]` instance.
 
 ## Mochat
 

@@ -10,12 +10,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Style},
     text::{Line, Span},
     widgets::{Clear, List, ListItem, ListState, Paragraph},
 };
 
-use crate::theme;
+use crate::{display_width, theme};
 
 // ── Types ────────────────────────────────────────────────────────
 
@@ -102,7 +101,39 @@ impl FileExplorerState {
         state
     }
 
+    /// Seed and focus a file selection for an input-bar integration test.
+    ///
+    /// The path must already be visible in the explorer's current listing so
+    /// pressing Enter exercises the same confirmation path as a user action.
+    #[cfg(test)]
+    pub(crate) fn select_path_for_test(&mut self, path: PathBuf) {
+        let visible_index = self
+            .visible_entries()
+            .into_iter()
+            .position(|entry_index| self.entries[entry_index].full_path == path)
+            .expect("test path should be visible in the explorer listing");
+        self.selected.insert(path);
+        self.list_state.select(Some(visible_index));
+    }
+
+    /// Directory picker over the local filesystem, rooted at `start_dir`.
+    ///
+    /// Unlike [`FileExplorerState::new`] (a file picker) this mode confirms a
+    /// directory, which is what a session root selection needs.
+    pub fn new_dir_picker(start_dir: PathBuf) -> Self {
+        Self::dir_picker_at(start_dir, None)
+    }
+
     pub fn new_dir_picker_remote(start_dir: PathBuf, rpc: Arc<crate::client::RpcClient>) -> Self {
+        Self::dir_picker_at(start_dir, Some(rpc))
+    }
+
+    /// Shared dir-picker constructor: `remote_rpc` decides whether listings
+    /// come from the daemon or the local filesystem.
+    fn dir_picker_at(
+        start_dir: PathBuf,
+        remote_rpc: Option<Arc<crate::client::RpcClient>>,
+    ) -> Self {
         let mut state = Self {
             cwd: start_dir,
             entries: Vec::new(),
@@ -113,7 +144,7 @@ impl FileExplorerState {
             search_query: String::new(),
             searching: false,
             dir_picker: true,
-            remote_rpc: Some(rpc),
+            remote_rpc,
             last_list_area: Rect::default(),
         };
         state.load_entries();
@@ -228,6 +259,22 @@ impl FileExplorerState {
         self.list_state.selected()
     }
 
+    fn page_step(&self) -> usize {
+        self.last_list_area.height.max(1) as usize
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let vis_len = self.visible_entries().len();
+        if vis_len == 0 {
+            self.list_state.select(None);
+            return;
+        }
+        let current = self.selected_idx().unwrap_or(0) as isize;
+        let max = (vis_len - 1) as isize;
+        let next = (current + delta).clamp(0, max) as usize;
+        self.list_state.select(Some(next));
+    }
+
     fn current_entry(&self) -> Option<&ExplorerEntry> {
         let visible = self.visible_entries();
         self.list_state
@@ -295,23 +342,19 @@ impl FileExplorerState {
                 ExplorerAction::None
             }
             Some(FileExplorerAction::Down) => {
-                if let Some(i) = self.selected_idx() {
-                    if i + 1 < vis_len {
-                        self.list_state.select(Some(i + 1));
-                    }
-                } else if vis_len > 0 {
-                    self.list_state.select(Some(0));
-                }
+                self.move_selection(1);
                 ExplorerAction::None
             }
             Some(FileExplorerAction::Up) => {
-                if let Some(i) = self.selected_idx() {
-                    if i > 0 {
-                        self.list_state.select(Some(i - 1));
-                    }
-                } else if vis_len > 0 {
-                    self.list_state.select(Some(0));
-                }
+                self.move_selection(-1);
+                ExplorerAction::None
+            }
+            Some(FileExplorerAction::PageDown) => {
+                self.move_selection(self.page_step() as isize);
+                ExplorerAction::None
+            }
+            Some(FileExplorerAction::PageUp) => {
+                self.move_selection(-(self.page_step() as isize));
                 ExplorerAction::None
             }
             Some(FileExplorerAction::JumpStart) => {
@@ -426,6 +469,22 @@ impl FileExplorerState {
                     .select(if vis.is_empty() { None } else { Some(0) });
                 ExplorerAction::None
             }
+            Some(FileExplorerSearchAction::Down) => {
+                self.move_selection(1);
+                ExplorerAction::None
+            }
+            Some(FileExplorerSearchAction::Up) => {
+                self.move_selection(-1);
+                ExplorerAction::None
+            }
+            Some(FileExplorerSearchAction::PageDown) => {
+                self.move_selection(self.page_step() as isize);
+                ExplorerAction::None
+            }
+            Some(FileExplorerSearchAction::PageUp) => {
+                self.move_selection(-(self.page_step() as isize));
+                ExplorerAction::None
+            }
             _ => {
                 if let KeyCode::Char(c) = key.code
                     && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -505,21 +564,16 @@ impl FileExplorerState {
 
         f.render_widget(Clear, overlay_area);
 
-        // Title: current path.
-        let cwd_display = self.cwd.display().to_string();
-        let title = if cwd_display.len() > 50 {
-            format!(" ...{} ", &cwd_display[cwd_display.len() - 47..])
-        } else {
-            format!(" {cwd_display} ")
-        };
+        // Budget terminal cells for the path after the borders and title padding.
+        let title = path_title(&self.cwd.display().to_string(), overlay_area.width);
 
-        let block = theme::modal_block(&title);
+        let block = theme::outlined_popup_block(&title);
 
         let inner = block.inner(overlay_area);
         f.render_widget(block, overlay_area);
 
         if let Some(err) = &self.error {
-            let p = Paragraph::new(Span::styled(err.as_str(), Style::default().fg(Color::Red)));
+            let p = Paragraph::new(Span::styled(err.as_str(), theme::status_error_style()));
             f.render_widget(p, inner);
             return;
         }
@@ -554,22 +608,20 @@ impl FileExplorerState {
             })
             .collect();
 
-        let list = List::new(items)
-            .style(theme::fill_style())
-            .highlight_style(theme::selected_style());
+        let list = List::new(items).highlight_style(theme::selected_style());
         self.last_list_area = chunks[0];
-        let mut ls = self.list_state;
-        f.render_stateful_widget(list, chunks[0], &mut ls);
+        f.render_stateful_widget(list, chunks[0], &mut self.list_state);
+        crate::widgets::render_scroll_track(f, chunks[0], visible.len(), self.list_state.offset());
 
         // Footer: selected count + search + key hints.
         let mut footer_spans: Vec<Span> = Vec::new();
 
         if !self.selected.is_empty() {
             footer_spans.push(Span::styled(
-                format!(" {} selected ", self.selected.len()),
+                format!("{} selected", self.selected.len()),
                 theme::accent_style(),
             ));
-            footer_spans.push(Span::styled("| ", theme::dim_style()));
+            footer_spans.push(Span::raw("  "));
         }
 
         if self.searching {
@@ -578,17 +630,17 @@ impl FileExplorerState {
             footer_spans.push(Span::styled("\u{2588}", theme::body_style()));
         } else if self.dir_picker {
             footer_spans.push(Span::styled(
-                " j/k=move  l/h=in/out dir  c=choose dir  Enter=open  /=search  .=hidden  Esc=cancel",
+                "j/k=move  l/h=in/out dir  c=choose dir  Enter=open  /=search  .=hidden  Esc=cancel",
                 theme::dim_style(),
             ));
         } else {
             footer_spans.push(Span::styled(
-                " j/k=move  l/h=in/out dir  Space=select  Enter=confirm  /=search  .=hidden  Esc=cancel",
+                "j/k=move  l/h=in/out dir  Space=select  Enter=confirm  /=search  .=hidden  Esc=cancel",
                 theme::dim_style(),
             ));
         }
 
-        let footer = Paragraph::new(Line::from(footer_spans)).style(theme::fill_style());
+        let footer = Paragraph::new(Line::from(footer_spans));
         f.render_widget(footer, chunks[1]);
     }
 }
@@ -606,6 +658,27 @@ impl crate::widgets::HelpContext for FileExplorerState {
     }
 }
 
+fn path_title(path: &str, overlay_width: u16) -> String {
+    let width = usize::from(overlay_width.saturating_sub(4)).min(50);
+    if width == 0 {
+        return String::new();
+    }
+    if display_width::display_width(path) <= width {
+        return format!(" {path} ");
+    }
+
+    let mut remaining = width - 1; // Leading ellipsis.
+    let mut start = path.len();
+    for (offset, _, grapheme_width) in display_width::grapheme_widths(path).rev() {
+        if grapheme_width > remaining {
+            break;
+        }
+        remaining -= grapheme_width;
+        start = offset;
+    }
+    format!(" …{} ", &path[start..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +689,26 @@ mod tests {
         let state = FileExplorerState::new(tmp.clone());
         assert_eq!(state.cwd, tmp);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn narrow_overlay_keeps_the_end_of_a_unicode_directory_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(format!("{}-notes", "資料".repeat(14)));
+        std::fs::create_dir(&path).unwrap();
+        let mut state = FileExplorerState::new(path.clone());
+        let mut terminal = Terminal::new(TestBackend::new(64, 24)).unwrap();
+        terminal.draw(|f| state.render(f, f.area())).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let shows_suffix = buffer.content.chunks(64).any(|row| {
+            let text: String = row.iter().map(|cell| cell.symbol()).collect();
+            text.contains("┌ …") && text.contains("-notes ") && text.contains('┐')
+        });
+        assert!(shows_suffix, "expected a clipped path with its end visible");
+        assert_eq!(state.cwd, path);
     }
 
     #[test]
@@ -678,6 +771,24 @@ mod tests {
             matches!(action, ExplorerAction::ConfirmDir(ref p) if p == &tmp),
             "expected ConfirmDir({:?}), got something else",
             tmp
+        );
+    }
+
+    #[test]
+    fn new_dir_picker_confirms_a_local_directory() {
+        // The local directory picker must be able to confirm a directory;
+        // `new` builds a file picker, which never emits `ConfirmDir`.
+        let tmp = std::env::temp_dir();
+        let mut state = FileExplorerState::new_dir_picker(tmp.clone());
+        assert!(state.dir_picker, "must be in dir-picker mode");
+        assert!(
+            state.remote_rpc.is_none(),
+            "a local picker must list the local filesystem"
+        );
+        let action = state.handle_key(KeyEvent::from(KeyCode::Char('c')));
+        assert!(
+            matches!(action, ExplorerAction::ConfirmDir(ref p) if p == &tmp),
+            "expected ConfirmDir({tmp:?})"
         );
     }
 
@@ -791,5 +902,184 @@ mod tests {
 
         // First entry must be selected.
         assert_eq!(state.list_state.selected(), Some(0));
+    }
+
+    fn named_entry(name: &str) -> ExplorerEntry {
+        ExplorerEntry {
+            name: name.to_string(),
+            is_dir: false,
+            size: 0,
+            _is_hidden: false,
+            full_path: PathBuf::from(format!("/tmp/{name}")),
+        }
+    }
+
+    fn explorer_with_entries(names: &[&str]) -> FileExplorerState {
+        let mut state = FileExplorerState::new(std::env::temp_dir());
+        state.entries = names.iter().copied().map(named_entry).collect();
+        state.list_state.select(Some(0));
+        state
+    }
+
+    #[test]
+    fn ordinary_up_down_move_one_row() {
+        let mut state = explorer_with_entries(&["a", "b", "c"]);
+        assert_eq!(state.list_state.selected(), Some(0));
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(state.list_state.selected(), Some(1));
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(state.list_state.selected(), Some(2));
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(state.list_state.selected(), Some(2));
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(state.list_state.selected(), Some(1));
+    }
+
+    #[test]
+    fn ordinary_page_nav_uses_list_height_and_clamps() {
+        let mut state =
+            explorer_with_entries(&["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]);
+        state.last_list_area = Rect::new(0, 0, 40, 5);
+        state.handle_key(KeyEvent::from(KeyCode::PageDown));
+        assert_eq!(state.list_state.selected(), Some(5));
+        state.handle_key(KeyEvent::from(KeyCode::PageDown));
+        assert_eq!(state.list_state.selected(), Some(10));
+        state.handle_key(KeyEvent::from(KeyCode::PageDown));
+        assert_eq!(state.list_state.selected(), Some(11));
+        state.handle_key(KeyEvent::from(KeyCode::PageUp));
+        assert_eq!(state.list_state.selected(), Some(6));
+        state.handle_key(KeyEvent::from(KeyCode::PageUp));
+        assert_eq!(state.list_state.selected(), Some(1));
+        state.handle_key(KeyEvent::from(KeyCode::PageUp));
+        assert_eq!(state.list_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn mouse_click_uses_offset_persisted_by_render() {
+        use crossterm::event::MouseButton;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let names: Vec<String> = (0..60).map(|i| i.to_string()).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut state = explorer_with_entries(&name_refs);
+
+        let backend = TestBackend::new(100, 40);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let area = Rect::new(0, 0, 100, 40);
+        terminal
+            .draw(|f| state.render(f, area))
+            .expect("initial render");
+
+        // Page down enough times to scroll the viewport well past the top.
+        for _ in 0..5 {
+            state.handle_key(KeyEvent::from(KeyCode::PageDown));
+        }
+        terminal
+            .draw(|f| state.render(f, area))
+            .expect("render after paging");
+
+        let offset = state.list_state.offset();
+        assert!(
+            offset > 0,
+            "render must have scrolled the list past the top, got offset {offset}"
+        );
+
+        // Click the first visibly rendered row. It must resolve through the
+        // renderer's persisted offset, not a stale zero.
+        let list_area = state.last_list_area;
+        let click = MouseEvent {
+            column: list_area.x,
+            row: list_area.y,
+            kind: MouseEventKind::Down(MouseButton::Left),
+            modifiers: KeyModifiers::NONE,
+        };
+        state.handle_mouse(click);
+
+        assert_eq!(
+            state.list_state.selected(),
+            Some(offset),
+            "clicking the first visible row must select the entry at the render offset"
+        );
+    }
+
+    #[test]
+    fn search_mode_arrows_and_pages_move_without_leaving_search() {
+        let mut state = explorer_with_entries(&[
+            "alpha.txt",
+            "beta.txt",
+            "gamma.txt",
+            "other.md",
+            "alpha2.txt",
+            "alpha3.txt",
+            "alpha4.txt",
+            "alpha5.txt",
+            "alpha6.txt",
+        ]);
+        state.last_list_area = Rect::new(0, 0, 40, 3);
+        state.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        state.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        state.handle_key(KeyEvent::from(KeyCode::Char('l')));
+        assert!(state.searching);
+        assert_eq!(state.search_query, "al");
+        assert_eq!(state.visible_entries().len(), 6);
+        assert_eq!(state.list_state.selected(), Some(0));
+
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(state.list_state.selected(), Some(1));
+        assert!(state.searching);
+        assert_eq!(state.search_query, "al");
+
+        state.handle_key(KeyEvent::from(KeyCode::PageDown));
+        assert_eq!(state.list_state.selected(), Some(4));
+        assert!(state.searching);
+        assert_eq!(state.search_query, "al");
+
+        state.handle_key(KeyEvent::from(KeyCode::PageDown));
+        assert_eq!(state.list_state.selected(), Some(5));
+        state.handle_key(KeyEvent::from(KeyCode::Up));
+        assert_eq!(state.list_state.selected(), Some(4));
+        state.handle_key(KeyEvent::from(KeyCode::PageUp));
+        assert_eq!(state.list_state.selected(), Some(1));
+        assert!(state.searching);
+        assert_eq!(state.search_query, "al");
+    }
+
+    #[test]
+    fn search_mode_typing_still_resets_to_first_match() {
+        let mut state = explorer_with_entries(&["alpha.txt", "also.txt", "other.md"]);
+        state.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        state.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        assert_eq!(state.visible_entries().len(), 2);
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(state.list_state.selected(), Some(1));
+        state.handle_key(KeyEvent::from(KeyCode::Char('l')));
+        assert_eq!(state.search_query, "al");
+        assert_eq!(state.list_state.selected(), Some(0));
+        assert!(state.searching);
+    }
+
+    #[test]
+    fn search_mode_enter_confirms_highlighted_file() {
+        let mut state = explorer_with_entries(&["alpha.txt", "beta.txt", "gamma.txt"]);
+        state.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        state.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        let action = state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            matches!(action, ExplorerAction::Confirm(ref paths) if paths == &[PathBuf::from("/tmp/alpha.txt")]),
+            "Enter should confirm the highlighted filtered file"
+        );
+    }
+
+    #[test]
+    fn search_mode_enter_confirms_navigated_highlight() {
+        let mut state = explorer_with_entries(&["alpha.txt", "also.txt", "other.md"]);
+        state.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        state.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        let action = state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            matches!(action, ExplorerAction::Confirm(ref paths) if paths == &[PathBuf::from("/tmp/also.txt")]),
+            "Enter should confirm the row moved to while searching"
+        );
     }
 }

@@ -4,7 +4,9 @@ version.workspace = true
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Attribution-propagating, lifecycle-logged wrapper around tokio::spawn for ZeroClaw."
-publish = false
+repository.workspace = true
+homepage.workspace = true
+publish = true
 
 [dependencies]
 # zeroclaw-spawn IS the sanctioned interface against tokio::spawn for the
@@ -22,3 +24,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

@@ -14,14 +14,14 @@ import {
   Users,
 } from "lucide-react";
 import {
-  type ModelsResponse,
   type QuickstartError,
-  type QuickstartFieldDescriptor,
+  type QuickstartFieldsResult,
   type QuickstartState,
   type QuickstartStep,
   getCatalogModels,
   getPersonalityTemplates,
   getQuickstartState,
+  previewCatalogModels,
   quickstartApply,
   quickstartDismiss,
   quickstartFields,
@@ -35,6 +35,8 @@ import {
   runtimeValueForSubmit,
   type RuntimeSelection,
 } from "./runtime-selection";
+import { ChannelAddForm, type StagedChannel } from "./ChannelAddForm";
+import { LabeledInput } from "./quickstart-form-controls";
 
 // Shared tokenized field control classes. Calm input surface with an accent
 // focus ring — replaces the legacy `input-electric` utility.
@@ -51,13 +53,6 @@ interface StagedProvider {
    *  The web surface knows nothing about which keys exist; the
    *  daemon authors them via `/api/quickstart/fields` and consumes
    *  them on the way back. */
-  fields: Record<string, string>;
-}
-
-interface StagedChannel {
-  mode: "fresh" | "existing";
-  channel_type: string;
-  alias: string;
   fields: Record<string, string>;
 }
 
@@ -102,12 +97,12 @@ const DEFAULT_FORM: FormState = {
 
 const MUTED = { color: "var(--pc-text-muted)" } as const;
 const FAINT = { color: "var(--pc-text-faint)" } as const;
-const ERROR = { color: "var(--color-status-error)" } as const;
 
 export default function Quickstart() {
   const navigate = useNavigate();
   const [form, setForm] = useState<FormState>(DEFAULT_FORM);
   const [busy, setBusy] = useState(false);
+  const [applyFailed, setApplyFailed] = useState(false);
   const [errors, setErrors] = useState<QuickstartError[]>([]);
   const [state, setState] = useState<QuickstartState | null>(null);
   const runIdRef = useRef<string>(
@@ -166,8 +161,9 @@ export default function Quickstart() {
     const runtimeProfile = runtimeValueForSubmit(form.runtime);
     if (!runtimeProfile) return;
     setBusy(true);
+    setApplyFailed(false);
     setErrors([]);
-    const res = await quickstartApply({
+    const submission = {
       model_provider: { mode: "fresh", value: form.provider! },
       risk_profile: { mode: "fresh", value: form.risk!.preset_name },
       runtime_profile: {
@@ -194,14 +190,20 @@ export default function Quickstart() {
         personality_file: null,
         personality_files: form.personalityFiles,
       },
-    });
-    setBusy(false);
-    if (res.kind === "errors") {
-      setErrors(res.errors);
-      return;
+    };
+    try {
+      const res = await quickstartApply(submission);
+      if (res.kind === "errors") {
+        setErrors(res.errors);
+        return;
+      }
+      submittedRef.current = true;
+      navigate(`/agent/${encodeURIComponent(res.agent.alias)}`);
+    } catch {
+      setApplyFailed(true);
+    } finally {
+      setBusy(false);
     }
-    submittedRef.current = true;
-    navigate(`/agent/${encodeURIComponent(res.agent.alias)}`);
   };
 
   const providerDone = form.provider !== null;
@@ -455,6 +457,14 @@ export default function Quickstart() {
         />
       </Section>
 
+      {applyFailed && (
+        <p
+          role="alert"
+          className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 text-sm text-status-error"
+        >
+          {t("quickstart.create_failed")}
+        </p>
+      )}
       {errors.length > 0 && (
         <ul className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 space-y-1 text-sm text-status-error">
           {errors.map((e, i) => (
@@ -652,62 +662,6 @@ function StagedRow({
   );
 }
 
-function LabeledInput({
-  label,
-  value,
-  onChange,
-  type = "text",
-  placeholder,
-  multiline = false,
-  help,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  type?: "text" | "password";
-  placeholder?: string;
-  multiline?: boolean;
-  help?: string;
-}) {
-  return (
-    <label className="block">
-      <div className="text-xs uppercase tracking-wider mb-1" style={MUTED}>
-        {label}
-      </div>
-      {help ? (
-        <div className="text-xs mb-1 italic" style={MUTED}>
-          {help}
-        </div>
-      ) : null}
-      {multiline ? (
-        <textarea
-          className={`${TEXTAREA_CLASS} min-h-24`}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={placeholder}
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-        />
-      ) : (
-        <input
-          className={INPUT_CLASS}
-          type={type}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={placeholder}
-          // Aliases, model names, API keys etc. are technical identifiers —
-          // the WebView must not autocapitalize/autocorrect them (e.g. agent
-          // aliases must be lowercase).
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-        />
-      )}
-    </label>
-  );
-}
-
 function LabeledSelect({
   label,
   value,
@@ -760,15 +714,15 @@ function ProviderForm({
   // knows nothing about which keys exist; whatever the daemon emits
   // in `quickstart/fields` gets a corresponding `<input>` here.
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
-  const [catalog, setCatalog] = useState<ModelsResponse | null>(null);
-  const [descriptors, setDescriptors] = useState<QuickstartFieldDescriptor[]>(
-    [],
+  const [catalog, setCatalog] = useState<{ key: string; models: string[] } | null>(null);
+  const [fieldShape, setFieldShape] = useState<(QuickstartFieldsResult & { type: string }) | null>(
+    null,
   );
+  const descriptors = fieldShape?.fields ?? [];
 
   useEffect(() => {
     if (!type) {
-      setCatalog(null);
-      setDescriptors([]);
+      setFieldShape(null);
       setFieldValues({});
       return;
     }
@@ -780,7 +734,7 @@ function ProviderForm({
           type_key: type,
         });
         if (!cancelled) {
-          setDescriptors(f.fields);
+          setFieldShape({ ...f, type });
           // Reset the buffer to an empty value per descriptor so the
           // ghost-text placeholder (descriptor.default) is what the
           // user sees until they type. Enum rows are different: the
@@ -797,21 +751,47 @@ function ProviderForm({
         }
       } catch {
         if (!cancelled) {
-          setDescriptors([]);
+          setFieldShape(null);
           setFieldValues({});
         }
-      }
-      try {
-        const r = await getCatalogModels(type);
-        if (!cancelled) setCatalog(r);
-      } catch {
-        if (!cancelled) setCatalog(null);
       }
     })();
     return () => {
       cancelled = true;
     };
   }, [type]);
+
+  const uri = fieldShape?.type === type && fieldShape.supports_catalog_uri
+    ? (fieldValues.uri ?? "").trim()
+    : "";
+  const catalogAlias = uri ? alias.trim() : "";
+  const catalogKey = JSON.stringify([type, catalogAlias, uri]);
+
+  useEffect(() => {
+    if (!type) return;
+    const controller = new AbortController();
+    const fetchCatalog = async () => {
+      try {
+        const response = uri
+          ? await previewCatalogModels(type, catalogAlias, uri, controller.signal)
+          : await getCatalogModels(type);
+        if (!controller.signal.aborted) {
+          setCatalog({ key: catalogKey, models: response.live ? response.models : [] });
+        }
+      } catch {
+        if (!controller.signal.aborted) setCatalog(null);
+      }
+    };
+
+    // Wait for endpoint typing to settle. The ordinary provider catalog can
+    // load while the field metadata is still in flight.
+    const timer = uri ? window.setTimeout(() => void fetchCatalog(), 350) : undefined;
+    if (timer === undefined) void fetchCatalog();
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [type, catalogAlias, uri, catalogKey]);
 
   const isLocal = useMemo(
     () =>
@@ -876,7 +856,7 @@ function ProviderForm({
           placeholder={type ? t("quickstart.model_placeholder") : ""}
         />
         <datalist id="qs-model-catalog">
-          {catalog?.live &&
+          {catalog?.key === catalogKey &&
             catalog.models.map((m) => <option key={m} value={m} />)}
         </datalist>
       </label>
@@ -1017,173 +997,6 @@ function ChannelsList({
         </Button>
       )}
     </>
-  );
-}
-
-function ChannelAddForm({
-  state,
-  inConfig,
-  inFlight,
-  reusable,
-  onAdd,
-  onCancel,
-}: {
-  state: QuickstartState | null;
-  inConfig: Set<string>;
-  inFlight: Set<string>;
-  reusable: string[];
-  onAdd: (c: StagedChannel) => void;
-  onCancel: () => void;
-}) {
-  const [mode, setMode] = useState<"existing" | "fresh">(
-    reusable.length > 0 ? "existing" : "fresh",
-  );
-  const [existingRef, setExistingRef] = useState(reusable[0] ?? "");
-  const [type, setType] = useState("");
-  const [alias, setAlias] = useState("");
-  const [descriptors, setDescriptors] = useState<QuickstartFieldDescriptor[]>(
-    [],
-  );
-  const [fields, setFields] = useState<Record<string, string>>({});
-
-  useEffect(() => {
-    if (mode !== "fresh" || !type) {
-      setDescriptors([]);
-      return;
-    }
-    let cancelled = false;
-    void (async () => {
-      try {
-        const f = await quickstartFields({ section: "channel", type_key: type });
-        if (!cancelled) setDescriptors(f.fields);
-      } catch {
-        if (!cancelled) setDescriptors([]);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [mode, type]);
-
-  const freshRef = type && alias.trim() ? `${type}.${alias.trim()}` : "";
-  const conflict =
-    freshRef !== "" && (inConfig.has(freshRef) || inFlight.has(freshRef));
-  const canAdd =
-    mode === "existing"
-      ? existingRef !== ""
-      : type !== "" && alias.trim() !== "" && !conflict;
-
-  const submit = () => {
-    if (mode === "existing") {
-      const [t, a] = existingRef.split(".");
-      if (!t || !a) return;
-      onAdd({ mode: "existing", channel_type: t, alias: a, fields: {} });
-    } else {
-      onAdd({
-        mode: "fresh",
-        channel_type: type,
-        alias: alias.trim(),
-        fields,
-      });
-    }
-  };
-
-  return (
-    <Card className="p-4 space-y-3 bg-pc-elevated">
-      <div className="flex gap-2">
-        <Button
-          variant={mode === "existing" ? "primary" : "ghost"}
-          size="sm"
-          disabled={reusable.length === 0}
-          onClick={() => setMode("existing")}
-        >
-          {t("quickstart.use_existing")}
-        </Button>
-        <Button
-          variant={mode === "fresh" ? "primary" : "ghost"}
-          size="sm"
-          onClick={() => setMode("fresh")}
-        >
-          {t("quickstart.create_new")}
-        </Button>
-        <div className="flex-1" />
-        <Button variant="ghost" size="sm" onClick={onCancel}>
-          {t("common.cancel")}
-        </Button>
-      </div>
-
-      {mode === "existing" ? (
-        reusable.length === 0 ? (
-          <div className="text-xs" style={MUTED}>
-            {t("quickstart.no_unassigned_channels")}
-          </div>
-        ) : (
-          <select
-            className={INPUT_CLASS}
-            value={existingRef}
-            onChange={(e) => setExistingRef(e.target.value)}
-          >
-            {reusable.map((r) => (
-              <option key={r} value={r}>
-                {r}
-              </option>
-            ))}
-          </select>
-        )
-      ) : (
-        <>
-          <label className="block">
-            <div className="text-xs uppercase tracking-wider mb-1" style={MUTED}>
-              {t("quickstart.channel_type")}
-            </div>
-            <select
-              className={INPUT_CLASS}
-              value={type}
-              onChange={(e) => {
-                const next = e.target.value;
-                setType(next);
-                setAlias((prev) => (prev === "" || prev === type ? next : prev));
-                setFields({});
-              }}
-            >
-              <option value="" disabled>
-                {t("quickstart.pick_channel_type")}
-              </option>
-              {state?.channel_types.map((opt) => (
-                <option key={opt.kind} value={opt.kind}>
-                  {opt.display_name}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <LabeledInput label={t("quickstart.alias_label")} value={alias} onChange={setAlias} />
-          {conflict && (
-            <div className="text-xs" style={ERROR}>
-              <code>{freshRef}</code> {t("quickstart.already_exists")}
-            </div>
-          )}
-
-          {descriptors.map((d) => (
-            <LabeledInput
-              key={d.key}
-              label={d.label}
-              type={d.is_secret ? "password" : "text"}
-              value={fields[d.key] ?? ""}
-              onChange={(v) => setFields((x) => ({ ...x, [d.key]: v }))}
-              placeholder={d.help}
-            />
-          ))}
-        </>
-      )}
-
-      <div className="flex justify-end">
-        <Button size="sm" disabled={!canAdd} onClick={submit}>
-          <Plus className="h-3.5 w-3.5" />
-          {t("quickstart.add")}
-        </Button>
-      </div>
-    </Card>
   );
 }
 

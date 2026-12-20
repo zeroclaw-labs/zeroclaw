@@ -1,4 +1,4 @@
-//! The single gate-clearing chokepoint (EPIC C, C3).
+//! The single gate-clearing chokepoint.
 
 use anyhow::Result;
 
@@ -336,6 +336,7 @@ mod tests {
             admission_policy: crate::sop::types::SopAdmissionPolicy::Parallel,
             max_pending_approvals: 0,
             agent: None,
+            decision: None,
         }
     }
 

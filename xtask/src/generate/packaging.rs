@@ -2,43 +2,17 @@
 //! scoop manifest (JSON, no comments - targeted key rewrites). Version and
 //! feature sets come from the canonical spec; nothing is typed.
 
+use super::container;
 use super::spec::{self, Selection};
 use std::path::Path;
-
-fn begin(zone: &str) -> String {
-    format!("# >>> generated:{zone} by `cargo generate installers` - do not edit <<<")
-}
-fn end(zone: &str) -> String {
-    format!("# >>> end generated:{zone} <<<")
-}
-
-fn splice(current: &str, zone: &str, body: &str) -> anyhow::Result<String> {
-    let b = begin(zone);
-    let e = end(zone);
-    let begin_at = current
-        .find(&b)
-        .ok_or_else(|| anyhow::Error::msg(format!("missing generated:{zone} BEGIN sentinel")))?;
-    let after_begin = begin_at + b.len();
-    let end_rel = current[after_begin..]
-        .find(&e)
-        .ok_or_else(|| anyhow::Error::msg(format!("missing generated:{zone} END sentinel")))?;
-    let end_at = after_begin + end_rel;
-    let mut out = String::new();
-    out.push_str(&current[..after_begin]);
-    out.push('\n');
-    out.push_str(body);
-    out.push('\n');
-    out.push_str(&current[end_at..]);
-    Ok(out)
-}
 
 /// PKGBUILD: regenerate the `pkgver` and the build `--features` from the spec.
 /// Ships `Selection::Dist`. Two zones - version and the cargo build line.
 pub fn render_pkgbuild(root: &Path, current: &str) -> anyhow::Result<String> {
     let version = spec::resolve_version(root)?;
     let features = spec::resolve_feature_list(root, &Selection::Dist)?.join(",");
-    let with_ver = splice(current, "pkgbuild-version", &format!("pkgver={version}"))?;
-    splice(
+    let with_ver = container::splice(current, "pkgbuild-version", &format!("pkgver={version}"))?;
+    container::splice(
         &with_ver,
         "pkgbuild-build",
         &format!("  cargo build --frozen --profile dist --features {features}"),
@@ -319,15 +293,17 @@ mod tests {
 
     #[test]
     fn pkgbuild_version_matches_workspace() {
-        let v = spec::resolve_version(&root()).unwrap();
-        let cur = format!(
-            "a\n{}\npkgver=0.0.0\n{}\nb\n",
-            begin("pkgbuild-version"),
-            end("pkgbuild-version")
+        let root = root();
+        let version = spec::resolve_version(&root).unwrap();
+        let current = std::fs::read_to_string(root.join("dist/aur/PKGBUILD"))
+            .unwrap()
+            .replace("\r\n", "\n");
+        let stale = current.replacen(&format!("\npkgver={version}\n"), "\npkgver=0.0.0\n", 1);
+        assert_ne!(
+            stale, current,
+            "the fixture must contain the workspace version"
         );
-        let out = splice(&cur, "pkgbuild-version", &format!("pkgver={v}")).unwrap();
-        assert!(out.contains(&format!("pkgver={v}")));
-        assert!(!out.contains("pkgver=0.0.0"));
+        assert_eq!(render_pkgbuild(&root, &stale).unwrap(), current);
     }
 
     #[test]
@@ -339,10 +315,8 @@ mod tests {
         assert!(rendered.contains(&format!(
             "\tsource = zeroclawlabs-{version}.tar.gz::https://github.com/zeroclaw-labs/zeroclaw/archive/refs/tags/v{version}.tar.gz\n"
         )));
-        assert_eq!(
-            rendered,
-            std::fs::read_to_string(root().join("dist/aur/.SRCINFO")).unwrap()
-        );
+        let checked_in = std::fs::read_to_string(root().join("dist/aur/.SRCINFO")).unwrap();
+        assert_eq!(rendered, checked_in.replace("\r\n", "\n"));
 
         let changed = pkgbuild.replace(
             "depends=('gcc-libs' 'openssl')",
@@ -419,15 +393,26 @@ mod tests {
     }
 
     #[test]
-    fn pkgbuild_features_are_lean_dist_channels() {
-        let f = spec::resolve_feature_list(&root(), &Selection::Dist)
-            .unwrap()
-            .join(",");
+    fn pkgbuild_features_are_standard_distribution_features() {
+        let current = std::fs::read_to_string(root().join("dist/aur/PKGBUILD")).unwrap();
+        let pkgbuild = render_pkgbuild(&root(), &current).unwrap();
+        let build = pkgbuild
+            .lines()
+            .find(|line| line.trim_start().starts_with("cargo build "))
+            .unwrap();
+        let (_, features) = build.split_once("--features ").unwrap();
+        let f: Vec<_> = features.split(',').collect();
         for feature in spec::resolve_feature_list(&root(), &Selection::Dist).unwrap() {
-            assert!(f.contains(&feature), "dist feature {feature} not rendered");
+            assert!(
+                f.contains(&feature.as_str()),
+                "dist feature {feature} not rendered"
+            );
         }
         for feature in spec::features_outside_dist(&root()).unwrap() {
-            assert!(!f.contains(&feature), "{feature} leaked into lean dist");
+            assert!(
+                !f.contains(&feature.as_str()),
+                "{feature} leaked into standard dist"
+            );
         }
     }
 }

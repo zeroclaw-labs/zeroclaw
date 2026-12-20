@@ -15,7 +15,7 @@ Notable submodules:
 - `sop/`: Standard Operating Procedure engine (see [SOP → Overview](../sop/index.md))
 - `subagent/`: SubAgent spawning and lifecycle (see [Delegation & SubAgents](../agents/delegation.md))
 - `cron/`, `daemon/`, `heartbeat/`: scheduling and long-running process management
-- `skillforge/`, `skills/`: skill compilation and execution
+- `skills/`: skill compilation and execution
 - `service/`: systemd / launchctl / Windows Service integration
 - `rpc/`: the RPC layer for zerocode
 
@@ -42,6 +42,14 @@ The kernel ABI. Defines the core public traits, including:
 
 The runtime depends only on these traits, not on concrete implementations. This is what makes provider/channel/tool additions a matter of implementing a trait rather than patching the core.
 
+### `zeroclaw-rpc-proto`
+
+The wire contract of the daemon RPC: the `Method` enum with its single wire-name table and per-method params/result contract, every wire-stable request, response and notification payload type, the notification names and the error codes. Pure data with serde derives; it depends only on the foundation crates `zeroclaw-api`, `zeroclaw-config` and `zeroclaw-sop-graph`, never on `zeroclaw-runtime`, so an RPC client can link it without linking the daemon. It is not free of async I/O dependencies: `zeroclaw-config` brings in `tokio` and `reqwest` transitively. `cargo generate openrpc` renders it into the tracked OpenRPC document (see [RPC socket](rpc-socket.md#contract-document)). The authorization classification of each method stays in the runtime.
+
+### `zeroclaw-rpc-client`
+
+The client half of the daemon RPC: dials the local socket, a named pipe or any byte stream, runs the `initialize` handshake, multiplexes requests, notifications and server-initiated requests, and backs off between reconnects. Depends on `zeroclaw-api` and `zeroclaw-rpc-proto` plus tokio, never on the runtime. The supervised gateway dials the daemon's in-process duplex (`zeroclaw_runtime::rpc::inproc`) with it; that duplex is its own transport class and refuses any `initialize` without an explicit credential, so the seam stays idle until the gateway has a credential to present. It is the seam the gateway split migrates routes through; a separate gateway process later dials the socket with the same client.
+
 ## Layer: Edge
 
 ### `zeroclaw-providers`
@@ -54,7 +62,7 @@ Structure:
 - `anthropic.rs`, `openai.rs`, `ollama.rs`, …: one file per native provider
 - `compatible.rs`: a single OpenAI-compatible implementation reused by 20+ providers (Groq, Mistral, xAI, Venice, etc.)
 - `router.rs`: hint-based per-call model route selection
-- `reliable.rs`: same-provider retry / backoff / API-key rotation wrapper
+- `reliable.rs`: retry / backoff / cooldown and ordered model-provider fallback wrapper
 - `streaming.rs`: SSE parsing, token estimation, tool-call deltas
 
 ### `zeroclaw-channels`
@@ -144,11 +152,10 @@ Derive macros for config schema, tool registration, and channel registration. Sa
 
 ### `zerocode`
 
-Terminal UI, built as a separate app under `apps/zerocode/`. It is its own workspace member with no `zeroclaw-*` crate dependency (see [Docs & Translations → zerocode strings](../maintainers/docs-and-translations.md) for its independent i18n catalogue).
-
-### `aardvark-sys`, `robot-kit`
-
-Specialised hardware support used by the `hardware` submodule. Out-of-scope unless you're bringing up specific peripherals.
+Terminal UI, built as a separate app under `apps/zerocode/`. It depends only on
+the shared contracts in `zeroclaw-api`, not runtime, config, channel, provider,
+or tool implementations. Its i18n catalogue remains independent; see
+[Docs & Translations → zerocode strings](../maintainers/docs-and-translations.md).
 
 ## Feature flags
 

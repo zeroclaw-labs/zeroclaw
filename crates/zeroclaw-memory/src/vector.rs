@@ -29,9 +29,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 
     // Clamp to [0, 1] — embeddings are typically positive
-    #[allow(clippy::cast_possible_truncation)]
-    let sim = raw.clamp(0.0, 1.0) as f32;
-    sim
+    raw.clamp(0.0, 1.0) as f32
 }
 
 /// Serialize f32 vector to bytes (little-endian)
@@ -46,11 +44,10 @@ pub fn vec_to_bytes(v: &[f32]) -> Vec<u8> {
 /// Deserialize bytes to f32 vector (little-endian)
 pub fn bytes_to_vec(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
-        .map(|chunk| {
-            let arr: [u8; 4] = chunk.try_into().unwrap_or([0; 4]);
-            f32::from_le_bytes(arr)
-        })
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect()
 }
 
@@ -147,12 +144,6 @@ pub fn hybrid_merge(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::float_cmp,
-    clippy::approx_constant,
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation
-)]
 mod tests {
     use super::*;
 
@@ -198,7 +189,7 @@ mod tests {
 
     #[test]
     fn vec_bytes_roundtrip() {
-        let original = vec![1.0_f32, -2.5, 3.14, 0.0, f32::MAX];
+        let original = vec![1.0_f32, -2.5, 3.17, 0.0, f32::MAX];
         let bytes = vec_to_bytes(&original);
         let restored = bytes_to_vec(&bytes);
         assert_eq!(original, restored);
@@ -319,6 +310,12 @@ mod tests {
         let a = vec![0.0, 0.0];
         let b = vec![0.0, 0.0];
         assert!(cosine_similarity(&a, &b).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cosine_mismatched_lengths_are_symmetric() {
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 2.0]), 0.0);
+        assert_eq!(cosine_similarity(&[1.0, 2.0], &[1.0]), 0.0);
     }
 
     // ── Edge cases: vec↔bytes serialization ──────────────────────

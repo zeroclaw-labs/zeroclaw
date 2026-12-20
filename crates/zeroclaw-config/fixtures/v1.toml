@@ -159,6 +159,7 @@ loop_ignore_tools = []
 loop_detection_enabled = true
 loop_detection_window_size = 20
 loop_detection_max_repeats = 3
+loop_detection_no_progress_min_calls = 5
 
 [skills]
 open_skills_enabled = false
@@ -343,15 +344,6 @@ from_address = "zeroclaw@example.com"
 [channels_config.gmail_push]
 enabled = false
 topic = "projects/zeroclaw-fixture/topics/inbox"
-
-[channels_config.irc]
-enabled = false
-server = "irc.example.org"
-port = 6697
-nickname = "zeroclaw"
-username = "zeroclaw"
-channels = ["#zeroclaw"]
-allowed_users = ["operator"]
 
 [channels_config.lark]
 enabled = true

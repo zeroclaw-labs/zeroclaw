@@ -34,7 +34,8 @@ const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 180;
 const MAX_TOOL_TIMEOUT_SECS: u64 = 600;
 
 /// Maximum automatic reconnect attempts when a request is known not to have
-/// been written. Outcome-unknown requests are never replayed.
+/// been written or not to have been executed (a Streamable HTTP stale-session
+/// rejection). Outcome-unknown requests are never replayed.
 const MAX_RECONNECT_ATTEMPTS: u32 = 2;
 
 /// Perform the MCP `initialize` + `notifications/initialized` handshake on a
@@ -198,12 +199,19 @@ impl RecoveryBarrier {
         }
     }
 
+    fn needed_epoch(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+        match self.needed_epoch.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     /// Publish that the observed epoch now needs recovery before any further
     /// write. Idempotent for a given epoch; a newer epoch supersedes an older
     /// pending one. This is intentionally synchronous (no `.await`) so it takes
     /// effect the instant an outcome becomes unknown.
     fn arm(&self, epoch: u64) {
-        let mut needed = self.needed_epoch.lock().unwrap();
+        let mut needed = self.needed_epoch();
         match *needed {
             Some(existing) if existing >= epoch => {}
             _ => *needed = Some(epoch),
@@ -214,7 +222,7 @@ impl RecoveryBarrier {
     /// for `recovered_epoch`, then wake any waiting writers.
     fn finish(&self, recovered_epoch: u64) {
         {
-            let mut needed = self.needed_epoch.lock().unwrap();
+            let mut needed = self.needed_epoch();
             if matches!(*needed, Some(pending) if pending <= recovered_epoch) {
                 *needed = None;
             }
@@ -234,7 +242,7 @@ impl RecoveryBarrier {
     }
 
     fn recovery_pending(&self) -> bool {
-        self.needed_epoch.lock().unwrap().is_some()
+        self.needed_epoch().is_some()
     }
 }
 
@@ -267,6 +275,55 @@ impl Drop for WriteBarrierArm<'_> {
 
 // ── McpServer ──────────────────────────────────────────────────────────────
 
+/// Per-server path-validation context captured when connecting an MCP server.
+#[derive(Debug, Clone)]
+pub(crate) struct McpServerPathContext {
+    pub(crate) enforce_path_policy: bool,
+    pub(crate) is_stdio: bool,
+    pub(crate) working_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for McpServerPathContext {
+    fn default() -> Self {
+        Self {
+            enforce_path_policy: true,
+            is_stdio: false,
+            working_dir: None,
+        }
+    }
+}
+
+impl McpServerPathContext {
+    pub(crate) fn from_config(config: &McpServerConfig) -> Self {
+        let is_stdio = config.transport == McpTransport::Stdio;
+        let working_dir = if is_stdio {
+            match config
+                .working_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(dir) => {
+                    let path = std::path::PathBuf::from(dir);
+                    if path.is_absolute() {
+                        Some(path)
+                    } else {
+                        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+                    }
+                }
+                None => std::env::current_dir().ok(),
+            }
+        } else {
+            None
+        };
+        Self {
+            enforce_path_policy: config.enforce_path_policy,
+            is_stdio,
+            working_dir,
+        }
+    }
+}
+
 /// A live connection to one MCP server (any transport).
 #[derive(Clone)]
 pub struct McpServer {
@@ -280,6 +337,8 @@ pub struct McpServer {
     /// outcome-unknown request has been recovered (or fails them closed after a
     /// failed recovery).
     recovery: Arc<RecoveryBarrier>,
+    /// Path-enforcement metadata captured at spawn/connect time.
+    path_context: McpServerPathContext,
 }
 
 struct OutcomeUnknownGuard {
@@ -317,7 +376,6 @@ impl Drop for OutcomeUnknownGuard {
 impl McpServer {
     /// Connect to the server, perform the initialize handshake, and fetch the tool list.
     pub async fn connect(config: McpServerConfig) -> Result<Self> {
-        // Create transport based on config
         let transport: Arc<dyn SharedMcpTransportConn> =
             Arc::from(create_shared_transport(&config).with_context(|| {
                 format!(
@@ -325,6 +383,14 @@ impl McpServer {
                     config.name
                 )
             })?);
+        Self::connect_with_transport(config, transport).await
+    }
+
+    pub(crate) async fn connect_with_transport(
+        config: McpServerConfig,
+        transport: Arc<dyn SharedMcpTransportConn>,
+    ) -> Result<Self> {
+        let path_context = McpServerPathContext::from_config(&config);
         let epoch_gate = Arc::new(RwLock::new(0));
         let serial_gate =
             (config.transport != McpTransport::Stdio).then(|| Arc::new(Mutex::new(())));
@@ -362,8 +428,15 @@ impl McpServer {
                 config.name
             ))
         })?;
-        let tool_list: McpToolsListResult = serde_json::from_value(result)
+        let mut tool_list: McpToolsListResult = serde_json::from_value(result)
             .with_context(|| format!("failed to parse tools/list from `{}`", config.name))?;
+        for tool in &mut tool_list.tools {
+            if let Some(raw) = tool.description.as_deref() {
+                tool.description = Some(crate::mcp_context::sanitize_mcp_tool_description_text(
+                    Some(raw),
+                ));
+            }
+        }
 
         let tool_count = tool_list.tools.len();
 
@@ -392,7 +465,12 @@ impl McpServer {
             epoch_gate,
             serial_gate,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context,
         })
+    }
+
+    pub(crate) fn path_context(&self) -> &McpServerPathContext {
+        &self.path_context
     }
 
     /// Tools advertised by this server.
@@ -696,14 +774,14 @@ impl McpServer {
                                 return Err(anyhow::Error::new(join_error)).with_context(|| {
                                     format!(
                                         "MCP server `{server_name}` recovery task failed before \
-                                         writing {operation}"
+                                         (re)sending {operation}"
                                     )
                                 });
                             }
                             Err(_) => {
                                 bail!(
                                     "MCP server `{server_name}` exhausted the {timeout_secs}s \
-                                     budget recovering before writing {operation}"
+                                     budget recovering before (re)sending {operation}"
                                 );
                             }
                         }
@@ -869,6 +947,12 @@ impl McpServer {
 
 // ── McpRegistry ───────────────────────────────────────────────────────────
 
+/// Joins an MCP server's name to one of its tools' names in the callable name
+/// the registry exposes: `<server>__<tool>`. MCP tools join a tool registry
+/// after plugin tools, so the plugin host refuses any plugin tool name that
+/// contains this separator.
+pub const MCP_TOOL_NAME_SEPARATOR: &str = "__";
+
 /// Registry of all connected MCP servers, with a flat tool index.
 pub struct McpRegistry {
     servers: Vec<McpServer>,
@@ -894,7 +978,8 @@ impl McpRegistry {
                     let tools = server.tools().await;
                     for tool in &tools {
                         // Prefix prevents name collisions across servers
-                        let prefixed = format!("{}__{}", config.name, tool.name);
+                        let prefixed =
+                            format!("{}{MCP_TOOL_NAME_SEPARATOR}{}", config.name, tool.name);
                         tool_index.insert(prefixed, (server_idx, tool.name.clone()));
                     }
                     servers.push(server);
@@ -951,9 +1036,9 @@ impl McpRegistry {
                 _request: &JsonRpcRequest,
                 _lifecycle: &McpRequestLifecycle,
             ) -> Result<JsonRpcResponse> {
-                unreachable!(
-                    "for_test_with_server_count registry is only used for server_count/Arc equality"
-                )
+                Err(anyhow::Error::msg(
+                    "for_test_with_server_count transport does not support requests",
+                ))
             }
 
             async fn close(&self) -> Result<()> {
@@ -981,6 +1066,7 @@ impl McpRegistry {
                 epoch_gate: Arc::new(RwLock::new(0)),
                 serial_gate: None,
                 recovery: Arc::new(RecoveryBarrier::new()),
+                path_context: McpServerPathContext::default(),
             }
         }
 
@@ -1040,7 +1126,7 @@ impl McpRegistry {
             let name = server.name().await;
             let tools = server.tools().await;
             for tool in &tools {
-                let prefixed = format!("{}__{}", name, tool.name);
+                let prefixed = format!("{name}{MCP_TOOL_NAME_SEPARATOR}{}", tool.name);
                 tool_index.insert(prefixed, (idx, tool.name.clone()));
             }
             server_index.insert(name, idx);
@@ -1104,10 +1190,9 @@ impl McpRegistry {
                 _request: &JsonRpcRequest,
                 _lifecycle: &McpRequestLifecycle,
             ) -> Result<JsonRpcResponse> {
-                unreachable!(
-                    "for_test_make_stub_server is only used for identity / \
-                     ptr_eq / server_count assertions — never for actual tool calls"
-                )
+                Err(anyhow::Error::msg(
+                    "for_test_make_stub_server transport does not support requests",
+                ))
             }
 
             async fn close(&self) -> Result<()> {
@@ -1134,12 +1219,111 @@ impl McpRegistry {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
-    /// All prefixed tool names across all connected servers.
+    /// Test-only: a registry whose single server answers every JSON-RPC
+    /// request with the same canned `result` and advertises `tool`, so
+    /// `call_tool` routes through the production path. Sibling unit-test
+    /// modules (e.g. `mcp_tool`) use this to drive production `execute`
+    /// end to end without spawning a live MCP child.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_tool_server(
+        server_name: &str,
+        tool: &str,
+        result: serde_json::Value,
+    ) -> Self {
+        Self::for_test_with_tool_server_context(
+            server_name,
+            tool,
+            result,
+            McpServerPathContext::default(),
+        )
+    }
+
+    /// Like [`Self::for_test_with_tool_server`], with an explicit
+    /// [`McpServerPathContext`] (for testing `enforce_path_policy` opt-outs and
+    /// `stdio` working-directory resolution).
+    #[cfg(test)]
+    pub(crate) fn for_test_with_tool_server_context(
+        server_name: &str,
+        tool: &str,
+        result: serde_json::Value,
+        path_context: McpServerPathContext,
+    ) -> Self {
+        use crate::mcp_protocol::{JsonRpcRequest, JsonRpcResponse};
+        use async_trait::async_trait;
+
+        struct CannedTransport {
+            result: serde_json::Value,
+        }
+
+        #[async_trait]
+        impl SharedMcpTransportConn for CannedTransport {
+            async fn send_and_recv(
+                &self,
+                request: &JsonRpcRequest,
+                _lifecycle: &McpRequestLifecycle,
+            ) -> Result<JsonRpcResponse> {
+                Ok(JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: request.id.clone(),
+                    result: Some(self.result.clone()),
+                    error: None,
+                })
+            }
+
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(CannedTransport { result });
+        let inner = McpServerInner {
+            config: McpServerConfig {
+                name: server_name.to_string(),
+                ..McpServerConfig::default()
+            },
+            #[cfg(target_has_atomic = "64")]
+            next_id: AtomicU64::new(3),
+            #[cfg(not(target_has_atomic = "64"))]
+            next_id: AtomicU32::new(3),
+            tools: vec![McpToolDef {
+                name: tool.to_string(),
+                description: Some("fake tool".into()),
+                input_schema: serde_json::json!({}),
+            }],
+            capabilities: McpServerCapabilities::default(),
+        };
+        let server = McpServer {
+            inner: Arc::new(Mutex::new(inner)),
+            transport,
+            epoch_gate: Arc::new(RwLock::new(0)),
+            serial_gate: None,
+            recovery: Arc::new(RecoveryBarrier::new()),
+            path_context,
+        };
+        let mut tool_index = HashMap::new();
+        tool_index.insert(format!("{server_name}__{tool}"), (0usize, tool.to_string()));
+        let mut server_index = HashMap::new();
+        server_index.insert(server_name.to_string(), 0usize);
+        Self {
+            servers: vec![server],
+            tool_index,
+            server_index,
+        }
+    }
+
+    /// All prefixed tool names across all connected servers, sorted.
+    ///
+    /// Sorted because callers render this list into the system prompt and the
+    /// tool specs; `HashMap` order differs per registry instance, which would
+    /// change the prompt on every session and defeat provider prompt caching.
     pub fn tool_names(&self) -> Vec<String> {
-        self.tool_index.keys().cloned().collect()
+        let mut names: Vec<String> = self.tool_index.keys().cloned().collect();
+        names.sort_unstable();
+        names
     }
 
     /// Tool definition for a given prefixed name (cloned).
@@ -1154,11 +1338,16 @@ impl McpRegistry {
     }
 
     /// Execute a tool by prefixed name.
+    ///
+    /// Returns the raw JSON-RPC result value. Callers that surface the result
+    /// to the model should run
+    /// `embedded_resource::format_mcp_tool_result_for_model` so
+    /// `resource`+`blob` content is materialized instead of pretty-printed.
     pub async fn call_tool(
         &self,
         prefixed_name: &str,
         arguments: serde_json::Value,
-    ) -> Result<String> {
+    ) -> Result<serde_json::Value> {
         let (server_idx, original_name) = self.tool_index.get(prefixed_name).ok_or_else(|| {
             ::zeroclaw_log::record!(
                 WARN,
@@ -1169,11 +1358,9 @@ impl McpRegistry {
             );
             anyhow::Error::msg(format!("unknown MCP tool `{prefixed_name}`"))
         })?;
-        let result = self.servers[*server_idx]
+        self.servers[*server_idx]
             .call_tool(original_name, arguments)
-            .await?;
-        serde_json::to_string_pretty(&result)
-            .with_context(|| format!("failed to serialize result of MCP tool `{prefixed_name}`"))
+            .await
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1191,6 +1378,23 @@ impl McpRegistry {
     /// Names of all connected servers.
     pub fn server_names(&self) -> Vec<String> {
         self.server_index.keys().cloned().collect()
+    }
+
+    /// Return the path-enforcement metadata captured for a registered tool's
+    /// owning server, if known.
+    pub(crate) fn server_path_context_for_tool(
+        &self,
+        prefixed_name: &str,
+    ) -> Option<&McpServerPathContext> {
+        let (server_idx, _) = self.tool_index.get(prefixed_name)?;
+        self.servers.get(*server_idx).map(McpServer::path_context)
+    }
+
+    /// Return the path-enforcement metadata captured for `server_name`, if
+    /// registered.
+    pub(crate) fn server_path_context(&self, server_name: &str) -> Option<&McpServerPathContext> {
+        let &server_idx = self.server_index.get(server_name)?;
+        self.servers.get(server_idx).map(McpServer::path_context)
     }
 
     /// Check health of every connected server. Returns names of dead servers.
@@ -1254,7 +1458,7 @@ impl McpRegistry {
     /// Split a `<server>__<rest>` prefixed name. Returns None if no prefix.
     pub fn split_prefixed(prefixed: &str) -> Option<(String, String)> {
         prefixed
-            .split_once("__")
+            .split_once(MCP_TOOL_NAME_SEPARATOR)
             .map(|(s, r)| (s.to_string(), r.to_string()))
     }
 
@@ -1400,18 +1604,8 @@ mod tests {
     use zeroclaw_config::schema::McpTransport;
 
     #[cfg(unix)]
-    fn write_executable_script(path: &std::path::Path, body: &[u8]) {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut script = std::fs::File::create(path).expect("create script");
-        script.write_all(body).expect("write script");
-        drop(script);
-        let mut permissions = std::fs::metadata(path)
-            .expect("script metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("chmod script");
+    fn write_script(path: &std::path::Path, body: &[u8]) {
+        std::fs::write(path, body).expect("write script");
     }
 
     #[cfg(unix)]
@@ -1446,12 +1640,14 @@ mod tests {
     fn stdio_test_config(
         name: &str,
         script: &std::path::Path,
-        args: Vec<String>,
+        mut args: Vec<String>,
         timeout_secs: u64,
     ) -> McpServerConfig {
+        // Execute the stable interpreter, not a freshly written executable inode.
+        args.insert(0, script.display().to_string());
         McpServerConfig {
             name: name.to_string(),
-            command: script.display().to_string(),
+            command: "/bin/sh".to_string(),
             args,
             tool_timeout_secs: Some(timeout_secs),
             transport: McpTransport::Stdio,
@@ -1592,6 +1788,9 @@ mod tests {
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            tls_ca_cert_path: None,
+            max_response_bytes: None,
+            ..Default::default()
         };
         let result = McpServer::connect(config).await;
         assert!(result.is_err());
@@ -1612,6 +1811,9 @@ mod tests {
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            tls_ca_cert_path: None,
+            max_response_bytes: None,
+            ..Default::default()
         }];
         let registry = McpRegistry::connect_all(&configs)
             .await
@@ -1661,6 +1863,26 @@ mod tests {
             .await
             .expect("connect_all should succeed");
         assert!(registry.tool_names().is_empty());
+    }
+
+    #[test]
+    fn tool_names_are_sorted_regardless_of_insertion_order() {
+        let names = [
+            "zeta__b", "alpha__z", "mid__a", "alpha__a", "zeta__a", "beta__c",
+        ];
+        let registry = |order: &mut dyn Iterator<Item = &&str>| McpRegistry {
+            servers: Vec::new(),
+            tool_index: order
+                .map(|n| ((*n).to_string(), (0usize, (*n).to_string())))
+                .collect(),
+            server_index: HashMap::new(),
+        };
+        let forward = registry(&mut names.iter()).tool_names();
+        let reverse = registry(&mut names.iter().rev()).tool_names();
+        let mut expected: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+        expected.sort();
+        assert_eq!(forward, expected);
+        assert_eq!(reverse, expected);
     }
 
     #[tokio::test]
@@ -1744,6 +1966,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2230,7 +2453,118 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
+    }
+
+    /// Like `server_returning`, but the server advertises a single tool so a
+    /// registry built from it routes `call_tool` through the production path.
+    fn server_with_tool_returning(tool: &str, result: serde_json::Value) -> McpServer {
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(FakeTransport { result });
+        let inner = McpServerInner {
+            config: McpServerConfig {
+                name: "fake".into(),
+                ..Default::default()
+            },
+            #[cfg(target_has_atomic = "64")]
+            next_id: AtomicU64::new(3),
+            #[cfg(not(target_has_atomic = "64"))]
+            next_id: AtomicU32::new(3),
+            tools: vec![crate::mcp_protocol::McpToolDef {
+                name: tool.to_string(),
+                description: Some("fake tool".into()),
+                input_schema: serde_json::json!({}),
+            }],
+            capabilities: McpServerCapabilities::default(),
+        };
+        McpServer {
+            inner: Arc::new(Mutex::new(inner)),
+            transport,
+            epoch_gate: Arc::new(RwLock::new(0)),
+            serial_gate: None,
+            recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
+        }
+    }
+
+    /// Production-path fixture: a tool result carrying text + a `resource` blob +
+    /// `structuredContent` + `_meta` flows through `McpToolWrapper::execute`
+    /// (call_tool -> format) exactly as in production. Proves the model output
+    /// keeps every non-binary surface, omits the base64, and materializes the
+    /// blob only inside the workspace.
+    #[tokio::test]
+    async fn mcp_tool_wrapper_execute_materializes_blob_and_preserves_full_result() {
+        use crate::mcp_tool::McpToolWrapper;
+        use base64::Engine as _;
+        use zeroclaw_api::tool::Tool as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 hello world");
+        let result = serde_json::json!({
+            "content": [
+                { "type": "text", "text": "Here is your report." },
+                { "type": "resource", "resource": {
+                    "uri": "file:///report.pdf",
+                    "mimeType": "application/pdf",
+                    "blob": pdf_b64,
+                }},
+            ],
+            "structuredContent": { "rows": [ { "id": 1, "name": "alpha-row" } ] },
+            "_meta": { "trace": "t-123" },
+            "isError": false,
+        });
+
+        let server = server_with_tool_returning("do_thing", result);
+        let mut tool_index = HashMap::new();
+        tool_index.insert(
+            "fake__do_thing".to_string(),
+            (0usize, "do_thing".to_string()),
+        );
+        let mut server_index = HashMap::new();
+        server_index.insert("fake".to_string(), 0usize);
+        let registry = Arc::new(McpRegistry {
+            servers: vec![server],
+            tool_index,
+            server_index,
+        });
+
+        let security = Arc::new(zeroclaw_config::policy::SecurityPolicy {
+            workspace_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let def = crate::mcp_protocol::McpToolDef {
+            name: "do_thing".into(),
+            description: Some("does".into()),
+            input_schema: serde_json::json!({}),
+        };
+        let wrapper = McpToolWrapper::new("fake__do_thing".into(), def, registry, security);
+
+        let out = wrapper
+            .execute(serde_json::json!({}))
+            .await
+            .expect("execute is non-fatal");
+        assert!(out.success, "execute should succeed: {:?}", out.error);
+        let text = out.output.as_str();
+
+        // Every non-binary result surface is preserved.
+        assert!(text.contains("Here is your report."), "text lost: {text}");
+        assert!(text.contains("alpha-row"), "structuredContent lost: {text}");
+        assert!(text.contains("t-123"), "_meta lost: {text}");
+        // The base64 payload never reaches the model output.
+        assert!(
+            !text.contains(&pdf_b64),
+            "raw base64 leaked into model output"
+        );
+        // The blob is materialized only under {workspace}/uploads, with real bytes.
+        let files: Vec<_> = std::fs::read_dir(dir.path().join("uploads"))
+            .expect("uploads dir")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(files.len(), 1, "exactly one materialized file");
+        assert_eq!(
+            std::fs::read(files[0].path()).unwrap(),
+            b"%PDF-1.4 hello world"
+        );
     }
 
     /// Like `server_returning`, but with explicit advertised capabilities.
@@ -2257,6 +2591,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2412,8 +2747,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn dropping_stdio_registry_reaps_child_process() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
         use tokio::time::{Duration, sleep};
 
@@ -2432,10 +2765,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let server_path = temp.path().join("echo-mcp.sh");
         let pid_path = temp.path().join("echo-mcp.pid");
-        let mut script = std::fs::File::create(&server_path).expect("script");
-        script
-            .write_all(
-                br#"#!/bin/sh
+        write_script(
+            &server_path,
+            br#"#!/bin/sh
 echo "$$" > "$1"
 while IFS= read -r line; do
   case "$line" in
@@ -2449,25 +2781,24 @@ while IFS= read -r line; do
   esac
 done
 "#,
-            )
-            .expect("write script");
-        drop(script);
-        let mut perms = std::fs::metadata(&server_path)
-            .expect("metadata")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&server_path, perms).expect("chmod");
+        );
 
         let config = McpServerConfig {
             pinned_resources: Vec::new(),
             name: "echo".to_string(),
-            command: server_path.display().to_string(),
-            args: vec![pid_path.display().to_string()],
+            command: "/bin/sh".to_string(),
+            args: vec![
+                server_path.display().to_string(),
+                pid_path.display().to_string(),
+            ],
             env: std::collections::HashMap::default(),
             tool_timeout_secs: None,
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            tls_ca_cert_path: None,
+            max_response_bytes: None,
+            ..Default::default()
         };
 
         let registry = McpRegistry::connect_all(&[config])
@@ -2499,7 +2830,7 @@ done
         let script_path = temp.path().join("multiplex-mcp.sh");
         let first_received = temp.path().join("first-received.fifo");
         make_fifo(&first_received);
-        write_executable_script(
+        write_script(
             &script_path,
             br#"#!/bin/sh
 first_id=
@@ -2571,7 +2902,7 @@ done
         let effects = temp.path().join("effects.log");
         make_fifo(&effect_ready);
         make_fifo(&recovered);
-        write_executable_script(
+        write_script(
             &script_path,
             br#"#!/bin/sh
 printf '%s\n' "$$" >> "$3"
@@ -2666,7 +2997,7 @@ done
         let script_path = temp.path().join("queued-writer-mcp.sh");
         let requests = temp.path().join("requests.log");
         let generations = temp.path().join("generations.log");
-        write_executable_script(
+        write_script(
             &script_path,
             br#"#!/bin/sh
 printf '%s\n' "$$" >> "$2"
@@ -2833,23 +3164,41 @@ done
         }
     }
 
-    #[tokio::test]
-    async fn call_tool_recovers_stale_session_without_replaying_tool() {
-        use wiremock::matchers::{body_partial_json, method};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+    async fn assert_call_tool_replays_once_after_stale_session(stale_status: u16) {
+        use wiremock::matchers::{body_partial_json, header, method};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
         let server = MockServer::start().await;
 
-        // initialize → 200 + session header. Hit twice: initial connect plus the
-        // reconnect that follows the stale-session error.
+        // Both handshakes must start without a session id: the initial connect
+        // gets `sess-1`, the reconnect after the stale-session error gets
+        // `sess-2`. An initialize that still carries the expired id matches
+        // neither mock.
+        let no_session_header = |req: &Request| !req.headers.contains_key("Mcp-Session-Id");
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method": "initialize"})))
+            .and(no_session_header)
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("Mcp-Session-Id", "sess-1")
                     .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
             )
-            .expect(2)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "initialize"})))
+            .and(no_session_header)
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Mcp-Session-Id", "sess-2")
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
+            )
+            .with_priority(2)
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -2872,15 +3221,106 @@ done
             .mount(&server)
             .await;
 
-        // tools/call → 404 (stale session). Even though the response indicates
-        // a stale session, the request crossed the write boundary, so the
-        // client recovers the connection but does not replay the tool.
+        // tools/call → `stale_status` (stale session). The transport reads it,
+        // on a request that carried a session id, as a terminated session that
+        // did not execute the call: the client re-establishes the session and
+        // replays the call once.
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/call"})))
+            .and(header("Mcp-Session-Id", "sess-1"))
+            .respond_with(ResponseTemplate::new(stale_status))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // The replayed call (next request id) succeeds only on the fresh
+        // session; a replay that still carries `sess-1` is rejected again.
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/call", "id": 4})))
+            .and(header("Mcp-Session-Id", "sess-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "result": {"content": [{"type": "text", "text": "ok"}]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let srv = McpServer::connect(http_server_config(server.uri()))
+            .await
+            .expect("connect");
+        let result = srv
+            .call_tool("echo", json!({}))
+            .await
+            .expect("tool call is replayed on the re-established session");
+        assert_eq!(result["content"][0]["text"], "ok", "got: {result}");
+        assert_eq!(
+            *srv.epoch_gate.read().await,
+            1,
+            "session re-established once"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn call_tool_replays_once_after_stale_session() {
+        assert_call_tool_replays_once_after_stale_session(404).await;
+    }
+
+    /// 410 Gone is not part of the MCP session contract, but the transport
+    /// accepts it as the same stale-session signal, so it must take the same
+    /// replay path as 404.
+    #[tokio::test]
+    async fn call_tool_replays_once_after_gone_session() {
+        assert_call_tool_replays_once_after_stale_session(410).await;
+    }
+
+    #[tokio::test]
+    async fn call_tool_stale_session_replays_are_bounded() {
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        // Initial connect plus one re-handshake per replay
+        // (MAX_RECONNECT_ATTEMPTS = 2).
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "initialize"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Mcp-Session-Id", "sess-1")
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({"method": "notifications/initialized"}),
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/list"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"tools": [{"name": "echo", "description": "d", "inputSchema": {"type": "object"}}]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Every tools/call is rejected as a stale session: the first attempt
+        // plus two replays, then the error surfaces.
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method": "tools/call"})))
             .respond_with(ResponseTemplate::new(404))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .expect(1)
+            .expect(3)
             .mount(&server)
             .await;
 
@@ -2890,21 +3330,11 @@ done
         let error = srv
             .call_tool("echo", json!({}))
             .await
-            .expect_err("outcome-unknown tool call must not be replayed");
+            .expect_err("a session the server keeps rejecting must surface an error");
         assert!(
-            error.to_string().contains("request was not replayed"),
+            format!("{error:#}").contains("MCP session is stale (HTTP 404)"),
             "got: {error:#}"
         );
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if *srv.epoch_gate.read().await == 1 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("stale-session recovery did not complete");
         server.verify().await;
     }
 

@@ -1,22 +1,36 @@
 //! Per-(channel, peer) outbound pacing wrapper.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{Mutex, oneshot};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use zeroclaw_api::attribution::{Attributable, Role};
 use zeroclaw_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, ProgressEvent,
-    RoomCreationOptions, SendMessage,
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage,
+    ChannelModelPickerRequest, DraftProgress, PollRequest, ProgressEvent, RoomCreationOptions,
+    SendMessage,
 };
 use zeroclaw_config::schema::{DEFAULT_REPLY_QUEUE_DEPTH, HasReplyPacing, PACING_RECIPIENT_CAP};
 
+// Only ephemeral progress sends expire when their caller is dropped. Ordinary
+// messages retain their existing delivery contract even if their caller leaves.
+tokio::task_local! { static EPHEMERAL_PROGRESS: (); }
+
+pub(crate) async fn scope_progress_send<F: std::future::Future>(future: F) -> F::Output {
+    EPHEMERAL_PROGRESS.scope((), future).await
+}
+
 enum PacedOp {
-    /// A final outbound message. Dispatches to `inner.send`.
+    /// An ordinary outbound message. Dispatches to `inner.send`.
     Send(SendMessage),
+    /// A completed assistant response. Dispatches to `inner.send_final`.
+    SendFinal(SendMessage),
+    SendPoll(PollRequest),
     /// A terminal draft write. Dispatches to `inner.finalize_draft` so the
     /// channel edits the existing draft rather than posting a new message.
     FinalizeDraft {
@@ -31,7 +45,8 @@ impl PacedOp {
     /// The recipient key this op paces against.
     fn recipient(&self) -> &str {
         match self {
-            Self::Send(message) => &message.recipient,
+            Self::Send(message) | Self::SendFinal(message) => &message.recipient,
+            Self::SendPoll(poll) => &poll.recipient,
             Self::FinalizeDraft { recipient, .. } => recipient,
         }
     }
@@ -39,7 +54,15 @@ impl PacedOp {
     /// Character count of the payload, for the overflow-drop log.
     fn payload_chars(&self) -> usize {
         match self {
-            Self::Send(message) => message.content.chars().count(),
+            Self::Send(message) | Self::SendFinal(message) => message.content.chars().count(),
+            Self::SendPoll(poll) => {
+                poll.question.chars().count()
+                    + poll
+                        .options
+                        .iter()
+                        .map(|option| option.chars().count())
+                        .sum::<usize>()
+            }
             Self::FinalizeDraft { text, .. } => text.chars().count(),
         }
     }
@@ -48,6 +71,8 @@ impl PacedOp {
     async fn dispatch(self, inner: &Arc<dyn Channel>) -> Result<()> {
         match self {
             Self::Send(message) => inner.send(&message).await,
+            Self::SendFinal(message) => inner.send_final(&message).await,
+            Self::SendPoll(poll) => inner.send_poll(&poll).await,
             Self::FinalizeDraft {
                 recipient,
                 message_id,
@@ -69,6 +94,13 @@ struct PendingSend {
     /// the caller. The caller awaits this so a paced `send()` still
     /// returns the inner channel's result rather than swallowing it.
     reply: oneshot::Sender<Result<()>>,
+    expires_with_caller: bool,
+}
+
+impl PendingSend {
+    fn is_cancelled_poll(&self) -> bool {
+        matches!(self.op, PacedOp::SendPoll(_)) && self.reply.is_closed()
+    }
 }
 
 /// Per-recipient pacing state.
@@ -80,10 +112,19 @@ struct RecipientState {
     /// `true` while a worker task owns this recipient's queue. Prevents
     /// spawning a second worker for the same recipient.
     worker_running: bool,
-    in_flight: bool,
+    /// Live while an immediate-path send dispatches. The sender holds the
+    /// `Arc`, so a caller that drops `send` mid-dispatch (a notice timeout)
+    /// cannot leave the row marked in flight.
+    in_flight: Weak<()>,
     /// Sequence counter so the LRU eviction picks the least-recently-touched
     /// recipient when the cap is hit.
     last_touched: u64,
+}
+
+impl RecipientState {
+    fn in_flight(&self) -> bool {
+        self.in_flight.strong_count() > 0
+    }
 }
 
 pub struct PacedChannel {
@@ -127,7 +168,7 @@ impl RecipientMap {
         let victim = self
             .inner
             .iter()
-            .filter(|(_, s)| s.queue.is_empty() && !s.worker_running && !s.in_flight)
+            .filter(|(_, s)| s.queue.is_empty() && !s.worker_running && !s.in_flight())
             .min_by_key(|(_, s)| s.last_touched)
             .map(|(k, _)| k.clone());
         if let Some(key) = victim {
@@ -171,8 +212,9 @@ impl PacedChannel {
 
     async fn paced_dispatch(&self, op: PacedOp) -> Result<()> {
         let recipient_key = op.recipient().to_string();
+        let expires_with_caller = EPHEMERAL_PROGRESS.try_with(|_| ()).is_ok();
 
-        let decision: (Option<PacedOp>, Option<oneshot::Receiver<Result<()>>>, bool) = {
+        let (immediate, awaited) = {
             let mut map = self.recipients.lock().await;
             map.evict_if_over_cap();
             let now = Instant::now();
@@ -184,19 +226,41 @@ impl PacedChannel {
                     next_allowed_at: now,
                     queue: VecDeque::new(),
                     worker_running: false,
-                    in_flight: false,
+                    in_flight: Weak::new(),
                     last_touched: touch,
                 });
             state.last_touched = touch;
 
-            if state.queue.is_empty()
+            state
+                .queue
+                .retain(|pending| !(pending.expires_with_caller && pending.reply.is_closed()));
+            // A final/durable reply takes precedence over live best-effort
+            // notices from any conversation lane sharing this recipient.
+            if !expires_with_caller {
+                while let Some(superseded) = state
+                    .queue
+                    .iter()
+                    .position(|pending| pending.expires_with_caller)
+                    .and_then(|index| state.queue.remove(index))
+                {
+                    let _ = superseded.reply.send(Ok(()));
+                }
+            }
+            // A cancelled poll no longer needs a slot. Scan only on pressure.
+            if state.queue.len() >= self.queue_depth {
+                state.queue.retain(|pending| !pending.is_cancelled_poll());
+            }
+
+            let ready = !expires_with_caller
+                && state.queue.is_empty()
                 && !state.worker_running
-                && !state.in_flight
-                && now >= state.next_allowed_at
-            {
+                && !state.in_flight()
+                && now >= state.next_allowed_at;
+            if ready && !matches!(op, PacedOp::SendPoll(_)) {
                 state.next_allowed_at = now + self.min_interval;
-                state.in_flight = true;
-                (Some(op), None, false)
+                let dispatching = Arc::new(());
+                state.in_flight = Arc::downgrade(&dispatching);
+                (Some((op, dispatching)), None)
             } else if state.queue.len() >= self.queue_depth {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -211,20 +275,36 @@ impl PacedChannel {
                         })),
                     "paced channel queue full: dropping newest outbound message"
                 );
-                (None, None, false)
+                // The poll tool treats Ok as confirmation that the poll was posted.
+                if matches!(op, PacedOp::SendPoll(_)) {
+                    anyhow::bail!("paced channel queue full: native poll was not sent");
+                }
+                (None, None)
             } else {
                 let (tx, rx) = oneshot::channel();
-                state.queue.push_back(PendingSend { op, reply: tx });
-                let spawn = !state.worker_running;
-                if spawn {
+                let pending = PendingSend {
+                    op,
+                    reply: tx,
+                    expires_with_caller,
+                };
+                // The worker owns even a ready poll so dropping its caller
+                // during delivery cannot strand the recipient. Hand it to the
+                // worker directly, preserving the queue slots for waiters.
+                let first = if ready {
+                    Some(pending)
+                } else {
+                    state.queue.push_back(pending);
+                    None
+                };
+                if !state.worker_running {
                     state.worker_running = true;
+                    self.spawn_drain_worker(recipient_key.clone(), first);
                 }
-                (None, Some(rx), spawn)
+                (None, Some(rx))
             }
         };
 
-        let (immediate, awaited, spawn_worker) = decision;
-        if let Some(op) = immediate {
+        if let Some((op, dispatching)) = immediate {
             let result = op.dispatch(&self.inner).await;
             // Clear the in-flight marker under the lock. Sends that arrived
             // during this dispatch enqueued behind it (the `in_flight` gate);
@@ -232,7 +312,7 @@ impl PacedChannel {
             let spawn = {
                 let mut map = self.recipients.lock().await;
                 if let Some(state) = map.inner.get_mut(&recipient_key) {
-                    state.in_flight = false;
+                    state.in_flight = Weak::new();
                     let needs_worker = !state.queue.is_empty() && !state.worker_running;
                     if needs_worker {
                         state.worker_running = true;
@@ -242,15 +322,13 @@ impl PacedChannel {
                     false
                 }
             };
+            drop(dispatching);
             if spawn {
-                self.spawn_drain_worker(recipient_key);
+                self.spawn_drain_worker(recipient_key, None);
             }
             return result;
         }
         if let Some(rx) = awaited {
-            if spawn_worker {
-                self.spawn_drain_worker(recipient_key);
-            }
             return rx.await.unwrap_or_else(|_| {
                 Err(anyhow::Error::msg(
                     "paced channel worker dropped before send completed",
@@ -263,42 +341,48 @@ impl PacedChannel {
     /// Spawn the worker that drains a recipient's queue at the floor rate.
     /// One worker per recipient — re-entry is prevented by the
     /// `worker_running` flag held under the same lock that enqueues.
-    fn spawn_drain_worker(&self, recipient: String) {
+    fn spawn_drain_worker(&self, recipient: String, mut first: Option<PendingSend>) {
         let recipients = Arc::clone(&self.recipients);
         let inner = Arc::clone(&self.inner);
         let min_interval = self.min_interval;
         zeroclaw_spawn::spawn!(async move {
             loop {
-                // Wait until the floor has elapsed for this recipient.
-                let sleep_for = {
-                    let map = recipients.lock().await;
-                    let Some(state) = map.inner.get(&recipient) else {
-                        return;
-                    };
-                    state
-                        .next_allowed_at
-                        .saturating_duration_since(Instant::now())
-                };
-                if !sleep_for.is_zero() {
-                    tokio::time::sleep(sleep_for).await;
-                }
-
-                // Pop the next pending send, release the lock before
-                // awaiting the actual wire call. Re-stamp the floor based
-                // on when we dispatched.
-                let pending = {
+                let PendingSend {
+                    op,
+                    mut reply,
+                    expires_with_caller,
+                } = {
                     let mut map = recipients.lock().await;
                     let Some(state) = map.inner.get_mut(&recipient) else {
                         return;
                     };
-                    if state.queue.is_empty() {
+                    state.queue.retain(|pending| {
+                        !(pending.expires_with_caller && pending.reply.is_closed())
+                    });
+                    let now = Instant::now();
+                    let deadline = state.next_allowed_at;
+                    if (first.is_some() || !state.queue.is_empty()) && now < deadline {
+                        drop(map);
+                        tokio::time::sleep_until(deadline).await;
+                        continue;
+                    }
+                    let Some(pending) = first.take().or_else(|| state.queue.pop_front()) else {
                         state.worker_running = false;
                         return;
+                    };
+                    if pending.is_cancelled_poll() {
+                        continue;
                     }
-                    state.next_allowed_at = Instant::now() + min_interval;
-                    state.queue.pop_front()
+                    state.next_allowed_at = now + min_interval;
+                    pending
                 };
-                if let Some(PendingSend { op, reply }) = pending {
+                if expires_with_caller {
+                    tokio::select! {
+                        biased;
+                        _ = reply.closed() => {},
+                        result = op.dispatch(&inner) => { let _ = reply.send(result); }
+                    }
+                } else {
                     let result = op.dispatch(&inner).await;
                     let _ = reply.send(result);
                 }
@@ -331,6 +415,11 @@ impl Channel for PacedChannel {
         self.paced_dispatch(PacedOp::Send(message.clone())).await
     }
 
+    async fn send_final(&self, message: &SendMessage) -> Result<()> {
+        self.paced_dispatch(PacedOp::SendFinal(message.clone()))
+            .await
+    }
+
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
         self.inner.listen(tx).await
     }
@@ -339,8 +428,33 @@ impl Channel for PacedChannel {
         self.inner.health_check().await
     }
 
+    /// The picker is an interactive control surface, not paced outbound
+    /// traffic. Without this forward the trait default's `Ok(false)` would
+    /// silently swallow the picker whenever pacing wraps the channel.
+    async fn present_model_picker(&self, request: &ChannelModelPickerRequest) -> Result<bool> {
+        self.inner.present_model_picker(request).await
+    }
+
+    /// Forward the inner channel's passive observation.
+    ///
+    /// Without this the trait default (`None`) answers for the wrapper, and a
+    /// supervisor reads "no signal" for a channel that does have one. Pacing is
+    /// a delivery concern; it says nothing about whether the listener is
+    /// reaching the service.
+    fn listener_health(&self) -> Option<zeroclaw_api::channel::ListenerHealth> {
+        self.inner.listener_health()
+    }
+
     async fn start_typing(&self, recipient: &str) -> Result<()> {
         self.inner.start_typing(recipient).await
+    }
+
+    fn set_cancel_token(&self, token: CancellationToken) {
+        self.inner.set_cancel_token(token);
+    }
+
+    fn uses_cancel_token(&self) -> bool {
+        self.inner.uses_cancel_token()
     }
 
     async fn stop_typing(&self, recipient: &str) -> Result<()> {
@@ -355,8 +469,18 @@ impl Channel for PacedChannel {
         self.inner.supports_multi_message_streaming()
     }
 
+    fn supports_turn_flush_narration(&self) -> bool {
+        self.inner.supports_turn_flush_narration()
+    }
+
     fn multi_message_delay_ms(&self) -> u64 {
         self.inner.multi_message_delay_ms()
+    }
+
+    async fn multi_message_confirmed_offset(&self, recipient: &str, message_id: &str) -> usize {
+        self.inner
+            .multi_message_confirmed_offset(recipient, message_id)
+            .await
     }
 
     async fn send_draft(&self, message: &SendMessage) -> Result<Option<String>> {
@@ -380,6 +504,30 @@ impl Channel for PacedChannel {
             .await
     }
 
+    async fn update_draft_progress_batch(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        texts: &[String],
+    ) -> Result<()> {
+        self.inner
+            .update_draft_progress_batch(recipient, message_id, texts)
+            .await
+    }
+
+    async fn update_typed_draft_progress_batch(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        progress: &[DraftProgress],
+    ) -> Result<()> {
+        // Draft progress bypasses outbound reply pacing, but source identity
+        // must survive this wrapper for channels that coalesce by semantic kind.
+        self.inner
+            .update_typed_draft_progress_batch(recipient, message_id, progress)
+            .await
+    }
+
     async fn update_draft_lifecycle(
         &self,
         recipient: &str,
@@ -388,6 +536,23 @@ impl Channel for PacedChannel {
     ) -> Result<()> {
         self.inner
             .update_draft_lifecycle(recipient, message_id, event)
+            .await
+    }
+
+    async fn flush_draft_turn(&self, recipient: &str, message_id: &str, text: &str) -> Result<()> {
+        self.inner
+            .flush_draft_turn(recipient, message_id, text)
+            .await
+    }
+
+    async fn discard_draft_turn(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        self.inner
+            .discard_draft_turn(recipient, message_id, text)
             .await
     }
 
@@ -448,6 +613,25 @@ impl Channel for PacedChannel {
         self.inner.invite_user(room_id, user_id).await
     }
 
+    fn supports_native_polls(&self) -> bool {
+        self.inner.supports_native_polls()
+    }
+
+    async fn send_poll(&self, poll: &PollRequest) -> Result<()> {
+        if !self.inner.supports_native_polls() {
+            return self.inner.send_poll(poll).await;
+        }
+        self.paced_dispatch(PacedOp::SendPoll(poll.clone())).await
+    }
+
+    /// Must be forwarded explicitly: the trait default returns `None`, so
+    /// without this every channel wrapped here would report that it supplies no
+    /// room context, no matter what the inner channel knows. Pacing concerns
+    /// outbound sends only and has no opinion about a room's description.
+    fn room_context(&self, room_id: &str) -> Option<zeroclaw_api::channel::ChannelRoomContext> {
+        self.inner.room_context(room_id)
+    }
+
     async fn request_approval(
         &self,
         recipient: &str,
@@ -466,6 +650,17 @@ impl Channel for PacedChannel {
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         self.inner
             .request_approval_attributed(recipient, request)
+            .await
+    }
+
+    async fn request_approval_attributed_with_timeout(
+        &self,
+        recipient: &str,
+        request: &ChannelApprovalRequest,
+        timeout: Duration,
+    ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        self.inner
+            .request_approval_attributed_with_timeout(recipient, request, timeout)
             .await
     }
 
@@ -494,19 +689,34 @@ impl Channel for PacedChannel {
     fn supports_free_form_ask(&self) -> bool {
         self.inner.supports_free_form_ask()
     }
+
+    /// A question waits for a person, so it is not paced, like `request_choice`.
+    fn supports_request_answer(&self) -> bool {
+        self.inner.supports_request_answer()
+    }
+
+    async fn request_answer(
+        &self,
+        question: &str,
+        choices: &[String],
+        timeout: Duration,
+    ) -> Result<zeroclaw_api::channel::AskOutcome> {
+        self.inner.request_answer(question, choices, timeout).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use zeroclaw_api::channel::DraftProgressKind;
 
     /// Minimal `HasReplyPacing` for tests so we can construct pacing
     /// configs without dragging a full `*Config` literal into every
     /// case. Mirrors the production trait shape exactly.
-    struct PacingFixture {
-        interval_secs: u64,
-        depth: u16,
+    pub(super) struct PacingFixture {
+        pub(super) interval_secs: u64,
+        pub(super) depth: u16,
     }
     impl HasReplyPacing for PacingFixture {
         fn reply_min_interval_secs(&self) -> u64 {
@@ -519,6 +729,7 @@ mod tests {
 
     struct CountingChannel {
         sends: AtomicUsize,
+        final_sends: AtomicUsize,
         finalize_drafts: AtomicUsize,
     }
 
@@ -541,6 +752,10 @@ mod tests {
             self.sends.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+        async fn send_final(&self, _message: &SendMessage) -> Result<()> {
+            self.final_sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
         async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
             Ok(())
         }
@@ -559,9 +774,80 @@ mod tests {
         }
     }
 
+    struct BatchProgressChannel {
+        progress_updates: AtomicUsize,
+        batch_updates: AtomicUsize,
+        typed_batch_updates: AtomicUsize,
+        typed_kinds: std::sync::Mutex<Vec<DraftProgressKind>>,
+    }
+
+    impl Attributable for BatchProgressChannel {
+        fn role(&self) -> Role {
+            Role::Channel(zeroclaw_api::attribution::ChannelKind::Matrix)
+        }
+        fn alias(&self) -> &str {
+            "batch-progress"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for BatchProgressChannel {
+        fn name(&self) -> &str {
+            "batch-progress"
+        }
+        async fn send(&self, _message: &SendMessage) -> Result<()> {
+            Ok(())
+        }
+        async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+            Ok(())
+        }
+        async fn update_draft_progress(
+            &self,
+            _recipient: &str,
+            _message_id: &str,
+            _text: &str,
+        ) -> Result<()> {
+            self.progress_updates.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn update_draft_progress_batch(
+            &self,
+            _recipient: &str,
+            _message_id: &str,
+            _texts: &[String],
+        ) -> Result<()> {
+            self.batch_updates.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn update_typed_draft_progress_batch(
+            &self,
+            _recipient: &str,
+            _message_id: &str,
+            progress: &[DraftProgress],
+        ) -> Result<()> {
+            self.typed_batch_updates.fetch_add(1, Ordering::SeqCst);
+            // Capture only the semantic contract under test; display text is
+            // independently covered by the legacy batch delegation test.
+            *self.typed_kinds.lock().expect("typed kinds lock") =
+                progress.iter().map(|entry| entry.kind).collect();
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct PollGate {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[derive(Default)]
     struct RoomManagementChannel {
         creates: AtomicUsize,
         invites: AtomicUsize,
+        sends: AtomicUsize,
+        polls: AtomicUsize,
+        reject_polls: bool,
+        poll_gate: Option<PollGate>,
     }
 
     impl Attributable for RoomManagementChannel {
@@ -579,6 +865,7 @@ mod tests {
             "room-management"
         }
         async fn send(&self, _message: &SendMessage) -> Result<()> {
+            self.sends.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
@@ -595,12 +882,172 @@ mod tests {
             self.invites.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+        fn supports_native_polls(&self) -> bool {
+            true
+        }
+        async fn send_poll(&self, poll: &zeroclaw_api::channel::PollRequest) -> Result<()> {
+            assert_eq!(poll.question, "Which tasting slot?");
+            if let Some(gate) = &self.poll_gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!self.reject_polls, "inner channel rejected the poll");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn final_reply_supersedes_another_lanes_live_progress() {
+        for depth in [1, 16] {
+            assert_final_reply_supersedes_live_progress(depth).await;
+        }
+    }
+
+    async fn assert_final_reply_supersedes_live_progress(queue_depth: usize) {
+        let inner = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+        });
+        let paced = Arc::new(PacedChannel {
+            inner: inner.clone(),
+            min_interval: Duration::from_millis(80),
+            queue_depth,
+            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+        });
+        paced
+            .send(&SendMessage::new("initial", "peer"))
+            .await
+            .unwrap();
+        let notice_channel = paced.clone();
+        let notice = zeroclaw_spawn::spawn!(async move {
+            scope_progress_send(notice_channel.send(&SendMessage::new("progress", "peer"))).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !paced.recipients.lock().await.inner["peer"].queue.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("send was not queued");
+        paced
+            .send_final(&SendMessage::new("final", "peer"))
+            .await
+            .unwrap();
+        notice.await.unwrap().unwrap();
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.final_sends.load(Ordering::SeqCst), 1);
+        // A discarded notice must not reserve another pacing interval.
+        assert!(paced.recipients.lock().await.inner["peer"].queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_progress_does_not_send_or_delay_final_reply() {
+        let inner = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+        });
+        let paced = Arc::new(PacedChannel {
+            inner: inner.clone(),
+            min_interval: Duration::from_millis(80),
+            queue_depth: 8,
+            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+        });
+        paced
+            .send(&SendMessage::new("initial", "peer"))
+            .await
+            .unwrap();
+        let notice_channel = paced.clone();
+        let notice = zeroclaw_spawn::spawn!(async move {
+            scope_progress_send(notice_channel.send(&SendMessage::new("progress", "peer"))).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !paced.recipients.lock().await.inner["peer"].queue.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("send was not queued");
+        notice.abort();
+        let _ = notice.await;
+        paced
+            .send_final(&SendMessage::new("final", "peer"))
+            .await
+            .unwrap();
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.final_sends.load(Ordering::SeqCst), 1);
+        // A discarded notice must not reserve another pacing interval.
+        assert!(paced.recipients.lock().await.inner["peer"].queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn timed_out_progress_expires_but_cancelled_ordinary_send_still_delivers() {
+        let inner = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+        });
+        let paced = Arc::new(PacedChannel {
+            inner: inner.clone(),
+            min_interval: Duration::from_millis(80),
+            queue_depth: 8,
+            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+        });
+        paced
+            .send(&SendMessage::new("initial", "peer"))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                scope_progress_send(paced.send(&SendMessage::new("progress", "peer")))
+            )
+            .await
+            .is_err()
+        );
+        let ordinary_channel = paced.clone();
+        let ordinary = zeroclaw_spawn::spawn!(async move {
+            ordinary_channel
+                .send(&SendMessage::new("ordinary", "peer"))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if paced.recipients.lock().await.inner["peer"]
+                    .queue
+                    .iter()
+                    .any(|p| !p.expires_with_caller)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("send was not queued");
+        ordinary.abort();
+        let _ = ordinary.await;
+        paced
+            .send_final(&SendMessage::new("final", "peer"))
+            .await
+            .unwrap();
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 2);
+        assert_eq!(inner.final_sends.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn zero_interval_is_passthrough() {
         let inner = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
         });
         let cfg = PacingFixture {
@@ -618,6 +1065,7 @@ mod tests {
     async fn first_send_records_recipient_state() {
         let counting = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
         });
         let inner: Arc<dyn Channel> = counting.clone();
@@ -645,6 +1093,7 @@ mod tests {
     async fn different_recipients_track_state_independently() {
         let counting = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
         });
         let inner: Arc<dyn Channel> = counting.clone();
@@ -674,6 +1123,7 @@ mod tests {
     async fn small_interval_sleeps_long_enough_between_repeats() {
         let counting = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
         });
         let inner: Arc<dyn Channel> = counting.clone();
@@ -703,6 +1153,7 @@ mod tests {
     async fn queue_overflow_drops_newest_and_warns() {
         let counting = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
         });
         let inner: Arc<dyn Channel> = counting.clone();
@@ -758,6 +1209,7 @@ mod tests {
     async fn finalize_draft_dispatches_to_inner_finalize_not_send() {
         let counting = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
         });
         let inner: Arc<dyn Channel> = counting.clone();
@@ -787,9 +1239,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_response_dispatches_to_inner_send_final_not_send() {
+        let counting = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+        });
+        let inner: Arc<dyn Channel> = counting.clone();
+        let cfg = PacingFixture {
+            interval_secs: 3600,
+            depth: 4,
+        };
+        let paced = PacedChannel::wrap(inner, &cfg);
+        paced
+            .send_final(&SendMessage::new("final text", "alice"))
+            .await
+            .unwrap();
+
+        assert_eq!(counting.final_sends.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            counting.sends.load(Ordering::SeqCst),
+            0,
+            "final response policy must survive the pacing wrapper"
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_batch_delegates_without_falling_back_to_individual_updates() {
+        let batch_progress = Arc::new(BatchProgressChannel {
+            progress_updates: AtomicUsize::new(0),
+            batch_updates: AtomicUsize::new(0),
+            typed_batch_updates: AtomicUsize::new(0),
+            typed_kinds: std::sync::Mutex::new(Vec::new()),
+        });
+        let inner: Arc<dyn Channel> = batch_progress.clone();
+        let cfg = PacingFixture {
+            interval_secs: 3600,
+            depth: 4,
+        };
+        let paced = PacedChannel::wrap(inner, &cfg);
+        let progress = vec!["tool started".to_string(), "tool completed".to_string()];
+
+        paced
+            .update_draft_progress_batch("alice", "msg-1", &progress)
+            .await
+            .unwrap();
+
+        assert_eq!(batch_progress.batch_updates.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            batch_progress.progress_updates.load(Ordering::SeqCst),
+            0,
+            "the pacing wrapper must retain an inner channel's coalesced progress batch",
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_progress_batch_preserves_source_kind_through_pacing_wrapper() {
+        let batch_progress = Arc::new(BatchProgressChannel {
+            progress_updates: AtomicUsize::new(0),
+            batch_updates: AtomicUsize::new(0),
+            typed_batch_updates: AtomicUsize::new(0),
+            typed_kinds: std::sync::Mutex::new(Vec::new()),
+        });
+        let inner: Arc<dyn Channel> = batch_progress.clone();
+        let cfg = PacingFixture {
+            interval_secs: 3600,
+            depth: 4,
+        };
+        let paced = PacedChannel::wrap(inner, &cfg);
+        let progress = vec![
+            DraftProgress::status("Thinking..."),
+            DraftProgress::reasoning("Thinking..."),
+        ];
+
+        paced
+            .update_typed_draft_progress_batch("alice", "msg-1", &progress)
+            .await
+            .unwrap();
+
+        assert_eq!(batch_progress.typed_batch_updates.load(Ordering::SeqCst), 1);
+        assert_eq!(batch_progress.batch_updates.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *batch_progress.typed_kinds.lock().expect("typed kinds lock"),
+            vec![DraftProgressKind::Status, DraftProgressKind::Reasoning]
+        );
+    }
+
+    #[tokio::test]
     async fn queued_finalize_draft_preserves_op_through_worker() {
         let counting = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
             finalize_drafts: AtomicUsize::new(0),
         });
         let inner: Arc<dyn Channel> = counting.clone();
@@ -823,10 +1363,7 @@ mod tests {
 
     #[tokio::test]
     async fn room_management_forwards_to_inner_channel() {
-        let counting = Arc::new(RoomManagementChannel {
-            creates: AtomicUsize::new(0),
-            invites: AtomicUsize::new(0),
-        });
+        let counting = Arc::new(RoomManagementChannel::default());
         let inner: Arc<dyn Channel> = counting.clone();
         let cfg = PacingFixture {
             interval_secs: 3600,
@@ -850,10 +1387,276 @@ mod tests {
         assert_eq!(counting.invites.load(Ordering::SeqCst), 1);
     }
 
+    /// A multi-message-streaming channel that reports a fixed nonzero
+    /// confirmed-delivery offset, so the test can prove the paced wrapper
+    /// forwards the query instead of falling back to the trait default of 0.
+    struct ConfirmedOffsetChannel {
+        confirmed_offset: usize,
+    }
+
+    impl Attributable for ConfirmedOffsetChannel {
+        fn role(&self) -> Role {
+            Role::Channel(zeroclaw_api::attribution::ChannelKind::Matrix)
+        }
+        fn alias(&self) -> &str {
+            "confirmed-offset"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for ConfirmedOffsetChannel {
+        fn name(&self) -> &str {
+            "confirmed-offset"
+        }
+        async fn send(&self, _message: &SendMessage) -> Result<()> {
+            Ok(())
+        }
+        async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+            Ok(())
+        }
+        fn supports_multi_message_streaming(&self) -> bool {
+            true
+        }
+        async fn multi_message_confirmed_offset(
+            &self,
+            _recipient: &str,
+            _message_id: &str,
+        ) -> usize {
+            self.confirmed_offset
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_message_confirmed_offset_forwards_to_inner_channel() {
+        let inner: Arc<dyn Channel> = Arc::new(ConfirmedOffsetChannel {
+            confirmed_offset: 42,
+        });
+        let cfg = PacingFixture {
+            interval_secs: 3600,
+            depth: 4,
+        };
+        let paced = PacedChannel::wrap(inner, &cfg);
+
+        assert!(paced.supports_multi_message_streaming());
+        assert_eq!(
+            paced
+                .multi_message_confirmed_offset("alice", "draft-1")
+                .await,
+            42,
+            "paced wrapper must report the inner channel's confirmed offset, not the trait default of 0",
+        );
+    }
+
+    /// Without the forwarding overrides the wrapper would report that no
+    /// channel posts native polls, and every poll would silently become text.
+    #[tokio::test]
+    async fn native_polls_reach_the_inner_channel() {
+        let counting = Arc::new(RoomManagementChannel::default());
+        let inner: Arc<dyn Channel> = counting.clone();
+        let paced = PacedChannel::wrap(
+            inner,
+            &PacingFixture {
+                interval_secs: 3600,
+                depth: 4,
+            },
+        );
+
+        assert!(paced.supports_native_polls());
+        paced
+            .send_poll(&zeroclaw_api::channel::PollRequest::new(
+                "15550001111",
+                "Which tasting slot?",
+                vec!["Friday".into(), "Saturday".into()],
+            ))
+            .await
+            .expect("the inner channel accepts the poll");
+        assert_eq!(counting.polls.load(Ordering::SeqCst), 1);
+    }
+
+    fn tasting_poll() -> PollRequest {
+        PollRequest::new(
+            "recipient",
+            "Which tasting slot?",
+            vec!["Friday".into(), "Saturday".into()],
+        )
+    }
+
+    fn paced_poll_channel(inner: &Arc<RoomManagementChannel>, depth: u16) -> Arc<dyn Channel> {
+        PacedChannel::wrap(
+            inner.clone(),
+            &PacingFixture {
+                interval_secs: 1,
+                depth,
+            },
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_queued_poll_frees_capacity_without_delaying_neighbors() {
+        let inner = Arc::new(RoomManagementChannel::default());
+        let paced = paced_poll_channel(&inner, 2);
+        let poll = tasting_poll();
+        let message = SendMessage::new("message", "recipient");
+        paced.send(&message).await.unwrap();
+
+        let mut cancelled = paced.send_poll(&poll);
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        let mut queued_message = paced.send(&message);
+        assert!(futures_util::poll!(&mut queued_message).is_pending());
+        drop(cancelled);
+        // Unlike native polls, queued messages keep their delivery semantics
+        // even if the sender stops waiting for the result.
+        drop(queued_message);
+        let mut live = paced.send_poll(&poll);
+        assert!(
+            futures_util::poll!(&mut live).is_pending(),
+            "the cancelled poll must free its queue slot"
+        );
+
+        tokio::time::timeout(Duration::from_millis(2500), live)
+            .await
+            .expect("the live poll gets the slot after the message")
+            .unwrap();
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 2);
+        assert_eq!(inner.polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_queued_poll_is_never_posted_and_leaves_the_recipient_idle() {
+        let inner = Arc::new(RoomManagementChannel::default());
+        let paced = paced_poll_channel(&inner, 1);
+        let poll = tasting_poll();
+        paced
+            .send(&SendMessage::new("message", "recipient"))
+            .await
+            .unwrap();
+
+        let mut queued = paced.send_poll(&poll);
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        drop(queued);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(inner.polls.load(Ordering::SeqCst), 0);
+        tokio::time::timeout(Duration::from_millis(100), paced.send_poll(&poll))
+            .await
+            .expect("cancellation must not reserve another pacing interval")
+            .unwrap();
+        assert_eq!(inner.polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_caller_of_in_flight_first_poll_leaves_recipient_available() {
+        let inner = Arc::new(RoomManagementChannel {
+            poll_gate: Some(PollGate::default()),
+            ..Default::default()
+        });
+        let paced = paced_poll_channel(&inner, 1);
+        let poll = tasting_poll();
+        let message = SendMessage::new("message", "recipient");
+        let mut first = paced.send_poll(&poll);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut waiting = paced.send(&message);
+        assert!(
+            futures_util::poll!(&mut waiting).is_pending(),
+            "the in-flight poll leaves the queue slot available"
+        );
+        assert!(
+            paced
+                .send_poll(&poll)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("queue full")
+        );
+
+        let gate = inner.poll_gate.as_ref().unwrap();
+        gate.started.notified().await;
+        drop(first);
+        gate.release.notify_one();
+        waiting.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            matches!(
+                futures_util::poll!(paced.send(&message)),
+                std::task::Poll::Ready(Ok(()))
+            ),
+            "a finished poll must release the recipient for an immediate send"
+        );
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 2);
+        assert_eq!(inner.polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_poll_waits_behind_queued_message_and_returns_delivery_result() {
+        let inner = Arc::new(RoomManagementChannel {
+            reject_polls: true,
+            ..Default::default()
+        });
+        let paced = paced_poll_channel(&inner, 2);
+        let message = SendMessage::new("message", "recipient");
+        let poll = tasting_poll();
+
+        paced.send(&message).await.unwrap();
+        let mut queued_message = paced.send(&message);
+        assert!(futures_util::poll!(&mut queued_message).is_pending());
+        let mut queued_poll = paced.send_poll(&poll);
+        assert!(futures_util::poll!(&mut queued_poll).is_pending());
+
+        // Both queue slots are occupied. A dropped poll must report failure.
+        let dropped = paced.send_poll(&poll).await.unwrap_err();
+        assert!(dropped.to_string().contains("queue full"));
+
+        let before_floor = Duration::from_millis(999);
+        assert!(
+            tokio::time::timeout(before_floor, &mut queued_message)
+                .await
+                .is_err()
+        );
+        queued_message.await.unwrap();
+        assert_eq!(inner.polls.load(Ordering::SeqCst), 0);
+        assert!(
+            tokio::time::timeout(before_floor, &mut queued_poll)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            queued_poll.await.unwrap_err().to_string(),
+            "inner channel rejected the poll"
+        );
+        assert_eq!(inner.polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unsupported_polls_keep_the_inner_error_without_waiting_for_pacing() {
+        let inner = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+        });
+        let paced = PacedChannel::wrap(
+            inner,
+            &PacingFixture {
+                interval_secs: 3600,
+                depth: 1,
+            },
+        );
+        paced
+            .send(&SendMessage::new("message", "recipient"))
+            .await
+            .unwrap();
+        let poll = zeroclaw_api::channel::PollRequest::new("recipient", "Question?", vec![]);
+        assert!(!paced.supports_native_polls());
+        let result = futures_util::poll!(paced.send_poll(&poll));
+        assert!(
+            matches!(result, std::task::Poll::Ready(Err(error)) if error.to_string() == "channel does not support native polls")
+        );
+    }
+
     /// A channel whose `send` blocks until the test releases a gate, so the
     /// test can hold an immediate-path dispatch in flight and race a second
     /// send against it.
     struct GatedChannel {
+        /// Calls into `send`, counted before the gate.
+        calls: AtomicUsize,
         sends: AtomicUsize,
         gate: tokio::sync::Semaphore,
     }
@@ -873,6 +1676,7 @@ mod tests {
             "gated"
         }
         async fn send(&self, _message: &SendMessage) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             // Block until the test grants a permit, then count the send.
             let permit = self.gate.acquire().await.unwrap();
             permit.forget();
@@ -884,16 +1688,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_immediate_send_forces_concurrent_send_to_enqueue() {
         let gated = Arc::new(GatedChannel {
+            calls: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
             gate: tokio::sync::Semaphore::new(0),
         });
         let inner: Arc<dyn Channel> = gated.clone();
-        // Sub-second floor: by the time the second send arrives the floor has
-        // already elapsed, so only the `in_flight` marker — not the floor —
-        // can keep the second send off the immediate path.
         let cfg = PacingFixture {
             interval_secs: 1,
             depth: 4,
@@ -905,29 +1707,23 @@ mod tests {
         let a = zeroclaw_spawn::spawn!(async move {
             paced_a.send(&SendMessage::new("a", "alice")).await.unwrap();
         });
-        // Wait until A is parked inside inner.send (in flight).
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(
-            gated.sends.load(Ordering::SeqCst),
-            0,
-            "A is gated; no send has completed yet",
-        );
+        // Let A park inside inner.send and the 1 s floor pass, so only the
+        // `in_flight` marker, not the floor, can keep B off the immediate path.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(gated.calls.load(Ordering::SeqCst), 1, "A is in flight");
 
-        // Send B races in while A is in flight and the floor has elapsed.
-        let paced_b = Arc::clone(&paced);
-        let b = zeroclaw_spawn::spawn!(async move {
-            paced_b.send(&SendMessage::new("b", "alice")).await.unwrap();
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // B must have enqueued, not dispatched: still zero completed sends and
-        // nothing new reached the inner channel while A holds the gate.
+        // B arrives while A is in flight. Polled once, before its drain worker
+        // can run, it must have enqueued rather than called the inner channel.
+        let message_b = SendMessage::new("b", "alice");
+        let mut b = paced.send(&message_b);
+        assert!(futures_util::poll!(&mut b).is_pending());
         assert_eq!(
-            gated.sends.load(Ordering::SeqCst),
-            0,
+            gated.calls.load(Ordering::SeqCst),
+            1,
             "B must enqueue behind the in-flight A, not take a second immediate path",
         );
 
-        // Release both: A completes, then the worker drains B at the floor.
+        // Release both permits and verify that both sends complete.
         gated.gate.add_permits(2);
         a.await.unwrap();
         b.await.unwrap();
@@ -936,5 +1732,142 @@ mod tests {
             2,
             "both sends eventually dispatch exactly once each",
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_immediate_send_leaves_the_recipient_available() {
+        let gated = Arc::new(GatedChannel {
+            calls: AtomicUsize::new(0),
+            sends: AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let inner: Arc<dyn Channel> = gated.clone();
+        let paced = PacedChannel::wrap(
+            inner,
+            &PacingFixture {
+                interval_secs: 1,
+                depth: 4,
+            },
+        );
+        let message = SendMessage::new("notice", "alice");
+
+        // The caller stops waiting while the immediate dispatch is still inside
+        // inner.send, as the orchestrator's notice timeout does.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), paced.send(&message))
+                .await
+                .is_err()
+        );
+
+        gated.gate.add_permits(1);
+        assert!(
+            matches!(
+                futures_util::poll!(paced.send(&message)),
+                std::task::Poll::Ready(Ok(()))
+            ),
+            "a dropped send must not leave the recipient marked in flight"
+        );
+        assert_eq!(gated.sends.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// The wrapper must not swallow capabilities the inner channel implements.
+///
+/// `PacedChannel` wraps every registered channel, so any `Channel` method it
+/// forgets to forward silently falls back to the trait default for the whole
+/// deployment. That is how `room_context` shipped broken: Mattermost
+/// implemented it, the wrapper did not forward it, and the runtime saw the
+/// default `None` with nothing logged and nothing failing.
+#[cfg(test)]
+mod forwarding_tests {
+    use super::tests::PacingFixture;
+    use super::*;
+    use zeroclaw_api::channel::{AskOutcome, ChannelRoomContext};
+
+    struct ContextChannel;
+
+    impl Attributable for ContextChannel {
+        fn role(&self) -> Role {
+            Role::Channel(zeroclaw_api::attribution::ChannelKind::Cli)
+        }
+        fn alias(&self) -> &str {
+            "context"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for ContextChannel {
+        fn name(&self) -> &str {
+            "context"
+        }
+        async fn send(&self, _message: &SendMessage) -> Result<()> {
+            Ok(())
+        }
+        async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+            Ok(())
+        }
+        fn room_context(&self, room_id: &str) -> Option<ChannelRoomContext> {
+            (room_id == "room1").then(|| ChannelRoomContext {
+                purpose: Some("Arch packaging".to_string()),
+            })
+        }
+        fn supports_request_answer(&self) -> bool {
+            true
+        }
+        async fn request_answer(
+            &self,
+            question: &str,
+            choices: &[String],
+            timeout: Duration,
+        ) -> Result<AskOutcome> {
+            Ok(AskOutcome::Answered(format!(
+                "{question}|{}|{}",
+                choices.join(","),
+                timeout.as_secs()
+            )))
+        }
+    }
+
+    /// A non-zero interval is required: `wrap` deliberately returns the inner
+    /// `Arc` unchanged when pacing is off, so a zero-interval fixture would
+    /// test the inner channel directly and prove nothing about forwarding.
+    fn paced(inner: ContextChannel) -> Arc<dyn Channel> {
+        let cfg = PacingFixture {
+            interval_secs: 1,
+            depth: 4,
+        };
+        PacedChannel::wrap(Arc::new(inner), &cfg)
+    }
+
+    /// The inner channel's answer must survive the wrapper.
+    #[test]
+    fn room_context_is_forwarded_to_the_inner_channel() {
+        let wrapped = paced(ContextChannel);
+        assert_eq!(
+            wrapped
+                .room_context("room1")
+                .and_then(|context| context.purpose)
+                .as_deref(),
+            Some("Arch packaging"),
+            "the wrapper must not answer for the inner channel"
+        );
+    }
+
+    /// And a genuine `None` must still be a `None`, so the test above cannot
+    /// pass by the wrapper inventing context of its own.
+    #[test]
+    fn unknown_room_still_reports_no_context() {
+        assert!(paced(ContextChannel).room_context("other").is_none());
+    }
+
+    #[tokio::test]
+    async fn request_answer_is_forwarded_to_the_inner_channel() {
+        let wrapped = paced(ContextChannel);
+        assert!(wrapped.supports_request_answer());
+        let outcome = wrapped
+            .request_answer("Pick", &["A".to_string()], Duration::from_secs(7))
+            .await
+            .expect("the inner channel answers");
+        assert_eq!(outcome, AskOutcome::Answered("Pick|A|7".to_string()));
     }
 }

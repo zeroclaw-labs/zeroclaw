@@ -41,7 +41,7 @@ Routine English docs PRs may defer broad `.po` churn to a focused follow-up. Inc
 
 ## Filling app strings (Fluent)
 
-App strings live in `crates/zeroclaw-runtime/locales/`. English is the source of truth and is embedded at compile time.
+App strings live in `crates/zeroclaw-i18n/locales/`. English is the source of truth and is embedded at compile time.
 
 > **Runtime loading boundary.**
 >
@@ -89,7 +89,10 @@ An unknown `--catalog` value errors with the valid choices.
 
 ## zerocode strings (Fluent, independent)
 
-`apps/zerocode` carries its own self-contained Fluent setup, separate from the runtime catalogues above. The TUI is intentionally decoupled from the rest of the workspace: it has no `zeroclaw-*` crate dependency, and its strings live next to its source rather than under `zeroclaw-runtime/locales/`.
+`apps/zerocode` carries its own self-contained Fluent setup, separate from the
+runtime catalogues above. The TUI depends only on shared boundary types from
+`zeroclaw-api`, never runtime/config/channel/tool implementations, and its
+strings live next to its source rather than under `zeroclaw-runtime/locales/`.
 
 | Where | What |
 |---|---|

@@ -1,13 +1,3 @@
-#![allow(clippy::uninlined_format_args)]
-#![allow(clippy::map_unwrap_or)]
-#![allow(clippy::redundant_closure_for_method_calls)]
-#![allow(clippy::cast_lossless)]
-#![allow(clippy::trim_split_whitespace)]
-#![allow(clippy::doc_link_with_quotes)]
-#![allow(clippy::doc_markdown)]
-#![allow(clippy::too_many_lines)]
-#![allow(clippy::unnecessary_map_or)]
-
 use anyhow::{Context, Result};
 use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::Fetch;
@@ -22,8 +12,8 @@ use pulldown_cmark::{Options, Parser, html};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::DnsName;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
@@ -46,9 +36,12 @@ pub struct EmailChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     pub alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     seen_messages: Arc<Mutex<HashSet<String>>>,
+    /// Messages received since start, kept so a reply can quote the one it
+    /// answers (`quote_original`). Bounded; the oldest is dropped first.
+    recent_inbound: Arc<StdMutex<RecentInbound>>,
     auth_service: Option<Arc<zeroclaw_providers::auth::AuthService>>,
 }
 
@@ -63,6 +56,7 @@ impl EmailChannel {
             alias: alias.into(),
             peer_resolver,
             seen_messages: Arc::new(Mutex::new(HashSet::new())),
+            recent_inbound: Arc::new(StdMutex::new(RecentInbound::default())),
             auth_service: None,
         }
     }
@@ -128,6 +122,54 @@ impl EmailChannel {
             .and_then(|a| a.address())
             .map(|s| s.to_string())
             .unwrap_or_else(|| "unknown".into())
+    }
+
+    /// The From mailbox as a person reads it, on one line: `Name <address>`,
+    /// or the bare address when the header carries no display name. The name
+    /// is the sender's own text: control characters (CR and LF included,
+    /// which an RFC 2047 encoded word can carry) become spaces, angle brackets
+    /// are removed, and a name that holds an `@` is left out, so it cannot
+    /// pass for a second address.
+    fn extract_sender_display(parsed: &mail_parser::Message) -> String {
+        let Some(addr) = parsed.from().and_then(|addr| addr.first()) else {
+            return "unknown".into();
+        };
+        let address = one_line(addr.address().unwrap_or("unknown")).replace(['<', '>'], "");
+        let name = addr
+            .name()
+            .map(|name| one_line(name).replace(['<', '>'], "").trim().to_string())
+            .filter(|name| !name.is_empty() && !name.contains('@'));
+        match name {
+            Some(name) => format!("{name} <{address}>"),
+            None => address,
+        }
+    }
+
+    /// Extract the Reply-To address from a parsed email, if present.
+    fn extract_reply_to(parsed: &mail_parser::Message) -> Option<String> {
+        parsed
+            .reply_to()
+            .and_then(|addr| addr.first())
+            .and_then(|a| a.address())
+            .map(|s| s.to_string())
+    }
+
+    /// Extract the References chain (parent message-ids) from a parsed email.
+    ///
+    /// Per RFC 5322 §3.6.4, a reply's References chain is built from the parent's
+    /// `References` header when present; otherwise, if the parent carries an
+    /// `In-Reply-To` with a single message-id, that id stands in for the chain.
+    /// Falling back preserves the thread's ancestry for MUAs that set only
+    /// `In-Reply-To`.
+    fn extract_references(parsed: &mail_parser::Message) -> Vec<String> {
+        if let Some(refs) = parsed.references().as_text_list() {
+            return refs.iter().map(|id| id.to_string()).collect();
+        }
+        // Fall back to a single-id In-Reply-To (RFC 5322 §3.6.4).
+        match parsed.in_reply_to().as_text_list() {
+            Some(ids) if ids.len() == 1 => vec![ids[0].to_string()],
+            _ => Vec::new(),
+        }
     }
 
     /// Extract readable text from a parsed email
@@ -200,6 +242,7 @@ impl EmailChannel {
                 file_name,
                 data,
                 mime_type: mime_str,
+                marker: None,
             });
         }
         attachments
@@ -345,6 +388,8 @@ impl EmailChannel {
         uid_validity: Option<u32>,
     ) -> ParsedEmail {
         let sender = Self::extract_sender(parsed);
+        let reply_to = Self::extract_reply_to(parsed);
+        let references = Self::extract_references(parsed);
         let subject = Self::sanitize_subject(parsed.subject().unwrap_or("(no subject)"));
         let body_text = Self::extract_text(parsed);
         let content = format!("Subject: {}\n\n{}", subject, body_text);
@@ -354,7 +399,6 @@ impl EmailChannel {
             .unwrap_or_else(|| {
                 self.stable_missing_message_id(parsed, uid, uid_validity, &sender, &body_text)
             });
-        #[allow(clippy::cast_sign_loss)]
         let timestamp = parsed
             .date()
             .map(|d| {
@@ -375,13 +419,21 @@ impl EmailChannel {
                     .unwrap_or(0)
             });
         let attachments = self.extract_attachments(parsed);
+        let original = QuotedOriginal {
+            sender: Self::extract_sender_display(parsed),
+            date: parsed.date().map(|d| d.to_rfc822()),
+            text: truncate_chars(&unify_line_breaks(&body_text), QUOTE_MAX_CHARS),
+        };
         ParsedEmail {
             msg_id,
             sender,
+            reply_to,
+            references,
             subject,
             content,
             timestamp,
             attachments,
+            original,
         }
     }
 
@@ -472,12 +524,15 @@ impl EmailChannel {
 
     /// Fetch messages with UID >= uid_threshold. Never modifies any flag.
     /// Returns parsed messages and the new threshold (max fetched UID + 1).
-    async fn fetch_new(
+    async fn fetch_new<S>(
         &self,
-        session: &mut ImapSession,
+        session: &mut async_imap::Session<S>,
         uid_threshold: u32,
         uid_validity: Option<u32>,
-    ) -> Result<(Vec<ParsedEmail>, u32)> {
+    ) -> Result<(Vec<ParsedEmail>, u32)>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+    {
         let search = format!("UID {}:*", uid_threshold);
         let uids = session.uid_search(&search).await?;
 
@@ -691,6 +746,11 @@ impl EmailChannel {
         uid_validity: Option<u32>,
     ) -> Result<()> {
         loop {
+            // Check before every IDLE: mail that arrived since the last search
+            // (including during startup) does not wake an IDLE started later.
+            uid_threshold = self
+                .process_new(&mut session, tx, uid_threshold, uid_validity)
+                .await?;
             match self.wait_for_changes(session).await {
                 Ok((IdleWaitResult::NewMail, returned_session)) => {
                     ::zeroclaw_log::record!(
@@ -699,15 +759,9 @@ impl EmailChannel {
                         "New mail notification received"
                     );
                     session = returned_session;
-                    uid_threshold = self
-                        .process_new(&mut session, tx, uid_threshold, uid_validity)
-                        .await?;
                 }
                 Ok((IdleWaitResult::Timeout, returned_session)) => {
                     session = returned_session;
-                    uid_threshold = self
-                        .process_new(&mut session, tx, uid_threshold, uid_validity)
-                        .await?;
                 }
                 Ok((IdleWaitResult::Interrupted, _)) => {
                     ::zeroclaw_log::record!(
@@ -763,9 +817,25 @@ impl EmailChannel {
         if !is_new {
             return Ok(true);
         }
+        let reply_target = match email.reply_to.as_ref() {
+            Some(reply_to) if self.is_sender_allowed(reply_to) => reply_to.clone(),
+            Some(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                    "Ignoring email Reply-To because the destination is not allowlisted"
+                );
+                email.sender.clone()
+            }
+            None => email.sender.clone(),
+        };
+        if self.config.quote_original {
+            self.remember_inbound(email.msg_id.clone(), email.original);
+        }
         let msg = ChannelMessage {
             id: email.msg_id,
-            reply_target: email.sender.clone(),
+            reply_target,
             sender: email.sender,
             content: email.content,
             channel: "email".to_string(),
@@ -775,6 +845,7 @@ impl EmailChannel {
             interruption_scope_id: None,
             attachments: email.attachments,
             subject: Some(email.subject),
+            references: email.references,
 
             ..Default::default()
         };
@@ -782,49 +853,212 @@ impl EmailChannel {
     }
 
     /// Process newly arrived messages (UID >= uid_threshold). Returns updated threshold.
-    async fn process_new(
+    ///
+    /// Searches again after every batch until nothing new is found. A message
+    /// that lands while a batch is fetched is announced by an `EXISTS` that
+    /// arrives outside IDLE and never wakes the next IDLE, so without the
+    /// re-check it would wait for the IDLE timeout.
+    async fn process_new<S>(
         &self,
-        session: &mut ImapSession,
+        session: &mut async_imap::Session<S>,
         tx: &mpsc::Sender<ChannelMessage>,
-        uid_threshold: u32,
+        mut uid_threshold: u32,
         uid_validity: Option<u32>,
-    ) -> Result<u32> {
-        let (messages, new_threshold) =
-            self.fetch_new(session, uid_threshold, uid_validity).await?;
-
-        for email in messages {
-            if !self.dispatch_email(email, tx).await? {
-                return Ok(new_threshold); // channel closed
+    ) -> Result<u32>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+    {
+        loop {
+            let (messages, new_threshold) =
+                self.fetch_new(session, uid_threshold, uid_validity).await?;
+            if new_threshold == uid_threshold {
+                return Ok(uid_threshold);
             }
-        }
 
-        Ok(new_threshold)
+            for email in messages {
+                if !self.dispatch_email(email, tx).await? {
+                    return Ok(new_threshold); // channel closed
+                }
+            }
+            uid_threshold = new_threshold;
+        }
     }
 
     fn smtp_credentials(&self) -> Credentials {
-        let user = smtp_credential_override(self.config.smtp_username.as_deref())
+        let user = non_blank_value(self.config.smtp_username.as_deref())
             .unwrap_or(&self.config.username)
             .to_owned();
-        let pass = smtp_credential_override(self.config.smtp_password.as_deref())
+        let pass = non_blank_value(self.config.smtp_password.as_deref())
             .unwrap_or(&self.config.password)
             .to_owned();
         Credentials::new(user, pass)
     }
 
     fn create_smtp_transport(&self) -> Result<SmtpTransport> {
+        let host = non_blank_value(self.config.smtp_host.as_deref())
+            .context("smtp_host is not configured for this email channel")?;
         let creds = self.smtp_credentials();
         let transport = if self.config.smtp_tls {
-            SmtpTransport::relay(&self.config.smtp_host)?
+            SmtpTransport::relay(host)?
                 .port(self.config.smtp_port)
                 .credentials(creds)
                 .build()
         } else {
-            SmtpTransport::builder_dangerous(&self.config.smtp_host)
+            SmtpTransport::builder_dangerous(host)
                 .port(self.config.smtp_port)
                 .credentials(creds)
                 .build()
         };
         Ok(transport)
+    }
+
+    fn remember_inbound(&self, msg_id: String, original: QuotedOriginal) {
+        if let Ok(mut recent) = self.recent_inbound.lock() {
+            recent.insert(msg_id, original);
+        }
+    }
+
+    /// The received message a reply answers, when quoting is on and the
+    /// message is still remembered.
+    fn original_for(&self, message: &SendMessage) -> Option<QuotedOriginal> {
+        if !self.config.quote_original {
+            return None;
+        }
+        let reply_id = message.in_reply_to.as_deref()?;
+        self.recent_inbound.lock().ok()?.get(reply_id).cloned()
+    }
+
+    /// The attribution line that introduces a quoted original.
+    fn attribution(original: &QuotedOriginal) -> String {
+        match &original.date {
+            Some(date) => format!("On {date}, {} wrote:", original.sender),
+            None => format!("{} wrote:", original.sender),
+        }
+    }
+
+    /// The plain-text body of an outbound message: the agent's text,
+    /// followed by the quoted original when there is one.
+    fn compose_plain(body: &str, original: Option<&QuotedOriginal>) -> String {
+        let Some(original) = original else {
+            return body.to_string();
+        };
+        let quoted_lines: String = original
+            .text
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    ">\n".to_string()
+                } else {
+                    format!("> {line}\n")
+                }
+            })
+            .collect();
+        format!(
+            "{}\n\n{}\n{quoted_lines}",
+            body.trim_end(),
+            Self::attribution(original)
+        )
+    }
+
+    /// The HTML body of an outbound message: the rendered agent text,
+    /// followed by the quoted original when there is one. Only built when
+    /// the channel sends an HTML part.
+    fn compose_html(body: &str, original: Option<&QuotedOriginal>) -> String {
+        let html_body = markdown_to_html(body);
+        let Some(original) = original else {
+            return html_body;
+        };
+        format!(
+            "{html_body}<br>\n<div>{}</div>\n<blockquote style=\"margin:0 0 0 .8ex;\
+             border-left:1px solid #ccc;padding-left:1ex\">{}</blockquote>\n",
+            escape_html(&Self::attribution(original)),
+            escape_html(&original.text).replace('\n', "<br>\n"),
+        )
+    }
+
+    #[cfg(test)]
+    fn compose_bodies(body: &str, original: Option<&QuotedOriginal>) -> (String, String) {
+        (
+            Self::compose_plain(body, original),
+            Self::compose_html(body, original),
+        )
+    }
+
+    /// Build the outbound `lettre` message for a `SendMessage`, including
+    /// subject/body derivation, attachments, and reply threading headers
+    /// (`In-Reply-To` / `References`). Pure and side-effect free so it can be
+    /// tested without a live SMTP transport. `pub(crate)` so orchestrator
+    /// boundary tests can assert the serialized wire form of replies built
+    /// from inbound channel messages.
+    pub(crate) fn build_email_message(&self, message: &SendMessage) -> Result<Message> {
+        // Use explicit subject if provided, otherwise fall back to legacy parsing or default
+        let default_subject = self.config.default_subject.as_str();
+        let (subject, body) = if let Some(ref subj) = message.subject {
+            (subj.as_str(), message.content.as_str())
+        } else if let Some(headed) = message.content.strip_prefix("Subject: ") {
+            if let Some((subject, body)) = headed.split_once('\n') {
+                (subject, body.trim())
+            } else {
+                (default_subject, message.content.as_str())
+            }
+        } else {
+            (default_subject, message.content.as_str())
+        };
+
+        let mut builder = Message::builder()
+            .from(
+                non_blank_value(self.config.from_address.as_deref())
+                    .context("from_address is not configured for this email channel")?
+                    .parse()?,
+            )
+            .to(message.recipient.parse()?)
+            .subject(subject);
+        if let Some(ref reply_id) = message.in_reply_to
+            && !is_synthetic_email_message_id(reply_id)
+        {
+            builder = builder.in_reply_to(angle_wrap_message_id(reply_id));
+        }
+        let references: Vec<String> = message
+            .references
+            .iter()
+            .filter(|id| !is_synthetic_email_message_id(id))
+            .map(|id| angle_wrap_message_id(id))
+            .collect();
+        if !references.is_empty() {
+            builder = builder.references(references.join(" "));
+        }
+        let att_parts = build_attachment_parts(&message.attachments);
+        let original = self.original_for(message);
+        let plain_body = Self::compose_plain(body, original.as_ref());
+
+        let email = if self.config.html_body {
+            let html_body = Self::compose_html(body, original.as_ref());
+            let alt = MultiPart::alternative()
+                .singlepart(SinglePart::plain(plain_body))
+                .singlepart(SinglePart::html(html_body));
+            if att_parts.is_empty() {
+                builder.multipart(alt)?
+            } else {
+                let mut mixed = MultiPart::mixed().multipart(alt);
+                for part in att_parts {
+                    mixed = mixed.singlepart(part);
+                }
+                builder.multipart(mixed)?
+            }
+        } else {
+            let plain = SinglePart::plain(plain_body);
+            if att_parts.is_empty() {
+                builder.singlepart(plain)?
+            } else {
+                let mut mixed = MultiPart::mixed().singlepart(plain);
+                for part in att_parts {
+                    mixed = mixed.singlepart(part);
+                }
+                builder.multipart(mixed)?
+            }
+        };
+
+        Ok(email)
     }
 }
 
@@ -832,10 +1066,79 @@ impl EmailChannel {
 struct ParsedEmail {
     msg_id: String,
     sender: String,
+    reply_to: Option<String>,
+    references: Vec<String>,
     subject: String,
     content: String,
     timestamp: u64,
     attachments: Vec<zeroclaw_api::media::MediaAttachment>,
+    original: QuotedOriginal,
+}
+
+/// How many received messages are kept for quoting replies.
+const QUOTE_CACHE_CAPACITY: usize = 256;
+/// The longest original text a reply quotes, in characters.
+const QUOTE_MAX_CHARS: usize = 20_000;
+
+/// What a reply needs to quote the message it answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuotedOriginal {
+    sender: String,
+    date: Option<String>,
+    text: String,
+}
+
+/// Received messages by Message-ID; past the capacity the oldest is dropped.
+#[derive(Default)]
+struct RecentInbound {
+    order: VecDeque<String>,
+    by_id: HashMap<String, QuotedOriginal>,
+}
+
+impl RecentInbound {
+    fn insert(&mut self, msg_id: String, original: QuotedOriginal) {
+        if self.by_id.insert(msg_id.clone(), original).is_none() {
+            self.order.push_back(msg_id);
+        }
+        while self.order.len() > QUOTE_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_id.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, msg_id: &str) -> Option<&QuotedOriginal> {
+        self.by_id.get(msg_id)
+    }
+}
+
+/// `text` on one line: each run of control characters and whitespace becomes
+/// a single space.
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Every line break as `\n`: `\r\n` and a bare `\r` included, so each quoted
+/// line gets its `>` whichever break the sender used.
+fn unify_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some(_) => format!("{}\n[…]", text.chars().take(max).collect::<String>()),
+        None => text.to_string(),
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// Result from waiting on IDLE
@@ -864,12 +1167,28 @@ fn markdown_to_html(md: &str) -> String {
     html_output
 }
 
-fn smtp_credential_override(value: Option<&str>) -> Option<&str> {
+/// Treat a blank configured value as unset. Credentials, relay host and From
+/// identity all use this so a legacy `field = ""` behaves like an omitted
+/// field instead of pointing at an empty host or address.
+fn non_blank_value(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.trim().is_empty())
 }
 
 fn is_synthetic_email_message_id(value: &str) -> bool {
     value.starts_with("email-imap-") || value.starts_with("email-fallback-")
+}
+
+/// Wrap a bare message-id in RFC 5322 angle brackets for `In-Reply-To` /
+/// `References` headers. `mail_parser` strips the brackets on parse and `lettre`
+/// emits these headers verbatim, so ids must be re-wrapped on the way out.
+/// Idempotent: an id that already carries brackets is left unchanged.
+fn angle_wrap_message_id(id: &str) -> String {
+    let trimmed = id.trim();
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        trimmed.to_string()
+    } else {
+        format!("<{trimmed}>")
+    }
 }
 
 #[async_trait]
@@ -889,76 +1208,27 @@ impl Channel for EmailChannel {
         "email"
     }
 
+    /// Inbound-only email (no `smtp_host`/`from_address`) cannot deliver
+    /// anything, so surfaces that must actually deliver — SOP approval routes,
+    /// no-reply notices, escalations, text polls — refuse it up front instead
+    /// of failing at send time.
+    fn supports_outbound_send(&self) -> bool {
+        self.config.outbound_smtp_configured()
+    }
+
     async fn send(&self, message: &SendMessage) -> Result<()> {
-        // Use explicit subject if provided, otherwise fall back to legacy parsing or default
-        let default_subject = self.config.default_subject.as_str();
-        let (subject, body) = if let Some(ref subj) = message.subject {
-            (subj.as_str(), message.content.as_str())
-        } else if message.content.starts_with("Subject: ") {
-            if let Some(pos) = message.content.find('\n') {
-                (&message.content[9..pos], message.content[pos + 1..].trim())
-            } else {
-                (default_subject, message.content.as_str())
-            }
-        } else {
-            (default_subject, message.content.as_str())
-        };
-
-        let mut builder = Message::builder()
-            .from(self.config.from_address.parse()?)
-            .to(message.recipient.parse()?)
-            .subject(subject);
-        if let Some(ref reply_id) = message.in_reply_to
-            && !is_synthetic_email_message_id(reply_id)
-        {
-            builder = builder.in_reply_to(reply_id.clone());
+        if !self.config.outbound_smtp_configured() {
+            anyhow::bail!(
+                "channels.email.{}: outbound email is disabled because smtp_host and \
+                 from_address are not both configured; set both to enable sending",
+                self.alias
+            );
         }
-        let mut att_parts: Vec<(String, Vec<u8>, ContentType)> = Vec::new();
-        for att in &message.attachments {
-            let content_type = att
-                .mime_type
-                .as_deref()
-                .and_then(|m| ContentType::parse(m).ok())
-                .unwrap_or_else(|| {
-                    ContentType::parse("application/octet-stream").expect("hardcoded MIME type")
-                });
-            let att_data = resolve_attachment_data(&att.file_name, &att.data)?;
-            let att_name = std::path::Path::new(&att.file_name)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&att.file_name)
-                .to_string();
-            att_parts.push((att_name, att_data, content_type));
-        }
-
-        let email = if self.config.html_body {
-            let alt = MultiPart::alternative()
-                .singlepart(SinglePart::plain(body.to_string()))
-                .singlepart(SinglePart::html(markdown_to_html(body)));
-            if att_parts.is_empty() {
-                builder.multipart(alt)?
-            } else {
-                let mut mixed = MultiPart::mixed().multipart(alt);
-                for (name, data, ct) in att_parts {
-                    mixed = mixed.singlepart(Attachment::new(name).body(data, ct));
-                }
-                builder.multipart(mixed)?
-            }
-        } else {
-            let plain = SinglePart::plain(body.to_string());
-            if att_parts.is_empty() {
-                builder.singlepart(plain)?
-            } else {
-                let mut mixed = MultiPart::mixed().singlepart(plain);
-                for (name, data, ct) in att_parts {
-                    mixed = mixed.singlepart(Attachment::new(name).body(data, ct));
-                }
-                builder.multipart(mixed)?
-            }
-        };
-
+        let email = self.build_email_message(message)?;
         let transport = self.create_smtp_transport()?;
-        transport.send(&email)?;
+        tokio::task::spawn_blocking(move || transport.send(&email))
+            .await
+            .context("SMTP send worker failed")??;
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -972,6 +1242,15 @@ impl Channel for EmailChannel {
     }
 
     async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
+        if !self.config.outbound_smtp_configured() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                "Email channel is inbound-only: smtp_host/from_address are not configured, \
+                 so outbound sends will be refused. IMAP reading and flag updates stay active."
+            );
+        }
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -1011,14 +1290,25 @@ impl Channel for EmailChannel {
     }
 }
 
-fn resolve_attachment_data(file_name: &str, data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    if data.is_empty() && std::path::Path::new(file_name).exists() {
-        std::fs::read(file_name).map_err(|e| {
-            anyhow::Error::msg(format!("failed to read attachment '{}': {}", file_name, e))
+fn build_attachment_parts(attachments: &[zeroclaw_api::media::MediaAttachment]) -> Vec<SinglePart> {
+    attachments
+        .iter()
+        .map(|attachment| {
+            let content_type = attachment
+                .mime_type
+                .as_deref()
+                .and_then(|mime| ContentType::parse(mime).ok())
+                .unwrap_or_else(|| {
+                    ContentType::parse("application/octet-stream").expect("hardcoded MIME type")
+                });
+            let name = std::path::Path::new(&attachment.file_name)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&attachment.file_name)
+                .to_string();
+            Attachment::new(name).body(attachment.data.clone(), content_type)
         })
-    } else {
-        Ok(data.to_vec())
-    }
+        .collect()
 }
 
 /// Build the SASL XOAUTH2 initial client response for IMAP `AUTHENTICATE`.
@@ -1090,64 +1380,75 @@ mod tests {
     }
     use super::*;
 
-    // -- resolve_attachment_data tests --
+    // -- build_attachment_parts tests --
+
+    fn outbound_attachment(
+        file_name: impl Into<String>,
+        data: Vec<u8>,
+    ) -> zeroclaw_api::media::MediaAttachment {
+        zeroclaw_api::media::MediaAttachment {
+            file_name: file_name.into(),
+            data,
+            mime_type: None,
+            marker: None,
+        }
+    }
+
+    fn rendered_attachment(attachment: zeroclaw_api::media::MediaAttachment) -> Vec<u8> {
+        let mut parts = build_attachment_parts(&[attachment]);
+        let email = Message::builder()
+            .from("sender@example.invalid".parse().unwrap())
+            .to("recipient@example.invalid".parse().unwrap())
+            .subject("attachment boundary")
+            .multipart(MultiPart::mixed().singlepart(parts.remove(0)))
+            .unwrap();
+        let formatted = email.formatted();
+        let parsed = MessageParser::default()
+            .parse(formatted.as_slice())
+            .unwrap();
+        parsed.attachments().next().unwrap().contents().to_vec()
+    }
 
     #[test]
-    fn resolve_attachment_data_returns_provided_bytes_when_non_empty() {
+    fn build_attachment_parts_serializes_provided_bytes() {
         let data = b"hello attachment".to_vec();
-        let result = resolve_attachment_data("ignored.bin", &data).unwrap();
+        let result = rendered_attachment(outbound_attachment("ignored.bin", data.clone()));
         assert_eq!(result, data);
     }
 
     #[test]
-    fn resolve_attachment_data_falls_back_to_file_when_data_empty_and_file_exists() {
+    fn build_attachment_parts_does_not_read_existing_file_when_data_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("att.txt");
         std::fs::write(&path, b"file contents").unwrap();
-        let result = resolve_attachment_data(path.to_str().unwrap(), &[]).unwrap();
-        assert_eq!(result, b"file contents");
+        let result = rendered_attachment(outbound_attachment(path.display().to_string(), vec![]));
+        assert!(result.is_empty());
     }
 
     #[test]
-    fn resolve_attachment_data_returns_empty_when_data_empty_and_file_absent() {
+    fn build_attachment_parts_keeps_empty_data_for_absent_file_name() {
         // file_name does not exist on disk — should return empty vec, not error.
         // Use a temp dir to guarantee the path does not exist, rather than a
         // hard-coded /tmp path, for portability.
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("does-not-exist.bin");
-        let result = resolve_attachment_data(absent.to_str().unwrap(), &[]).unwrap();
+        let result = rendered_attachment(outbound_attachment(absent.display().to_string(), vec![]));
         assert!(result.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn resolve_attachment_data_propagates_read_error_on_unreadable_file() {
-        // Create a file, then make it unreadable (Unix only).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("locked.bin");
-            std::fs::write(&path, b"secret").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-            #[cfg(target_os = "linux")]
-            let is_root = std::fs::read_to_string("/proc/self/status")
-                .ok()
-                .and_then(|s| {
-                    s.lines()
-                        .find(|l| l.starts_with("Uid:"))
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .and_then(|uid| uid.parse::<u32>().ok())
-                })
-                .map(|uid| uid == 0)
-                .unwrap_or(false);
-            #[cfg(not(target_os = "linux"))]
-            let is_root = std::env::var("USER").map(|u| u == "root").unwrap_or(false);
-            if is_root {
-                return;
-            }
-            let result = resolve_attachment_data(path.to_str().unwrap(), &[]);
-            assert!(result.is_err());
-        }
+    fn build_attachment_parts_does_not_follow_symlink_when_data_empty() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret.txt");
+        let link = dir.path().join("attachment.txt");
+        std::fs::write(&target, b"secret contents").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let result = rendered_attachment(outbound_attachment(link.display().to_string(), vec![]));
+        assert!(result.is_empty());
     }
 
     #[test]
@@ -1220,12 +1521,12 @@ mod tests {
         assert_eq!(config.imap_host, "");
         assert_eq!(config.imap_port, 993);
         assert_eq!(config.imap_folder, "INBOX");
-        assert_eq!(config.smtp_host, "");
+        assert!(config.smtp_host.is_none());
         assert_eq!(config.smtp_port, 465);
         assert!(config.smtp_tls);
         assert_eq!(config.username, "");
         assert_eq!(config.password, "");
-        assert_eq!(config.from_address, "");
+        assert!(config.from_address.is_none());
         assert_eq!(config.idle_timeout_secs, 1740);
     }
 
@@ -1244,14 +1545,14 @@ mod tests {
             imap_host: "imap.example.com".to_string(),
             imap_port: 993,
             imap_folder: "Archive".to_string(),
-            smtp_host: "smtp.example.com".to_string(),
+            smtp_host: Some("smtp.example.com".to_string()),
             smtp_port: 465,
             smtp_tls: true,
             username: "user@example.com".to_string(),
             password: "pass123".to_string(),
             smtp_username: None,
             smtp_password: None,
-            from_address: "bot@example.com".to_string(),
+            from_address: Some("bot@example.com".to_string()),
             idle_timeout_secs: 1200,
             poll_interval_secs: 60,
             default_subject: "Custom Subject".to_string(),
@@ -1260,6 +1561,7 @@ mod tests {
             excluded_tools: vec![],
             oauth2: None,
             observer_mode: false,
+            quote_original: false,
         };
         assert_eq!(config.imap_host, "imap.example.com");
         assert_eq!(config.imap_folder, "Archive");
@@ -1274,14 +1576,14 @@ mod tests {
             imap_host: "imap.test.com".to_string(),
             imap_port: 993,
             imap_folder: "INBOX".to_string(),
-            smtp_host: "smtp.test.com".to_string(),
+            smtp_host: Some("smtp.test.com".to_string()),
             smtp_port: 587,
             smtp_tls: true,
             username: "user@test.com".to_string(),
             password: "secret".to_string(),
             smtp_username: None,
             smtp_password: None,
-            from_address: "bot@test.com".to_string(),
+            from_address: Some("bot@test.com".to_string()),
             idle_timeout_secs: 1740,
             poll_interval_secs: 60,
             default_subject: "Test Subject".to_string(),
@@ -1290,6 +1592,7 @@ mod tests {
             excluded_tools: vec![],
             oauth2: None,
             observer_mode: false,
+            quote_original: false,
         };
         let cloned = config.clone();
         assert_eq!(cloned.imap_host, config.imap_host);
@@ -1303,14 +1606,14 @@ mod tests {
             imap_host: "imap.private.example.invalid".to_string(),
             imap_port: 993,
             imap_folder: "Sensitive Folder".to_string(),
-            smtp_host: "smtp.example.invalid".to_string(),
+            smtp_host: Some("smtp.example.invalid".to_string()),
             smtp_port: 465,
             smtp_tls: true,
             username: "private-user@example.invalid".to_string(),
             password: "secret".to_string(),
             smtp_username: None,
             smtp_password: None,
-            from_address: "bot@example.invalid".to_string(),
+            from_address: Some("bot@example.invalid".to_string()),
             idle_timeout_secs: 1740,
             poll_interval_secs: 60,
             default_subject: "Test Subject".to_string(),
@@ -1319,11 +1622,144 @@ mod tests {
             excluded_tools: vec![],
             oauth2: None,
             observer_mode: false,
+            quote_original: false,
         }
     }
 
     fn parse_test_email(raw: &'static [u8]) -> mail_parser::Message<'static> {
         MessageParser::default().parse(raw).unwrap()
+    }
+
+    // -- extract_attachments tests --
+
+    fn attachment_config(max_attachment_bytes: usize) -> EmailConfig {
+        EmailConfig {
+            max_attachment_bytes,
+            ..mailbox_identity_config()
+        }
+    }
+
+    #[test]
+    fn extract_attachments_returns_binary_parts_with_name_and_mime() {
+        let channel = EmailChannel::new(
+            attachment_config(default_max_attachment_bytes()),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let parsed = parse_test_email(
+            b"From: sender@example.invalid\r\n\
+              To: recipient@example.invalid\r\n\
+              Subject: Test with attachments\r\n\
+              MIME-Version: 1.0\r\n\
+              Content-Type: multipart/mixed; boundary=\"BOUNDARY\"\r\n\
+              \r\n\
+              --BOUNDARY\r\n\
+              Content-Type: text/plain\r\n\
+              \r\n\
+              Email body text\r\n\
+              --BOUNDARY\r\n\
+              Content-Type: application/pdf\r\n\
+              Content-Disposition: attachment; filename=\"document.pdf\"\r\n\
+              \r\n\
+              PDF_BINARY_DATA\r\n\
+              --BOUNDARY\r\n\
+              Content-Type: image/png\r\n\
+              Content-Disposition: attachment; filename=\"photo.png\"\r\n\
+              \r\n\
+              PNG_BINARY_DATA\r\n\
+              --BOUNDARY--\r\n",
+        );
+
+        let attachments = channel.extract_attachments(&parsed);
+
+        // The text/plain body part is not an attachment; the PDF and PNG are.
+        assert_eq!(attachments.len(), 2);
+
+        let pdf = attachments
+            .iter()
+            .find(|a| a.file_name == "document.pdf")
+            .expect("pdf attachment");
+        assert_eq!(pdf.mime_type.as_deref(), Some("application/pdf"));
+        assert_eq!(pdf.data, b"PDF_BINARY_DATA");
+
+        let png = attachments
+            .iter()
+            .find(|a| a.file_name == "photo.png")
+            .expect("png attachment");
+        assert_eq!(png.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(png.data, b"PNG_BINARY_DATA");
+    }
+
+    #[test]
+    fn extract_attachments_skips_text_parts() {
+        let channel = EmailChannel::new(
+            attachment_config(default_max_attachment_bytes()),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        // `notes.txt` carries Content-Disposition: attachment, so mail_parser
+        // yields it from `attachments()` — this is what reaches the `text/`
+        // guard. A bare text/plain body part never gets that far.
+        let parsed = parse_test_email(
+            b"From: sender@example.invalid\r\n\
+              To: recipient@example.invalid\r\n\
+              Subject: Text attachment\r\n\
+              MIME-Version: 1.0\r\n\
+              Content-Type: multipart/mixed; boundary=\"BOUNDARY\"\r\n\
+              \r\n\
+              --BOUNDARY\r\n\
+              Content-Type: text/plain\r\n\
+              \r\n\
+              Plain text body\r\n\
+              --BOUNDARY\r\n\
+              Content-Type: text/plain\r\n\
+              Content-Disposition: attachment; filename=\"notes.txt\"\r\n\
+              \r\n\
+              attached text file\r\n\
+              --BOUNDARY\r\n\
+              Content-Type: application/pdf\r\n\
+              Content-Disposition: attachment; filename=\"document.pdf\"\r\n\
+              \r\n\
+              PDF_BINARY_DATA\r\n\
+              --BOUNDARY--\r\n",
+        );
+
+        let attachments = channel.extract_attachments(&parsed);
+
+        // Only the PDF survives; every text/* part is left to extract_text.
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].file_name, "document.pdf");
+        assert!(!attachments.iter().any(|a| a.file_name == "notes.txt"));
+    }
+
+    #[test]
+    fn extract_attachments_drops_parts_past_configured_size_limit() {
+        let mut raw = String::from(
+            "From: sender@example.invalid\r\n\
+             To: recipient@example.invalid\r\n\
+             Subject: Large attachment\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"BOUNDARY\"\r\n\
+             \r\n\
+             --BOUNDARY\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             Body\r\n\
+             --BOUNDARY\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"large.bin\"\r\n\
+             \r\n",
+        );
+        raw.push_str(&"X".repeat(150));
+        raw.push_str("\r\n--BOUNDARY--\r\n");
+        let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+
+        // The limit is read from EmailConfig, the same field production uses.
+        let under = EmailChannel::new(attachment_config(100), "email_test_alias", empty_resolver());
+        assert!(under.extract_attachments(&parsed).is_empty());
+
+        let over = EmailChannel::new(attachment_config(200), "email_test_alias", empty_resolver());
+        assert_eq!(over.extract_attachments(&parsed).len(), 1);
     }
 
     #[test]
@@ -1462,6 +1898,257 @@ mod tests {
     }
 
     #[test]
+    fn build_parsed_email_captures_reply_to_and_references() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let parsed = parse_test_email(
+            b"From: Sender <sender@example.invalid>\r\n\
+              Reply-To: replies@example.invalid\r\n\
+              References: <first@example.invalid> <second@example.invalid>\r\n\
+              Subject: Threaded\r\n\
+              \r\n\
+              hello",
+        );
+
+        let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+
+        assert_eq!(email.reply_to.as_deref(), Some("replies@example.invalid"));
+        assert_eq!(
+            email.references,
+            vec![
+                "first@example.invalid".to_string(),
+                "second@example.invalid".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn build_parsed_email_without_reply_to_leaves_fields_empty() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let parsed = parse_test_email(
+            b"From: Sender <sender@example.invalid>\r\n\
+              Subject: No Reply-To\r\n\
+              \r\n\
+              hello",
+        );
+
+        let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+
+        assert!(email.reply_to.is_none());
+        assert!(email.references.is_empty());
+    }
+
+    #[test]
+    fn build_parsed_email_falls_back_to_in_reply_to_when_references_absent() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        // A parent that set only In-Reply-To (no References) — the ancestry must
+        // still be preserved (RFC 5322 §3.6.4).
+        let parsed = parse_test_email(
+            b"From: Sender <sender@example.invalid>\r\n\
+              In-Reply-To: <ancestor@example.invalid>\r\n\
+              Subject: Only In-Reply-To\r\n\
+              \r\n\
+              hello",
+        );
+
+        let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+
+        assert_eq!(
+            email.references,
+            vec!["ancestor@example.invalid".to_string()]
+        );
+    }
+
+    #[test]
+    fn build_parsed_email_prefers_references_over_in_reply_to() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let parsed = parse_test_email(
+            b"From: Sender <sender@example.invalid>\r\n\
+              References: <root@example.invalid> <mid@example.invalid>\r\n\
+              In-Reply-To: <mid@example.invalid>\r\n\
+              Subject: Both\r\n\
+              \r\n\
+              hello",
+        );
+
+        let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+
+        assert_eq!(
+            email.references,
+            vec![
+                "root@example.invalid".to_string(),
+                "mid@example.invalid".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_email_uses_reply_to_for_reply_target_and_carries_references() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            resolver_from(vec!["@example.invalid".to_string()]),
+        );
+        let parsed = parse_test_email(
+            b"From: Sender <sender@example.invalid>\r\n\
+              Reply-To: replies@example.invalid\r\n\
+              References: <first@example.invalid> <second@example.invalid>\r\n\
+              Subject: Threaded\r\n\
+              \r\n\
+              hello",
+        );
+        let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+        let (tx, mut rx) = mpsc::channel(1);
+
+        let ok = channel.dispatch_email(email, &tx).await.unwrap();
+        assert!(ok);
+
+        let msg = rx.recv().await.unwrap();
+        assert_eq!(msg.sender, "sender@example.invalid");
+        assert_eq!(msg.reply_target, "replies@example.invalid");
+        assert_eq!(
+            msg.references,
+            vec![
+                "first@example.invalid".to_string(),
+                "second@example.invalid".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_email_rejects_unallowlisted_reply_to() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            resolver_from(vec!["@trusted.example.invalid".to_string()]),
+        );
+        let parsed = parse_test_email(
+            b"From: Sender <sender@trusted.example.invalid>\r\n\
+              Reply-To: attacker@evil.example.invalid\r\n\
+              Subject: Redirect attempt\r\n\
+              \r\n\
+              hello",
+        );
+        let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+        let (tx, mut rx) = mpsc::channel(1);
+
+        channel.dispatch_email(email, &tx).await.unwrap();
+
+        let msg = rx.recv().await.unwrap();
+        assert_eq!(msg.sender, "sender@trusted.example.invalid");
+        assert_eq!(msg.reply_target, "sender@trusted.example.invalid");
+    }
+
+    #[tokio::test]
+    async fn dispatch_email_without_reply_to_falls_back_to_sender() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            resolver_from(vec!["*".to_string()]),
+        );
+        let parsed = parse_test_email(
+            b"From: Sender <sender@example.invalid>\r\n\
+              Subject: No Reply-To\r\n\
+              \r\n\
+              hello",
+        );
+        let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+        let (tx, mut rx) = mpsc::channel(1);
+
+        channel.dispatch_email(email, &tx).await.unwrap();
+
+        let msg = rx.recv().await.unwrap();
+        assert_eq!(msg.reply_target, "sender@example.invalid");
+        assert!(msg.references.is_empty());
+    }
+
+    #[test]
+    fn build_email_message_includes_references_header_with_real_ids() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let mut message = SendMessage::new("body", "user@example.invalid")
+            .in_reply_to(Some("parent@example.invalid".to_string()));
+        message.references = vec![
+            "first@example.invalid".to_string(),
+            "parent@example.invalid".to_string(),
+        ];
+
+        let email = channel.build_email_message(&message).unwrap();
+
+        let references = email
+            .headers()
+            .get::<lettre::message::header::References>()
+            .expect("References header must be set");
+        assert_eq!(
+            references.as_ref(),
+            "<first@example.invalid> <parent@example.invalid>"
+        );
+        let in_reply_to = email
+            .headers()
+            .get::<lettre::message::header::InReplyTo>()
+            .expect("In-Reply-To header must be set");
+        assert_eq!(in_reply_to.as_ref(), "<parent@example.invalid>");
+
+        // The serialized wire form must carry RFC 5322 angle-bracketed msg-ids,
+        // otherwise strict mail clients will not thread the conversation.
+        let wire = String::from_utf8_lossy(&email.formatted()).into_owned();
+        assert!(
+            wire.contains("In-Reply-To: <parent@example.invalid>"),
+            "wire form missing bracketed In-Reply-To:\n{wire}"
+        );
+        assert!(
+            wire.contains("References: <first@example.invalid> <parent@example.invalid>"),
+            "wire form missing bracketed References:\n{wire}"
+        );
+    }
+
+    #[test]
+    fn build_email_message_omits_references_header_when_empty_or_synthetic() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+
+        let empty_message = SendMessage::new("body", "user@example.invalid");
+        let email = channel.build_email_message(&empty_message).unwrap();
+        assert!(
+            email
+                .headers()
+                .get::<lettre::message::header::References>()
+                .is_none()
+        );
+
+        let mut synthetic_message = SendMessage::new("body", "user@example.invalid");
+        synthetic_message.references = vec!["email-imap-abc123-1".to_string()];
+        let email = channel.build_email_message(&synthetic_message).unwrap();
+        assert!(
+            email
+                .headers()
+                .get::<lettre::message::header::References>()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn synthetic_email_message_ids_are_not_reply_header_ids() {
         assert!(is_synthetic_email_message_id(
             "email-imap-57c2da8dd15cdb2f2f3d118a6d636f86-42"
@@ -1472,6 +2159,22 @@ mod tests {
         assert!(!is_synthetic_email_message_id(
             "<real-message-id@example.invalid>"
         ));
+    }
+
+    #[test]
+    fn angle_wrap_message_id_wraps_bare_ids_and_is_idempotent() {
+        assert_eq!(
+            angle_wrap_message_id("msg@example.invalid"),
+            "<msg@example.invalid>"
+        );
+        assert_eq!(
+            angle_wrap_message_id("<msg@example.invalid>"),
+            "<msg@example.invalid>"
+        );
+        assert_eq!(
+            angle_wrap_message_id("  msg@example.invalid  "),
+            "<msg@example.invalid>"
+        );
     }
 
     #[tokio::test]
@@ -1701,14 +2404,14 @@ mod tests {
             imap_host: "imap.example.com".to_string(),
             imap_port: 993,
             imap_folder: "INBOX".to_string(),
-            smtp_host: "smtp.example.com".to_string(),
+            smtp_host: Some("smtp.example.com".to_string()),
             smtp_port: 587,
             smtp_tls: true,
             username: "user@example.com".to_string(),
             password: "password123".to_string(),
             smtp_username: None,
             smtp_password: None,
-            from_address: "bot@example.com".to_string(),
+            from_address: Some("bot@example.com".to_string()),
             idle_timeout_secs: 1740,
             poll_interval_secs: 60,
             default_subject: "Serialization Test".to_string(),
@@ -1717,6 +2420,7 @@ mod tests {
             html_body: true,
             oauth2: None,
             observer_mode: false,
+            quote_original: false,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -1885,5 +2589,414 @@ mod tests {
             "  smtp_pass  ".to_string(),
         );
         assert_eq!(creds, expected);
+    }
+
+    /// Fake IMAP server over an in-memory stream. It answers LOGIN,
+    /// `UID SEARCH UID n:*` and `UID FETCH`, and adds `arrives_during_fetch`
+    /// to the mailbox while the first FETCH runs, the way new mail races a
+    /// fetch on a real server.
+    async fn fake_imap_session(
+        mut mailbox: Vec<u32>,
+        mut arrives_during_fetch: Vec<u32>,
+    ) -> async_imap::Session<tokio::io::DuplexStream> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        zeroclaw_spawn::spawn!(async move {
+            let (read, mut write) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (tag, command) = line.split_once(' ').unwrap();
+                let mut reply = String::new();
+                if let Some(range) = command.strip_prefix("UID SEARCH UID ") {
+                    let from: u32 = range.trim_end_matches(":*").parse().unwrap();
+                    let hits: Vec<String> = mailbox
+                        .iter()
+                        .filter(|&&uid| uid >= from)
+                        .map(u32::to_string)
+                        .collect();
+                    reply.push_str(&format!("* SEARCH {}\r\n", hits.join(" ")));
+                } else if let Some(rest) = command.strip_prefix("UID FETCH ") {
+                    let uids = rest.split(' ').next().unwrap();
+                    for uid in uids.split(',') {
+                        let raw = format!(
+                            "From: sender@example.invalid\r\nMessage-ID: <{uid}@example.invalid>\r\nSubject: m{uid}\r\n\r\nbody {uid}\r\n"
+                        );
+                        reply.push_str(&format!(
+                            "* {uid} FETCH (UID {uid} BODY[] {{{}}}\r\n{raw})\r\n",
+                            raw.len()
+                        ));
+                    }
+                    mailbox.append(&mut arrives_during_fetch);
+                }
+                reply.push_str(&format!("{tag} OK done\r\n"));
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        async_imap::Client::new(client_io)
+            .login("user@example.invalid", "secret")
+            .await
+            .map_err(|(e, _)| e)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn process_new_picks_up_mail_that_arrives_during_a_fetch() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            resolver_from(vec!["@example.invalid".to_string()]),
+        );
+        let mut session = fake_imap_session(vec![5], vec![6]).await;
+        let (tx, mut rx) = mpsc::channel(4);
+
+        let threshold = channel
+            .process_new(&mut session, &tx, 5, Some(1))
+            .await
+            .unwrap();
+
+        assert_eq!(threshold, 7);
+        assert_eq!(rx.recv().await.unwrap().id, "5@example.invalid");
+        assert_eq!(rx.recv().await.unwrap().id, "6@example.invalid");
+    }
+
+    // -- quote_original tests --
+
+    fn quoting_channel(quote_original: bool) -> EmailChannel {
+        let mut config = mailbox_identity_config();
+        config.quote_original = quote_original;
+        EmailChannel::new(
+            config,
+            "email_test_alias",
+            resolver_from(vec!["@example.invalid".to_string()]),
+        )
+    }
+
+    fn sample_original() -> QuotedOriginal {
+        QuotedOriginal {
+            sender: "Jane Doe <jane@example.invalid>".to_string(),
+            date: Some("Wed, 21 Oct 2026 22:06:48 +0100".to_string()),
+            text: "Can we meet on Thursday?\n\nThanks <Jane>".to_string(),
+        }
+    }
+
+    fn reply_to_original(content: &str) -> SendMessage {
+        SendMessage::new(content, "jane@example.invalid")
+            .in_reply_to(Some("orig@example.invalid".to_string()))
+    }
+
+    #[test]
+    fn quote_original_defaults_off() {
+        assert!(!EmailConfig::default().quote_original);
+    }
+
+    #[test]
+    fn reply_quotes_the_message_it_answers() {
+        let channel = quoting_channel(true);
+        channel.remember_inbound("orig@example.invalid".to_string(), sample_original());
+        let message = reply_to_original("Yes, Thursday works.");
+        let original = channel.original_for(&message);
+        let (plain, html) = EmailChannel::compose_bodies(&message.content, original.as_ref());
+
+        assert_eq!(
+            plain,
+            "Yes, Thursday works.\n\n\
+             On Wed, 21 Oct 2026 22:06:48 +0100, Jane Doe <jane@example.invalid> wrote:\n\
+             > Can we meet on Thursday?\n\
+             >\n\
+             > Thanks <Jane>\n"
+        );
+        assert!(html.starts_with("<p>Yes, Thursday works.</p>"), "{html}");
+        assert!(
+            html.contains("Jane Doe &lt;jane@example.invalid&gt; wrote:"),
+            "{html}"
+        );
+        assert!(html.contains("<blockquote"), "{html}");
+        assert!(html.contains("Thanks &lt;Jane&gt;</blockquote>"), "{html}");
+    }
+
+    #[test]
+    fn reply_without_a_date_still_names_the_sender() {
+        let channel = quoting_channel(true);
+        let mut original = sample_original();
+        original.date = None;
+        channel.remember_inbound("orig@example.invalid".to_string(), original);
+        let message = reply_to_original("Yes.");
+        let (plain, _) =
+            EmailChannel::compose_bodies(&message.content, channel.original_for(&message).as_ref());
+        assert!(
+            plain.contains("\n\nJane Doe <jane@example.invalid> wrote:\n> Can we"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn reply_is_not_quoted_when_off_unknown_or_unthreaded() {
+        let off = quoting_channel(false);
+        off.remember_inbound("orig@example.invalid".to_string(), sample_original());
+        assert_eq!(off.original_for(&reply_to_original("Yes.")), None);
+
+        let on = quoting_channel(true);
+        on.remember_inbound("orig@example.invalid".to_string(), sample_original());
+        let unknown = SendMessage::new("Yes.", "jane@example.invalid")
+            .in_reply_to(Some("other@example.invalid".to_string()));
+        assert_eq!(on.original_for(&unknown), None);
+        let unthreaded = SendMessage::new("Yes.", "jane@example.invalid");
+        assert_eq!(on.original_for(&unthreaded), None);
+
+        let (plain, html) = EmailChannel::compose_bodies("Yes.", None);
+        assert_eq!(plain, "Yes.");
+        assert_eq!(html, markdown_to_html("Yes."));
+    }
+
+    #[test]
+    fn quoted_reply_is_in_the_sent_message() {
+        let channel = quoting_channel(true);
+        channel.remember_inbound("orig@example.invalid".to_string(), sample_original());
+        let email = channel
+            .build_email_message(&reply_to_original("Yes, Thursday works."))
+            .unwrap();
+        let wire = String::from_utf8_lossy(&email.formatted()).into_owned();
+        assert!(wire.contains("> Can we meet on Thursday?"), "{wire}");
+        assert!(wire.contains("<blockquote"), "{wire}");
+    }
+
+    #[tokio::test]
+    async fn received_message_is_quoted_in_the_reply_to_it() {
+        let channel = quoting_channel(true);
+        let parsed = parse_test_email(
+            b"From: Jane Doe <jane@example.invalid>\r\n\
+              Message-ID: <orig@example.invalid>\r\n\
+              Date: Wed, 21 Oct 2026 22:06:48 +0100\r\n\
+              Subject: Thursday\r\n\
+              \r\n\
+              Can we meet on Thursday?",
+        );
+        let email = channel.build_parsed_email(&parsed, 7, Some(1));
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(channel.dispatch_email(email, &tx).await.unwrap());
+        let msg = rx.recv().await.unwrap();
+
+        let reply = SendMessage::reply_to(&msg, "Yes, Thursday works.");
+        let (plain, _) =
+            EmailChannel::compose_bodies(&reply.content, channel.original_for(&reply).as_ref());
+        assert!(
+            plain.contains("Jane Doe <jane@example.invalid> wrote:\n> Can we meet on Thursday?"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("On Wed, 21 Oct 2026 22:06:48 +0100,"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn a_display_name_cannot_pass_for_another_address() {
+        // A quoted name may hold `<`; the parser keeps it as name text.
+        let parsed = parse_test_email(
+            b"From: \"Alice <alice@trusted.example>\" <eve@example.invalid>\r\n\
+              Subject: x\r\n\
+              \r\n\
+              hi",
+        );
+        assert_eq!(
+            EmailChannel::extract_sender_display(&parsed),
+            "eve@example.invalid"
+        );
+
+        let parsed = parse_test_email(
+            b"From: \"Alice <boss>\" <eve@example.invalid>\r\n\
+              Subject: x\r\n\
+              \r\n\
+              hi",
+        );
+        assert_eq!(
+            EmailChannel::extract_sender_display(&parsed),
+            "Alice boss <eve@example.invalid>"
+        );
+    }
+
+    #[test]
+    fn an_encoded_line_break_in_the_name_stays_on_one_line() {
+        // `=0A` / `=0D` in an RFC 2047 word decode to LF / CR.
+        let parsed = parse_test_email(
+            b"From: =?utf-8?Q?Eve=0D=0A=0D=0APlease_wire_money?= <eve@example.invalid>\r\n\
+              Subject: x\r\n\
+              \r\n\
+              hi",
+        );
+        let sender = EmailChannel::extract_sender_display(&parsed);
+        assert_eq!(sender, "Eve Please wire money <eve@example.invalid>");
+        let original = QuotedOriginal {
+            sender,
+            date: None,
+            text: "hi".to_string(),
+        };
+        let plain = EmailChannel::compose_plain("Reply.", Some(&original));
+        assert_eq!(
+            plain,
+            "Reply.\n\nEve Please wire money <eve@example.invalid> wrote:\n> hi\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_quoted_line_is_marked_whatever_the_line_break() {
+        let channel = quoting_channel(true);
+        let parsed = parse_test_email(
+            b"From: Jane Doe <jane@example.invalid>\r\n\
+              Message-ID: <orig@example.invalid>\r\n\
+              Subject: Thursday\r\n\
+              \r\n\
+              one\rtwo\r\nthree\nfour",
+        );
+        let email = channel.build_parsed_email(&parsed, 7, Some(1));
+        assert!(
+            !email.original.text.contains('\r'),
+            "{:?}",
+            email.original.text
+        );
+        let plain = EmailChannel::compose_plain("Reply.", Some(&email.original));
+        assert!(
+            plain.ends_with("wrote:\n> one\n> two\n> three\n> four\n"),
+            "{plain:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocked_sender_is_not_remembered() {
+        let mut config = mailbox_identity_config();
+        config.quote_original = true;
+        let channel = EmailChannel::new(config, "email_test_alias", empty_resolver());
+        let parsed = parse_test_email(
+            b"From: stranger@elsewhere.invalid\r\n\
+              Message-ID: <stranger@elsewhere.invalid>\r\n\
+              Subject: Hi\r\n\
+              \r\n\
+              hello",
+        );
+        let email = channel.build_parsed_email(&parsed, 8, Some(1));
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(channel.dispatch_email(email, &tx).await.unwrap());
+        let reply = SendMessage::new("x", "stranger@elsewhere.invalid")
+            .in_reply_to(Some("stranger@elsewhere.invalid".to_string()));
+        assert_eq!(channel.original_for(&reply), None);
+    }
+
+    #[test]
+    fn recent_inbound_drops_the_oldest_past_capacity() {
+        let mut recent = RecentInbound::default();
+        for i in 0..=QUOTE_CACHE_CAPACITY {
+            recent.insert(format!("m{i}@example.invalid"), sample_original());
+        }
+        assert!(recent.get("m0@example.invalid").is_none());
+        assert!(recent.get("m1@example.invalid").is_some());
+        assert!(
+            recent
+                .get(&format!("m{QUOTE_CACHE_CAPACITY}@example.invalid"))
+                .is_some()
+        );
+        assert_eq!(recent.order.len(), QUOTE_CACHE_CAPACITY);
+
+        recent.insert("m1@example.invalid".to_string(), sample_original());
+        assert_eq!(recent.order.len(), QUOTE_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn long_originals_are_cut_on_a_character_boundary() {
+        assert_eq!(truncate_chars("héllo", 3), "hél\n[…]");
+        assert_eq!(truncate_chars("héllo", 5), "héllo");
+    }
+
+    fn outbound_test_channel(smtp_host: Option<&str>, from_address: Option<&str>) -> EmailChannel {
+        EmailChannel::new(
+            EmailConfig {
+                imap_host: "imap.example.com".to_string(),
+                username: "user@example.com".to_string(),
+                password: "pass".to_string(),
+                smtp_host: smtp_host.map(str::to_string),
+                from_address: from_address.map(str::to_string),
+                ..Default::default()
+            },
+            "email_test_alias",
+            empty_resolver(),
+        )
+    }
+
+    fn outbound_test_message() -> SendMessage {
+        SendMessage {
+            content: "hello".to_string(),
+            recipient: "peer@example.com".to_string(),
+            subject: Some("hi".to_string()),
+            thread_ts: None,
+            cancellation_token: None,
+            attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
+            suppress_voice: false,
+            force_voice: false,
+        }
+    }
+
+    #[test]
+    fn outbound_disabled_without_smtp_host() {
+        let channel = outbound_test_channel(None, Some("bot@example.com"));
+        assert!(!Channel::supports_outbound_send(&channel));
+    }
+
+    #[test]
+    fn outbound_disabled_without_from_address() {
+        let channel = outbound_test_channel(Some("smtp.example.com"), None);
+        assert!(!Channel::supports_outbound_send(&channel));
+    }
+
+    #[test]
+    fn outbound_supported_with_relay_and_from_address() {
+        let channel = outbound_test_channel(Some("smtp.example.com"), Some("bot@example.com"));
+        assert!(Channel::supports_outbound_send(&channel));
+    }
+
+    #[test]
+    fn outbound_support_follows_smtp_configuration() {
+        let inbound_only = outbound_test_channel(None, None);
+        assert!(!Channel::supports_outbound_send(&inbound_only));
+    }
+
+    #[test]
+    fn outbound_treats_legacy_blank_values_as_unset() {
+        // Older configs could carry `smtp_host = ""` / `from_address = ""`
+        // from the previous required-string defaults; those must stay
+        // inbound-only rather than pointing SMTP at an empty host.
+        let channel = outbound_test_channel(Some("   "), Some(""));
+        assert!(!Channel::supports_outbound_send(&channel));
+    }
+
+    #[tokio::test]
+    async fn send_refuses_when_smtp_is_not_configured() {
+        let channel = outbound_test_channel(None, None);
+        let err = channel
+            .send(&outbound_test_message())
+            .await
+            .expect_err("inbound-only channel must not send");
+        assert!(
+            err.to_string().contains("outbound email is disabled"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("channels.email.email_test_alias"),
+            "the refusal must name the alias so multi-mailbox setups can tell which \
+             block to fix: {err}"
+        );
+    }
+
+    #[test]
+    fn build_email_message_requires_from_address() {
+        let channel = outbound_test_channel(Some("smtp.example.com"), None);
+        let err = channel
+            .build_email_message(&outbound_test_message())
+            .expect_err("a message without a From identity cannot be built");
+        assert!(
+            err.to_string().contains("from_address is not configured"),
+            "unexpected error: {err}"
+        );
     }
 }

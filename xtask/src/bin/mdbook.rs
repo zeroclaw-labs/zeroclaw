@@ -64,7 +64,11 @@ enum Cmd {
     /// Show translation statistics per locale
     Stats,
     /// Validate .po file format for all locales
-    Check,
+    Check {
+        /// Also check copyable examples before cutting a translation tag.
+        #[arg(long)]
+        release_examples: bool,
+    },
     /// Print space-separated locale codes from locales.toml (for CI use)
     Locales,
     /// Extract shared chrome layer into _shared directory
@@ -79,17 +83,36 @@ enum Cmd {
     /// Retain master and the newest DOCS_KEEP_VERSIONS final releases; drop
     /// every other version dir (run in the gh-pages clone root)
     PruneVersions,
-    /// Emit the gh-pages root index.html redirecting to the stable version
-    /// (from stable-version.txt), or master when none resolves
+    /// Emit the gh-pages root index.html redirecting to the stable alias
+    /// (stable/), or master when no stable-version.txt pointer resolves
     GenRootIndex,
+    /// Emit the gh-pages root 404.html, which sends links to pruned release
+    /// dirs to the same page under the stable alias
+    #[command(name = "gen-root-404")]
+    GenRoot404,
     /// Inject the version-selector script into deployed pages that lack it
     RetrofitSelector,
+    /// Write canonical, hreflang, description and share tags into every
+    /// deployed page, plus robots.txt and sitemap.xml at the root (run in the
+    /// gh-pages clone root, after gen-root-index)
+    GenSeo,
+    /// Rebuild stable/ as a copy of the stable-pointer target, the
+    /// version-less tree that canonical and sitemap URLs name (run in the
+    /// gh-pages clone root, after gen-seo)
+    GenStableAlias,
     /// Regenerate pc-themes.css + switcher list from the dashboard theme registry
     Themes,
     /// Regenerate hardware reference snippets from the board registry + catalog
     Hardware,
     /// Check internal links in the already-built book HTML
     Linkcheck,
+    /// mdBook renderer backend: write llms.txt + llms-full.txt for agents.
+    /// Invoked by `cargo mdbook build` via MDBOOK_OUTPUT; not run directly.
+    Llms,
+    /// Publish the stable release's llms.txt + llms-full.txt at the gh-pages
+    /// root, or remove the root pair when that release has none (run in the
+    /// gh-pages clone root, after gen-root-index)
+    SyncRootLlms,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -110,6 +133,8 @@ fn main() -> anyhow::Result<()> {
             cmd::mdbook::feature_matrix::run(&root)?;
             cmd::mdbook::peer_groups::run()
         }
+        Cmd::Llms => cmd::mdbook::llms::run(),
+        Cmd::SyncRootLlms => cmd::mdbook::llms::sync_root(std::path::Path::new(".")),
         Cmd::Placeholders { arg, .. } => {
             if arg.as_deref() == Some("supports") {
                 cmd::mdbook::placeholders::supports();
@@ -130,7 +155,7 @@ fn main() -> anyhow::Result<()> {
             batch,
         ),
         Cmd::Stats => cmd::mdbook::stats::run(),
-        Cmd::Check => cmd::mdbook::check::run(),
+        Cmd::Check { release_examples } => cmd::mdbook::check::run(release_examples),
         Cmd::Locales => {
             cmd::mdbook::build::print_locales();
             Ok(())
@@ -146,7 +171,10 @@ fn main() -> anyhow::Result<()> {
         Cmd::PruneRoot => cmd::mdbook::versions::prune_root(),
         Cmd::PruneVersions => cmd::mdbook::versions::prune_versions(),
         Cmd::GenRootIndex => cmd::mdbook::versions::gen_root_index(),
+        Cmd::GenRoot404 => cmd::mdbook::versions::gen_root_404(),
         Cmd::RetrofitSelector => cmd::mdbook::versions::retrofit_selector(),
+        Cmd::GenSeo => cmd::mdbook::seo::run(),
+        Cmd::GenStableAlias => cmd::mdbook::versions::gen_stable_alias(),
         Cmd::Themes => cmd::mdbook::themes::run(&xtask::util::repo_root()),
         Cmd::Hardware => cmd::mdbook::hardware::run(&xtask::util::repo_root()),
         Cmd::Linkcheck => cmd::mdbook::linkcheck::check_internal_links(

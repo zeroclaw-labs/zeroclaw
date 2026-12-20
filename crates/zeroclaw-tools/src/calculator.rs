@@ -215,7 +215,6 @@ fn extract_values(args: &serde_json::Value, min_len: usize) -> Result<Vec<f64>, 
 
 fn format_num(n: f64) -> String {
     if n == n.floor() && n.abs() < 1e15 {
-        #[allow(clippy::cast_possible_truncation)]
         let rounded = n.round() as i128;
         format!("{rounded}")
     } else {
@@ -231,7 +230,10 @@ fn calc_add(args: &serde_json::Value) -> Result<String, String> {
 fn calc_subtract(args: &serde_json::Value) -> Result<String, String> {
     let values = extract_values(args, 2)?;
     let mut iter = values.iter();
-    let mut result = *iter.next().unwrap();
+    let mut result = iter
+        .next()
+        .copied()
+        .ok_or_else(|| "Subtraction requires at least one value".to_string())?;
     for v in iter {
         result -= v;
     }
@@ -241,7 +243,10 @@ fn calc_subtract(args: &serde_json::Value) -> Result<String, String> {
 fn calc_divide(args: &serde_json::Value) -> Result<String, String> {
     let values = extract_values(args, 2)?;
     let mut iter = values.iter();
-    let mut result = *iter.next().unwrap();
+    let mut result = iter
+        .next()
+        .copied()
+        .ok_or_else(|| "Division requires at least one value".to_string())?;
     for v in iter {
         if *v == 0.0 {
             return Err("Division by zero".to_string());
@@ -331,7 +336,6 @@ fn calc_factorial(args: &serde_json::Value) -> Result<String, String> {
     if x < 0.0 || x != x.floor() {
         return Err("Factorial requires a non-negative integer".to_string());
     }
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let n = x.round() as u128;
     if n > 34 {
         return Err("Factorial input too large (max input: 34); 34! is the largest factorial that fits in a 128-bit integer".to_string());
@@ -361,7 +365,7 @@ fn calc_median(args: &serde_json::Value) -> Result<String, String> {
     if values.is_empty() {
         return Err("Cannot compute median of an empty array".to_string());
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    values.sort_by(f64::total_cmp);
     let len = values.len();
     if len % 2 == 0 {
         Ok(format_num(f64::midpoint(
@@ -383,7 +387,11 @@ fn calc_mode(args: &serde_json::Value) -> Result<String, String> {
         let key = v.to_bits();
         *freq.entry(key).or_insert(0) += 1;
     }
-    let max_freq = *freq.values().max().unwrap();
+    let max_freq = freq
+        .values()
+        .copied()
+        .max()
+        .ok_or_else(|| "Cannot compute mode of an empty array".to_string())?;
     let mut seen = std::collections::HashSet::new();
     let mut modes = Vec::new();
     for &v in &values {
@@ -455,10 +463,9 @@ fn calc_percentile(args: &serde_json::Value) -> Result<String, String> {
     if !(0..=100).contains(&p) {
         return Err("Percentile rank must be between 0 and 100".to_string());
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    values.sort_by(f64::total_cmp);
 
     let idx_f = p as f64 / 100.0 * (values.len() - 1) as f64;
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let index = idx_f.round().clamp(0.0, (values.len() - 1) as f64) as usize;
     Ok(format_num(values[index]))
 }

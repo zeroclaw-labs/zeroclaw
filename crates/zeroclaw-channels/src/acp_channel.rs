@@ -23,7 +23,7 @@ pub struct AcpChannel {
     rpc: Arc<RpcOutbound>,
     /// How long to wait for a `session/request_permission` response before
     /// giving up and returning an error. Callers that never respond (crash,
-    /// network drop, user closes IDE) would otherwise park `execute_tool_call`
+    /// network drop, user closes IDE) would otherwise park `request_approval_attributed`
     /// forever and hold the session slot against `max_sessions`.
     approval_timeout: Duration,
     client_caps: ElicitationCapabilities,
@@ -205,12 +205,7 @@ fn build_approval_raw_input(
                 return json!({ "path": path, "oldText": old_text, "newText": new_text });
             }
             "file_write" => {
-                let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
-                let new_text = args
-                    .get("content")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                return json!({ "path": path, "newText": new_text });
+                return args.clone();
             }
             _ => {}
         }
@@ -223,39 +218,24 @@ fn build_approval_content(
     raw_arguments: &Option<serde_json::Value>,
     fallback_summary: &str,
 ) -> serde_json::Value {
-    if let Some(args) = raw_arguments {
-        match tool_name {
-            "file_edit" => {
-                let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
-                let old_text = args
-                    .get("old_string")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let new_text = args
-                    .get("new_string")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                return json!([{
-                    "type": "diff",
-                    "path": path,
-                    "oldText": old_text,
-                    "newText": new_text,
-                }]);
-            }
-            "file_write" => {
-                let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
-                let new_text = args
-                    .get("content")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                return json!([{
-                    "type": "diff",
-                    "path": path,
-                    "newText": new_text,
-                }]);
-            }
-            _ => {}
-        }
+    if let Some(args) = raw_arguments
+        && tool_name == "file_edit"
+    {
+        let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
+        let old_text = args
+            .get("old_string")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let new_text = args
+            .get("new_string")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        return json!([{
+            "type": "diff",
+            "path": path,
+            "oldText": old_text,
+            "newText": new_text,
+        }]);
     }
     json!([{
         "type": "content",
@@ -748,7 +728,7 @@ mod tests {
         assert!(msg.contains("timed out"), "unexpected error: {msg}");
     }
 
-    // -- Elicitation-path tests (Task 5) ---------------------------------
+    // -- Elicitation-path tests ---------------------------------
 
     fn form_caps() -> ElicitationCapabilities {
         ElicitationCapabilities {
@@ -999,6 +979,7 @@ mod tests {
             tool_name: "git".to_string(),
             arguments_summary: "git status --short".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1050,6 +1031,7 @@ mod tests {
             tool_name: "git".to_string(),
             arguments_summary: "git commit".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1080,6 +1062,7 @@ mod tests {
             tool_name: "git".to_string(),
             arguments_summary: "git push".to_string(),
             raw_arguments: None,
+            position: None,
         };
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
         let line = rx.recv().await.unwrap();
@@ -1115,6 +1098,7 @@ mod tests {
                 "old_string": "let x = 1;",
                 "new_string": "let x = 2;"
             })),
+            position: None,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1190,6 +1174,7 @@ mod tests {
                 "old_string": "let x = 1;",
                 "new_string": "let x = 2;"
             })),
+            position: None,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1238,6 +1223,7 @@ mod tests {
                 "old_string": "a",
                 "new_string": "b"
             })),
+            position: None,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1276,6 +1262,7 @@ mod tests {
             tool_name: "file_edit".to_string(),
             arguments_summary: "edit foo.rs".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1317,7 +1304,12 @@ mod tests {
         let request = ChannelApprovalRequest {
             tool_name: "file_write".to_string(),
             arguments_summary: "write bar.rs".to_string(),
-            raw_arguments: None,
+            raw_arguments: Some(json!({
+                "path": "bar.rs",
+                "content": "aGVsbG8=",
+                "encoding": "base64"
+            })),
+            position: None,
         };
 
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1331,6 +1323,12 @@ mod tests {
             has_reject_edit,
             "file_write approval must offer reject-with-edit"
         );
+        let tool_call = &req["params"]["toolCall"];
+        assert_eq!(tool_call["rawInput"]["content"], "aGVsbG8=");
+        assert_eq!(tool_call["rawInput"]["encoding"], "base64");
+        assert!(tool_call["rawInput"].get("newText").is_none());
+        assert_eq!(tool_call["content"][0]["type"], "content");
+        assert_eq!(tool_call["content"][0]["content"]["text"], "write bar.rs");
 
         let id = req["id"].as_str().unwrap().to_string();
         rpc_for_resp.dispatch_response(

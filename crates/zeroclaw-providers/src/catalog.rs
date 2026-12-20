@@ -5,9 +5,14 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Deserialize;
 
+use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
+
 const NEARAI_CATALOG_URL: &str = "https://cloud-api.near.ai/v1/model/list";
 const ATLASCLOUD_CATALOG_URL: &str = "https://api.atlascloud.ai/v1/models";
+const OBSCURIFY_CATALOG_URL: &str = "https://obscurify.ai/v1/models";
+const INFERENCE_NET_CATALOG_URL: &str = "https://api.inference.net/v1/models";
 const FETCH_TIMEOUT_SECS: u64 = 10;
+const MINIMAX_TEXT_MODELS: [&str; 2] = ["MiniMax-M3.1-Flash", "MiniMax-M3"];
 
 /// `(models.dev key, openrouter.ai vendor prefix)` for a family name.
 /// Either or both can be `None` for families with no public catalog
@@ -22,13 +27,17 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "azure" => (Some("azure"), None),
         "bedrock" => (Some("amazon-bedrock"), None),
         "gemini" => (Some("google"), Some("google")),
-        "gemini_cli" => (Some("google"), Some("google")),
+        "grok_cli" => (Some("xai"), Some("x-ai")),
+        "antigravity_cli" => (Some("google"), Some("google")),
         "openrouter" => (Some("openrouter"), Some("openrouter")),
         "copilot" => (Some("github-copilot"), None),
         "minimax" => (Some("minimax"), Some("minimax")),
         "lmstudio" => (Some("lmstudio"), None),
         "kilocli" => (Some("kilo"), None),
         "kilo" => (Some("kilo"), None),
+        // Self-hosted gateway: prices come live from its own /v1/models
+        // (PUBLIC_MODEL_LISTING), never from models.dev or OpenRouter.
+        "zerorouter" => (None, None),
         "ovh" => (Some("ovhcloud"), None),
         // Compat families — mirrors the consts in CompatFamilySpec impls.
         "moonshot" => (Some("moonshotai"), Some("moonshotai")),
@@ -65,21 +74,28 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "nvidia" => (Some("nvidia"), Some("nvidia")),
         "vercel" => (Some("vercel"), None),
         "cloudflare" => (Some("cloudflare-ai-gateway"), None),
-        // Atlas Cloud exposes a no-auth OpenAI-compatible `/models` endpoint.
-        // `list_models_for_family` handles that path before using this tuple.
-        "atlascloud" => (None, None),
+        // These families publish their own OpenAI-compatible model catalogs.
+        "atlascloud" | "lowrefusal" => (None, None),
+        // Obscurify.ai also serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family` like Atlas Cloud.
+        "obscurify" => (None, None),
+        // Inference.net serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family`.
+        "inference_net" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
         "telnyx" => (None, None),
+        "crusoe" => (None, None),
         // Families with no public catalog: local-only servers (no public
         // /models index without a running server) or credential-required
         // APIs with no published catalog. Operator pastes a credential and
         // the provider's `/models` endpoint serves the list directly.
         "sambanova" | "hyperbolic" | "anyscale" | "nscale" | "lepton" | "yi" | "baichuan"
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
-        | "llamacpp" | "ollama" | "manifest" | "morph" | "github_models" | "upstage"
-        | "featherless" | "arcee" | "lambda_ai" | "inception" | "custom" => (None, None),
+        | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
+        | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
+        | "bf16" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -177,28 +193,42 @@ async fn list_nearai_models() -> Result<Vec<String>> {
     parse_nearai_catalog(&bytes)
 }
 
-async fn list_atlascloud_models() -> Result<Vec<String>> {
+async fn list_public_openai_models(url: &str) -> Result<Vec<String>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
         .build()?;
-    let response = client
-        .get(ATLASCLOUD_CATALOG_URL)
-        .send()
-        .await?
-        .error_for_status()?;
-    let bytes = response.bytes().await?;
+    let response = client.get(url).send().await?.error_for_status()?;
+    let bytes = read_body_capped(response, MAX_MODELS_RESPONSE_BYTES).await?;
     parse_openai_models_catalog(&bytes)
 }
 
 /// Probe the catalog for `family` without constructing a live provider.
-/// Returns the union of every known public catalog source. Errors if
-/// `family` is unknown or has no public catalog source set.
+/// Returns direct MiniMax defaults or the first available public catalog.
+/// Errors if `family` is unknown or has no catalog source set.
 pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
+    if family == "minimax" {
+        // Direct API IDs come from MiniMax, not a gateway's route catalog.
+        return Ok(MINIMAX_TEXT_MODELS
+            .into_iter()
+            .map(str::to_string)
+            .collect());
+    }
     if family == "nearai" {
         return list_nearai_models().await;
     }
     if family == "atlascloud" {
-        return list_atlascloud_models().await;
+        return list_public_openai_models(ATLASCLOUD_CATALOG_URL).await;
+    }
+    if family == "obscurify" {
+        return list_public_openai_models(OBSCURIFY_CATALOG_URL).await;
+    }
+    if family == "inference_net" {
+        return list_public_openai_models(INFERENCE_NET_CATALOG_URL).await;
+    }
+
+    if family == "lowrefusal" {
+        let url = format!("{}/models", zeroclaw_config::schema::LOWREFUSAL_DEFAULT_URL);
+        return list_public_openai_models(&url).await;
     }
 
     let Some((md_key, or_prefix)) = catalog_source_for(family) else {
@@ -214,6 +244,52 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
         return crate::openrouter_catalog::list_models_for_vendor(p).await;
     }
     anyhow::bail!("no public catalog for family {family:?}")
+}
+
+fn minimax_text_slug(provider: &str, model: &str) -> Option<String> {
+    let lower = model.to_ascii_lowercase();
+    let family = provider.split('.').next().unwrap_or(provider);
+    let slug = if let Some(route) = lower.strip_prefix("minimax/") {
+        route
+    } else if let Some(route) = lower.strip_prefix("opencode/") {
+        route
+    } else if matches!(family, "minimax" | "opencode") {
+        lower.as_str()
+    } else {
+        return None;
+    };
+    let numbered_family = ["minimax-m", "abab"].iter().any(|prefix| {
+        slug.strip_prefix(prefix)
+            .and_then(|suffix| suffix.as_bytes().first())
+            .is_some_and(u8::is_ascii_digit)
+    });
+    (numbered_family
+        || ["minimax-text", "minimax-vl", "minimax-01"]
+            .iter()
+            .any(|prefix| slug.starts_with(prefix)))
+    .then(|| slug.to_string())
+}
+
+fn current_minimax_text_rank(provider: &str, model: &str) -> Option<usize> {
+    let slug = minimax_text_slug(provider, model)?;
+    let gateway = model.to_ascii_lowercase().starts_with("minimax/")
+        || provider.split('.').next() == Some("opencode");
+    let underlying = if gateway {
+        slug.strip_suffix(":free")
+            .or_else(|| slug.strip_suffix("-free"))
+            .unwrap_or(&slug)
+    } else {
+        &slug
+    };
+    MINIMAX_TEXT_MODELS
+        .iter()
+        .position(|id| underlying.eq_ignore_ascii_case(id))
+}
+
+/// Prefer current MiniMax text choices without rewriting or removing returned IDs.
+/// Bare IDs are interpreted only for MiniMax/OpenCode, preserving custom catalogs.
+pub fn refresh_minimax_text_choices(provider: &str, models: &mut [String]) {
+    models.sort_by_key(|model| current_minimax_text_rank(provider, model).unwrap_or(usize::MAX));
 }
 
 #[must_use]
@@ -238,7 +314,13 @@ pub fn sort_model_catalog_for_chat(provider: &str, models: Vec<String>) -> Optio
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    Some(ranked.into_iter().map(|(_, _, model)| model).collect())
+    let mut models: Vec<String> = ranked.into_iter().map(|(_, _, model)| model).collect();
+    refresh_minimax_text_choices(provider, &mut models);
+    if models.is_empty() {
+        None
+    } else {
+        Some(models)
+    }
 }
 
 fn chat_model_rank_lower(provider: &str, model_l: &str) -> i32 {
@@ -289,6 +371,137 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
 
+/// Resolve a live or static model catalog while preserving configured-profile errors.
+pub async fn model_catalog_with_config_result(
+    config: Option<&zeroclaw_config::schema::Config>,
+    model_provider: &str,
+) -> anyhow::Result<(
+    Vec<String>,
+    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
+    bool,
+)> {
+    let resolved = config.and_then(|cfg| cfg.providers.models.find_by_name(model_provider));
+    let api_key = resolved
+        .as_ref()
+        .and_then(|(_family, _alias, base)| base.api_key.clone());
+    // Honor a configured custom endpoint so proxied / self-hosted OpenAI-compatible
+    // deployments list from their own `/models` rather than the family default.
+    let api_url = resolved.as_ref().and_then(|(_family, _alias, base)| {
+        base.uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(ToString::to_string)
+    });
+    // `create_model_provider` and the chat-catalog ranker expect a bare family
+    // name, not a dotted ref. Prefer the family `find_by_name` resolved; when it
+    // could not (no config / unknown alias) strip any `<family>.<alias>` suffix
+    // ourselves so a dotted selector still constructs.
+    let family: &str = resolved
+        .as_ref()
+        .map(|(family, _alias, _base)| *family)
+        .unwrap_or_else(|| {
+            model_provider
+                .split_once('.')
+                .map_or(model_provider, |(f, _)| f)
+        });
+
+    let configured_profile = resolved.is_some();
+    let has_dotted_profile_shape = model_provider
+        .split_once('.')
+        .is_some_and(|(family, _)| !family.contains(':'));
+    if has_dotted_profile_shape && !configured_profile {
+        anyhow::bail!(
+            "configured provider profile `{model_provider}` does not exist; expected `<type>.<alias>` from providers.models"
+        );
+    }
+
+    // A configured alias is the canonical source for provider construction:
+    // it owns its endpoint, credential, headers, and typed runtime options.
+    // Bare-family requests retain the public-catalog fallback below.
+    let handle = match (config, resolved.as_ref()) {
+        (Some(config), Some((resolved_family, resolved_alias, _))) => {
+            let canonical_ref = format!("{resolved_family}.{resolved_alias}");
+            crate::create_model_provider_from_ref(config, &canonical_ref)
+        }
+        _ => crate::create_model_provider_with_url(family, api_key.as_deref(), api_url.as_deref()),
+    };
+
+    let live_models = match handle {
+        Ok(handle) => match crate::ProviderDispatch::from_ref(&*handle)
+            .list_models_with_pricing()
+            .await
+        {
+            Ok(models) => Some(models),
+            Err(error) if configured_profile && model_listing_is_unsupported(&error) => None,
+            Err(error) if configured_profile => {
+                let error = crate::sanitize_api_error(&error.to_string());
+                return Err(anyhow::Error::msg(format!(
+                    "configured provider profile `{model_provider}` catalog failed: {error}"
+                )));
+            }
+            Err(_) => None,
+        },
+        Err(error) if configured_profile => {
+            let error = crate::sanitize_api_error(&error.to_string());
+            return Err(anyhow::Error::msg(format!(
+                "configured provider profile `{model_provider}` could not be constructed: {error}"
+            )));
+        }
+        Err(_) => None,
+    };
+
+    if let Some(models) = live_models {
+        if models.is_empty() && configured_profile {
+            return Ok((Vec::new(), None, true));
+        }
+        if !models.is_empty() {
+            let raw_pricing: std::collections::HashMap<
+                String,
+                zeroclaw_api::model_provider::ModelPricing,
+            > = models
+                .iter()
+                .filter_map(|m| m.pricing.as_ref().map(|p| (m.id.clone(), p.clone())))
+                .collect();
+            let ids = models.into_iter().map(|m| m.id).collect();
+            let Some(ids) = sort_model_catalog_for_chat(family, ids) else {
+                return Ok((Vec::new(), None, false));
+            };
+            let pricing: std::collections::HashMap<
+                String,
+                zeroclaw_api::model_provider::ModelPricing,
+            > = ids
+                .iter()
+                .filter_map(|id| raw_pricing.get(id).map(|p| (id.clone(), p.clone())))
+                .collect();
+            let pricing = if pricing.is_empty() {
+                None
+            } else {
+                Some(pricing)
+            };
+            return Ok((ids, pricing, true));
+        }
+    }
+
+    match list_models_for_family(family).await {
+        Ok(models) if !models.is_empty() => Ok((
+            sort_model_catalog_for_chat(family, models).unwrap_or_default(),
+            None,
+            true,
+        )),
+        _ => Ok((Vec::new(), None, false)),
+    }
+}
+
+#[must_use]
+pub fn model_listing_is_unsupported(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<zeroclaw_api::model_provider::ModelListingUnsupportedError>()
+            .is_some()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +517,9 @@ mod tests {
             zeroclaw_config::for_each_model_provider_slot!(collect_family_names);
         let mut missing: Vec<&str> = Vec::new();
         for family in &families {
+            if crate::RETIRED_MODEL_PROVIDER_SLOTS.contains(family) {
+                continue;
+            }
             if catalog_source_for(family).is_none() {
                 missing.push(family);
             }
@@ -312,6 +528,16 @@ mod tests {
             missing.is_empty(),
             "catalog_source_for is missing entries for: {missing:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn configured_unknown_dotted_profile_fails_before_network() {
+        let config = zeroclaw_config::schema::Config::default();
+        let error = model_catalog_with_config_result(Some(&config), "hailo_ollama.typo")
+            .await
+            .expect_err("unknown dotted profile must fail closed");
+
+        assert!(error.to_string().contains("does not exist"));
     }
 
     #[test]
@@ -327,6 +553,13 @@ mod tests {
     }
 
     #[test]
+    fn grok_cli_family_uses_xai_openrouter_prefix() {
+        let (md, or) = catalog_source_for("grok_cli").expect("grok_cli is registered");
+        assert_eq!(md, Some("xai"));
+        assert_eq!(or, Some("x-ai"));
+    }
+
+    #[test]
     fn local_only_family_returns_no_sources() {
         let (md, or) = catalog_source_for("llamacpp").expect("llamacpp is canonical");
         assert_eq!(md, None);
@@ -336,6 +569,20 @@ mod tests {
     #[test]
     fn nearai_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("nearai").expect("nearai is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn obscurify_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("obscurify").expect("obscurify is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn inference_net_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("inference_net").expect("inference_net is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
@@ -456,6 +703,161 @@ mod tests {
         assert_eq!(sorted[0], "anthropic/claude-sonnet-4");
         assert_eq!(sorted[1], "openai/gpt-4.1");
         assert!(!sorted.iter().any(|m| m == "some/image-model"));
+    }
+
+    #[tokio::test]
+    async fn minimax_direct_catalog_uses_current_api_ids_without_network() {
+        assert_eq!(
+            list_models_for_family("minimax").await.unwrap(),
+            vec!["MiniMax-M3.1-Flash", "MiniMax-M3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn minimax_gateway_catalog_prefers_current_models_without_filtering() {
+        let app = axum::Router::new().route(
+            "/models",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "data": [
+                        {"id": "minimax/minimax-m2.7"},
+                        {"id": "minimax/minimax-m3"},
+                        {"id": "openai/gpt-5"},
+                        {"id": "minimax/minimax-m3.1-flash:free"}
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut config = zeroclaw_config::schema::Config::default();
+        let profile = config.providers.models.ensure("openai", "gateway").unwrap();
+        profile.uri = Some(format!("http://{address}"));
+        profile.api_key = Some("catalog-test-key".into());
+        profile.model = Some("minimax/minimax-m2.7".into());
+        let (models, _, live) = model_catalog_with_config_result(Some(&config), "openai.gateway")
+            .await
+            .unwrap();
+        server.abort();
+        assert!(live);
+        assert_eq!(
+            models,
+            vec![
+                "minimax/minimax-m3.1-flash:free",
+                "minimax/minimax-m3",
+                "minimax/minimax-m2.7",
+                "openai/gpt-5",
+            ]
+        );
+        assert_eq!(
+            config
+                .providers
+                .models
+                .find("openai", "gateway")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("minimax/minimax-m2.7")
+        );
+    }
+
+    #[test]
+    fn minimax_chat_choices_prefer_flash_and_retain_other_text_variants() {
+        let models = [
+            "MiniMax-M2.7",
+            "MiniMax-M3",
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M2.7-highspeed",
+            "MiniMax-M1",
+            "abab6.5s-chat",
+            "MiniMax-Text-01",
+            "MiniMax-VL-01",
+            "minimax/minimax-01",
+            "MiniMax-M3-preview",
+        ];
+        assert_eq!(
+            sort_model_catalog_for_chat("minimax", models.map(String::from).to_vec()).unwrap(),
+            vec![
+                "MiniMax-M3.1-Flash",
+                "MiniMax-M3",
+                "abab6.5s-chat",
+                "MiniMax-M1",
+                "MiniMax-M2.7",
+                "MiniMax-M2.7-highspeed",
+                "MiniMax-M3-preview",
+                "MiniMax-Text-01",
+                "MiniMax-VL-01",
+                "minimax/minimax-01",
+            ]
+        );
+        assert_eq!(
+            sort_model_catalog_for_chat("minimax", vec!["MiniMax-M2.7".into()]).unwrap(),
+            vec!["MiniMax-M2.7"]
+        );
+    }
+
+    #[test]
+    fn opencode_free_route_is_ranked_before_m3_and_legacy_free_is_retained() {
+        let models = vec![
+            "opencode/minimax-m3".into(),
+            "opencode/minimax-m2.1-free".into(),
+            "opencode/minimax-m3.1-flash-free".into(),
+            "custom/minimax-m2.1-free".into(),
+            "custom/model".into(),
+        ];
+        let models = sort_model_catalog_for_chat("opencode", models).unwrap();
+        assert_eq!(
+            models,
+            vec![
+                "opencode/minimax-m3.1-flash-free",
+                "opencode/minimax-m3",
+                "opencode/minimax-m2.1-free",
+                "custom/minimax-m2.1-free",
+                "custom/model",
+            ]
+        );
+    }
+
+    #[test]
+    fn minimax_gateway_choices_preserve_routes_other_vendors_and_non_text_models() {
+        let mut models = [
+            "openai/gpt-5",
+            "minimax/minimax-m3",
+            "minimax/minimax-m2.7:free",
+            "minimax/speech-2.8-hd",
+            "minimax/minimax-m3.1-flash:free",
+            "minimax/video-01",
+            "minimax-music3",
+            "minimax-embedding-01",
+            "custom/model",
+            "minimax/minimax-m3-preview",
+        ]
+        .map(String::from)
+        .to_vec();
+        refresh_minimax_text_choices("minimax", &mut models);
+        assert_eq!(
+            models,
+            vec![
+                "minimax/minimax-m3.1-flash:free",
+                "minimax/minimax-m3",
+                "openai/gpt-5",
+                "minimax/minimax-m2.7:free",
+                "minimax/speech-2.8-hd",
+                "minimax/video-01",
+                "minimax-music3",
+                "minimax-embedding-01",
+                "custom/model",
+                "minimax/minimax-m3-preview",
+            ]
+        );
+        // A catalog with only M3 must not gain an unadvertised Flash route.
+        let mut models = vec!["minimax/minimax-m3".into()];
+        refresh_minimax_text_choices("minimax", &mut models);
+        assert_eq!(models, vec!["minimax/minimax-m3"]);
+        refresh_minimax_text_choices("opencode", &mut Vec::new());
     }
 
     #[test]

@@ -131,8 +131,9 @@ fn marker_kind_to_qq_file_type(marker: &str, target: &str) -> Option<QQMediaFile
     }
 }
 
-/// Find the matching closing bracket, handling nested brackets.
-fn find_matching_close(s: &str) -> Option<usize> {
+/// Split the text after an opening `[` at its matching `]`, handling nested
+/// brackets. Returns the text inside and the text after the `]`.
+fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
         match ch {
@@ -140,7 +141,8 @@ fn find_matching_close(s: &str) -> Option<usize> {
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    let (inner, closing) = s.split_at_checked(i)?;
+                    return Some((inner, closing.strip_prefix(']')?));
                 }
             }
             _ => {}
@@ -155,24 +157,17 @@ fn find_matching_close(s: &str) -> Option<usize> {
 fn parse_qq_attachment_markers(content: &str) -> (String, Vec<QQMediaAttachment>) {
     let mut cleaned = String::with_capacity(content.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0;
+    let mut rest = content;
 
-    while cursor < content.len() {
-        let Some(open_rel) = content[cursor..].find('[') else {
-            cleaned.push_str(&content[cursor..]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
+
+        let Some((marker, after_close)) = split_at_matching_close(after_open) else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-
-        let open = cursor + open_rel;
-        cleaned.push_str(&content[cursor..open]);
-
-        let Some(close_rel) = find_matching_close(&content[open + 1..]) else {
-            cleaned.push_str(&content[open..]);
-            break;
-        };
-
-        let close = open + 1 + close_rel;
-        let marker = &content[open + 1..close];
 
         let parsed = marker.split_once(':').and_then(|(kind, target)| {
             let target = target.trim();
@@ -189,11 +184,14 @@ fn parse_qq_attachment_markers(content: &str) -> (String, Vec<QQMediaAttachment>
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&content[open..=close]);
+            cleaned.push('[');
+            cleaned.push_str(marker);
+            cleaned.push(']');
         }
 
-        cursor = close + 1;
+        rest = after_close;
     }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -258,7 +256,6 @@ fn fix_qq_url(url: &str) -> String {
 /// Generate a message sequence number for QQ API requests.
 /// Based on timestamp low bits XOR random, range 0~65535.
 fn next_msg_seq() -> u32 {
-    #[allow(clippy::cast_possible_truncation)]
     let time_part = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -274,6 +271,18 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Heartbeat period, in milliseconds, announced by a gateway Hello (opcode
+/// 10). A missing, malformed or zero value falls back to 41250; the
+/// heartbeat timer cannot run on a zero period.
+fn hello_heartbeat_interval_ms(hello: &serde_json::Value) -> u64 {
+    hello
+        .get("d")
+        .and_then(|d| d.get("heartbeat_interval"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&interval_ms| interval_ms > 0)
+        .unwrap_or(41250)
 }
 
 /// Deduplication set capacity — evict half of entries when full.
@@ -299,7 +308,7 @@ pub struct QQChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Cached access token + expiry timestamp.
     token_cache: Arc<RwLock<Option<(String, u64)>>>,
@@ -313,7 +322,7 @@ pub struct QQChannel {
     proxy_url: Option<String>,
     /// Optional voice transcription manager for QQ audio attachments that do
     /// not already carry QQ platform ASR text.
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// Session ID from the last READY event, used for gateway resume (opcode 6).
     session_id: Arc<RwLock<Option<String>>>,
     /// Last sequence number received, used for gateway resume (opcode 6).
@@ -361,43 +370,30 @@ impl QQChannel {
         self
     }
 
-    /// Configure voice transcription for QQ audio attachments.
-    pub fn with_transcription(
+    /// Configure voice transcription from a `[transcription]` snapshot.
+    ///
+    /// Compatibility and test path. The daemon routes every channel through
+    /// `with_transcription_manager` with a manager built from live
+    /// config and the owning agent's resolved provider; this path can only see
+    /// the legacy section, so it binds a lone registered provider and
+    /// otherwise leaves the choice unbound (see
+    /// `transcription::manager_from_snapshot`).
+    pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
+        self.with_transcription_manager(config, manager)
+    }
+
+    /// Store an already-built transcription manager, or nothing. The config is
+    /// recorded only alongside a manager, so a channel never advertises
+    /// transcription it cannot perform.
+    pub(crate) fn with_transcription_manager(
         mut self,
-        config: zeroclaw_config::schema::TranscriptionConfig,
+        _config: zeroclaw_config::schema::TranscriptionConfig,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
-        if !config.enabled {
-            return self;
+        if let Some(manager) = manager {
+            self.transcription_manager = Some(manager);
         }
-
-        match super::transcription::TranscriptionManager::new(&config) {
-            Ok(manager) => {
-                let sole_provider = {
-                    let providers = manager.available_providers();
-                    if providers.len() == 1 {
-                        Some(providers[0].to_string())
-                    } else {
-                        None
-                    }
-                };
-                let manager = if let Some(provider) = sole_provider {
-                    manager.with_agent_transcription_provider(provider)
-                } else {
-                    manager
-                };
-                self.transcription_manager = Some(Arc::new(manager));
-            }
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                    "transcription manager init failed, QQ voice transcription disabled"
-                );
-            }
-        }
-
         self
     }
 
@@ -424,11 +420,7 @@ impl QQChannel {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = resp.text().await.unwrap_or_default();
-            anyhow::bail!("QQ token request failed ({status}): {err}");
-        }
+        let resp = crate::util::ensure_success(resp, "QQ token request").await?;
 
         let data: serde_json::Value = resp.json().await?;
         let token = data
@@ -481,7 +473,6 @@ impl QQChannel {
                     if attempt < AUTH_RETRY_MAX_ATTEMPTS {
                         // Add jitter: 75%-125% of base backoff
                         let jitter_factor = 0.75 + (rand::random::<f64>() * 0.5);
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         let sleep_ms = (backoff_ms as f64 * jitter_factor) as u64;
                         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(AUTH_RETRY_MAX_BACKOFF_MS);
@@ -540,11 +531,7 @@ impl QQChannel {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = resp.text().await.unwrap_or_default();
-            anyhow::bail!("QQ gateway request failed ({status}): {err}");
-        }
+        let resp = crate::util::ensure_success(resp, "QQ gateway request").await?;
 
         let data: serde_json::Value = resp.json().await?;
         let url = data
@@ -562,6 +549,74 @@ impl QQChannel {
             .to_string();
 
         Ok(url)
+    }
+
+    /// [`Channel::health_check`] against an explicit API base.
+    ///
+    /// Split out so a test can drive the whole check — the request shape it
+    /// issues and the verdict it reaches — against a stub server without
+    /// reaching the real API; production passes [`QQ_API_BASE`].
+    ///
+    /// The check has two steps because minting a token is not evidence the
+    /// credential works. `getAppAccessToken` succeeds for a bot the
+    /// platform has since disabled and for a token revoked before its
+    /// expiry, while every send and the gateway handshake then fail, so
+    /// the minted token is followed by `GET /users/@me` with the same
+    /// `QQBot <token>` header the send and listen paths use.
+    ///
+    /// A cached token is reused when one is live, rather than re-minting:
+    /// the probe is what establishes it still works, and re-minting would
+    /// spend the auth retry budget (four attempts with backoff) inside the
+    /// caller's own 10s timeout. QQ exposes no endpoint that validates a
+    /// *recipient*, so the check stops at the bot's identity by design —
+    /// an unusable peer ID surfaces only at send time.
+    async fn health_check_at(&self, api_base: &str) -> bool {
+        let token = match self.get_token().await {
+            Ok(token) => token,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "phase": "getAppAccessToken",
+                            "error": format!("{}", e),
+                        })),
+                    "qq: health check could not obtain an access token"
+                );
+                return false;
+            }
+        };
+
+        let probe = match self
+            .http_client()
+            .get(format!("{api_base}/users/@me"))
+            .header("Authorization", format!("QQBot {token}"))
+            .send()
+            .await
+        {
+            Err(e) => Err(anyhow::Error::from(e)),
+            Ok(resp) => crate::util::ensure_success(resp, "QQ health probe (/users/@me)")
+                .await
+                .map(|_| ()),
+        };
+
+        match probe {
+            Ok(()) => true,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "phase": "probeBotIdentity",
+                            "error": format!("{}", e),
+                        })),
+                    "qq: health check rejected by the API"
+                );
+                false
+            }
+        }
     }
 
     async fn record_dedup_key(&self, key: String) -> bool {
@@ -676,11 +731,10 @@ impl QQChannel {
 
     fn normalized_voice_source_id(url: &str) -> String {
         let fixed = fix_qq_url(url);
-        let end = fixed
-            .char_indices()
-            .find_map(|(idx, ch)| (ch == '?' || ch == '#').then_some(idx))
-            .unwrap_or(fixed.len());
-        fixed[..end].to_string()
+        fixed
+            .split_once(['?', '#'])
+            .map_or(fixed.as_str(), |(base, _)| base)
+            .to_string()
     }
 
     fn voice_attachment_source_id(att: &serde_json::Value) -> Option<String> {
@@ -847,11 +901,7 @@ impl QQChannel {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = resp.text().await.unwrap_or_default();
-            anyhow::bail!("QQ upload media failed ({status}): {err}");
-        }
+        let resp = crate::util::ensure_success(resp, "QQ upload media").await?;
 
         let upload_resp: QQUploadResponse = resp.json().await?;
         Ok((upload_resp.file_info, upload_resp.ttl))
@@ -926,11 +976,7 @@ impl QQChannel {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = resp.text().await.unwrap_or_default();
-            anyhow::bail!("QQ send media message failed ({status}): {err}");
-        }
+        crate::util::ensure_success(resp, "QQ send media message").await?;
 
         Ok(())
     }
@@ -964,22 +1010,19 @@ impl QQChannel {
             self.send_media_message(recipient, &file_info, in_reply_to)
                 .await?;
         } else {
-            // Local file upload
-            let path = Path::new(target);
-            if !path.exists() {
-                anyhow::bail!("QQ attachment path not found: {target}");
-            }
-
-            let metadata = tokio::fs::metadata(path).await?;
-            if metadata.len() > QQ_MAX_UPLOAD_BYTES {
-                anyhow::bail!(
-                    "QQ attachment too large ({} bytes, max {}): {target}",
-                    metadata.len(),
-                    QQ_MAX_UPLOAD_BYTES
-                );
-            }
-
-            let file_bytes = tokio::fs::read(path).await?;
+            // Local file upload — open and read bounded bytes from one capability-scoped handle.
+            let ws = self.workspace_dir.clone();
+            let target_owned = target.to_string();
+            let opened = tokio::task::spawn_blocking(move || {
+                crate::util::read_workspace_attachment_limited(
+                    ws.as_deref(),
+                    &target_owned,
+                    QQ_MAX_UPLOAD_BYTES,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::Error::msg(format!("QQ attachment read task failed: {e}")))??;
+            let file_bytes = opened.bytes;
             let (scope_label, target_id) = Self::resolve_recipient(recipient);
             let scope = if scope_label == "groups" {
                 "group"
@@ -1195,7 +1238,7 @@ impl QQChannel {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        let unique = &Uuid::new_v4().to_string()[..8];
+        let unique: String = Uuid::new_v4().to_string().chars().take(8).collect();
         let safe_name = if ext.is_empty() {
             format!("{stem}_{unique}")
         } else {
@@ -1211,7 +1254,7 @@ impl QQChannel {
             anyhow::bail!("Download failed ({}): {url}", resp.status());
         }
 
-        let bytes = resp.bytes().await?.to_vec();
+        let bytes = crate::util::read_response_body_limited(resp, QQ_MAX_UPLOAD_BYTES).await?;
         tokio::fs::write(&dest, &bytes).await?;
 
         Ok((dest, bytes))
@@ -1279,11 +1322,7 @@ impl QQChannel {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = resp.text().await.unwrap_or_default();
-            anyhow::bail!("QQ send message failed ({status}): {err}");
-        }
+        crate::util::ensure_success(resp, "QQ send message").await?;
 
         Ok(())
     }
@@ -1362,7 +1401,6 @@ impl Channel for QQChannel {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         ::zeroclaw_log::record!(
             INFO,
@@ -1403,11 +1441,7 @@ impl Channel for QQChannel {
             anyhow::Error::msg("no hello frame")
         })??;
         let hello_data: serde_json::Value = serde_json::from_str(&hello.to_string())?;
-        let heartbeat_interval = hello_data
-            .get("d")
-            .and_then(|d| d.get("heartbeat_interval"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(41250);
+        let heartbeat_interval = hello_heartbeat_interval_ms(&hello_data);
 
         // Check if we can resume a previous session
         let stored_session = self.session_id.read().await.clone();
@@ -1827,8 +1861,11 @@ impl Channel for QQChannel {
         }
     }
 
+    /// Probe the configured credentials against the live API. See
+    /// `health_check_at` for what the probe establishes and what it
+    /// deliberately cannot.
     async fn health_check(&self) -> bool {
-        self.fetch_access_token_with_retry().await.is_ok()
+        self.health_check_at(QQ_API_BASE).await
     }
 
     async fn start_typing(&self, _recipient: &str) -> anyhow::Result<()> {
@@ -1855,6 +1892,27 @@ mod tests {
             Arc::new(Vec::new),
         );
         assert_eq!(ch.name(), "qq");
+    }
+
+    #[test]
+    fn hello_heartbeat_interval_uses_the_announced_period() {
+        let hello = json!({"op": 10, "d": {"heartbeat_interval": 45000}});
+        assert_eq!(hello_heartbeat_interval_ms(&hello), 45000);
+    }
+
+    #[tokio::test]
+    async fn hello_with_zero_or_missing_heartbeat_interval_uses_the_default() {
+        for hello in [
+            json!({"op": 10, "d": {"heartbeat_interval": 0}}),
+            json!({"op": 10, "d": {}}),
+            json!({"op": 10, "d": {"heartbeat_interval": "soon"}}),
+        ] {
+            let interval_ms = hello_heartbeat_interval_ms(&hello);
+            assert_eq!(interval_ms, 41250, "{hello}");
+            // The heartbeat task feeds this (plus a grace of a tenth, capped
+            // at 5 s) straight to tokio, which panics on a zero period.
+            let _ = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+        }
     }
 
     #[test]
@@ -2309,6 +2367,7 @@ allowed_users = ["user1"]
             assemblyai: None,
             google: None,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url,
                 bearer_token: Some("test_token".to_string()),
                 max_audio_bytes: 25_000_000,
@@ -2460,6 +2519,51 @@ allowed_users = ["user1"]
         assert!(result.contains("[VOICE:"));
         assert!(result.contains("qq_files/download_"));
         assert!(result.contains(".wav]"));
+    }
+
+    #[tokio::test]
+    async fn oversized_attachment_keeps_remote_marker_without_writing_file() {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            QQ_MAX_UPLOAD_BYTES + 1
+        )
+        .into_bytes();
+        let (server_url, server) = crate::util::spawn_raw_http_response(response, true).await;
+
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let ch = QQChannel::new(
+            "id".into(),
+            "secret".into(),
+            "qq_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_workspace_dir(workspace.path().to_path_buf());
+        let remote_url = format!("{server_url}/oversized.png");
+        let payload = json!({
+            "attachments": [{
+                "content_type": "image/png",
+                "filename": "oversized.png",
+                "url": remote_url
+            }]
+        });
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            composed_content(&ch, &payload),
+        )
+        .await
+        .expect("declared oversize must be rejected before reading the body")
+        .unwrap();
+        server.abort();
+
+        assert!(
+            result.contains(&format!("[IMAGE:{remote_url}]")),
+            "unexpected composed content: {result:?}"
+        );
+        let mut files = tokio::fs::read_dir(workspace.path().join("qq_files"))
+            .await
+            .unwrap();
+        assert!(files.next_entry().await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2754,6 +2858,79 @@ allowed_users = ["user1"]
         assert!(
             result.is_err(),
             "should fail when token expired and no server available"
+        );
+    }
+
+    // --- Health probe tests ---
+    //
+    // Every case seeds the token cache with a live-expiry token so the
+    // check exercises the probe rather than the auth endpoint: no network
+    // beyond the stub, and a failure can only come from the probe itself.
+
+    #[tokio::test]
+    async fn health_check_accepts_a_live_token() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/@me"))
+            // The API accepts the credential only in this exact scheme; a
+            // mismatch would 401 in production and report the channel down.
+            .and(header("Authorization", "QQBot tok_abc"))
+            // The probe reads only the verdict, so this body is a shape
+            // placeholder, not a captured response.
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "zeroclaw_bot",
+                "username": "ZEROCLAW",
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let ch = QQChannel::new(
+            "id".into(),
+            "secret".into(),
+            "qq_test_alias",
+            Arc::new(Vec::new),
+        );
+        *ch.token_cache.write().await = Some(("tok_abc".to_string(), now_secs() + 3600));
+
+        assert!(
+            ch.health_check_at(&mock_server.uri()).await,
+            "an accepted identity response must report the channel healthy"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_check_reports_a_rejected_token() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/@me"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "message": "invalid or expired access token",
+                "code": 11244,
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let ch = QQChannel::new(
+            "id".into(),
+            "secret".into(),
+            "qq_test_alias",
+            Arc::new(Vec::new),
+        );
+        // Minting succeeded, so the app secret is fine; only the token is
+        // rejected. That is the case the auth-only check used to report
+        // healthy.
+        *ch.token_cache.write().await = Some(("revoked".to_string(), now_secs() + 3600));
+
+        assert!(
+            !ch.health_check_at(&mock_server.uri()).await,
+            "a rejected token must report the channel unhealthy"
         );
     }
 

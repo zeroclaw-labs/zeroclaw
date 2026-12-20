@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
@@ -11,8 +12,10 @@ use tokio::sync::{mpsc, oneshot};
 /// JSON-RPC protocol version string. Used in every frame's `jsonrpc` field.
 pub const JSONRPC_VERSION: &str = "2.0";
 
-/// Prefix for server-originated outbound request IDs, disjoint from any
-/// client-issued id space.
+/// Prefix for locally originated outbound request IDs.
+///
+/// Both peers may use this prefix, so correlation is directional rather than
+/// globally unique across the socket.
 pub const OUTBOUND_ID_PREFIX: &str = "zc-out-";
 
 // ── Wire field name constants ────────────────────────────────────
@@ -28,6 +31,167 @@ pub mod field {
 }
 
 // ── Wire types ───────────────────────────────────────────────────
+
+/// A validated inbound JSON-RPC 2.0 frame.
+#[derive(Debug)]
+pub enum JsonRpcFrame {
+    Request(JsonRpcRequest),
+    Response {
+        id: Value,
+        result: Result<Value, JsonRpcError>,
+    },
+}
+
+/// Direction inferred from the members of an invalid JSON-RPC envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonRpcFrameErrorKind {
+    Request,
+    Response,
+    Ambiguous,
+}
+
+/// A semantic JSON-RPC envelope error that preserves its inferred direction.
+#[derive(Debug)]
+pub struct JsonRpcFrameError {
+    kind: JsonRpcFrameErrorKind,
+    request_id: Option<Value>,
+    message: String,
+}
+
+impl JsonRpcFrameError {
+    pub fn kind(&self) -> JsonRpcFrameErrorKind {
+        self.kind
+    }
+
+    /// A valid ID may be echoed only when the invalid frame is request-shaped.
+    pub fn request_id(&self) -> Option<&Value> {
+        self.request_id.as_ref()
+    }
+}
+
+impl fmt::Display for JsonRpcFrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for JsonRpcFrameError {}
+
+impl JsonRpcFrame {
+    /// Validate a syntactically valid JSON value while retaining the direction
+    /// needed by transports to handle malformed envelopes safely.
+    pub fn from_value(mut value: Value) -> Result<Self, JsonRpcFrameError> {
+        let (kind, request_id) = invalid_frame_context(&value);
+        let invalid = |message: &str| JsonRpcFrameError {
+            kind,
+            request_id: request_id.clone(),
+            message: message.to_string(),
+        };
+
+        let obj = value
+            .as_object_mut()
+            .ok_or_else(|| invalid("JsonRpcFrame must be a JSON object"))?;
+
+        match obj.remove(field::JSONRPC) {
+            Some(Value::String(version)) if version == JSONRPC_VERSION => {}
+            Some(Value::String(_)) => return Err(invalid("jsonrpc field must equal 2.0")),
+            Some(_) => return Err(invalid("jsonrpc field must be a string")),
+            None => return Err(invalid("missing field jsonrpc")),
+        }
+
+        let method = obj.remove(field::METHOD);
+        let params = obj.remove(field::PARAMS);
+        let id = obj.remove(field::ID);
+        let result = obj.remove(field::RESULT);
+        let error = obj.remove(field::ERROR);
+
+        if let Some(method) = method {
+            let Value::String(method) = method else {
+                return Err(invalid("method field must be a string"));
+            };
+            if result.is_some() || error.is_some() {
+                return Err(invalid("request frames cannot contain result or error"));
+            }
+            if id.as_ref().is_some_and(|id| !is_valid_jsonrpc_id(id)) {
+                return Err(invalid("id must be a string, number, or null"));
+            }
+            if params
+                .as_ref()
+                .is_some_and(|params| !params.is_object() && !params.is_array())
+            {
+                return Err(invalid("params must be an object or array when present"));
+            }
+            return Ok(Self::Request(JsonRpcRequest {
+                jsonrpc: JSONRPC_VERSION.to_string(),
+                method,
+                params: params.unwrap_or_default(),
+                id,
+            }));
+        }
+
+        if params.is_some() {
+            return Err(invalid("response frames cannot contain params"));
+        }
+        let id = id.ok_or_else(|| invalid("missing field id"))?;
+        if !is_valid_jsonrpc_id(&id) {
+            return Err(invalid("id must be a string, number, or null"));
+        }
+
+        match (result, error) {
+            (Some(result), None) => Ok(Self::Response {
+                id,
+                result: Ok(result),
+            }),
+            (None, Some(error)) => Ok(Self::Response {
+                id,
+                result: Err(
+                    serde_json::from_value(error).map_err(|error| invalid(&error.to_string()))?
+                ),
+            }),
+            (Some(_), Some(_)) => Err(invalid(
+                "response frames must not contain both result and error",
+            )),
+            (None, None) => Err(invalid(
+                "frame must contain a method or exactly one response member",
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JsonRpcFrame {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+        Self::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+fn invalid_frame_context(value: &Value) -> (JsonRpcFrameErrorKind, Option<Value>) {
+    let Some(obj) = value.as_object() else {
+        return (JsonRpcFrameErrorKind::Ambiguous, None);
+    };
+    let has_response_member = obj.contains_key(field::RESULT) || obj.contains_key(field::ERROR);
+
+    let kind = match (obj.get(field::METHOD), has_response_member) {
+        (Some(Value::String(_)), false) => JsonRpcFrameErrorKind::Request,
+        (None, true) => JsonRpcFrameErrorKind::Response,
+        _ => JsonRpcFrameErrorKind::Ambiguous,
+    };
+    let request_id = (kind == JsonRpcFrameErrorKind::Request)
+        .then(|| {
+            obj.get(field::ID)
+                .filter(|id| is_valid_jsonrpc_id(id))
+                .cloned()
+        })
+        .flatten();
+    (kind, request_id)
+}
+
+fn is_valid_jsonrpc_id(id: &Value) -> bool {
+    matches!(id, Value::String(_) | Value::Number(_) | Value::Null)
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
@@ -100,8 +264,15 @@ pub mod error_codes {
     pub const SESSION_LIMIT_REACHED: i32 = -32001;
     pub const SESSION_BUSY: i32 = -32002;
     pub const SESSION_NOT_OWNED: i32 = -32003;
+    /// The local IPC endpoint is at its connection ceiling.
+    ///
+    /// The gateway's A2A surface also answers `-32004`, meaning
+    /// `UnsupportedOperationError` in that protocol. The two never share a
+    /// connection; a client reads a code in the protocol it spoke.
+    pub const CONNECTION_LIMIT_REACHED: i32 = -32004;
     pub const AUTH_REQUIRED: i32 = -32010;
     pub const VERSION_MISMATCH: i32 = -32011;
+    pub const FORBIDDEN: i32 = -32012;
 
     // SOP authoring
     pub const SOP_ALREADY_EXISTS: i32 = -32020;
@@ -158,6 +329,18 @@ impl RpcOutbound {
         self.writer_tx.send(json).await.is_ok()
     }
 
+    /// Enqueue a raw JSON line immediately. Returns `false` and drops the line
+    /// when the writer queue is full or closed.
+    pub fn try_send_raw(&self, json: String) -> bool {
+        self.writer_tx.try_send(json).is_ok()
+    }
+
+    /// Reserve frame capacity before a caller performs its final authorization.
+    /// Sending through the returned permit is synchronous.
+    pub async fn reserve_frame(&self) -> Option<mpsc::OwnedPermit<String>> {
+        self.writer_tx.clone().reserve_owned().await.ok()
+    }
+
     /// Resolve when the writer end is closed (peer dropped). Useful for
     /// long-lived forwarders that need to exit on disconnect even when
     /// there is no payload to send.
@@ -178,6 +361,18 @@ impl RpcOutbound {
         &self,
         method: &str,
         params: Value,
+    ) -> std::result::Result<Value, JsonRpcError> {
+        self.request_bounded(method, params, u64::MAX).await
+    }
+
+    /// Send a request only if its encoded NDJSON frame, including the
+    /// terminating newline, fits the transport's limit. An oversized
+    /// request is refused before enqueueing and leaves the writer usable.
+    pub async fn request_bounded(
+        &self,
+        method: &str,
+        params: Value,
+        max_frame_bytes: u64,
     ) -> std::result::Result<Value, JsonRpcError> {
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("{OUTBOUND_ID_PREFIX}{n}");
@@ -201,6 +396,16 @@ impl RpcOutbound {
                 });
             }
         };
+        if (body.len() as u64).saturating_add(1) > max_frame_bytes {
+            return Err(JsonRpcError {
+                code: error_codes::INVALID_PARAMS,
+                message: "JSON-RPC request exceeds the frame size limit".to_string(),
+                data: Some(serde_json::json!({
+                    "reason": "frame_too_large",
+                    "limit_bytes": max_frame_bytes,
+                })),
+            });
+        }
         if self.writer_tx.send(body).await.is_err() {
             return Err(JsonRpcError {
                 code: error_codes::INTERNAL_ERROR,
@@ -217,26 +422,34 @@ impl RpcOutbound {
         })
     }
 
-    /// Route an inbound JSON-RPC response to its pending caller.
+    /// Route an already validated JSON-RPC response to its pending caller.
+    /// Returns whether a matching pending request existed.
+    pub fn dispatch_validated_response(
+        &self,
+        id_str: &str,
+        result: std::result::Result<Value, JsonRpcError>,
+    ) -> bool {
+        let responder = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id_str);
+        let Some(tx) = responder else {
+            return false;
+        };
+        let _ = tx.send(result);
+        true
+    }
+
+    /// Route a response assembled by an internal caller.
     pub fn dispatch_response(
         &self,
         id_str: &str,
         result: Option<Value>,
         error: Option<JsonRpcError>,
     ) {
-        let responder = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id_str);
-        if let Some(tx) = responder {
-            let payload = if let Some(err) = error {
-                Err(err)
-            } else {
-                Ok(result.unwrap_or(Value::Null))
-            };
-            let _ = tx.send(payload);
-        }
+        let result = error.map_or_else(|| Ok(result.unwrap_or(Value::Null)), Err);
+        let _ = self.dispatch_validated_response(id_str, result);
     }
 
     /// Number of in-flight outbound requests awaiting responses.
@@ -329,6 +542,10 @@ pub struct SopRunRequest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<String>,
+    /// Optional semantic work-item key shared with another trigger producer.
+    /// Dispatch coalesces matching keys only while the first run remains active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
 }
 
 /// Response payload for `sops/run`: the id of the run that was started, which
@@ -347,6 +564,12 @@ pub struct SopRunsRequest {
     pub sop: Option<String>,
 }
 
+/// Parameters for `sops/run-detail`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SopRunDetailRequest {
+    pub run_id: String,
+}
+
 /// Request payload for `sops/save` and `sops/create`. The `sop` field is the
 /// wire form of the runtime `Sop`; the daemon deserializes and validates it.
 /// `sops/validate` also accepts this form to validate an unsaved draft.
@@ -355,6 +578,18 @@ pub struct SopSaveRequest {
     pub sop: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_name: Option<String>,
+}
+
+/// Request payload for `sops/rename`: move the SOP stored under `from` to
+/// `to`. Rename is its own operation rather than a side effect of `sops/save`
+/// because saving persists under the submitted SOP's name, so a name change
+/// smuggled through a save would fork the SOP or overwrite a different one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SopRenameRequest {
+    /// Name the SOP is stored under today.
+    pub from: String,
+    /// Name to move it to. Must not already be taken.
+    pub to: String,
 }
 
 /// Request payload for `fs.list_dir`.
@@ -411,6 +646,299 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn bounded_request_counts_escapes_envelope_and_newline_before_enqueueing() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let outbound = RpcOutbound::new(tx);
+        let params = json!({ "prompt": "\n\"\0" });
+        let encoded = serde_json::to_string(&JsonRpcRequest::new(
+            "echo",
+            params.clone(),
+            Value::String(format!("{OUTBOUND_ID_PREFIX}0")),
+        ))
+        .unwrap();
+        let limit = encoded.len() as u64;
+        // Bounded wait: if the frame check ever let this through, the
+        // request would sit queued with no reply and the test would hang.
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            outbound.request_bounded("echo", params.clone(), limit),
+        )
+        .await
+        .expect("an oversized request is refused at once, not queued")
+        .unwrap_err();
+        assert_eq!(refused.code, error_codes::INVALID_PARAMS);
+        assert_eq!(refused.data.unwrap()["reason"], "frame_too_large");
+        assert_eq!(outbound.pending_count(), 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // The same escaped payload fits with the newline included. Its
+        // response still reaches the caller after the preceding refusal.
+        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(outbound.request_bounded("echo", params, limit + 1), async {
+                let body = rx.recv().await.unwrap();
+                assert_eq!(body.len() as u64 + 1, limit + 1);
+                let request: JsonRpcRequest = serde_json::from_str(&body).unwrap();
+                let id = request.id.unwrap();
+                assert!(
+                    outbound.dispatch_validated_response(id.as_str().unwrap(), Ok(json!("ok")))
+                );
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer.unwrap(), json!("ok"));
+        assert_eq!(outbound.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn closed_writer_request_leaves_no_pending_responder() {
+        let (tx, rx) = mpsc::channel(1);
+        let outbound = RpcOutbound::new(tx);
+        drop(rx);
+        let error = outbound.request("echo", json!({})).await.unwrap_err();
+
+        assert_eq!(error.code, error_codes::INTERNAL_ERROR);
+        assert_eq!(outbound.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_releases_its_responder_and_does_not_poison_next_request() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let outbound = RpcOutbound::new(tx);
+        let mut waiting = Box::pin(outbound.request("echo", json!({ "value": "first" })));
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut waiting => panic!("request completed before its response: {result:?}"),
+                line = rx.recv() => line.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        let request: JsonRpcRequest = serde_json::from_str(&queued).unwrap();
+        let id = request.id.unwrap();
+        assert_eq!(outbound.pending_count(), 1);
+
+        drop(waiting);
+
+        assert_eq!(outbound.pending_count(), 0);
+        assert!(!outbound.dispatch_validated_response(id.as_str().unwrap(), Ok(json!("late"))));
+
+        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                outbound.request("echo", json!({ "value": "next" })),
+                async {
+                    let queued = rx.recv().await.unwrap();
+                    let request: JsonRpcRequest = serde_json::from_str(&queued).unwrap();
+                    let id = request.id.unwrap();
+                    assert!(
+                        outbound.dispatch_validated_response(id.as_str().unwrap(), Ok(json!("ok")))
+                    );
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer.unwrap(), json!("ok"));
+        assert_eq!(outbound.pending_count(), 0);
+    }
+
+    #[test]
+    fn frame_parses_success_response() {
+        let json = r#"{"jsonrpc":"2.0","id":"zc-out-5","result":{"answer":42}}"#;
+        let frame: JsonRpcFrame = serde_json::from_str(json).unwrap();
+
+        let JsonRpcFrame::Response { id, result } = frame else {
+            panic!("expected response");
+        };
+        assert_eq!(id, json!("zc-out-5"));
+        assert_eq!(result.unwrap(), json!({"answer": 42}));
+    }
+
+    #[test]
+    fn frame_parses_error_response() {
+        let json =
+            r#"{"jsonrpc":"2.0","id":"zc-out-3","error":{"code":-32601,"message":"not found"}}"#;
+        let frame: JsonRpcFrame = serde_json::from_str(json).unwrap();
+
+        let JsonRpcFrame::Response { id, result } = frame else {
+            panic!("expected response");
+        };
+        assert_eq!(id, json!("zc-out-3"));
+        assert_eq!(result.unwrap_err().code, -32601);
+    }
+
+    #[test]
+    fn frame_parses_request_with_string_id() {
+        let json = r#"{"jsonrpc":"2.0","method":"ping","params":{"v":1},"id":"client-1"}"#;
+        let frame: JsonRpcFrame = serde_json::from_str(json).unwrap();
+
+        let JsonRpcFrame::Request(req) = frame else {
+            panic!("expected request");
+        };
+        assert_eq!(req.method, "ping");
+        assert_eq!(req.params, json!({"v": 1}));
+        assert_eq!(req.id, Some(json!("client-1")));
+    }
+
+    #[test]
+    fn frame_parses_request_with_numeric_id() {
+        // Numeric IDs are valid per JSON-RPC 2.0 and must not be silently dropped.
+        let json = r#"{"jsonrpc":"2.0","method":"ping","id":42}"#;
+        let frame: JsonRpcFrame = serde_json::from_str(json).unwrap();
+
+        let JsonRpcFrame::Request(req) = frame else {
+            panic!("expected request");
+        };
+        assert_eq!(req.method, "ping");
+        assert_eq!(req.id, Some(json!(42)));
+    }
+
+    #[test]
+    fn frame_parses_notification_without_id() {
+        let json = r#"{"jsonrpc":"2.0","method":"log","params":{"msg":"hello"}}"#;
+        let frame: JsonRpcFrame = serde_json::from_str(json).unwrap();
+
+        let JsonRpcFrame::Request(req) = frame else {
+            panic!("expected notification");
+        };
+        assert_eq!(req.method, "log");
+        assert_eq!(req.params, json!({"msg": "hello"}));
+        assert!(req.id.is_none());
+    }
+
+    #[test]
+    fn frame_parses_request_without_params() {
+        let json = r#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+        let frame: JsonRpcFrame = serde_json::from_str(json).unwrap();
+
+        let JsonRpcFrame::Request(req) = frame else {
+            panic!("expected request");
+        };
+        assert_eq!(req.method, "ping");
+        assert_eq!(req.params, Value::Null);
+    }
+
+    #[test]
+    fn frame_explicit_null_result_is_valid_response() {
+        let json = r#"{"jsonrpc":"2.0","id":"x","result":null}"#;
+        let frame: JsonRpcFrame = serde_json::from_str(json).unwrap();
+
+        let JsonRpcFrame::Response { result, .. } = frame else {
+            panic!("expected response");
+        };
+        assert_eq!(result.unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn frame_missing_jsonrpc_field_fails_deserialization() {
+        // jsonrpc field has no serde(default) so it must be present.
+        let json = r#"{"method":"ping","id":1}"#;
+        let result: Result<JsonRpcFrame, _> = serde_json::from_str(json);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn frame_rejects_invalid_envelopes() {
+        let invalid = [
+            r#"{"jsonrpc":"1.0","method":"ping","id":1}"#,
+            r#"{"jsonrpc":"2.0"}"#,
+            r#"{"jsonrpc":"2.0","method":null,"id":1}"#,
+            r#"{"jsonrpc":"2.0","method":"ping","id":1,"result":true}"#,
+            r#"{"jsonrpc":"2.0","method":"ping","params":true,"id":1}"#,
+            r#"{"jsonrpc":"2.0","method":"ping","params":null,"id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":true,"error":{"code":-1,"message":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","result":true}"#,
+            r#"{"jsonrpc":"2.0","id":{"nested":1},"result":true}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":true,"params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":"bad","message":"bad"}}"#,
+        ];
+
+        for json in invalid {
+            assert!(
+                serde_json::from_str::<JsonRpcFrame>(json).is_err(),
+                "invalid frame accepted: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_frame_errors_preserve_direction_and_safe_request_id() {
+        let cases = [
+            (Value::Null, JsonRpcFrameErrorKind::Ambiguous, None),
+            (
+                json!({"jsonrpc":"2.0","method":null,"id":7}),
+                JsonRpcFrameErrorKind::Ambiguous,
+                None,
+            ),
+            (
+                json!({"jsonrpc":"2.0","method":"status","params":null}),
+                JsonRpcFrameErrorKind::Request,
+                None,
+            ),
+            (
+                json!({"jsonrpc":"2.0","method":null,"id":null}),
+                JsonRpcFrameErrorKind::Ambiguous,
+                None,
+            ),
+            (
+                json!({"jsonrpc":"2.0","method":null,"id":7,"result":true}),
+                JsonRpcFrameErrorKind::Ambiguous,
+                None,
+            ),
+            (
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":"zc-out-0",
+                    "result":true,
+                    "error":{"code":-1,"message":"bad"}
+                }),
+                JsonRpcFrameErrorKind::Response,
+                None,
+            ),
+            (
+                json!({"id":"zc-out-0","result":true}),
+                JsonRpcFrameErrorKind::Response,
+                None,
+            ),
+            (
+                json!({"jsonrpc":"1.0","id":"zc-out-0","result":true}),
+                JsonRpcFrameErrorKind::Response,
+                None,
+            ),
+            (
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":null,
+                    "result":true,
+                    "error":{"code":-1,"message":"bad"}
+                }),
+                JsonRpcFrameErrorKind::Response,
+                None,
+            ),
+            (
+                json!({"jsonrpc":"2.0","method":"status","id":9,"result":true}),
+                JsonRpcFrameErrorKind::Ambiguous,
+                None,
+            ),
+            (
+                json!({"jsonrpc":"2.0","id":11}),
+                JsonRpcFrameErrorKind::Ambiguous,
+                None,
+            ),
+        ];
+
+        for (value, kind, request_id) in cases {
+            let error = JsonRpcFrame::from_value(value).expect_err("invalid frame");
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.request_id(), request_id.as_ref());
+        }
+    }
+
     #[test]
     fn request_new_sets_version_and_wraps_id() {
         let req = JsonRpcRequest::new("ping", json!({"x": 1}), json!(7));
@@ -427,6 +955,11 @@ mod tests {
         assert_eq!(req.method, "m");
         assert_eq!(req.params, Value::Null);
         assert_eq!(req.id, Some(json!(1)));
+    }
+
+    #[test]
+    fn request_rejects_missing_method() {
+        assert!(serde_json::from_str::<JsonRpcRequest>(r#"{"jsonrpc":"2.0","id":1}"#).is_err());
     }
 
     #[test]

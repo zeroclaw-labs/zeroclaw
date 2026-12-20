@@ -26,15 +26,448 @@ OpenAI Codex subscription auth lives on the `openai` slot. Set `wire_api = "resp
 
 Local inference via Ollama's native `/api/chat`. Schema-based structured output via `format`. No API key.
 
+### Hailo-Ollama: slot `hailo_ollama`
+
+Local Hailo-accelerated inference through Hailo-Ollama's native `/api/chat` and
+`/api/tags` endpoints. The explicit compatibility mode normalizes and bounds
+history, disables streaming and thinking, and serializes access through a shared
+per-endpoint hardware gate. Ambiguous post-connect transport failures, including
+request timeouts, quarantine that endpoint until ZeroClaw restarts. The native
+Hailo-Ollama service has no authentication contract; an alias may nevertheless
+attach a Bearer `api_key` or `extra_headers` when the operator places a trusted
+authenticating proxy or bridge in front of it. Native tool calling and vision
+remain unsupported.
+
 ### Bedrock: slot `bedrock`
 
 ### Gemini: slot `gemini`
 
 Google's Gemini API. Supports vision and pre-executed grounded search (see [Streaming](./streaming.md) for `PreExecutedToolCall` events).
 
-### Gemini CLI: slot `gemini_cli`
+### Gemini CLI: slot `gemini_cli` (retired)
 
-Shells out to the `gemini` CLI; uses the CLI's existing auth.
+Retired. Google replaced Gemini CLI with Antigravity CLI, and Gemini CLI stopped
+serving Google AI free, Pro, and Ultra accounts on June 18, 2026. A configured
+`[providers.models.gemini_cli.<alias>]` now fails config validation, and an
+agent that still points at it fails at startup, with a message naming the
+replacement. Move the alias to [`antigravity_cli`](#antigravity-cli-slot-antigravity_cli)
+or to [`gemini`](#gemini-slot-gemini) with an API key, update agent
+`model_provider` references, and remove the `gemini_cli` section.
+
+### Antigravity CLI: slot `antigravity_cli`
+
+Runs Google's Antigravity CLI through its **`agy acp`** Agent Client Protocol
+server. Every request spawns `agy acp`, runs initialize → authenticate →
+session/new → session/set_model → session/prompt over newline-delimited
+JSON-RPC, and tears the child down. The prompt travels on stdin and never
+appears in argv or a prompt file. The system prompt uses Antigravity's
+`_meta.antigravity.systemPrompt.append` session extension, so ZeroClaw requires
+an `agy` build that advertises it (1.5.x does).
+
+ZeroClaw is an outer harness: it supplies its own system prompt and owns the
+conversation. Google's current Antigravity terms permit only API-key, Agent
+Platform, and Gemini Enterprise sign-in for such harnesses, so `auth_method`
+accepts:
+
+| `auth_method` | Credential | Notes |
+| ------------- | ---------- | ----- |
+| `gemini_api_key` (default) | The alias `api_key` secret | Sent only in the ACP `authenticate` `_meta.apiKey` field, never in argv or the child environment |
+| `agent_platform` | Application Default Credentials | Pass `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` with `env_passthrough` when your setup needs them |
+| `oauth_business` | Gemini Enterprise sign-in cached in the alias state directory | Explicit opt-in. ZeroClaw refuses the session unless Antigravity reports a business tier |
+| `oauth_personal` | Personal Google sign-in | Refused when the provider is built. Using a personal sign-in from a third-party harness can get the Google account suspended |
+
+Each alias runs `agy` with its own `--gemini-dir`, by default
+`<zeroclaw dir>/antigravity_cli/<alias>`, created with owner-only permissions.
+A personal sign-in cached in `~/.gemini` is therefore never reused, including
+through Antigravity's fallback to a saved login. For `oauth_business`, sign in
+once into that directory:
+
+```bash
+agy acp --login --gemini-dir ~/.zeroclaw/antigravity_cli/work
+```
+
+```toml
+[providers.models.antigravity_cli.home]
+model = "gemini-3.8-flash-high"           # a modelId from the account's model list; "default" keeps Antigravity's choice
+working_directory = "/path/to/agents/default/workspace"
+# api_key is set with `zeroclaw config set providers.models.antigravity_cli.home.api_key`
+# binary_path = "/home/you/.local/bin/agy"
+
+[providers.models.antigravity_cli.work]
+model = "gemini-3.8-flash-high"
+working_directory = "/path/to/agents/work/workspace"
+auth_method = "agent_platform"
+env_passthrough = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"]
+```
+
+The child environment is cleared before spawn; `env_passthrough` defaults to
+empty and rejects `GEMINI_*`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_*`, `AGY_*`, and
+`ANTIGRAVITY_*`. ACP permission requests are rejected unless `extra_args`
+includes `--dangerously-skip-permissions`, which also makes the headless client
+select `allow_once`. `extra_args` accepts only `--sandbox`,
+`--dangerously-skip-permissions`, `--process-per-session`,
+`--include-default-customizations=<true|false>`, `--add-dir <dir>`, and
+`--agent <name>`; transport, state-directory, login, telemetry, logging, and
+endpoint flags are reserved. The same limits as `grok_cli` apply: one-shot
+sessions, no native ZeroClaw tool calls, no token usage, temperatures `0.7` or
+`1.0` only, and `timeout_secs` clamped to one hour. Alias `vision = true` sends
+ACP image blocks; `agy acp` advertises `promptCapabilities.image = true`.
+
+### Grok Build CLI: slot `grok_cli`
+
+Shells out to the Grok Build CLI through the documented **`grok agent stdio`**
+ACP surface and uses the CLI's login cache by default. Run `grok login`, or opt
+an alias into API-key auth as shown below. Ambient `XAI_API_KEY` is not
+inherited unless the alias opts in, so the Grok CLI login cache remains the
+default authentication owner. This is the only transport: initialize →
+authenticate → session/new → session/prompt over newline-delimited JSON-RPC.
+Small and large prompts both travel on stdin and never appear in argv or a
+prompt file.
+
+The documented ACP integration and default argument profile are validated
+against Grok Build CLI `0.2.118` (ACP advertise/live probes) with earlier baseline `0.2.111`.
+Grok Build `1.0.x` advertises only the `grok.com` auth method (its login cache
+and sign-in flow) while still accepting the unadvertised `xai.api_key` method;
+ZeroClaw selects `xai.api_key` when an API key is configured and `grok.com`
+otherwise. Treat upgrades of the external CLI as a compatibility change and
+revalidate `grok agent stdio` before deploying them.
+
+#### ACP vision / image input (current Grok Build behavior)
+
+Grok Build CLI (checked through `0.2.118`) still advertises
+`promptCapabilities.image = false` on ACP `initialize`. That is not an env-var
+override on either side: ZeroClaw never rewrites Grok's advertisement. The
+only ZeroClaw control is the shared per-alias config field `vision`.
+
+| Layer | Behavior on `0.2.118` |
+| ----- | --------------------- |
+| ACP advertise | `promptCapabilities.image = false` |
+| Default `grok_cli` | `vision` unset → ZeroClaw treats the alias as non-vision; image markers stay text |
+| `vision = true` | ZeroClaw reports vision on the alias and **sends** ACP `{type: image, data, mimeType}` blocks (does not change Grok's advertise) |
+| Model recognition | Live probe: image blocks are accepted by `session/prompt` (no protocol error) but the agent answered as if **no image was received** |
+
+```toml
+[providers.models.grok_cli.default]
+model = "grok-4.5"
+working_directory = "/srv/zeroclaw/grok-workspace"
+# Optional experiment only: send ACP image blocks despite image=false advertise.
+# Does not make Grok Build 0.2.118 reliably see or describe the image.
+# vision = true
+```
+
+Leave `vision` unset for production `grok_cli` aliases. Do not route channel
+attachments that require real image understanding to `grok_cli` until a deployed
+CLI both advertises `image = true` and a live smoke shows the model using the
+image content. When that holds, drop any temporary `vision = true` opt-in and
+revisit whether ZeroClaw should follow the advertise bit instead of a local
+override (`GrokCliModelProvider::acp_prompt_content`).
+
+#### Ubuntu 24.04: keep the Grok sandbox when `bwrap` needs user namespaces
+
+When deploying Grok Build `0.2.112` or later, verify ACP initialization on the
+target host. On Ubuntu 24.04 hosts with
+`kernel.apparmor_restrict_unprivileged_userns=1`, Grok can exit before ACP
+initialization with `bwrap: setting up uid map: Permission denied`. This is a
+host sandbox setup failure, not an ACP, stdout, or authentication failure.
+
+Keep the ZeroClaw default `--sandbox strict` (or an explicit `workspace`
+profile) and grant only the actual Grok executable permission to create a user
+namespace. This is a host-administrator change; it preserves the global user
+namespace restriction and does not turn off Grok's sandbox.
+
+```sh
+readlink -f "$(command -v grok)"
+```
+
+Create `/etc/apparmor.d/grok-build-userns`, replacing the placeholder with that
+absolute path:
+
+```text
+abi <abi/4.0>,
+
+include <tunables/global>
+
+profile grok-build-userns /absolute/path/to/grok flags=(unconfined) {
+  userns,
+}
+```
+
+Then load it and verify the profile is active:
+
+```sh
+sudo apparmor_parser -r /etc/apparmor.d/grok-build-userns
+sudo aa-status | grep grok-build-userns
+```
+
+`flags=(unconfined)` is Ubuntu's per-executable AppArmor exception mechanism:
+it grants `userns` to the named Grok binary but does not add AppArmor file
+rules to it. Grok's own requested sandbox remains enabled, and the host-wide
+user-namespace restriction remains enabled. Use a fully confined
+organization-specific profile if Grok also needs AppArmor file restrictions.
+Because self-updates can change the downloaded executable path, resolve the
+path and reload this profile after each Grok update.
+
+Do not use `--sandbox off` merely to avoid this error: it disables Grok's
+sandbox. Do not disable `kernel.apparmor_restrict_unprivileged_userns`
+system-wide. [xAI documents Landlock for normal Linux sandboxing](https://docs.x.ai/build/features/sandbox)
+and documents [`bubblewrap` only for custom read-deny profiles](https://docs.x.ai/build/settings/reference);
+if this occurs without a custom non-empty `deny` list, report the version,
+exact error, sandbox profile, and non-secret host/AppArmor diagnostics to xAI.
+
+`max_acp_stdout_bytes` bounds all stdout read from the Grok ACP child during
+one request, including protocol frames and native-tool updates. It defaults to
+4 MiB; set it per alias when a reviewed tool-enabled workload needs a larger
+bounded budget.
+
+```toml
+[providers.models.grok_cli.default]
+model = "grok-4.5"
+working_directory = "/srv/zeroclaw/grok-workspace"
+# API-key auth, option 1: the typed alias secret, set with
+#   zeroclaw config set providers.models.grok_cli.default.api_key
+# API-key auth, option 2 (instead of option 1): a daemon environment variable
+# env_passthrough = ["XAI_API_KEY"]
+# Optional: 4 MiB by default; accepted range is 1-64 MiB.
+max_acp_stdout_bytes = 8388608
+```
+
+There are two mutually exclusive ways to give an alias an xAI API key:
+
+- **Typed `api_key`**: stored encrypted in config like every other provider
+  key. ZeroClaw places it in the child's `XAI_API_KEY` at spawn, because the
+  Grok CLI reads API keys only from that variable.
+- **`env_passthrough = ["XAI_API_KEY"]`**: export `XAI_API_KEY` into the daemon
+  environment before starting ZeroClaw; the value is read from the process
+  environment at each **child spawn** and never written to config.
+
+Configuring both is rejected. With either, the ACP client selects
+`xai.api_key`; otherwise it falls back to the CLI login cache. The key never
+appears in argv or ACP frames.
+
+An existing absolute `working_directory` is required. It is canonicalized and used for both the child cwd and ACP session boundary, so the provider never falls back to the daemon cwd. Optional `binary_path` accepts an absolute path or a bare executable name (default `grok`); relative paths with separators are rejected. Bare names resolve against absolute host `PATH` directories before the child cwd is set, ignoring empty and relative entries. The selected file is canonicalized and checked for executability before spawn. Alias `timeout_secs` bounds protocol reads and writes (default 600s).
+
+The child environment is cleared before spawn. Process-runtime, locale, proxy,
+and CA variables on the built-in allowlist remain available; all other names
+are blocked unless that provider alias lists them in `env_passthrough`. This
+field is for the explicit `XAI_API_KEY` authentication bridge and environment
+variables required by explicitly enabled Grok tools, such as cloud CLI
+credentials. Values are read from the ZeroClaw process environment at spawn
+time and are not stored in provider config. The default list is empty. Keep it
+narrow because every listed secret is exposed to Grok and any tools enabled for
+that alias. Other provider-owned `XAI_*` names and all `GROK_*` names are
+rejected. Grok's discovered user and project configuration, together with alias
+`extra_args`, owns Grok tool policy.
+
+The default argv adds `--no-auto-update`, `--no-plan`, `--sandbox strict`,
+`--permission-mode dontAsk`, and `--tools ""`. By default, the ACP client fails
+permission requests closed. When the request supplies a `reject_once` option,
+the client selects it instead of cancelling the complete agent turn; otherwise
+it cancels the request. The requested tool still fails closed, while Grok can
+consume the rejection and produce a final answer or retry with an operation its
+policy allows.
+
+An alias explicitly configured with `--always-approve`,
+`--dangerously-skip-permissions`, `--yolo`, or
+`--permission-mode=bypassPermissions` changes the headless ACP response policy:
+the client selects the request's `allow_once` option. It never substitutes
+`allow_always`, and cancels when the requested `allow_once` option is absent.
+This approval applies only to the current permission request; Grok's permission
+rules and active OS sandbox can still reject or confine the operation.
+
+```toml
+[providers.models.grok_cli.ops]
+working_directory = "/path/to/agents/ops/workspace"
+extra_args = [
+  "--tools=run_terminal_cmd",
+  "--permission-mode=bypassPermissions",
+]
+```
+
+Treat these bypass flags as authorization for Grok to execute every
+request-supported tool on that alias without a human approval round trip. Other
+permission modes, including `acceptEdits`, do not enable ACP auto-approval.
+Grok evaluates CLI `--allow` / `--deny` rules and discovered user/project
+permission configuration before asking the ACP client. Those surfaces are
+trusted operator policy: a matching allow rule may pre-authorize a tool so the
+ACP client never sees a permission request, and project MCP servers, plugins,
+or hooks may add capabilities. Use a dedicated, reviewed `working_directory`
+for channel agents.
+
+When an allow rule does **not** pre-authorize the tool, Grok still sends
+`session/request_permission` and ZeroClaw's default reject-once policy fails
+the tool closed. In practice this matters for shell/`execute` tools under the
+default `--sandbox strict`: a CLI `--allow=Bash(...)` rule can still escalate
+to the ACP host on current Grok Build, so a tool-enabled shell alias should
+either set an explicit bypass flag (`--always-approve` /
+`--permission-mode=bypassPermissions`) or pair allow rules with a sandbox
+profile that Grok will pre-authorize without host approval (for example
+`--sandbox=workspace`). Read-only tool grants such as `--tools=Read,Grep` with
+matching `--allow` remain the narrower opt-in.
+
+Operators can also grant tools or relax sandbox/permission policy with alias
+`extra_args`; both surfaces are explicit opt-ins to a wider subprocess boundary.
+Transport, prompt, model, session, cwd, and update flags remain provider-owned
+and are rejected in `extra_args`. Positional and short arguments are also
+rejected. Known value-taking options accept either `["--flag", "value"]` or
+`--flag=value`; unknown option shapes require the inline form so they cannot
+consume the trailing ACP command.
+
+Grok may emit progress as an `agent_message_chunk` before a plan, tool call, or
+permission request. The provider discards the preceding message segment at
+those ACP boundaries and returns only the latest answer segment, so planning
+or tool-gathering narration is not delivered as the channel reply. Explicit
+`--no-plan` also keeps the default one-shot channel alias out of Grok's plan
+mode; tool/MCP configuration remains an operator-controlled capability.
+
+ACP stdout frames, aggregate stdout, assistant text, and stderr processing are
+bounded while the child is running. Stderr is drained but its content is never
+stored, logged, or returned. Public provider errors stay stable and do not echo
+child-controlled protocol free-text. After every one-shot request (success,
+timeout, cancellation, or protocol error), ZeroClaw terminates the child
+**process group** on Unix or the **Job Object** on Windows and reaps the direct
+child. That covers ordinary descendants; a process that creates a new session
+or process group can escape group kill on Unix. Windows Job Object coverage is
+compile-covered in CI and not fully executed on every Linux developer host.
+
+#### Recommended pattern: default channel chatbot
+
+Use a **dedicated provider alias** for the messaging agent (for example
+`agents.default`). The default alias grants no Grok built-in tools. Grok still
+loads its normal user and project configuration, so use a dedicated workspace
+whose permission rules, MCP servers, plugins, and hooks have been reviewed for
+the channel trust boundary. Use a separate alias and workspace for an
+operator-approved coding/ops agent.
+
+**Reply-intent precheck (classifier):** ZeroClaw runs a short REPLY /
+`NO_REPLY[*]` classification before the full agent loop. Prefer a **stable
+chat-completions API** for that precheck (for example the HTTP/OAuth
+`xai` slot, or any other non-CLI model alias), and keep **`grok_cli` only for
+`model_provider`** (the full answer). CLI agent backends often emit planning
+prose instead of a single sentinel token; that prose can be delivered as the
+channel message (“staying silent” / “no Slack reply”). Empty
+`classifier_provider` reuses `model_provider`: fine for API models, not for
+CLI channel bots. ACP channels skip the classifier entirely.
+
+```toml
+# Full answers: ACP, strict sandbox, no built-in tools, reviewed Grok config
+[providers.models.grok_cli.default]
+model = "grok-4.5"
+binary_path = "/home/you/.grok/bin/grok"
+working_directory = "/path/to/agents/default/workspace"
+
+# REPLY / NO_REPLY precheck - API (format-stable). Reuse an existing xAI
+# HTTP alias if you already have one; do not point this at grok_cli.
+[providers.models.xai.default]
+model = "grok-4.5"
+# uri / auth as for the normal xAI provider (OAuth session or api_key)
+
+# Ops / coding agents: explicit policy and tool opt-in
+[providers.models.grok_cli.ops]
+model = "grok-4.5"
+binary_path = "/home/you/.grok/bin/grok"
+working_directory = "/path/to/agents/ops/workspace"
+env_passthrough = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+# Read-only tools: matching --allow can pre-authorize without ACP approval.
+extra_args = ["--tools=Read,Grep", "--allow=Read", "--allow=Grep"]
+
+# Shell-capable ops alias: either bypass ACP approval, or pair allow with a
+# sandbox profile that Grok pre-authorizes (workspace is the common choice).
+[providers.models.grok_cli.ops_shell]
+model = "grok-4.5"
+binary_path = "/home/you/.grok/bin/grok"
+working_directory = "/path/to/agents/ops/workspace"
+extra_args = [
+  "--tools=run_terminal_cmd",
+  "--allow=Bash(printf *)",
+  "--sandbox=workspace",
+]
+
+[agents.default]
+model_provider = "grok_cli.default"
+classifier_provider = "xai.default"
+channels = ["slack.default"]   # example
+
+[agents.dependabot]
+model_provider = "grok_cli.ops"
+```
+
+| Layer | Where | Purpose |
+| ----- | ----- | ------- |
+| Reply precheck | `classifier_provider` → API alias (e.g. `xai.default`) | REPLY / `NO_REPLY[*]` only; avoids CLI thinking text as the message body |
+| Full answer | `model_provider` → `grok_cli.default` | Grok Build ACP; prompt only on stdin |
+| OS sandbox | Default `--sandbox strict` (or `extra_args` override) | Read CWD + system paths; write CWD + `~/.grok` + tmp; child network blocked on Linux. Built-ins are not a permanent credential boundary - use custom `deny` for secrets |
+| App permissions | Empty built-in tool set + fail-closed ACP default | Explicit bypass flags select `allow_once`; discovered Grok rules may also pre-authorize configured tools |
+| Channel delivery | ZeroClaw `thread_replies` / channel config | Single in-thread reply path |
+| Optional gate | Slack `mention_only` + `strict_mention_in_thread` | Drop unmentioned group/thread traffic before the agent (see [Slack](../channels/slack.md)); independent of the classifier |
+
+Keep channel-facing aliases at the defaults and give them dedicated, reviewed
+workspaces. Permission rules, MCP servers, plugins, and hooks discovered by
+Grok, along with permission/sandbox/tool flags in `extra_args`, are trusted
+operator policy and can widen the subprocess boundary.
+
+#### Grok CLI OS sandbox (how to use it from ZeroClaw)
+
+This is **Grok Build’s process sandbox** (Landlock / Seatbelt / seccomp on the
+`grok` subprocess). It is **not** ZeroClaw’s tool sandbox on
+`[risk_profiles.*.sandbox_*]`: that wraps ZeroClaw tools after native tool
+calls. If an operator opts a provider alias into Grok tools, Grok's
+`--sandbox` is the effective confinement for that work. See also
+[Sandboxing](../security/sandboxing.md) for ZeroClaw’s risk-profile sandbox.
+
+ZeroClaw always supplies an explicit sandbox flag. The default is `strict`.
+Set `--sandbox=<profile>` in that provider alias's `extra_args` to choose a
+different profile; ambient Grok config or `GROK_SANDBOX` cannot silently relax
+the provider-owned default.
+
+Project `.grok/config.toml` can hold MCP / plugins / **`[permission]`**. Grok
+loads that file as trusted operator policy; matching allow rules may authorize
+tools without an ACP permission request. It does **not** select the active
+sandbox profile by itself. Profile **names** and custom profile **bodies** can
+live in project `<workspace>/.grok/sandbox.toml`; pass
+`--sandbox=<name>` through `extra_args` to turn that profile on.
+
+**Built-in profiles** (from Grok’s sandbox docs):
+
+| Profile | FS read | FS write | Child process network (Linux) | Typical use |
+| ------- | ------- | -------- | ----------------------------- | ----------- |
+| `off` (default) | unrestricted | unrestricted | unrestricted | Full access |
+| `workspace` | everywhere | CWD + `~/.grok` + tmp | allowed | Everyday coding |
+| `read-only` | everywhere | `~/.grok` + tmp only | blocked | Review when broad reads are OK |
+| `strict` | CWD + system paths | CWD + `~/.grok` + tmp | blocked | **Default channel chatbot (recommended)** |
+| `devbox` | everywhere | most of the tree | allowed | Disposable VMs |
+
+Child-network blocking applies to **shell children** on Linux only; in-process
+Grok tools (LLM, built-in web search) still need network. Prefer **`strict`**
+for messaging bots to narrow the default filesystem write surface to the agent
+workspace plus Grok runtime paths. Built-in profiles are **not** a permanent
+credential boundary: [xAI's sandbox docs](https://docs.x.ai/build/features/sandbox)
+warn that paths such as `~/.ssh` are not guaranteed protected by built-ins, and
+recommend a custom profile with a kernel-enforced `deny` list for secrets.
+Use `read-only` only when the agent must read outside the workspace without
+writing project files.
+
+**Custom profile example** (define in workspace, select from ZeroClaw):
+
+```toml
+# <agent-workspace>/.grok/sandbox.toml
+[profiles.channel-bot]
+extends = "strict"
+# Optional kernel deny paths (needs bubblewrap on Linux when non-empty):
+# deny = ["**/.env", "**/*.pem"]
+```
+
+```toml
+# ZeroClaw config.toml
+[providers.models.grok_cli.default]
+working_directory = "/path/to/agents/default/workspace"
+extra_args = ["--sandbox=channel-bot"]
+```
+
+**Per-agent sandbox:** use **separate provider aliases** with different,
+explicit `extra_args` and dedicated working directories. Keep channel aliases
+on the strict/no-built-in-tools default, review the Grok configuration
+discovered for each workspace, and point each agent at the matching
+`model_provider` alias.
 
 ### Azure OpenAI: slot `azure`
 
@@ -51,6 +484,13 @@ Voice-oriented AI endpoint. Pair with the `clawdtalk` channel for real-time SIP 
 ### KiloCLI: slot `kilocli`
 
 Local inference via KiloCLI.
+
+ZeroClaw starts `kilo` with a limited environment. It forwards `KILO_*`
+variables and standard process settings. Provider keys such as `OPENAI_API_KEY`
+in the ZeroClaw service environment are excluded. If your installation relied
+on an inherited key, run `kilo auth login` as the same OS account that runs
+ZeroClaw and configure the provider in Kilo before upgrading.
+See the [Kilo CLI credential commands](https://kilo.ai/docs/code-with-ai/platforms/cli-reference).
 
 ### Kilo AI Gateway: slot `kilo`
 
@@ -69,6 +509,41 @@ The `/models` endpoint is public (`PUBLIC_MODEL_LISTING`), so model listing work
 > previously configured the CLI provider under the `kilo` shorthand, switch to
 > `kilocli`.
 
+### ZeroRouter: slot `zerorouter`
+
+```toml
+[providers.models.zerorouter.gateway]
+model   = "anthropic/claude-sonnet-5"
+api_key = "..."   # a ZeroRouter key (prefix `zcr_`); or inject from the env
+# uri = "http://localhost:8080/v1"  # a self-hosted or local router; omit for the hosted default
+```
+
+OpenAI-compatible LLM gateway; Bearer-token auth. ZeroRouter is currently in
+beta. [Create a hosted ZeroRouter account](https://zerorouter.ai/?utm_source=zeroclaw&utm_medium=docs&utm_campaign=provider-catalog) to get an API key. The slot defaults to the public hosted deployment at
+`https://zerorouter.ai/v1`, so model discovery works with no configuration at
+all. ZeroRouter is also self-hostable (AGPL); to reach your own router,
+locally at `http://localhost:8080/v1` or anywhere else, set `uri` explicitly.
+A key minted on one router does not authenticate on another, so `api_key`
+must come from the deployment `uri` points at.
+
+Beyond the chat-completions wire this slot speaks, ZeroRouter also serves the
+OpenAI Responses API inbound (`POST /v1/responses`), so Responses-wire
+clients, such as a Codex CLI `model_provider` with `wire_api = "responses"`,
+can point at the same deployment and key directly.
+
+The `/v1/models` endpoint is public (`PUBLIC_MODEL_LISTING`), so model listing
+and its prompt/completion pricing come live from the router itself without a
+credential; because it is queried live, it is the source that carries pricing
+into the cost-rates editor (this family has no models.dev or OpenRouter
+fallback). Inference does require a key: set `api_key` directly, or inject it
+from the environment the same way as any other provider key (see
+[Configuration](./configuration.md) for `api_key` resolution order).
+
+> **No built-in login.** This preset configures the provider through the
+> standard typed `api_key` path only; it does not add a device-flow login,
+> OAuth, or provider-specific credential storage. Set `api_key` (or its env
+> injection) to run inference.
+
 ---
 
 ## All slots
@@ -76,8 +551,11 @@ The `/models` endpoint is public (`PUBLIC_MODEL_LISTING`), so model listing work
 Every canonical slot, its default endpoint, whether it runs locally, and its
 full config field set, generated from the provider registry and the config
 schema. Click a slot to expand its fields; click a field to see how to set it.
-Slots with no fixed default need `uri` set on the alias entry (Azure, `custom`,
-multi-region families, CLI shims).
+Fixed entries show canonical defaults. `operator required` means the alias needs
+endpoint input, such as an Azure resource and deployment or a `custom` `uri`.
+`dynamic / resolved at runtime` endpoints may depend on credentials, region,
+discovery, or runtime state and do not necessarily require `uri`. CLI-backed
+providers use their local command.
 
 {{#model-provider-fields}}
 
@@ -130,6 +608,100 @@ model = "..."
 api_key = "..."
 ```
 
+**bf16.ai**: slot `bf16`. An OpenAI-compatible uncensored LLM API serving
+open-weight models (refusal behavior removed from the weights rather than
+papered over with system prompts) with 1M context windows, vision, structured
+tool calling, and ultra-low false-positive refusal rates, suited for
+autonomous SOP and multi-step tool workflows governed by ZeroClaw's own OS
+sandboxes and risk profiles. Current models and prices are on
+[bf16.ai/models](https://bf16.ai/models). The endpoint is
+`https://api.bf16.ai/v1` with bearer-token auth (`sk-bf16-v1-...`). Model IDs
+include `deepseek/deepseek-v4.1-flash-uncensored`,
+`zai-org/glm-5.3-uncensored`, `zai-org/glm-5.3-flash-uncensored`,
+`moonshotai/kimi-k3.1-pro-uncensored`, and smart routers such as `bf16/auto`.
+The `/v1/models` endpoint is public (no key required to list models). Create a
+key at [bf16.ai/dashboard/keys](https://bf16.ai/dashboard/keys). Use the
+canonical `bf16` slot only. Set `vision = true` on aliases using multimodal
+models (`deepseek/deepseek-v4.1-flash-uncensored`,
+`zai-org/glm-5.3-flash-uncensored`, `moonshotai/kimi-k3.1-pro-uncensored`);
+omit it for text-only models like `zai-org/glm-5.3-uncensored`.
+
+```toml
+[providers.models.bf16.default]
+model = "deepseek/deepseek-v4.1-flash-uncensored"
+api_key = "..."
+vision = true
+```
+
+To bridge an existing `BF16_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__bf16__default__api_key="$BF16_API_KEY"`.
+
+**LowRefusal** uses the `lowrefusal` slot for OpenAI Chat Completions.
+Browse the public [model catalog](https://lowrefusal.com/models), then create
+an [API key](https://lowrefusal.com/dashboard/keys) to make inference requests.
+The default API base is `https://lowrefusal.com/v1`.
+
+```toml
+schema_version = 4
+
+[providers.models.lowrefusal.default]
+model = "lowrefusal/deepseek-v4.1-flash"
+
+[agents.main]
+model_provider = "lowrefusal.default"
+```
+
+Set the key through the typed profile's environment override:
+
+```sh
+export ZEROCLAW_providers__models__lowrefusal__default__api_key="$LOWREFUSAL_API_KEY"
+```
+
+**Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
+gateway with one endpoint for models from several labs. Current models and
+prices are on [cheaperinference.com](https://cheaperinference.com/#models). The
+endpoint is `https://api.cheaperinference.com/v1` with bearer-token auth.
+Model IDs are bare, for example `gpt-5.4-mini`, `gpt-5.4`, `claude-sonnet-5`,
+or `gemini-3.1-pro`.
+The `/v1/models` endpoint requires a key. Key from
+[cheaperinference.com](https://cheaperinference.com/signup). Use the canonical
+`cheaperinference` slot only; `cheaper-inference` and `cheaper_inference` are
+not runtime aliases.
+
+```toml
+[providers.models.cheaperinference.default]
+model = "gpt-5.4-mini"
+api_key = "..."
+```
+
+To bridge an existing `CHEAPER_INFERENCE_API_KEY` shell variable into
+ZeroClaw's schema-mirror env surface, set
+`ZEROCLAW_providers__models__cheaperinference__default__api_key="$CHEAPER_INFERENCE_API_KEY"`.
+
+**Obscurify.ai**: slot `obscurify`. OpenAI-compatible endpoint
+`https://obscurify.ai/v1` with bearer-token auth.
+`GET https://obscurify.ai/v1/models` lists model IDs with context lengths
+without a key. Key from the account page at
+[obscurify.ai](https://obscurify.ai).
+
+```toml
+[providers.models.obscurify.default]
+model = "z-ai/glm-5.3"
+api_key = "..."
+```
+
+**Inference.net**: slot `inference_net`. OpenAI-compatible endpoint
+`https://api.inference.net/v1` with bearer-token auth.
+`GET https://api.inference.net/v1/models` lists available model IDs without a
+key. Create a key at [inference.net/dashboard](https://inference.net/dashboard).
+
+```toml
+[providers.models.inference_net.default]
+model = "deepseek-v4.1-flash-1017"
+api_key = "..."
+```
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 
@@ -146,6 +718,16 @@ The `nearai` slot uses `https://cloud-api.near.ai/v1` by default and sends
 shell variable into ZeroClaw's schema-mirror env surface, set
 `ZEROCLAW_providers__models__nearai__tee__api_key="$NEARAI_API_KEY"`.
 
+Crusoe Managed Inference example:
+
+```toml
+[providers.models.crusoe.default]
+model   = "deepseek-ai/DeepSeek-V4-Flash"   # bare Crusoe catalog ID; see /v1/models with a key set
+api_key = "..."
+```
+
+The `crusoe` slot uses `https://api.inference.crusoecloud.com/v1` by default and sends `Authorization: Bearer <api_key>`. Model IDs are the vendor-prefixed catalog IDs returned by Crusoe's authenticated `/v1/models` endpoint; use that live result to select an available model. The `crusoe/` prefix some tools use is not sent; ZeroClaw passes the `model` field verbatim. The slot has no public model index, so the model picker stays empty until you paste a credential; once a key is set, ZeroClaw lists models from Crusoe's live `/v1/models` endpoint. Credentials come only from config (`api_key`); there is no per-provider `CRUSOE_API_KEY` environment variable. To bridge an existing `CRUSOE_API_KEY` shell variable into ZeroClaw's schema-mirror env surface, set `ZEROCLAW_providers__models__crusoe__default__api_key="$CRUSOE_API_KEY"`.
+
 ---
 
 ## Multi-region families
@@ -158,7 +740,41 @@ Variants: `cn`, `intl`, `code`.
 
 ### Qwen / DashScope: slot `qwen`
 
-OAuth-backed Qwen accounts use the same slot with `auth_mode = "oauth"`.
+OAuth-backed Qwen accounts use the same slot with `auth_mode = "o_auth"`.
+
+Qwen video-file input uses the Chat Completions wire. For a video-capable model
+such as `qwen3.8-flash`, supply an explicit `[VIDEO:/absolute/path/clip.mp4]`
+reference or `[VIDEO:data:video/mp4;base64,...]` in the user message. ZeroClaw
+reads the MP4 under the current turn's agent filesystem policy using a bounded
+loader and sends a `video_url` content
+part containing the full Base64 Data URL. Frame sampling uses Qwen's service
+default. Existing image inputs can accompany the video.
+
+The supported IDs and dated snapshots are defined by `qwen_video::supports_model`
+in `zeroclaw-providers`. The request-wide raw-video budget is strictly below
+7,000,000 bytes, including videos retained in history. Container checks validate
+the MP4 signature; the service validates codec decodability. References that
+cannot be loaded, unsupported models, invalid Base64 and
+exhausted budgets retain their literal video-marker text so the request can
+continue. Video history is processed newest-first, with successful loads alone
+spending the request budget. Older references that no longer load remain text.
+Files remain in their original location. Low-level provider callers must scope
+local reads with `with_video_read_policy`; an unscoped caller can supply inline
+video bytes. Video reference syntax in tool-result
+body text, system messages and assistant messages remains literal text.
+
+For an explicit live smoke test with a public MP4 fixture, set
+`ZEROCLAW_TEST_QWEN_API_KEY`, `ZEROCLAW_TEST_QWEN_ENDPOINT`,
+`ZEROCLAW_TEST_QWEN_VIDEO` and optionally `ZEROCLAW_TEST_QWEN_MODEL`, then run:
+
+```sh
+cargo test --locked -p zeroclaw-providers --test live \
+  qwen_video_file_factory_to_real_provider -- --ignored --nocapture
+```
+
+This test makes a paid provider request. Credentials are read only from the
+explicit test environment. See [Qwen's visual input documentation](https://platform.qianwenai.com/docs/developer-guides/multimodal/vision)
+for the service's video-file format and size requirements.
 
 ### GLM: slot `glm`
 
@@ -166,10 +782,16 @@ OAuth-backed Qwen accounts use the same slot with `auth_mode = "oauth"`.
 
 ```toml
 [providers.models.minimax.intl]
-model    = "MiniMax-M3"                       # or MiniMax-M2.7, MiniMax-M2.7-highspeed
+model    = "MiniMax-M3.1-Flash"               # or MiniMax-M3
 api_key  = "..."
 endpoint = "intl"                            # variants: cn, intl
 ```
+
+The direct MiniMax fallback catalog recommends `MiniMax-M3.1-Flash` first, then
+`MiniMax-M3`. Discovered MiniMax text choices put the same pair first when they
+are returned, while retaining every other catalog ID, including gateway and
+`:free` routes. Existing saved or explicitly entered model IDs remain valid
+configuration choices.
 
 For MiniMax's Anthropic-compatible API, use `[providers.models.anthropic.minimax]` with `uri = "https://api.minimax.io/anthropic"` (Global) or `uri = "https://api.minimaxi.com/anthropic"` (China) instead.
 

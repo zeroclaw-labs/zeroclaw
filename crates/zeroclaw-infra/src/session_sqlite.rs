@@ -1,38 +1,246 @@
 //! SQLite-backed session persistence with FTS5 search.
 
 use crate::session_backend::{
-    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState,
+    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState, StaleSettlement,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
-use rusqlite::{Connection, params};
-use std::path::Path;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+use std::io::{self, BufRead, Read};
+use std::path::{Path, PathBuf};
 use zeroclaw_api::model_provider::ChatMessage;
+
+/// How long opening the session store waits on another connection that holds
+/// the database.
+const OPEN_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// SQLite-backed session store with FTS5 and WAL mode.
 pub struct SqliteSessionBackend {
     conn: Mutex<Connection>,
 }
 
+fn committed_jsonl_import_receipts_exist(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jsonl_import_receipts LIMIT 1)",
+        [],
+        |row| row.get(0),
+    )
+    .context("Failed to inspect committed JSONL import receipts")
+}
+
+pub(crate) fn has_committed_jsonl_import_receipts(workspace_dir: &Path) -> Result<bool> {
+    let db_path = workspace_dir.join("sessions/sessions.db");
+    match std::fs::metadata(&db_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect session DB: {}", db_path.display()));
+        }
+    }
+
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Failed to open session DB: {}", db_path.display()))?;
+    let receipt_table_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type = 'table' AND name = 'jsonl_import_receipts')",
+            [],
+            |row| row.get(0),
+        )
+        .context("Failed to inspect JSONL import receipt schema")?;
+    if !receipt_table_exists {
+        return Ok(false);
+    }
+
+    committed_jsonl_import_receipts_exist(&conn)
+}
+
+/// A persisted `sessions` row as read back for a transcript replacement.
+struct StoredRow {
+    role: String,
+    content: String,
+    created_at: String,
+}
+
+fn same_message(row: &StoredRow, message: &ChatMessage) -> bool {
+    row.role == message.role && row.content == message.content
+}
+
+/// For each message of `new`, the index of the `old` row whose `created_at`
+/// it inherits, or `None` when it is a genuinely new message.
+///
+/// The synthetic history-trim breadcrumb is identified by explicit
+/// provenance (`old_crumb`: the stored flag; `new_crumb`: the incoming flag),
+/// never by its text. With both flags set the incoming breadcrumb inherits the
+/// time of the stored one, whatever its text. The remaining rows are aligned
+/// on the longest run of the old body that equals the start of the new body
+/// (append, trim from the start, trim plus delta, and any of these with a
+/// changed tail); among equal runs the earliest drops the fewest old rows.
+/// Costs O(old + new).
+fn stamp_sources(
+    old: &[StoredRow],
+    new: &[ChatMessage],
+    old_crumb: bool,
+    new_crumb: bool,
+) -> Vec<Option<usize>> {
+    let old_off = usize::from(old_crumb && !old.is_empty());
+    let new_off = usize::from(new_crumb && !new.is_empty());
+    let (old_body, new_body) = (&old[old_off..], &new[new_off..]);
+    let (dropped, kept) = longest_prefix_run(old_body, new_body);
+    let mut sources = vec![None; new.len()];
+    if old_off == 1 && new_off == 1 {
+        // A breadcrumb that is kept keeps its own time.
+        sources[0] = Some(0);
+    }
+    for j in 0..kept {
+        sources[new_off + j] = Some(old_off + dropped + j);
+    }
+    sources
+}
+
+/// Start and length of the longest run of `old` that equals a prefix of `new`
+/// (KMP). On equal lengths the earliest run wins, which drops the fewest rows.
+fn longest_prefix_run(old: &[StoredRow], new: &[ChatMessage]) -> (usize, usize) {
+    if new.is_empty() || old.is_empty() {
+        return (0, 0);
+    }
+    let same = |a: &ChatMessage, b: &ChatMessage| a.role == b.role && a.content == b.content;
+    let mut failure = vec![0usize; new.len()];
+    let mut k = 0;
+    for i in 1..new.len() {
+        while k > 0 && !same(&new[i], &new[k]) {
+            k = failure[k - 1];
+        }
+        if same(&new[i], &new[k]) {
+            k += 1;
+        }
+        failure[i] = k;
+    }
+    let (mut best_start, mut best_len, mut matched) = (0, 0, 0);
+    for (end, row) in old.iter().enumerate() {
+        if matched == new.len() {
+            matched = failure[matched - 1];
+        }
+        while matched > 0 && !same_message(row, &new[matched]) {
+            matched = failure[matched - 1];
+        }
+        if same_message(row, &new[matched]) {
+            matched += 1;
+        }
+        if matched > best_len {
+            (best_start, best_len) = (end + 1 - matched, matched);
+        }
+    }
+    (best_start, best_len)
+}
+
+/// Whether every old row stays where it is, so that only the tail of `new`
+/// has to be inserted. With both breadcrumb flags set the breadcrumb row must
+/// also be unchanged, otherwise keeping it would keep its old text.
+fn keeps_every_old_row_in_place(
+    old: &[StoredRow],
+    new: &[ChatMessage],
+    sources: &[Option<usize>],
+    old_crumb: bool,
+    new_crumb: bool,
+) -> bool {
+    let crumb_unchanged = !(old_crumb && new_crumb)
+        || old
+            .first()
+            .zip(new.first())
+            .is_some_and(|(row, message)| same_message(row, message));
+    crumb_unchanged
+        && old.len() <= new.len()
+        && sources
+            .iter()
+            .take(old.len())
+            .enumerate()
+            .all(|(i, source)| *source == Some(i))
+}
+
+/// One statement, so the transition is atomic: every turn still marked
+/// running becomes an error, keeping its turn id.
+const SETTLE_RUNNING_TURNS_SQL: &str = "UPDATE session_metadata \
+     SET state = 'error', turn_started_at = NULL WHERE state = 'running'";
+
 impl SqliteSessionBackend {
+    /// Where the store for `workspace_dir` lives, whether or not it exists.
+    pub fn db_path(workspace_dir: &Path) -> PathBuf {
+        workspace_dir.join("sessions").join("sessions.db")
+    }
+
+    /// Settle every turn left marked "running" in the store under
+    /// `workspace_dir` as "error", in one atomic statement, and return how
+    /// many there were. The turn id stays on the session so a client can
+    /// tell which turn ended, the session's messages are untouched, and
+    /// nothing is restarted. The store is not opened as a backend: none is
+    /// created, and an existing one gets this one statement and nothing
+    /// else (no schema work, no import). A store from before run state was
+    /// tracked has nothing to settle.
+    ///
+    /// A "running" row only says a turn started; it cannot say the process
+    /// that ran it is still alive. Only a process that has just become the
+    /// sole owner of the data directory knows that none is, so only that
+    /// process may call this, once, before it admits any turn of its own:
+    /// the startup path reaches it through `recover_abandoned_session_turns`,
+    /// behind the once-per-process claim. Opening a backend never does it
+    /// implicitly, and no backend handle exposes it.
+    pub fn recover_abandoned_turns_at(workspace_dir: &Path) -> std::io::Result<usize> {
+        let db_path = Self::db_path(workspace_dir);
+        // Only a store that is known to be absent has nothing to settle. One
+        // that cannot be examined is an error for the caller to report.
+        if !db_path.try_exists()? {
+            return Ok(0);
+        }
+        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(std::io::Error::other)?;
+        let tracks_run_state = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('session_metadata') WHERE name = 'state'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?
+            .is_some();
+        if !tracks_run_state {
+            return Ok(0);
+        }
+        conn.execute(SETTLE_RUNNING_TURNS_SQL, [])
+            .map_err(std::io::Error::other)
+    }
+
     /// Open or create the sessions database.
+    ///
+    /// A daemon's gateway, channels and RPC plane each open this database
+    /// when they start, so on a fresh data dir their first opens race. The
+    /// switch to WAL is retried while another opener holds the file, and the
+    /// schema and column migration run in one IMMEDIATE transaction: a later
+    /// opener waits for the first and then finds every column in place.
     pub fn new(workspace_dir: &Path) -> Result<Self> {
+        let db_path = Self::db_path(workspace_dir);
         let sessions_dir = workspace_dir.join("sessions");
         std::fs::create_dir_all(&sessions_dir).context("Failed to create sessions directory")?;
-        let db_path = sessions_dir.join("sessions.db");
 
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open session DB: {}", db_path.display()))?;
+        conn.busy_timeout(OPEN_BUSY_TIMEOUT)
+            .context("Failed to set the session DB busy timeout")?;
 
+        Self::enable_wal(&conn)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA mmap_size = 4194304;",
         )?;
 
-        conn.execute_batch(
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Failed to lock the session DB for schema setup")?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_key TEXT NOT NULL,
@@ -49,6 +257,14 @@ impl SqliteSessionBackend {
                 last_activity TEXT NOT NULL,
                 message_count INTEGER NOT NULL DEFAULT 0,
                 name         TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS jsonl_import_receipts (
+                source_name  TEXT PRIMARY KEY,
+                session_key  TEXT NOT NULL,
+                source_hash  TEXT NOT NULL,
+                source_len   INTEGER NOT NULL,
+                imported_at  TEXT NOT NULL
              );
 
              CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
@@ -72,59 +288,24 @@ impl SqliteSessionBackend {
         )
         .context("Failed to initialize session schema")?;
 
-        // Migration: add name column to existing databases
-        let has_name: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('session_metadata') WHERE name = 'name'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !has_name {
-            let _ = conn.execute("ALTER TABLE session_metadata ADD COLUMN name TEXT", []);
-        }
-
-        // Migration: add state tracking columns
-        let has_state: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('session_metadata') WHERE name = 'state'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !has_state {
-            let _ = conn.execute(
-                "ALTER TABLE session_metadata ADD COLUMN state TEXT NOT NULL DEFAULT 'idle'",
-                [],
-            );
-            let _ = conn.execute("ALTER TABLE session_metadata ADD COLUMN turn_id TEXT", []);
-            let _ = conn.execute(
-                "ALTER TABLE session_metadata ADD COLUMN turn_started_at TEXT",
-                [],
-            );
-        }
-
-        // Migration: add agent_alias column for per-agent attribution
-        let has_agent_alias: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('session_metadata') WHERE name = 'agent_alias'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !has_agent_alias {
-            let _ = conn.execute(
-                "ALTER TABLE session_metadata ADD COLUMN agent_alias TEXT",
-                [],
-            );
-            let _ = conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_session_metadata_agent_alias \
-                 ON session_metadata(agent_alias)",
-                [],
-            );
-        }
-
         for (column, ddl) in [
+            ("name", "ALTER TABLE session_metadata ADD COLUMN name TEXT"),
+            (
+                "state",
+                "ALTER TABLE session_metadata ADD COLUMN state TEXT NOT NULL DEFAULT 'idle'",
+            ),
+            (
+                "turn_id",
+                "ALTER TABLE session_metadata ADD COLUMN turn_id TEXT",
+            ),
+            (
+                "turn_started_at",
+                "ALTER TABLE session_metadata ADD COLUMN turn_started_at TEXT",
+            ),
+            (
+                "agent_alias",
+                "ALTER TABLE session_metadata ADD COLUMN agent_alias TEXT",
+            ),
             (
                 "channel_id",
                 "ALTER TABLE session_metadata ADD COLUMN channel_id TEXT",
@@ -137,88 +318,822 @@ impl SqliteSessionBackend {
                 "sender_id",
                 "ALTER TABLE session_metadata ADD COLUMN sender_id TEXT",
             ),
+            (
+                "trim_breadcrumb",
+                "ALTER TABLE session_metadata ADD COLUMN trim_breadcrumb INTEGER",
+            ),
+            (
+                "principal_id",
+                "ALTER TABLE session_metadata ADD COLUMN principal_id TEXT",
+            ),
+            (
+                "title",
+                "ALTER TABLE session_metadata ADD COLUMN title TEXT",
+            ),
+            (
+                "transcript_generation",
+                "ALTER TABLE session_metadata ADD COLUMN transcript_generation INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
-            let present: bool = conn
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM pragma_table_info('session_metadata') \
-                     WHERE name = ?1",
-                    params![column],
-                    |row| row.get(0),
-                )
-                .unwrap_or(false);
-            if !present {
-                let _ = conn.execute(ddl, []);
-            }
+            Self::ensure_metadata_column(&tx, column, ddl)?;
         }
-        let _ = conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_session_metadata_channel_id \
-             ON session_metadata(channel_id)",
-            [],
-        );
-        let _ = conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_session_metadata_room_id \
-             ON session_metadata(room_id)",
-            [],
-        );
-        let _ = conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_session_metadata_sender_id \
-             ON session_metadata(sender_id)",
-            [],
-        );
+        for (index, ddl) in [
+            (
+                "idx_session_metadata_agent_alias",
+                "CREATE INDEX IF NOT EXISTS idx_session_metadata_agent_alias \
+                 ON session_metadata(agent_alias)",
+            ),
+            (
+                "idx_session_metadata_channel_id",
+                "CREATE INDEX IF NOT EXISTS idx_session_metadata_channel_id \
+                 ON session_metadata(channel_id)",
+            ),
+            (
+                "idx_session_metadata_room_id",
+                "CREATE INDEX IF NOT EXISTS idx_session_metadata_room_id \
+                 ON session_metadata(room_id)",
+            ),
+            (
+                "idx_session_metadata_sender_id",
+                "CREATE INDEX IF NOT EXISTS idx_session_metadata_sender_id \
+                 ON session_metadata(sender_id)",
+            ),
+            (
+                "idx_session_metadata_principal_id",
+                "CREATE INDEX IF NOT EXISTS idx_session_metadata_principal_id \
+                 ON session_metadata(principal_id)",
+            ),
+        ] {
+            tx.execute(ddl, [])
+                .with_context(|| format!("Failed to create session index {index}"))?;
+        }
+        tx.commit().context("Failed to commit the session schema")?;
 
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
+    /// Switch the database to WAL, retrying while another connection holds it.
+    ///
+    /// A second first-time opener of a fresh file can get `SQLITE_BUSY` from
+    /// the journal-mode change at once: SQLite skips the busy handler where
+    /// waiting could deadlock, so the busy timeout alone does not cover it.
+    fn enable_wal(conn: &Connection) -> Result<()> {
+        let deadline = std::time::Instant::now() + OPEN_BUSY_TIMEOUT;
+        let mut pause = std::time::Duration::from_millis(5);
+        loop {
+            match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+                row.get::<_, String>(0)
+            }) {
+                Ok(_) => return Ok(()),
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(std::time::Duration::from_millis(100));
+                }
+                Err(error) => {
+                    return Err(error).context("Failed to switch the session DB to WAL");
+                }
+            }
+        }
+    }
+
+    fn ensure_metadata_column(conn: &Connection, column: &str, ddl: &str) -> Result<()> {
+        let present: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('session_metadata') \
+                 WHERE name = ?1",
+                params![column],
+                |row| row.get(0),
+            )
+            .with_context(|| format!("Failed to inspect session metadata column {column}"))?;
+        if !present {
+            conn.execute(ddl, [])
+                .with_context(|| format!("Failed to add session metadata column {column}"))?;
+        }
+        Ok(())
+    }
+
+    fn append_on(
+        conn: &Connection,
+        session_key: &str,
+        message: &ChatMessage,
+        now: &str,
+    ) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO sessions (session_key, role, content, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_key, message.role, message.content, now],
+        )?;
+        conn.execute(
+            "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(session_key) DO UPDATE SET
+                last_activity = excluded.last_activity,
+                message_count = message_count + 1",
+            params![session_key, now, now],
+        )?;
+        Ok(())
+    }
+
+    /// Replace the transcript of `session_key` with `messages`, keeping the
+    /// `created_at` of every row that survives.
+    ///
+    /// A row's `created_at` is the time its message was first persisted.
+    /// Rather than stamping the whole batch with the time of the write, each
+    /// new message inherits the time of the old row it lines up with (see
+    /// [`stamp_sources`]); only genuinely new messages get the time of this
+    /// write. The common per-turn case (the old transcript is a prefix of the
+    /// new one) inserts only the delta and deletes nothing; a trim or any
+    /// other change that is not an append deletes and reinserts the
+    /// transcript with the inherited times.
+    ///
+    /// `new_crumb` says whether `messages[0]` is the synthetic history-trim
+    /// breadcrumb; `None` means the caller does not change the stored flag, so
+    /// the incoming transcript has a breadcrumb exactly when the stored flag
+    /// says so. The stored flag is read here, before the caller updates it in
+    /// the same transaction.
+    ///
+    /// Known limits, both pinned by tests:
+    /// - Identical messages that cannot be told apart after a trim resolve
+    ///   towards dropping the fewest old rows, so a retained row may inherit
+    ///   the time of an earlier identical row.
+    /// - `new_crumb == true` with no breadcrumb in `messages[0]` makes the
+    ///   first row inherit the time of the old first row.
+    fn rewrite_messages_on(
+        conn: &Connection,
+        session_key: &str,
+        messages: &[ChatMessage],
+        new_crumb: Option<bool>,
+    ) -> rusqlite::Result<()> {
+        let old_crumb = Self::get_session_trim_breadcrumb_on(conn, session_key)?.unwrap_or(false);
+        let new_crumb = new_crumb.unwrap_or(old_crumb);
+        let old = Self::load_rows_on(conn, session_key)?;
+        let now = Utc::now().to_rfc3339();
+        let sources = stamp_sources(&old, messages, old_crumb, new_crumb);
+        if keeps_every_old_row_in_place(&old, messages, &sources, old_crumb, new_crumb) {
+            Self::insert_rows_on(conn, session_key, &messages[old.len()..], |_| now.as_str())?;
+        } else {
+            conn.execute(
+                "DELETE FROM sessions WHERE session_key = ?1",
+                params![session_key],
+            )?;
+            Self::insert_rows_on(conn, session_key, messages, |i| {
+                sources[i].map_or(now.as_str(), |j| old[j].created_at.as_str())
+            })?;
+        }
+        if messages.is_empty() {
+            conn.execute(
+                "UPDATE session_metadata SET message_count = 0 WHERE session_key = ?1",
+                params![session_key],
+            )?;
+        } else {
+            // `last_activity` is the time of THIS write, never an inherited
+            // message time.
+            conn.execute(
+                "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count)
+                 VALUES (?1, ?2, ?2, ?3)
+                 ON CONFLICT(session_key) DO UPDATE SET
+                    last_activity = excluded.last_activity,
+                    message_count = excluded.message_count",
+                params![session_key, now, messages.len() as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn load_rows_on(conn: &Connection, session_key: &str) -> rusqlite::Result<Vec<StoredRow>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
+        )?;
+        stmt.query_map(params![session_key], |row| {
+            Ok(StoredRow {
+                role: row.get(0)?,
+                content: row.get(1)?,
+                created_at: row.get(2)?,
+            })
+        })?
+        .collect()
+    }
+
+    fn insert_rows_on<'a>(
+        conn: &Connection,
+        session_key: &str,
+        messages: &[ChatMessage],
+        created_at: impl Fn(usize) -> &'a str,
+    ) -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO sessions (session_key, role, content, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (i, message) in messages.iter().enumerate() {
+            stmt.execute(params![
+                session_key,
+                message.role,
+                message.content,
+                created_at(i)
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn get_session_trim_breadcrumb_on(
+        conn: &Connection,
+        session_key: &str,
+    ) -> rusqlite::Result<Option<bool>> {
+        Ok(conn
+            .query_row(
+                "SELECT trim_breadcrumb FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(|n| n != 0))
+    }
+
+    fn set_session_trim_breadcrumb_on(
+        conn: &Connection,
+        session_key: &str,
+        present: bool,
+    ) -> rusqlite::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count, trim_breadcrumb)
+             VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT(session_key) DO UPDATE SET trim_breadcrumb = excluded.trim_breadcrumb",
+            params![session_key, now, now, i64::from(present)],
+        )?;
+        Ok(())
+    }
+
+    fn source_fingerprint(path: &Path, name: &str) -> Result<(String, i64)> {
+        let mut file = std::fs::File::open(path)
+            .with_context(|| format!("Failed to open JSONL session {name}"))?;
+        let mut hasher = Sha256::new();
+        let mut source_len = 0_i64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .with_context(|| format!("Failed to read JSONL session {name}"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            source_len = source_len
+                .checked_add(i64::try_from(read).expect("buffer length fits in i64"))
+                .with_context(|| format!("JSONL session {name} is too large to import"))?;
+        }
+        Ok((format!("{:x}", hasher.finalize()), source_len))
+    }
+
     /// Migrate JSONL session files into SQLite. Renames migrated files to `.jsonl.migrated`.
     pub fn migrate_from_jsonl(&self, workspace_dir: &Path) -> Result<usize> {
-        let sessions_dir = workspace_dir.join("sessions");
-        let entries = match std::fs::read_dir(&sessions_dir) {
-            Ok(e) => e,
-            Err(_) => return Ok(0),
+        self.migrate_from_jsonl_with_archive(workspace_dir, |from, to, expected| {
+            Self::archive_staged_jsonl(from, to, expected)
+        })
+    }
+
+    fn archive_staged_jsonl(
+        staged_path: &Path,
+        migrated_path: &Path,
+        expected: &(String, i64),
+    ) -> Result<()> {
+        std::fs::hard_link(staged_path, migrated_path).with_context(|| {
+            format!(
+                "Failed to create no-clobber JSONL archive {}",
+                migrated_path.display()
+            )
+        })?;
+        Self::sync_parent_directory(migrated_path)?;
+        let archive_name = migrated_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("archive");
+        if &Self::source_fingerprint(migrated_path, archive_name)? != expected {
+            let _ = std::fs::remove_file(migrated_path);
+            bail!("JSONL archive changed during filesystem handoff");
+        }
+        std::fs::remove_file(staged_path).with_context(|| {
+            format!(
+                "Failed to remove staged JSONL source {}",
+                staged_path.display()
+            )
+        })?;
+        Self::sync_parent_directory(staged_path)?;
+        Ok(())
+    }
+
+    fn sync_parent_directory(path: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::File::open(parent)
+                .with_context(|| {
+                    format!(
+                        "Failed to open JSONL session directory for sync: {}",
+                        parent.display()
+                    )
+                })?
+                .sync_all()
+                .with_context(|| {
+                    format!(
+                        "Failed to sync JSONL session directory: {}",
+                        parent.display()
+                    )
+                })?;
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(())
+    }
+
+    fn sync_staged_jsonl(path: &Path, name: &str) -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        options.write(true);
+        options
+            .open(path)
+            .with_context(|| format!("Failed to open staged JSONL session {name} for sync"))?
+            .sync_all()
+            .with_context(|| format!("Failed to sync staged JSONL session {name}"))
+    }
+
+    fn restore_uncommitted_jsonl(staged_path: &Path, live_path: &Path) -> Result<()> {
+        if live_path.exists() {
+            bail!(
+                "Refusing to replace JSONL session created while {} was staged",
+                live_path.display()
+            );
+        }
+        std::fs::rename(staged_path, live_path).with_context(|| {
+            format!(
+                "Failed to restore empty JSONL session {}",
+                live_path.display()
+            )
+        })
+    }
+
+    fn import_receipt(
+        conn: &Connection,
+        source_name: &str,
+    ) -> Result<Option<(String, String, i64)>> {
+        conn.query_row(
+            "SELECT session_key, source_hash, source_len FROM jsonl_import_receipts \
+             WHERE source_name = ?1",
+            params![source_name],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .with_context(|| format!("Failed to inspect JSONL import receipt for {source_name}"))
+    }
+
+    fn reconcile_failed_import<R>(
+        &self,
+        sessions_dir: &Path,
+        mutation_guard: &mut crate::session_store::MutationState,
+        name: &str,
+        staged_path: &Path,
+        live_path: &Path,
+        import_error: anyhow::Error,
+        receipt_reader: &mut R,
+    ) -> anyhow::Error
+    where
+        R: FnMut(&Connection, &str) -> Result<Option<(String, String, i64)>>,
+    {
+        let receipt = {
+            let conn = self.conn.lock();
+            receipt_reader(&conn, name)
         };
+        match receipt {
+            Ok(Some(_)) => {
+                if let Err(state_error) = crate::session_store::mark_session_directory_migrated(
+                    sessions_dir,
+                    mutation_guard,
+                ) {
+                    return anyhow::Error::from(state_error).context(format!(
+                        "Failed to deactivate JSONL after committed import for {name}: {import_error:#}"
+                    ));
+                }
+                import_error
+            }
+            Ok(None) => match Self::restore_uncommitted_jsonl(staged_path, live_path) {
+                Ok(()) => import_error,
+                Err(restore_error) => restore_error.context(format!(
+                    "JSONL import for {name} failed before commit: {import_error:#}"
+                )),
+            },
+            Err(receipt_error) => {
+                if let Err(state_error) = crate::session_store::mark_session_directory_migrated(
+                    sessions_dir,
+                    mutation_guard,
+                ) {
+                    return anyhow::Error::from(state_error).context(format!(
+                        "Failed to deactivate JSONL after uncertain import for {name}; receipt inspection also failed: {receipt_error:#}; import error: {import_error:#}"
+                    ));
+                }
+                receipt_error.context(format!(
+                    "Could not determine whether failed JSONL import for {name} committed: {import_error:#}"
+                ))
+            }
+        }
+    }
 
-        let mut migrated = 0;
+    fn migrate_from_jsonl_with_archive<F>(&self, workspace_dir: &Path, archive: F) -> Result<usize>
+    where
+        F: FnMut(&Path, &Path, &(String, i64)) -> Result<()>,
+    {
+        self.migrate_from_jsonl_with_handlers(
+            workspace_dir,
+            Self::source_fingerprint,
+            Self::import_receipt,
+            archive,
+        )
+    }
+
+    fn migrate_from_jsonl_with_handlers<S, R, F>(
+        &self,
+        workspace_dir: &Path,
+        mut fingerprint: S,
+        mut failed_receipt: R,
+        mut archive: F,
+    ) -> Result<usize>
+    where
+        S: FnMut(&Path, &str) -> Result<(String, i64)>,
+        R: FnMut(&Connection, &str) -> Result<Option<(String, String, i64)>>,
+        F: FnMut(&Path, &Path, &(String, i64)) -> Result<()>,
+    {
+        let sessions_dir = workspace_dir.join("sessions");
+        let mutation_lock = crate::session_store::mutation_lock_for(&sessions_dir)
+            .context("Failed to acquire JSONL session mutation lock")?;
+        let mut mutation_guard = mutation_lock.lock();
+        let receipt_inventory = committed_jsonl_import_receipts_exist(&self.conn.lock());
+        let has_committed_import: bool = match receipt_inventory {
+            Ok(has_committed_import) => has_committed_import,
+            Err(receipt_error) => {
+                crate::session_store::mark_session_directory_receipt_state_uncertain(
+                    &mut mutation_guard,
+                );
+                return Err(receipt_error)
+                    .context("Failed to inspect committed JSONL import receipts");
+            }
+        };
+        if has_committed_import {
+            crate::session_store::mark_session_directory_migrated(
+                &sessions_dir,
+                &mut mutation_guard,
+            )
+            .context("Failed to restore JSONL migration state from committed receipts")?;
+        } else {
+            crate::session_store::clear_session_directory_receipt_state_uncertain(
+                &mut mutation_guard,
+            );
+        }
+        let entries = std::fs::read_dir(&sessions_dir)
+            .context("Failed to enumerate JSONL sessions for SQLite migration")?;
+
+        let mut candidates: Vec<(String, String, PathBuf, PathBuf, PathBuf, bool)> = Vec::new();
         for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let name = match entry.file_name().into_string() {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-            let Some(key) = name.strip_suffix(".jsonl") else {
+            let entry = entry.context("Failed to inspect JSONL session directory entry")?;
+            let file_name = entry.file_name();
+            let file_path = Path::new(&file_name);
+            let is_live = file_path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl");
+            let is_staged = file_path
+                .extension()
+                .is_some_and(|extension| extension == "importing")
+                && file_path
+                    .file_stem()
+                    .and_then(|stem| Path::new(stem).extension())
+                    .is_some_and(|extension| extension == "jsonl");
+            if !is_live && !is_staged {
                 continue;
-            };
-
-            let path = entry.path();
-            let file = match std::fs::File::open(&path) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-
-            let reader = std::io::BufReader::new(file);
-            let mut count = 0;
-            for line in std::io::BufRead::lines(reader) {
-                let Ok(line) = line else { continue };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+            }
+            let name = file_name.into_string().map_err(|_| {
+                anyhow::Error::msg(format!(
+                    "JSONL migration candidate has a non-UTF-8 filename: {}",
+                    entry.path().display()
+                ))
+            })?;
+            let (source_name, staged) = if let Some(source_name) = name.strip_suffix(".importing") {
+                if !source_name.ends_with(".jsonl") {
                     continue;
                 }
-                if let Ok(msg) = serde_json::from_str::<ChatMessage>(trimmed)
-                    && self.append(key, &msg).is_ok()
-                {
-                    count += 1;
+                (source_name.to_owned(), true)
+            } else if name.ends_with(".jsonl") {
+                (name, false)
+            } else {
+                continue;
+            };
+            let key = source_name
+                .strip_suffix(".jsonl")
+                .expect("candidate suffix checked")
+                .to_owned();
+            candidates.push((
+                source_name.clone(),
+                key,
+                sessions_dir.join(&source_name),
+                sessions_dir.join(format!("{source_name}.importing")),
+                sessions_dir.join(format!("{source_name}.migrated")),
+                staged,
+            ));
+        }
+        candidates.sort_by(|left, right| right.5.cmp(&left.5).then(left.0.cmp(&right.0)));
+
+        let mut migrated = 0;
+        for (name, key, live_path, staged_path, migrated_path, staged) in candidates {
+            let candidate_may_have_committed_receipt = staged && has_committed_import;
+            if staged {
+                if live_path.exists() {
+                    bail!(
+                        "Refusing ambiguous JSONL migration with both {} and {}",
+                        live_path.display(),
+                        staged_path.display()
+                    );
                 }
+            } else {
+                if staged_path.exists() {
+                    bail!(
+                        "Refusing ambiguous JSONL migration with both {} and {}",
+                        live_path.display(),
+                        staged_path.display()
+                    );
+                }
+                if migrated_path.exists() {
+                    bail!(
+                        "Refusing to replace existing migrated JSONL session {}",
+                        migrated_path.display()
+                    );
+                }
+                std::fs::rename(&live_path, &staged_path)
+                    .with_context(|| format!("Failed to stage JSONL session {name} for import"))?;
             }
 
-            if count > 0 {
-                let migrated_path = path.with_extension("jsonl.migrated");
-                let _ = std::fs::rename(&path, &migrated_path);
-                migrated += 1;
+            let prepared_source = (|| -> Result<(String, i64)> {
+                Self::sync_staged_jsonl(&staged_path, &name)?;
+                Self::sync_parent_directory(&staged_path)?;
+                fingerprint(&staged_path, &name)
+            })();
+            let (source_hash, source_len) = match prepared_source {
+                Ok(fingerprint) => fingerprint,
+                Err(import_error) => {
+                    if candidate_may_have_committed_receipt {
+                        return Err(self.reconcile_failed_import(
+                            &sessions_dir,
+                            &mut mutation_guard,
+                            &name,
+                            &staged_path,
+                            &live_path,
+                            import_error,
+                            &mut failed_receipt,
+                        ));
+                    }
+                    return match Self::restore_uncommitted_jsonl(&staged_path, &live_path) {
+                        Ok(()) => Err(import_error),
+                        Err(restore_error) => Err(restore_error.context(format!(
+                            "JSONL staging preparation for {name} failed before import: {import_error:#}"
+                        ))),
+                    };
+                }
+            };
+            let expected = (source_hash.clone(), source_len);
+            let mut conn = self.conn.lock();
+            if let Err(sync_error) = conn.execute_batch("PRAGMA synchronous = FULL;") {
+                drop(conn);
+                if candidate_may_have_committed_receipt {
+                    return Err(self.reconcile_failed_import(
+                        &sessions_dir,
+                        &mut mutation_guard,
+                        &name,
+                        &staged_path,
+                        &live_path,
+                        sync_error.into(),
+                        &mut failed_receipt,
+                    ));
+                }
+                return match Self::restore_uncommitted_jsonl(&staged_path, &live_path) {
+                    Ok(()) => Err(sync_error).with_context(|| {
+                        format!("Failed to enable durable JSONL import for {name}")
+                    }),
+                    Err(restore_error) => Err(restore_error.context(format!(
+                        "Failed to restore JSONL session {name} after durable import setup failed: {sync_error}"
+                    ))),
+                };
             }
+            let mut receipt_observed_or_commit_attempted = candidate_may_have_committed_receipt;
+            let import_result = (|| -> Result<()> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .with_context(|| {
+                        format!("Failed to start JSONL import transaction for {name}")
+                    })?;
+                let receipt = Self::import_receipt(&tx, &name)?;
+
+                if let Some((receipt_key, receipt_hash, receipt_len)) = receipt {
+                    receipt_observed_or_commit_attempted = true;
+                    if receipt_key != key
+                        || receipt_hash != source_hash
+                        || receipt_len != source_len
+                    {
+                        bail!("JSONL session {name} does not match its committed import receipt");
+                    }
+                    tx.commit().with_context(|| {
+                        format!("Failed to finish JSONL receipt check for {name}")
+                    })?;
+                    return Ok(());
+                }
+
+                let existing_state: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_key = ?1) \
+                         OR EXISTS(SELECT 1 FROM session_metadata WHERE session_key = ?1)",
+                        params![key],
+                        |row| row.get(0),
+                    )
+                    .with_context(|| {
+                        format!("Failed to inspect existing SQLite session state for {key}")
+                    })?;
+                if existing_state {
+                    bail!(
+                        "Refusing to import receipt-less JSONL session {name} over existing SQLite session state for {key}"
+                    );
+                }
+
+                let file = std::fs::File::open(&staged_path)
+                    .with_context(|| format!("Failed to open staged JSONL session {name}"))?;
+                let now = Utc::now().to_rfc3339();
+                let mut inserted = 0_i64;
+                let mut has_non_whitespace_source = false;
+                {
+                    let mut insert = tx
+                        .prepare(
+                            "INSERT INTO sessions (session_key, role, content, created_at) \
+                             VALUES (?1, ?2, ?3, ?4)",
+                        )
+                        .with_context(|| format!("Failed to prepare JSONL import for {name}"))?;
+                    for line in io::BufReader::new(file).split(b'\n') {
+                        let line = line.with_context(|| {
+                            format!("Failed to read staged JSONL session {name}")
+                        })?;
+                        let line = match std::str::from_utf8(&line) {
+                            Ok(line) => line.trim(),
+                            Err(_) => {
+                                has_non_whitespace_source = true;
+                                continue;
+                            }
+                        };
+                        if line.is_empty() {
+                            continue;
+                        }
+                        has_non_whitespace_source = true;
+                        let Ok(message) = serde_json::from_str::<ChatMessage>(line) else {
+                            continue;
+                        };
+                        insert
+                            .execute(params![key, message.role, message.content, now])
+                            .with_context(|| format!("Failed to import JSONL session {name}"))?;
+                        inserted += 1;
+                    }
+                }
+
+                if inserted == 0 && has_non_whitespace_source {
+                    bail!("JSONL session {name} contains no valid messages to import");
+                }
+                // Carry the JSONL sidecar's explicit breadcrumb provenance
+                // into the same transaction as the messages it describes,
+                // so a backend switch cannot drop a recorded `true`/`false`
+                // and let a later restore fall back to inferring ownership
+                // from message text.
+                // Only an exact one-byte `b"0"` or `b"1"` is a verified
+                // reading, matching `SessionStore::get_trim_breadcrumb`: any
+                // other content (empty, truncated, extra bytes) is
+                // corruption, not a legitimate `false`, and importing it as
+                // one would let the migrated session mark an untrimmed
+                // transcript as trim-clean.
+                let trim_breadcrumb =
+                    match std::fs::read(sessions_dir.join(format!("{key}.trim_breadcrumb"))) {
+                        Ok(bytes) => match bytes.as_slice() {
+                            [b'0'] => Some(false),
+                            [b'1'] => Some(true),
+                            _ => {
+                                bail!(
+                                    "corrupt trim breadcrumb sidecar for JSONL session {name}: \
+                                     expected a single b'0' or b'1' byte, got {} byte(s)",
+                                    bytes.len()
+                                );
+                            }
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => {
+                            return Err(anyhow::Error::new(e).context(format!(
+                                "Failed to read trim breadcrumb sidecar for JSONL session {name}"
+                            )));
+                        }
+                    };
+                tx.execute(
+                    "INSERT INTO session_metadata \
+                     (session_key, created_at, last_activity, message_count, trim_breadcrumb) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![key, now, now, inserted, trim_breadcrumb.map(i64::from)],
+                )
+                .with_context(|| format!("Failed to record metadata for JSONL session {name}"))?;
+                tx.execute(
+                    "INSERT INTO jsonl_import_receipts \
+                     (source_name, session_key, source_hash, source_len, imported_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![name, key, source_hash, source_len, now],
+                )
+                .with_context(|| format!("Failed to record JSONL import receipt for {name}"))?;
+                receipt_observed_or_commit_attempted = true;
+                tx.commit()
+                    .with_context(|| format!("Failed to commit JSONL import for {name}"))?;
+                Ok(())
+            })();
+            let normal_sync_result = conn
+                .execute_batch("PRAGMA synchronous = NORMAL;")
+                .context("Failed to restore normal SQLite synchronization mode");
+
+            if let Err(import_error) = import_result {
+                drop(conn);
+                let import_error = match normal_sync_result {
+                    Ok(()) => import_error,
+                    Err(sync_error) => sync_error.context(format!(
+                        "JSONL import for {name} also failed: {import_error:#}"
+                    )),
+                };
+                if receipt_observed_or_commit_attempted {
+                    return Err(self.reconcile_failed_import(
+                        &sessions_dir,
+                        &mut mutation_guard,
+                        &name,
+                        &staged_path,
+                        &live_path,
+                        import_error,
+                        &mut failed_receipt,
+                    ));
+                }
+                return match Self::restore_uncommitted_jsonl(&staged_path, &live_path) {
+                    Ok(()) => Err(import_error),
+                    Err(restore_error) => Err(restore_error.context(format!(
+                        "JSONL import for {name} failed before commit: {import_error:#}"
+                    ))),
+                };
+            }
+            if let Err(sync_error) = normal_sync_result {
+                crate::session_store::mark_session_directory_migrated(
+                    &sessions_dir,
+                    &mut mutation_guard,
+                )
+                .context("Failed to deactivate JSONL after committed SQLite import")?;
+                drop(conn);
+                return Err(sync_error).with_context(|| {
+                    format!("JSONL import for {name} committed before sync mode restore failed")
+                });
+            }
+            crate::session_store::mark_session_directory_migrated(
+                &sessions_dir,
+                &mut mutation_guard,
+            )
+            .context("Failed to deactivate JSONL after committed SQLite import")?;
+            drop(conn);
+
+            if migrated_path.exists() {
+                if Self::source_fingerprint(&migrated_path, &name)? != expected {
+                    bail!(
+                        "Refusing incompatible migrated JSONL session {}",
+                        migrated_path.display()
+                    );
+                }
+                Self::sync_parent_directory(&migrated_path)?;
+                std::fs::remove_file(&staged_path)
+                    .with_context(|| format!("Failed to finish staged JSONL handoff for {name}"))?;
+                Self::sync_parent_directory(&staged_path)?;
+            } else {
+                archive(&staged_path, &migrated_path, &expected)
+                    .with_context(|| format!("Failed to archive imported JSONL session {name}"))?;
+            }
+            if live_path.exists() {
+                bail!(
+                    "JSONL session {} reappeared during migration",
+                    live_path.display()
+                );
+            }
+            migrated += 1;
         }
 
         Ok(migrated)
@@ -246,6 +1161,25 @@ impl SessionBackend for SqliteSessionBackend {
         };
 
         rows.filter_map(|r| r.ok()).collect()
+    }
+
+    /// Like `load`, but a transcript that can't be read, or a row that can't be
+    /// decoded, is an error rather than a shorter history.
+    fn try_load(&self, session_key: &str) -> std::io::Result<Vec<ChatMessage>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT role, content FROM sessions WHERE session_key = ?1 ORDER BY id ASC")
+            .map_err(std::io::Error::other)?;
+        let rows = stmt
+            .query_map(params![session_key], |row| {
+                Ok(ChatMessage {
+                    role: row.get(0)?,
+                    content: row.get(1)?,
+                })
+            })
+            .map_err(std::io::Error::other)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(std::io::Error::other)
     }
 
     fn load_with_timestamps(
@@ -284,26 +1218,146 @@ impl SessionBackend for SqliteSessionBackend {
     fn append(&self, session_key: &str, message: &ChatMessage) -> std::io::Result<()> {
         let conn = self.conn.lock();
         let now = Utc::now().to_rfc3339();
+        Self::append_on(&conn, session_key, message, &now).map_err(std::io::Error::other)
+    }
 
-        conn.execute(
-            "INSERT INTO sessions (session_key, role, content, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![session_key, message.role, message.content, now],
+    fn append_authorized(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+        committed: &mut dyn FnMut(),
+    ) -> std::io::Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        // Missing is not an ownerless row: never recreate a deleted session.
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        let _authority = authorize(owner.as_deref())?;
+        Self::append_on(&tx, session_key, message, &Utc::now().to_rfc3339())
+            .map_err(std::io::Error::other)?;
+        let count: usize = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        committed();
+        Ok(count)
+    }
+
+    fn set_session_name_authorized(
+        &self,
+        session_key: &str,
+        name: &str,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        let _authority = authorize(owner.as_deref())?;
+        let name_val = if name.is_empty() { None } else { Some(name) };
+        tx.execute(
+            "UPDATE session_metadata SET name = ?1 WHERE session_key = ?2",
+            params![name_val, session_key],
         )
         .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)
+    }
 
-        // Upsert metadata
-        conn.execute(
-            "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT(session_key) DO UPDATE SET
-                last_activity = excluded.last_activity,
-                message_count = message_count + 1",
-            params![session_key, now, now],
-        )
-        .map_err(std::io::Error::other)?;
-
+    fn rewrite_messages(&self, session_key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        Self::rewrite_messages_on(&tx, session_key, messages, None)
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
         Ok(())
+    }
+
+    /// Replace the transcript and the breadcrumb flag in one transaction, so
+    /// the pair can never commit as a partial write: a crash or error
+    /// between the two rolls the whole transaction back rather than leaving
+    /// a new transcript paired with a stale flag (or vice versa). The
+    /// default `SessionBackend::replace_conversation_state` performs these
+    /// as two separate committed operations; this override replaces it for
+    /// SQLite where a single transaction can make the pair atomic.
+    fn replace_conversation_state(
+        &self,
+        session_key: &str,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+    ) -> std::io::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        Self::rewrite_messages_on(&tx, session_key, messages, Some(breadcrumb_present))
+            .map_err(std::io::Error::other)?;
+        Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    /// Existence-guarded replacement in one transaction: when the metadata
+    /// row is gone (a concurrent delete won), return `Ok(false)` without
+    /// writing anything, so a completed turn can never recreate a session
+    /// the user just deleted. The plain `replace_conversation_state`
+    /// breadcrumb upsert would `INSERT` a fresh metadata row here.
+    /// `delete_session` holds the same connection mutex, so the existence
+    /// probe and both writes are atomic with respect to it. A genuine query
+    /// failure (anything other than "no such row") is still an error, not a
+    /// silent skip: only a missing row means "deleted".
+    fn replace_conversation_state_if_exists(
+        &self,
+        session_key: &str,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+    ) -> std::io::Result<bool> {
+        let mut conn = self.conn.lock();
+        // IMMEDIATE: this transaction reads before it writes, and a DEFERRED
+        // one can fail with `database is locked` when another connection
+        // commits between the read and the write.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM session_metadata WHERE session_key = ?1 LIMIT 1",
+                params![session_key],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?
+            .is_some();
+        if !exists {
+            return Ok(false);
+        }
+        Self::rewrite_messages_on(&tx, session_key, messages, Some(breadcrumb_present))
+            .map_err(std::io::Error::other)?;
+        Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(true)
     }
 
     fn remove_last(&self, session_key: &str) -> std::io::Result<bool> {
@@ -358,11 +1412,6 @@ impl SessionBackend for SqliteSessionBackend {
         )
         .map_err(std::io::Error::other)?;
 
-        // NOTE: FTS index becomes stale here (no UPDATE trigger, only
-        // INSERT/DELETE triggers). This is acceptable — update_last is
-        // used for transient streaming snapshots. The final content will
-        // be correct in the sessions table for load().
-
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE session_metadata SET last_activity = ?1 WHERE session_key = ?2",
@@ -393,7 +1442,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn list_sessions_with_metadata(&self) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata ORDER BY last_activity DESC",
         ) {
             Ok(s) => s,
@@ -410,6 +1459,8 @@ impl SessionBackend for SqliteSessionBackend {
             let channel_id: Option<String> = row.get(6)?;
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
+            let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
 
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
@@ -418,10 +1469,10 @@ impl SessionBackend for SqliteSessionBackend {
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
 
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(SessionMetadata {
                 key,
                 name,
+                title,
                 created_at: created,
                 last_activity: activity,
                 message_count: count as usize,
@@ -429,6 +1480,7 @@ impl SessionBackend for SqliteSessionBackend {
                 channel_id,
                 room_id,
                 sender_id,
+                principal_id,
             })
         }) {
             Ok(r) => r,
@@ -476,13 +1528,16 @@ impl SessionBackend for SqliteSessionBackend {
 
         let count = conn.changes() as usize;
 
-        if count > 0 {
-            conn.execute(
-                "UPDATE session_metadata SET message_count = 0, last_activity = ?1 WHERE session_key = ?2",
-                params![Utc::now().to_rfc3339(), session_key],
-            )
-            .map_err(std::io::Error::other)?;
-        }
+        // Reset trim_breadcrumb to NULL (unrecorded) regardless of whether
+        // any rows were deleted: a reset transcript has no synthetic marker,
+        // and a stale recorded `true` on an already-empty session must not
+        // survive to misclassify the next first message. A generated title
+        // described the cleared transcript, so it goes too; a name stays.
+        conn.execute(
+            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL, title = NULL, transcript_generation = transcript_generation + 1 WHERE session_key = ?2",
+            params![Utc::now().to_rfc3339(), session_key],
+        )
+        .map_err(std::io::Error::other)?;
 
         Ok(count)
     }
@@ -517,6 +1572,119 @@ impl SessionBackend for SqliteSessionBackend {
         )
         .map_err(std::io::Error::other)?;
 
+        Ok(true)
+    }
+
+    fn with_session_owner(
+        &self,
+        session_key: &str,
+        effect: &mut dyn FnMut(Option<&str>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let conn = self.conn.lock();
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?
+            .flatten();
+        effect(owner.as_deref())
+    }
+
+    fn delete_session_authorized(
+        &self,
+        session_key: &str,
+        expected_owner: Option<&str>,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let owner: Option<Option<String>> = tx
+            .query_row(
+                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?;
+        let _authority = authorize(owner.as_ref().and_then(|owner| owner.as_deref()))?;
+        if owner
+            .as_ref()
+            .is_none_or(|owner| owner.as_deref() != expected_owner)
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM sessions WHERE session_key = ?1",
+            params![session_key],
+        )
+        .map_err(std::io::Error::other)?;
+        tx.execute(
+            "DELETE FROM session_metadata WHERE session_key = ?1 AND principal_id IS ?2",
+            params![session_key, expected_owner],
+        )
+        .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(true)
+    }
+
+    fn set_session_state_authorized(
+        &self,
+        session_key: &str,
+        state: &str,
+        turn_id: Option<&str>,
+        _live_owner: Option<&str>,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?
+            .flatten();
+        let _authority = authorize(owner.as_deref())?;
+        let now = Utc::now().to_rfc3339();
+        let started_at = (state == "running").then_some(now.as_str());
+        tx.execute("UPDATE session_metadata SET state = ?1, turn_id = ?2, turn_started_at = ?3 WHERE session_key = ?4", params![state, turn_id, started_at, session_key]).map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    fn delete_session_owned(
+        &self,
+        session_key: &str,
+        owner_principal_id: &str,
+    ) -> std::io::Result<bool> {
+        let conn = self.conn.lock();
+        // The predicated metadata delete IS the ownership check: zero rows
+        // means not-owned (or missing) and nothing else is touched.
+        let owned_rows = conn
+            .execute(
+                "DELETE FROM session_metadata WHERE session_key = ?1 AND principal_id = ?2",
+                params![session_key, owner_principal_id],
+            )
+            .map_err(std::io::Error::other)?;
+        if owned_rows == 0 {
+            return Ok(false);
+        }
+        // Ownership proven and consumed; clean up the message rows (the
+        // FTS5 trigger handles sessions_fts).
+        conn.execute(
+            "DELETE FROM sessions WHERE session_key = ?1",
+            params![session_key],
+        )
+        .map_err(std::io::Error::other)?;
         Ok(true)
     }
 
@@ -587,10 +1755,50 @@ impl SessionBackend for SqliteSessionBackend {
         .map_err(std::io::Error::other)
     }
 
+    fn stores_generated_titles(&self) -> bool {
+        true
+    }
+
+    fn transcript_token(&self, session_key: &str) -> Option<i64> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT transcript_generation FROM session_metadata WHERE session_key = ?1",
+            params![session_key],
+            |row| row.get(0),
+        )
+        .ok()
+    }
+
+    fn set_generated_session_title(
+        &self,
+        session_key: &str,
+        title: &str,
+        transcript: Option<i64>,
+    ) -> std::io::Result<bool> {
+        if title.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock();
+        // One conditional UPDATE: a rename, an earlier title, a delete or a
+        // transcript reset that reached the row first leaves it untouched,
+        // and a missing row is never created.
+        let changed = conn
+            .execute(
+                "UPDATE session_metadata SET title = ?1
+                 WHERE session_key = ?2
+                   AND (name IS NULL OR name = '')
+                   AND (title IS NULL OR title = '')
+                   AND transcript_generation IS ?3",
+                params![title, session_key, transcript],
+            )
+            .map_err(std::io::Error::other)?;
+        Ok(changed > 0)
+    }
+
     fn get_session_metadata(&self, session_key: &str) -> Option<SessionMetadata> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata WHERE session_key = ?1",
             params![session_key],
             |row| {
@@ -603,6 +1811,8 @@ impl SessionBackend for SqliteSessionBackend {
                 let channel_id: Option<String> = row.get(6)?;
                 let room_id: Option<String> = row.get(7)?;
                 let sender_id: Option<String> = row.get(8)?;
+                let principal_id: Option<String> = row.get(9)?;
+                let title: Option<String> = row.get(10)?;
 
                 let created = DateTime::parse_from_rfc3339(&created_str)
                     .map(|dt| dt.with_timezone(&Utc))
@@ -611,10 +1821,10 @@ impl SessionBackend for SqliteSessionBackend {
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
 
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
                 Ok(SessionMetadata {
                     key,
                     name,
+                    title,
                     created_at: created,
                     last_activity: activity,
                     message_count: count as usize,
@@ -622,6 +1832,7 @@ impl SessionBackend for SqliteSessionBackend {
                     channel_id,
                     room_id,
                     sender_id,
+                    principal_id,
                 })
             },
         )
@@ -648,6 +1859,32 @@ impl SessionBackend for SqliteSessionBackend {
         )
         .map_err(std::io::Error::other)?;
         Ok(())
+    }
+
+    fn settle_stale_session_state(
+        &self,
+        session_key: &str,
+        observed_turn_id: Option<&str>,
+    ) -> std::io::Result<StaleSettlement> {
+        let conn = self.conn.lock();
+        // The predicate IS the ownership check: a row that now belongs to a
+        // newer turn keeps its state and `running` turn id, so settling one
+        // turn can never close another that was admitted after the caller's
+        // stale check.
+        let settled = conn
+            .execute(
+                "UPDATE session_metadata SET state = 'idle', turn_id = NULL, turn_started_at = NULL
+                 WHERE session_key = ?1 AND state = 'running' AND turn_id IS ?2",
+                params![session_key, observed_turn_id],
+            )
+            .map_err(std::io::Error::other)?;
+        if settled > 0 {
+            return Ok(StaleSettlement::Settled);
+        }
+        // The row either moved to another turn after the caller read it, or it
+        // is no longer `running` at all. Either way this request settled
+        // nothing, and answering "aborted" would claim a turn nobody stopped.
+        Ok(StaleSettlement::Superseded)
     }
 
     fn get_session_state(&self, session_key: &str) -> std::io::Result<Option<SessionState>> {
@@ -681,7 +1918,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn list_running_sessions(&self) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata WHERE state = 'running' ORDER BY turn_started_at DESC",
         ) {
             Ok(s) => s,
@@ -698,16 +1935,18 @@ impl SessionBackend for SqliteSessionBackend {
             let channel_id: Option<String> = row.get(6)?;
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
+            let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(SessionMetadata {
                 key,
                 name,
+                title,
                 created_at: created,
                 last_activity: activity,
                 message_count: count as usize,
@@ -715,6 +1954,7 @@ impl SessionBackend for SqliteSessionBackend {
                 channel_id,
                 room_id,
                 sender_id,
+                principal_id,
             })
         }) {
             Ok(r) => r,
@@ -726,10 +1966,9 @@ impl SessionBackend for SqliteSessionBackend {
 
     fn list_stuck_sessions(&self, threshold_secs: u64) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
-        #[allow(clippy::cast_possible_wrap)]
         let cutoff = (Utc::now() - chrono::Duration::seconds(threshold_secs as i64)).to_rfc3339();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata
              WHERE state = 'running' AND turn_started_at < ?1
              ORDER BY turn_started_at ASC",
@@ -748,16 +1987,18 @@ impl SessionBackend for SqliteSessionBackend {
             let channel_id: Option<String> = row.get(6)?;
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
+            let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(SessionMetadata {
                 key,
                 name,
+                title,
                 created_at: created,
                 last_activity: activity,
                 message_count: count as usize,
@@ -765,6 +2006,7 @@ impl SessionBackend for SqliteSessionBackend {
                 channel_id,
                 room_id,
                 sender_id,
+                principal_id,
             })
         }) {
             Ok(r) => r,
@@ -780,7 +2022,6 @@ impl SessionBackend for SqliteSessionBackend {
         };
 
         let conn = self.conn.lock();
-        #[allow(clippy::cast_possible_wrap)]
         let limit = query.limit.unwrap_or(50) as i64;
 
         // FTS5 search
@@ -810,7 +2051,7 @@ impl SessionBackend for SqliteSessionBackend {
         keys.iter()
             .filter_map(|key| {
                 conn.query_row(
-                    "SELECT created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id FROM session_metadata WHERE session_key = ?1",
+                    "SELECT created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title FROM session_metadata WHERE session_key = ?1",
                     params![key],
                     |row| {
                         let created_str: String = row.get(0)?;
@@ -821,21 +2062,24 @@ impl SessionBackend for SqliteSessionBackend {
                         let channel_id: Option<String> = row.get(5)?;
                         let room_id: Option<String> = row.get(6)?;
                         let sender_id: Option<String> = row.get(7)?;
+                        let principal_id: Option<String> = row.get(8)?;
+                        let title: Option<String> = row.get(9)?;
                         Ok(SessionMetadata {
                             key: key.clone(),
                             name,
+                            title,
                             created_at: DateTime::parse_from_rfc3339(&created_str)
                                 .map(|dt| dt.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),
                             last_activity: DateTime::parse_from_rfc3339(&activity_str)
                                 .map(|dt| dt.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),
-                            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
                             message_count: count as usize,
                             agent_alias,
                             channel_id,
                             room_id,
                             sender_id,
+                            principal_id,
                         })
                     },
                 )
@@ -862,6 +2106,24 @@ impl SessionBackend for SqliteSessionBackend {
         Ok(())
     }
 
+    fn set_session_principal(&self, session_key: &str, principal_id: &str) -> std::io::Result<()> {
+        let conn = self.conn.lock();
+        let principal_val = if principal_id.is_empty() {
+            None
+        } else {
+            Some(principal_id)
+        };
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count, principal_id)
+             VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT(session_key) DO UPDATE SET principal_id = excluded.principal_id",
+            params![session_key, now, now, principal_val],
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
     fn get_session_agent_alias(&self, session_key: &str) -> std::io::Result<Option<String>> {
         let conn = self.conn.lock();
         conn.query_row(
@@ -873,6 +2135,26 @@ impl SessionBackend for SqliteSessionBackend {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             other => Err(std::io::Error::other(other)),
         })
+    }
+
+    fn set_session_trim_breadcrumb(&self, session_key: &str, present: bool) -> std::io::Result<()> {
+        let conn = self.conn.lock();
+        Self::set_session_trim_breadcrumb_on(&conn, session_key, present)
+            .map_err(std::io::Error::other)
+    }
+
+    fn get_session_trim_breadcrumb(&self, session_key: &str) -> std::io::Result<Option<bool>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT trim_breadcrumb FROM session_metadata WHERE session_key = ?1",
+            params![session_key],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(std::io::Error::other(other)),
+        })
+        .map(|v| v.map(|n| n != 0))
     }
 
     fn set_session_context(
@@ -905,7 +2187,91 @@ impl SessionBackend for SqliteSessionBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn linked_sqlite_meets_wal_security_floor() {
+        // RUSTSEC-2026-0459 affects SQLite before 3.54.0. Check the linked
+        // library rather than only the manifest or Cargo.lock version.
+        assert!(
+            rusqlite::version_number() >= 3_054_000,
+            "linked SQLite {} is affected by RUSTSEC-2026-0459",
+            rusqlite::version()
+        );
+    }
+
+    #[test]
+    fn guarded_state_and_delete_recheck_owner_and_authority_after_connection_wait() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        for delete in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+            backend.set_session_agent_alias("s", "test").unwrap();
+            backend.set_session_principal("s", "user:bob").unwrap();
+            backend.append("s", &ChatMessage::user("private")).unwrap();
+            let before = backend.get_session_state("s").unwrap();
+            let allowed = Arc::new(AtomicBool::new(true));
+            let lock = backend.conn.lock();
+            let (started, waiting) = std::sync::mpsc::channel();
+            let worker_backend = Arc::clone(&backend);
+            let worker_allowed = Arc::clone(&allowed);
+            let worker = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let authorize = |owner: Option<&str>| -> std::io::Result<
+                    Box<dyn crate::session_backend::SessionEffectGuard>,
+                > {
+                    assert_eq!(owner, Some("user:bob"));
+                    if !worker_allowed.load(Ordering::SeqCst) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "revoked",
+                        ));
+                    }
+                    Ok(Box::new(()))
+                };
+                if delete {
+                    worker_backend
+                        .delete_session_authorized("s", Some("user:bob"), &authorize)
+                        .map(|_| ())
+                } else {
+                    worker_backend.set_session_state_authorized(
+                        "s",
+                        "running",
+                        Some("turn"),
+                        Some("user:alice"),
+                        &authorize,
+                    )
+                }
+            });
+            waiting.recv().unwrap();
+            allowed.store(false, Ordering::SeqCst);
+            drop(lock);
+            assert!(worker.join().unwrap().is_err());
+            assert_eq!(
+                backend.get_session_state("s").unwrap().map(|s| (
+                    s.state,
+                    s.turn_id,
+                    s.turn_started_at
+                )),
+                before.map(|s| (s.state, s.turn_id, s.turn_started_at))
+            );
+            assert_eq!(backend.load("s").len(), 1);
+            assert_eq!(
+                backend
+                    .get_session_metadata("s")
+                    .unwrap()
+                    .principal_id
+                    .as_deref(),
+                Some("user:bob")
+            );
+        }
+    }
+
     use super::*;
+    use crate::session_store::SessionStore;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration as StdDuration;
     use tempfile::TempDir;
 
     #[test]
@@ -1040,6 +2406,85 @@ mod tests {
     }
 
     #[test]
+    fn fts_index_tracks_public_mutations_and_reopening() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let hits = |backend: &SqliteSessionBackend, keyword: &str| {
+            let mut keys: Vec<_> = backend
+                .search(&SessionQuery {
+                    keyword: Some(keyword.into()),
+                    limit: Some(10),
+                })
+                .into_iter()
+                .map(|session| session.key)
+                .collect();
+            keys.sort();
+            keys
+        };
+        // MATCH counts index rowids without loading the external content row.
+        // A stale entry can otherwise disappear from search when that row is gone.
+        let indexed = |backend: &SqliteSessionBackend, keyword: &str| -> i64 {
+            backend
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT count(*) FROM sessions_fts WHERE sessions_fts MATCH ?1",
+                    [format!("\"{keyword}\"")],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        backend
+            .append("chat", &ChatMessage::user("originaltoken 中文🦀"))
+            .unwrap();
+        backend
+            .append("control", &ChatMessage::user("originaltoken control"))
+            .unwrap();
+        assert_eq!(hits(&backend, "originaltoken"), ["chat", "control"]);
+        assert_eq!(indexed(&backend, "originaltoken"), 2);
+
+        assert!(
+            backend
+                .update_last("chat", &ChatMessage::assistant("replacementtoken e\u{301}"))
+                .unwrap()
+        );
+        assert_eq!(hits(&backend, "originaltoken"), ["control"]);
+        assert_eq!(hits(&backend, "replacementtoken"), ["chat"]);
+        assert_eq!(indexed(&backend, "originaltoken"), 1);
+        assert_eq!(indexed(&backend, "replacementtoken"), 1);
+        drop(backend);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(hits(&backend, "originaltoken"), ["control"]);
+        assert_eq!(hits(&backend, "replacementtoken"), ["chat"]);
+        assert_eq!(indexed(&backend, "replacementtoken"), 1);
+        assert!(backend.remove_last("chat").unwrap());
+        assert!(hits(&backend, "replacementtoken").is_empty());
+        assert_eq!(
+            indexed(&backend, "replacementtoken"),
+            0,
+            "remove_last must remove the indexed rowid"
+        );
+        assert_eq!(hits(&backend, "originaltoken"), ["control"]);
+        assert_eq!(indexed(&backend, "originaltoken"), 1);
+
+        backend
+            .append("chat", &ChatMessage::user("cleartoken 中文"))
+            .unwrap();
+        assert_eq!(hits(&backend, "cleartoken"), ["chat"]);
+        assert_eq!(indexed(&backend, "cleartoken"), 1);
+        assert_eq!(backend.clear_messages("chat").unwrap(), 1);
+        assert!(hits(&backend, "cleartoken").is_empty());
+        assert_eq!(
+            indexed(&backend, "cleartoken"),
+            0,
+            "clear_messages must remove the indexed rowid"
+        );
+        assert_eq!(hits(&backend, "originaltoken"), ["control"]);
+        assert_eq!(indexed(&backend, "originaltoken"), 1);
+    }
+
+    #[test]
     fn cleanup_stale_removes_old_sessions() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -1127,6 +2572,42 @@ mod tests {
     }
 
     #[test]
+    fn clear_messages_resets_trim_breadcrumb() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        backend.set_session_trim_breadcrumb("s1", true).unwrap();
+        assert_eq!(
+            backend.get_session_trim_breadcrumb("s1").unwrap(),
+            Some(true)
+        );
+
+        backend.clear_messages("s1").unwrap();
+
+        // A reset session has no synthetic marker; the recorded flag must
+        // not survive as a stale `true` for the next first message.
+        assert_eq!(backend.get_session_trim_breadcrumb("s1").unwrap(), None);
+    }
+
+    #[test]
+    fn clear_messages_resets_trim_breadcrumb_even_when_already_empty() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        backend.set_session_trim_breadcrumb("s1", true).unwrap();
+        backend.clear_messages("s1").unwrap();
+        assert_eq!(backend.get_session_trim_breadcrumb("s1").unwrap(), None);
+
+        // Clearing an already-empty session must not leave a stale flag
+        // behind either.
+        backend.set_session_trim_breadcrumb("s1", true).unwrap();
+        assert_eq!(backend.clear_messages("s1").unwrap(), 0);
+        assert_eq!(backend.get_session_trim_breadcrumb("s1").unwrap(), None);
+    }
+
+    #[test]
     fn delete_session_removes_all_data() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -1149,6 +2630,45 @@ mod tests {
     }
 
     #[test]
+    fn owned_delete_is_an_atomic_ownership_predicate() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        backend.set_session_principal("s1", "user:alice").unwrap();
+
+        // The wrong owner deletes nothing and leaves the session intact.
+        assert!(!backend.delete_session_owned("s1", "user:bob").unwrap());
+        assert!(!backend.load("s1").is_empty());
+        assert_eq!(
+            backend
+                .get_session_metadata("s1")
+                .and_then(|m| m.principal_id),
+            Some("user:alice".to_string())
+        );
+
+        // The owner's predicated delete removes the session and its rows.
+        assert!(backend.delete_session_owned("s1", "user:alice").unwrap());
+        assert!(backend.load("s1").is_empty());
+        assert!(backend.get_session_metadata("s1").is_none());
+    }
+
+    #[test]
+    fn owned_delete_refuses_null_owner_rows() {
+        // A legacy row with no owner is not deletable through the owned
+        // path: NULL never equals a principal id, so scoped principals
+        // cannot destroy pre-principal sessions.
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("legacy", &ChatMessage::user("old")).unwrap();
+        assert!(
+            !backend
+                .delete_session_owned("legacy", "user:alice")
+                .unwrap()
+        );
+        assert!(!backend.load("legacy").is_empty());
+    }
+
+    #[test]
     fn session_exists_tracks_metadata_row() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -1162,6 +2682,36 @@ mod tests {
 
         assert!(backend.delete_session("ghost").unwrap());
         assert!(!backend.session_exists("ghost"));
+    }
+
+    /// `try_load` is the read that refuses to guess: a transcript that can't
+    /// be read, or has a row that can't be decoded, is an error, never a
+    /// shorter history.
+    #[test]
+    fn try_load_reports_an_unreadable_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s", &ChatMessage::user("hello")).unwrap();
+        backend.append("s", &ChatMessage::assistant("hi")).unwrap();
+        assert_eq!(backend.try_load("s").unwrap().len(), 2);
+
+        let db = Connection::open(tmp.path().join("sessions/sessions.db")).unwrap();
+        db.execute(
+            "UPDATE sessions SET content = CAST(x'ff' AS BLOB) WHERE content = 'hi'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            backend.try_load("s").is_err(),
+            "an undecodable row must not read as a shorter transcript"
+        );
+
+        db.execute_batch("ALTER TABLE sessions RENAME TO sessions_unreadable;")
+            .unwrap();
+        assert!(
+            backend.try_load("s").is_err(),
+            "an unreadable transcript must not read as an empty one"
+        );
     }
 
     #[test]
@@ -1190,6 +2740,938 @@ mod tests {
         let msgs = backend.load("test_user");
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].content, "hello");
+    }
+
+    #[test]
+    fn migrate_from_jsonl_preserves_explicit_trim_breadcrumb() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        // A genuine user message that happens to equal the canonical
+        // breadcrumb text, but was explicitly recorded as `false` in JSONL —
+        // the case where an inferring migration would misclassify it.
+        std::fs::write(
+            sessions_dir.join("false_case.jsonl"),
+            "{\"role\":\"user\",\"content\":\"[earlier turns omitted to fit the context window]\"}\n",
+        )
+        .unwrap();
+        std::fs::write(sessions_dir.join("false_case.trim_breadcrumb"), b"0").unwrap();
+
+        std::fs::write(
+            sessions_dir.join("true_case.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+        std::fs::write(sessions_dir.join("true_case.trim_breadcrumb"), b"1").unwrap();
+
+        std::fs::write(
+            sessions_dir.join("unrecorded_case.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let migrated = backend.migrate_from_jsonl(tmp.path()).unwrap();
+        assert_eq!(migrated, 3);
+
+        assert_eq!(
+            backend.get_session_trim_breadcrumb("false_case").unwrap(),
+            Some(false),
+            "an explicit false must survive the backend switch despite the text collision"
+        );
+        assert_eq!(
+            backend.get_session_trim_breadcrumb("true_case").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            backend
+                .get_session_trim_breadcrumb("unrecorded_case")
+                .unwrap(),
+            None,
+            "genuinely unrecorded legacy state must stay NULL, not become an inferred value"
+        );
+    }
+
+    #[test]
+    fn migrate_from_jsonl_rejects_a_corrupt_trim_breadcrumb_sidecar() {
+        // The exact-byte sidecar contract (`SessionStore::get_trim_breadcrumb`)
+        // must hold during a backend migration too: an empty, truncated, or
+        // multi-byte sidecar is corruption, not a legitimate `false`, so
+        // importing it as one would let the migrated session mark an
+        // untrimmed transcript as trim-clean.
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("corrupt_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+        std::fs::write(sessions_dir.join("corrupt_user.trim_breadcrumb"), b"10").unwrap();
+
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        let error = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("corrupt trim breadcrumb sidecar"),
+            "unexpected error: {error:#}"
+        );
+
+        // The import must fail before it commits any metadata: the source
+        // JSONL is left in place (not renamed to `.migrated`) and the
+        // session is not visible through the SQLite backend.
+        assert!(sessions_dir.join("corrupt_user.jsonl").exists());
+        assert!(!sessions_dir.join("corrupt_user.jsonl.migrated").exists());
+        assert!(
+            backend
+                .get_session_trim_breadcrumb("corrupt_user")
+                .unwrap()
+                .is_none()
+        );
+        assert!(backend.load("corrupt_user").is_empty());
+        store
+            .append("corrupt_user", &ChatMessage::user("after failed migration"))
+            .unwrap();
+        assert_eq!(store.load("corrupt_user").len(), 2);
+    }
+
+    #[test]
+    fn migrate_from_jsonl_preserves_cleared_and_whitespace_only_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let store = SessionStore::new(tmp.path()).unwrap();
+        store
+            .append("cleared_user", &ChatMessage::user("before clear"))
+            .unwrap();
+        assert_eq!(store.clear_messages("cleared_user").unwrap(), 1);
+        std::fs::write(
+            sessions_dir.join("whitespace_user.jsonl"),
+            " \n\t\n\u{2003}\n",
+        )
+        .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(backend.migrate_from_jsonl(tmp.path()).unwrap(), 2);
+
+        assert!(backend.load("cleared_user").is_empty());
+        assert!(backend.load("whitespace_user").is_empty());
+        let mut sessions = backend.list_sessions();
+        sessions.sort();
+        assert_eq!(sessions, vec!["cleared_user", "whitespace_user"]);
+        for key in ["cleared_user", "whitespace_user"] {
+            assert!(!sessions_dir.join(format!("{key}.jsonl")).exists());
+            assert!(sessions_dir.join(format!("{key}.jsonl.migrated")).exists());
+        }
+
+        let conn = backend.conn.lock();
+        let zero_count_metadata: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_metadata WHERE message_count = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let receipt_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jsonl_import_receipts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(zero_count_metadata, 2);
+        assert_eq!(receipt_count, 2);
+    }
+
+    #[test]
+    fn migrate_from_jsonl_rejects_invalid_utf8_without_messages() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let jsonl_path = sessions_dir.join("invalid_utf8.jsonl");
+        std::fs::write(&jsonl_path, [0xff, b'\n']).unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let err = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+
+        assert!(err.to_string().contains("no valid messages"));
+        assert!(jsonl_path.exists());
+        assert!(!sessions_dir.join("invalid_utf8.jsonl.importing").exists());
+        assert!(!sessions_dir.join("invalid_utf8.jsonl.migrated").exists());
+        assert!(backend.list_sessions().is_empty());
+    }
+
+    #[test]
+    fn migrate_from_jsonl_retries_handoff_without_duplicate_rows() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let jsonl_path = sessions_dir.join("retry_user.jsonl");
+        std::fs::write(
+            &jsonl_path,
+            "{\"role\":\"user\",\"content\":\"hello\"}\n{\"role\":\"assistant\",\"content\":\"hi\"}\n",
+        )
+        .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let err = backend
+            .migrate_from_jsonl_with_archive(tmp.path(), |_, _, _| {
+                bail!("injected archive failure")
+            })
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("injected archive failure"));
+        assert!(!jsonl_path.exists());
+        assert!(sessions_dir.join("retry_user.jsonl.importing").exists());
+        assert_eq!(backend.load("retry_user").len(), 2);
+        drop(backend);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(backend.migrate_from_jsonl(tmp.path()).unwrap(), 1);
+        assert!(!jsonl_path.exists());
+        assert!(sessions_dir.join("retry_user.jsonl.migrated").exists());
+        assert_eq!(backend.load("retry_user").len(), 2);
+    }
+
+    #[test]
+    fn migrate_from_jsonl_rejects_changed_source_after_committed_import() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let jsonl_path = sessions_dir.join("changed_user.jsonl");
+        std::fs::write(&jsonl_path, "{\"role\":\"user\",\"content\":\"hello\"}\n").unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .migrate_from_jsonl_with_archive(tmp.path(), |_, _, _| {
+                bail!("injected archive failure")
+            })
+            .unwrap_err();
+        std::fs::write(
+            sessions_dir.join("changed_user.jsonl.importing"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n{\"role\":\"assistant\",\"content\":\"new\"}\n",
+        )
+        .unwrap();
+
+        let err = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("committed import receipt"));
+        assert!(!jsonl_path.exists());
+        assert_eq!(backend.load("changed_user").len(), 1);
+    }
+
+    #[test]
+    fn migrate_from_jsonl_recovers_after_archive_link_crash() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("linked_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .migrate_from_jsonl_with_archive(tmp.path(), |from, to, _| {
+                std::fs::hard_link(from, to)?;
+                bail!("injected crash after archive link")
+            })
+            .unwrap_err();
+        assert!(sessions_dir.join("linked_user.jsonl.importing").exists());
+        assert!(sessions_dir.join("linked_user.jsonl.migrated").exists());
+        drop(backend);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let retry_error = backend
+            .migrate_from_jsonl_with_handlers(
+                tmp.path(),
+                |_, _| bail!("injected retry fingerprint failure"),
+                SqliteSessionBackend::import_receipt,
+                SqliteSessionBackend::archive_staged_jsonl,
+            )
+            .unwrap_err();
+        assert!(format!("{retry_error:#}").contains("injected retry fingerprint failure"));
+        assert!(!sessions_dir.join("linked_user.jsonl").exists());
+        assert!(sessions_dir.join("linked_user.jsonl.importing").exists());
+        assert!(sessions_dir.join("linked_user.jsonl.migrated").exists());
+
+        assert_eq!(backend.migrate_from_jsonl(tmp.path()).unwrap(), 1);
+        assert!(!sessions_dir.join("linked_user.jsonl.importing").exists());
+        assert_eq!(backend.load("linked_user").len(), 1);
+    }
+
+    #[test]
+    fn migrate_from_jsonl_rejects_receipt_for_different_session_key() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("receipt_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .migrate_from_jsonl_with_archive(tmp.path(), |_, _, _| {
+                bail!("injected archive failure")
+            })
+            .unwrap_err();
+        backend
+            .conn
+            .lock()
+            .execute(
+                "UPDATE jsonl_import_receipts SET session_key = 'other' \
+                 WHERE source_name = 'receipt_user.jsonl'",
+                [],
+            )
+            .unwrap();
+
+        let err = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("committed import receipt"));
+        assert!(sessions_dir.join("receipt_user.jsonl.importing").exists());
+    }
+
+    #[test]
+    fn migrate_from_jsonl_rejects_receiptless_non_empty_session() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("legacy_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("legacy_user", &ChatMessage::user("already imported"))
+            .unwrap();
+        let err = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+
+        assert!(err.to_string().contains("receipt-less JSONL session"));
+        assert!(sessions_dir.join("legacy_user.jsonl").exists());
+        assert!(!sessions_dir.join("legacy_user.jsonl.importing").exists());
+        assert_eq!(backend.load("legacy_user").len(), 1);
+    }
+
+    #[test]
+    fn migrate_from_jsonl_rejects_receiptless_metadata_only_session() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("legacy_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"legacy\"}\n",
+        )
+        .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("legacy_user", &ChatMessage::user("cleared"))
+            .unwrap();
+        backend
+            .set_session_name("legacy_user", "Preserved name")
+            .unwrap();
+        assert_eq!(backend.clear_messages("legacy_user").unwrap(), 1);
+
+        let err = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+
+        assert!(err.to_string().contains("existing SQLite session state"));
+        assert!(sessions_dir.join("legacy_user.jsonl").exists());
+        assert!(!sessions_dir.join("legacy_user.jsonl.importing").exists());
+        assert!(backend.load("legacy_user").is_empty());
+        let metadata = backend.get_session_metadata("legacy_user").unwrap();
+        assert_eq!(metadata.message_count, 0);
+        assert_eq!(metadata.name.as_deref(), Some("Preserved name"));
+    }
+
+    #[test]
+    fn migrate_from_jsonl_keeps_jsonl_inactive_after_partial_batch_failure() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("a_import.jsonl"),
+            "{\"role\":\"user\",\"content\":\"imported\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sessions_dir.join("b_collision.jsonl"),
+            "{\"role\":\"user\",\"content\":\"legacy\"}\n",
+        )
+        .unwrap();
+
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        backend
+            .append("b_collision", &ChatMessage::user("existing"))
+            .unwrap();
+
+        let workspace = tmp.path().to_path_buf();
+        let (archive_started_tx, archive_started_rx) = mpsc::channel();
+        let (release_archive_tx, release_archive_rx) = mpsc::channel();
+        let migration_backend = Arc::clone(&backend);
+        let migration = std::thread::spawn(move || {
+            migration_backend.migrate_from_jsonl_with_archive(&workspace, |from, to, expected| {
+                archive_started_tx.send(()).unwrap();
+                release_archive_rx.recv().unwrap();
+                SqliteSessionBackend::archive_staged_jsonl(from, to, expected)
+            })
+        });
+
+        archive_started_rx.recv().unwrap();
+        let writer_store = Arc::clone(&store);
+        let writer = std::thread::spawn(move || {
+            writer_store.append("a_import", &ChatMessage::user("late JSONL write"))
+        });
+        release_archive_tx.send(()).unwrap();
+
+        let migration_error = migration.join().unwrap().unwrap_err();
+        assert!(
+            migration_error
+                .to_string()
+                .contains("existing SQLite session state")
+        );
+        let writer_error = writer.join().unwrap().unwrap_err();
+        assert!(
+            writer_error
+                .to_string()
+                .contains("inactive after SQLite migration")
+        );
+        assert_eq!(backend.load("a_import").len(), 1);
+        assert!(!sessions_dir.join("a_import.jsonl").exists());
+        assert!(sessions_dir.join("a_import.jsonl.migrated").exists());
+
+        drop(store);
+        drop(backend);
+        crate::session_store::forget_session_directory_migration_state_for_test(&sessions_dir)
+            .unwrap();
+
+        let reopened_store = SessionStore::new(tmp.path()).unwrap();
+        let reopened_backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let retry_error = reopened_backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+        assert!(
+            retry_error
+                .to_string()
+                .contains("existing SQLite session state")
+        );
+        let reopened_error = reopened_store
+            .append("a_import", &ChatMessage::user("later"))
+            .unwrap_err();
+        assert!(
+            reopened_error
+                .to_string()
+                .contains("inactive after SQLite migration")
+        );
+        assert!(sessions_dir.join("b_collision.jsonl").exists());
+        assert!(!sessions_dir.join("b_collision.jsonl.importing").exists());
+    }
+
+    #[test]
+    fn migrate_from_jsonl_skips_non_utf8_lines() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let mut source = b"{\"role\":\"user\",\"content\":\"hello\"}\n".to_vec();
+        source.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        source.extend_from_slice(b"{\"role\":\"assistant\",\"content\":\"hi\"}\n");
+        std::fs::write(sessions_dir.join("mixed_user.jsonl"), source).unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(backend.migrate_from_jsonl(tmp.path()).unwrap(), 1);
+        assert_eq!(backend.load("mixed_user").len(), 2);
+    }
+
+    #[test]
+    fn migrate_from_jsonl_restores_source_with_no_valid_messages() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let live_path = sessions_dir.join("empty_user.jsonl");
+        std::fs::write(&live_path, b"not json\n\xff\n").unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let err = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("no valid messages"));
+        assert!(live_path.exists());
+        assert!(!sessions_dir.join("empty_user.jsonl.importing").exists());
+    }
+
+    #[test]
+    fn migrate_from_jsonl_does_not_clobber_archive_created_during_handoff() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let migrated_path = sessions_dir.join("raced_user.jsonl.migrated");
+        std::fs::write(
+            sessions_dir.join("raced_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let err = backend
+            .migrate_from_jsonl_with_archive(tmp.path(), |from, to, expected| {
+                std::fs::write(to, "concurrent archive")?;
+                SqliteSessionBackend::archive_staged_jsonl(from, to, expected)
+            })
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("no-clobber JSONL archive"));
+        assert_eq!(
+            std::fs::read_to_string(migrated_path).unwrap(),
+            "concurrent archive"
+        );
+        assert!(sessions_dir.join("raced_user.jsonl.importing").exists());
+    }
+
+    #[test]
+    fn migrate_from_jsonl_blocks_jsonl_append_until_handoff_finishes() {
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        store
+            .append("locked_user", &ChatMessage::user("before"))
+            .unwrap();
+        let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        let workspace = tmp.path().to_path_buf();
+        let (archive_started_tx, archive_started_rx) = mpsc::channel();
+        let (release_archive_tx, release_archive_rx) = mpsc::channel();
+        let migration_backend = Arc::clone(&backend);
+        let migration = std::thread::spawn(move || {
+            migration_backend.migrate_from_jsonl_with_archive(&workspace, |from, to, expected| {
+                archive_started_tx.send(()).unwrap();
+                release_archive_rx.recv().unwrap();
+                SqliteSessionBackend::archive_staged_jsonl(from, to, expected)
+            })
+        });
+
+        archive_started_rx.recv().unwrap();
+        let (append_done_tx, append_done_rx) = mpsc::channel();
+        let append_store = Arc::clone(&store);
+        let append = std::thread::spawn(move || {
+            let result = append_store.append("locked_user", &ChatMessage::user("after"));
+            append_done_tx.send(()).unwrap();
+            result
+        });
+        assert!(
+            append_done_rx
+                .recv_timeout(StdDuration::from_millis(100))
+                .is_err()
+        );
+
+        release_archive_tx.send(()).unwrap();
+        assert_eq!(migration.join().unwrap().unwrap(), 1);
+        let append_error = append.join().unwrap().unwrap_err();
+        assert!(
+            append_error
+                .to_string()
+                .contains("inactive after SQLite migration")
+        );
+        assert_eq!(backend.load("locked_user").len(), 1);
+        assert!(store.load("locked_user").is_empty());
+        assert!(!tmp.path().join("sessions/locked_user.jsonl").exists());
+
+        let reopened_store = SessionStore::new(tmp.path()).unwrap();
+        let error = reopened_store
+            .append("locked_user", &ChatMessage::user("later"))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("inactive after SQLite migration")
+        );
+    }
+
+    #[test]
+    fn session_store_restores_migration_fence_from_receipt_after_restart() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let store = SessionStore::new(tmp.path()).unwrap();
+        store
+            .append("restart_user", &ChatMessage::user("before migration"))
+            .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(backend.migrate_from_jsonl(tmp.path()).unwrap(), 1);
+        drop(store);
+        drop(backend);
+        crate::session_store::forget_session_directory_migration_state_for_test(&sessions_dir)
+            .unwrap();
+
+        let reopened_store = SessionStore::new(tmp.path()).unwrap();
+        let error = reopened_store
+            .append("restart_user", &ChatMessage::user("after restart"))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("inactive after SQLite migration")
+        );
+        assert!(!sessions_dir.join("restart_user.jsonl").exists());
+
+        let reopened_backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        reopened_backend
+            .conn
+            .lock()
+            .execute("DELETE FROM jsonl_import_receipts", [])
+            .unwrap();
+        assert_eq!(reopened_backend.migrate_from_jsonl(tmp.path()).unwrap(), 0);
+        let error = reopened_store
+            .append("restart_user", &ChatMessage::user("after receipt removal"))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("inactive after SQLite migration")
+        );
+    }
+
+    #[test]
+    fn session_store_fails_closed_when_migration_state_is_unreadable() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(sessions_dir.join("sessions.db"), "not a sqlite database").unwrap();
+
+        let error = match SessionStore::new(tmp.path()) {
+            Ok(_) => panic!("corrupt receipt state must reject JSONL construction"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to inspect durable JSONL migration state")
+        );
+
+        std::fs::remove_file(sessions_dir.join("sessions.db")).unwrap();
+        let recovered_store = SessionStore::new(tmp.path()).unwrap();
+        recovered_store
+            .append("recovered", &ChatMessage::user("receipt-free"))
+            .unwrap();
+    }
+
+    #[test]
+    fn migrate_from_jsonl_rejects_existing_archive_before_import() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("collision_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sessions_dir.join("collision_user.jsonl.migrated"),
+            "prior archive",
+        )
+        .unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let err = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("Refusing to replace"));
+        assert!(backend.load("collision_user").is_empty());
+    }
+
+    #[test]
+    fn migrate_from_jsonl_rolls_back_messages_metadata_and_receipt_together() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("rollback_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello\"}\n{\"role\":\"assistant\",\"content\":\"fail\"}\n",
+        )
+        .unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        {
+            let conn = backend.conn.lock();
+            conn.execute_batch(
+                "CREATE TRIGGER reject_assistant_import BEFORE INSERT ON sessions
+                 WHEN NEW.role = 'assistant' BEGIN
+                    SELECT RAISE(ABORT, 'injected import failure');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let error = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("injected import failure"));
+        assert!(backend.load("rollback_user").is_empty());
+        let (metadata_count, receipt_count) = {
+            let conn = backend.conn.lock();
+            let metadata_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_metadata WHERE session_key = 'rollback_user'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let receipt_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM jsonl_import_receipts WHERE source_name = 'rollback_user.jsonl'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (metadata_count, receipt_count)
+        };
+        assert_eq!(metadata_count, 0);
+        assert_eq!(receipt_count, 0);
+        assert!(sessions_dir.join("rollback_user.jsonl").exists());
+        assert!(!sessions_dir.join("rollback_user.jsonl.importing").exists());
+
+        store
+            .append("rollback_user", &ChatMessage::user("after failure"))
+            .unwrap();
+        assert_eq!(store.load("rollback_user").len(), 3);
+    }
+
+    #[test]
+    fn migrate_from_jsonl_restores_source_after_fingerprint_failure() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("fingerprint_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"before\"}\n",
+        )
+        .unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        let error = backend
+            .migrate_from_jsonl_with_handlers(
+                tmp.path(),
+                |_, _| bail!("injected fingerprint failure"),
+                SqliteSessionBackend::import_receipt,
+                SqliteSessionBackend::archive_staged_jsonl,
+            )
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("injected fingerprint failure"));
+        assert!(sessions_dir.join("fingerprint_user.jsonl").exists());
+        assert!(
+            !sessions_dir
+                .join("fingerprint_user.jsonl.importing")
+                .exists()
+        );
+        store
+            .append("fingerprint_user", &ChatMessage::user("after failure"))
+            .unwrap();
+        assert_eq!(store.load("fingerprint_user").len(), 2);
+    }
+
+    #[test]
+    fn migrate_from_jsonl_does_not_query_receipt_after_fingerprint_failure() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join("uncertain_user.jsonl"),
+            "{\"role\":\"user\",\"content\":\"before\"}\n",
+        )
+        .unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        let error = backend
+            .migrate_from_jsonl_with_handlers(
+                tmp.path(),
+                |_, _| bail!("injected fingerprint failure"),
+                |_, _| panic!("receipt query must not run before an import transaction"),
+                SqliteSessionBackend::archive_staged_jsonl,
+            )
+            .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("injected fingerprint failure"));
+        assert!(sessions_dir.join("uncertain_user.jsonl").exists());
+        assert!(!sessions_dir.join("uncertain_user.jsonl.importing").exists());
+        store
+            .append("uncertain_user", &ChatMessage::user("after failure"))
+            .unwrap();
+    }
+
+    #[test]
+    fn migrate_from_jsonl_temporarily_blocks_writer_until_receipt_inventory_recovers() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .conn
+            .lock()
+            .execute("DROP TABLE jsonl_import_receipts", [])
+            .unwrap();
+
+        let error = backend.migrate_from_jsonl(tmp.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("Failed to inspect committed JSONL import receipts"));
+        let append_error = store
+            .append("uncertain_user", &ChatMessage::user("after failure"))
+            .unwrap_err();
+        assert!(
+            append_error
+                .to_string()
+                .contains("inactive after SQLite migration")
+        );
+
+        backend
+            .conn
+            .lock()
+            .execute_batch(
+                "CREATE TABLE jsonl_import_receipts (
+                    source_name  TEXT PRIMARY KEY,
+                    session_key  TEXT NOT NULL,
+                    source_hash  TEXT NOT NULL,
+                    source_len   INTEGER NOT NULL,
+                    imported_at  TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        assert_eq!(backend.migrate_from_jsonl(tmp.path()).unwrap(), 0);
+        store
+            .append("uncertain_user", &ChatMessage::user("after repair"))
+            .unwrap();
+    }
+
+    #[test]
+    fn new_rejects_schema_index_name_collisions() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let conn = Connection::open(sessions_dir.join("sessions.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE idx_session_metadata_agent_alias (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let err = SqliteSessionBackend::new(tmp.path())
+            .err()
+            .expect("index name collision must fail startup");
+        assert!(err.to_string().contains("idx_session_metadata_agent_alias"));
+    }
+
+    /// A daemon's gateway, channels and RPC plane open the store together
+    /// when it starts. On a fresh data dir every one of them must get a
+    /// working store, not a lost `ALTER` race or a busy journal-mode switch.
+    #[test]
+    fn concurrent_first_openers_of_a_fresh_store_all_succeed() {
+        const TRIALS: usize = 40;
+        const OPENERS: usize = 4;
+        for trial in 0..TRIALS {
+            let tmp = TempDir::new().unwrap();
+            let start = Arc::new(std::sync::Barrier::new(OPENERS));
+            let openers: Vec<_> = (0..OPENERS)
+                .map(|opener| {
+                    let (dir, start) = (tmp.path().to_path_buf(), Arc::clone(&start));
+                    std::thread::spawn(move || {
+                        start.wait();
+                        let backend = SqliteSessionBackend::new(&dir).map_err(|error| {
+                            format!("trial {trial}, opener {opener}: {error:#}")
+                        })?;
+                        backend
+                            .append(&format!("opener-{opener}"), &ChatMessage::user("hello"))
+                            .map_err(|error| {
+                                format!("trial {trial}, opener {opener} append: {error:#}")
+                            })
+                    })
+                })
+                .collect();
+            for opener in openers {
+                opener.join().unwrap().unwrap();
+            }
+            let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+            assert_eq!(backend.list_sessions().len(), OPENERS);
+        }
+    }
+
+    #[test]
+    fn authorized_append_and_rename_hold_authority_through_commit() {
+        use std::cell::Cell;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("rpc_effect", &ChatMessage::user("before"))
+            .unwrap();
+        backend
+            .set_session_principal("rpc_effect", "owner")
+            .unwrap();
+        let held = Cell::new(false);
+        struct Lease<'a>(&'a Cell<bool>);
+        impl Drop for Lease<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let authorize = |owner: Option<&str>| -> std::io::Result<
+            Box<dyn crate::session_backend::SessionEffectGuard + '_>,
+        > {
+            assert_eq!(owner, Some("owner"));
+            held.set(true);
+            Ok(Box::new(Lease(&held)))
+        };
+        let committed = Cell::new(false);
+        let count = backend
+            .append_authorized(
+                "rpc_effect",
+                &ChatMessage::assistant("after"),
+                &authorize,
+                &mut || {
+                    assert!(held.get());
+                    committed.set(true);
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(committed.get());
+        assert!(!held.get());
+        backend
+            .set_session_name_authorized("rpc_effect", "accepted", &authorize)
+            .unwrap();
+        assert_eq!(
+            backend.get_session_name("rpc_effect").unwrap().as_deref(),
+            Some("accepted")
+        );
+        assert!(!held.get());
+        let deny = |_: Option<&str>| -> std::io::Result<Box<dyn crate::session_backend::SessionEffectGuard>> {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "revoked"))
+        };
+        assert!(
+            backend
+                .append_authorized(
+                    "rpc_effect",
+                    &ChatMessage::assistant("denied"),
+                    &deny,
+                    &mut || panic!("denied append must not publish live effects")
+                )
+                .is_err()
+        );
+        assert!(
+            backend
+                .set_session_name_authorized("rpc_effect", "denied", &deny)
+                .is_err()
+        );
+        assert_eq!(backend.load("rpc_effect").len(), 2);
+        assert_eq!(
+            backend.get_session_name("rpc_effect").unwrap().as_deref(),
+            Some("accepted")
+        );
+        backend.delete_session("rpc_effect").unwrap();
+        assert!(
+            backend
+                .append_authorized(
+                    "rpc_effect",
+                    &ChatMessage::assistant("recreated"),
+                    &authorize,
+                    &mut || panic!("deleted row must stay absent")
+                )
+                .is_err()
+        );
+        assert!(!backend.session_exists("rpc_effect"));
     }
 
     #[test]
@@ -1283,6 +3765,171 @@ mod tests {
     }
 
     #[test]
+    fn stale_settlement_clears_only_the_observed_turn() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        backend
+            .set_session_state("s1", "running", Some("turn-1"))
+            .unwrap();
+
+        assert_eq!(
+            backend
+                .settle_stale_session_state("s1", Some("turn-1"))
+                .unwrap(),
+            StaleSettlement::Settled
+        );
+        let settled = backend.get_session_state("s1").unwrap().unwrap();
+        assert_eq!(settled.state, "idle");
+        assert!(settled.turn_id.is_none());
+        assert!(settled.turn_started_at.is_none());
+    }
+
+    #[test]
+    fn stale_settlement_leaves_a_newer_turn_running() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        // A newer turn took the row after the caller observed `turn-1`.
+        backend
+            .set_session_state("s1", "running", Some("turn-2"))
+            .unwrap();
+
+        assert_eq!(
+            backend
+                .settle_stale_session_state("s1", Some("turn-1"))
+                .unwrap(),
+            StaleSettlement::Superseded
+        );
+        let stored = backend.get_session_state("s1").unwrap().unwrap();
+        assert_eq!(stored.state, "running", "the newer turn keeps its row");
+        assert_eq!(stored.turn_id.as_deref(), Some("turn-2"));
+    }
+
+    #[test]
+    fn recovery_settles_running_turns_and_nothing_else() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        for key in ["abandoned", "finished", "failed"] {
+            backend.append(key, &ChatMessage::user("hello")).unwrap();
+            backend
+                .append(key, &ChatMessage::assistant("half an answer"))
+                .unwrap();
+        }
+        backend
+            .set_session_state("abandoned", "running", Some("turn-a"))
+            .unwrap();
+        backend.set_session_state("finished", "idle", None).unwrap();
+        backend
+            .set_session_state("failed", "error", Some("turn-f"))
+            .unwrap();
+
+        assert_eq!(
+            SqliteSessionBackend::recover_abandoned_turns_at(tmp.path()).unwrap(),
+            1
+        );
+
+        let abandoned = backend.get_session_state("abandoned").unwrap().unwrap();
+        assert_eq!(abandoned.state, "error");
+        assert_eq!(abandoned.turn_id.as_deref(), Some("turn-a"));
+        assert!(abandoned.turn_started_at.is_none());
+        assert_eq!(backend.load("abandoned").len(), 2, "history is kept");
+        assert_eq!(
+            backend
+                .get_session_state("finished")
+                .unwrap()
+                .unwrap()
+                .state,
+            "idle"
+        );
+        let failed = backend.get_session_state("failed").unwrap().unwrap();
+        assert_eq!(failed.state, "error");
+        assert_eq!(failed.turn_id.as_deref(), Some("turn-f"));
+        assert!(backend.list_running_sessions().is_empty());
+        assert_eq!(
+            SqliteSessionBackend::recover_abandoned_turns_at(tmp.path()).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn recovery_leaves_a_store_without_run_state_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = SqliteSessionBackend::db_path(tmp.path());
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        // A store written before run state existed.
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE session_metadata (
+                    session_key TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    last_activity TEXT NOT NULL,
+                    message_count INTEGER NOT NULL DEFAULT 0,
+                    name TEXT
+                 );",
+            )
+            .unwrap();
+
+        assert_eq!(
+            SqliteSessionBackend::recover_abandoned_turns_at(tmp.path()).unwrap(),
+            0
+        );
+        let columns: i64 = Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('session_metadata')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 5, "recovery must not migrate the store");
+    }
+
+    /// A store that cannot be examined is not the same as no store: the
+    /// caller must hear about it.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_reports_a_store_it_cannot_examine() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(sessions_dir.join("sessions.db"), b"").unwrap();
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads through any mode; the check cannot fail for it.
+        let unreadable = std::fs::read_dir(&sessions_dir).is_err();
+
+        let result = SqliteSessionBackend::recover_abandoned_turns_at(tmp.path());
+
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if unreadable {
+            assert!(result.is_err(), "got {result:?}");
+        }
+    }
+
+    #[test]
+    fn opening_the_store_does_not_settle_running_turns() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        backend
+            .set_session_state("s1", "running", Some("turn-1"))
+            .unwrap();
+
+        // A second handle on the same store, as every component that opens
+        // it gets, while the first is still in use.
+        let second = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(second.list_running_sessions().len(), 1);
+        drop(backend);
+        let reopened = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(
+            reopened.get_session_state("s1").unwrap().unwrap().state,
+            "running"
+        );
+    }
+
+    #[test]
     fn list_running_sessions_returns_running_only() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -1356,6 +4003,210 @@ mod tests {
         // State should default to idle
         let state = backend2.get_session_state("s1").unwrap().unwrap();
         assert_eq!(state.state, "idle");
+    }
+
+    #[test]
+    fn schema_migration_repairs_individually_missing_state_columns() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let db_path = sessions_dir.join("sessions.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_metadata (
+                session_key TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                last_activity TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                name TEXT,
+                state TEXT NOT NULL DEFAULT 'idle'
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        drop(backend);
+        let conn = Connection::open(db_path).unwrap();
+        for column in ["turn_id", "turn_started_at"] {
+            let present: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info('session_metadata') \
+                     WHERE name = ?1",
+                    params![column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(present, "missing repaired column {column}");
+        }
+    }
+
+    #[test]
+    fn generated_title_never_replaces_a_name_or_an_earlier_title() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert!(backend.stores_generated_titles());
+
+        // No row: nothing is created.
+        assert!(
+            !backend
+                .set_generated_session_title("missing", "T", None)
+                .unwrap()
+        );
+        assert!(!backend.session_exists("missing"));
+
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        let t1 = backend.transcript_token("s1");
+        assert!(t1.is_some());
+        assert!(!backend.set_generated_session_title("s1", "", t1).unwrap());
+        assert!(
+            backend
+                .set_generated_session_title("s1", "First", t1)
+                .unwrap()
+        );
+        assert!(
+            !backend
+                .set_generated_session_title("s1", "Second", t1)
+                .unwrap()
+        );
+        let meta = backend.get_session_metadata("s1").unwrap();
+        assert_eq!(meta.title.as_deref(), Some("First"));
+        assert_eq!(meta.name, None);
+
+        backend.append("s2", &ChatMessage::user("hello")).unwrap();
+        backend.set_session_name("s2", "Named").unwrap();
+        assert!(
+            !backend
+                .set_generated_session_title("s2", "Generated", backend.transcript_token("s2"))
+                .unwrap()
+        );
+        let meta = backend.get_session_metadata("s2").unwrap();
+        assert_eq!(meta.name.as_deref(), Some("Named"));
+        assert_eq!(meta.title, None);
+    }
+
+    #[test]
+    fn clearing_a_transcript_clears_its_generated_title_but_not_its_name() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        assert!(
+            backend
+                .set_generated_session_title("s1", "Old topic", backend.transcript_token("s1"))
+                .unwrap()
+        );
+        backend.append("s2", &ChatMessage::user("hello")).unwrap();
+        backend.set_session_name("s2", "Kept").unwrap();
+
+        backend.clear_messages("s1").unwrap();
+        backend.clear_messages("s2").unwrap();
+
+        assert_eq!(backend.get_session_metadata("s1").unwrap().title, None);
+        assert_eq!(
+            backend.get_session_metadata("s2").unwrap().name.as_deref(),
+            Some("Kept")
+        );
+        // The cleared session can be titled again.
+        assert!(
+            backend
+                .set_generated_session_title("s1", "New topic", backend.transcript_token("s1"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_generated_title_for_a_cleared_transcript_is_not_stored() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        backend.append("s2", &ChatMessage::user("hello")).unwrap();
+        let requested = backend.transcript_token("s1");
+        assert!(requested.is_some());
+
+        // Appending and rewriting the transcript, as every turn does, keep it.
+        backend.append("s1", &ChatMessage::assistant("hi")).unwrap();
+        let turn = [ChatMessage::user("hello"), ChatMessage::assistant("hi")];
+        assert!(
+            backend
+                .replace_conversation_state_if_exists("s1", &turn, false)
+                .unwrap()
+        );
+        assert_eq!(backend.transcript_token("s1"), requested);
+
+        // Clearing it replaces it, even when the next message follows at once.
+        backend.clear_messages("s1").unwrap();
+        backend.append("s1", &ChatMessage::user("new")).unwrap();
+        assert_ne!(backend.transcript_token("s1"), requested);
+        assert!(
+            !backend
+                .set_generated_session_title("s1", "Stale", requested)
+                .unwrap()
+        );
+        assert_eq!(backend.get_session_metadata("s1").unwrap().title, None);
+        assert!(
+            backend
+                .set_generated_session_title("s1", "Fresh", backend.transcript_token("s1"))
+                .unwrap()
+        );
+        // Another session's reset does not change this one's token.
+        let before = backend.transcript_token("s2");
+        backend.clear_messages("s1").unwrap();
+        assert_eq!(backend.transcript_token("s2"), before);
+    }
+
+    #[test]
+    fn schema_migration_adds_the_transcript_generation_column() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let conn = Connection::open(sessions_dir.join("sessions.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_metadata (
+                session_key TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                last_activity TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                name TEXT
+            );
+            INSERT INTO session_metadata VALUES
+                ('legacy', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 0, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(backend.transcript_token("legacy"), Some(0));
+    }
+
+    #[test]
+    fn schema_migration_adds_the_title_column_to_a_legacy_database() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let conn = Connection::open(sessions_dir.join("sessions.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_metadata (
+                session_key TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                last_activity TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                name TEXT
+            );
+            INSERT INTO session_metadata VALUES
+                ('legacy', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 0, 'Kept');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let meta = backend.get_session_metadata("legacy").unwrap();
+        assert_eq!(meta.name.as_deref(), Some("Kept"));
+        assert_eq!(meta.title, None);
+        assert_eq!(
+            backend.list_sessions_with_metadata()[0].title,
+            None,
+            "listing reads the added column"
+        );
     }
 
     #[test]
@@ -1533,5 +4384,1036 @@ mod tests {
         assert_eq!(single.name, from_list.name);
         assert_eq!(single.created_at, from_list.created_at);
         assert_eq!(single.last_activity, from_list.last_activity);
+    }
+
+    #[test]
+    fn replace_conversation_state_if_exists_is_a_no_op_once_deletion_wins() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        backend.append("gone", &ChatMessage::user("turn")).unwrap();
+        assert!(backend.delete_session("gone").unwrap());
+
+        // Deterministic delete-versus-completion ordering: the deleter
+        // commits first, then the post-turn write arrives. It must become a
+        // no-op and must not recreate the metadata row the delete removed
+        // (the plain replace's breadcrumb upsert would INSERT one).
+        let written = backend
+            .replace_conversation_state_if_exists("gone", &[ChatMessage::user("late turn")], false)
+            .unwrap();
+        assert!(
+            !written,
+            "post-turn write must be a no-op once deletion wins"
+        );
+        assert!(!backend.session_exists("gone"));
+        assert!(backend.load("gone").is_empty());
+
+        // The live path still writes transcript and flag together.
+        backend.append("live", &ChatMessage::user("turn")).unwrap();
+        let written = backend
+            .replace_conversation_state_if_exists("live", &[ChatMessage::user("new")], true)
+            .unwrap();
+        assert!(written);
+        assert_eq!(backend.load("live").len(), 1);
+        assert_eq!(
+            backend.get_session_trim_breadcrumb("live").unwrap(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn replace_conversation_state_is_atomic() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+
+        backend
+            .append("s1", &ChatMessage::user("pre-replace turn"))
+            .unwrap();
+        backend.set_session_trim_breadcrumb("s1", false).unwrap();
+
+        // A trigger that fails the breadcrumb half of the write, so the call
+        // has to roll back the transcript half too if it is truly one
+        // transaction rather than two committed statements.
+        {
+            let conn = backend.conn.lock();
+            conn.execute_batch(
+                "CREATE TRIGGER poison_trim_breadcrumb
+                 BEFORE UPDATE OF trim_breadcrumb ON session_metadata
+                 WHEN NEW.session_key = 's1'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated breadcrumb write failure');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let result = backend.replace_conversation_state(
+            "s1",
+            &[ChatMessage::user(
+                "replacement turn that must not land alone",
+            )],
+            true,
+        );
+        assert!(result.is_err(), "the poisoned trigger must fail the call");
+
+        // The transcript half must have rolled back with the breadcrumb
+        // half, not landed as a new transcript paired with the old flag.
+        let messages = backend.load("s1");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "pre-replace turn");
+        assert_eq!(
+            backend.get_session_trim_breadcrumb("s1").unwrap(),
+            Some(false)
+        );
+    }
+
+    // ---- created_at preservation across transcript replacement ----
+    //
+    // Contract: a row's `created_at` is the time its message was first
+    // persisted. Replacing the transcript keeps the time of every row that
+    // survives and stamps only genuinely new rows with the time of the write.
+
+    fn nap() {
+        std::thread::sleep(StdDuration::from_millis(30));
+    }
+
+    fn stamped(backend: &SqliteSessionBackend, key: &str) -> Vec<(String, chrono::DateTime<Utc>)> {
+        backend
+            .load_with_timestamps(key)
+            .into_iter()
+            .map(|m| {
+                (
+                    m.message.content,
+                    m.created_at.expect("RFC 3339 created_at"),
+                )
+            })
+            .collect()
+    }
+
+    fn contents(rows: &[(String, chrono::DateTime<Utc>)]) -> Vec<&str> {
+        rows.iter().map(|(c, _)| c.as_str()).collect()
+    }
+
+    fn raw_created_at(backend: &SqliteSessionBackend, key: &str) -> Vec<String> {
+        let conn = backend.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC")
+            .unwrap();
+        stmt.query_map(params![key], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn row_ids(backend: &SqliteSessionBackend, key: &str) -> Vec<i64> {
+        let conn = backend.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT id FROM sessions WHERE session_key = ?1 ORDER BY id ASC")
+            .unwrap();
+        stmt.query_map(params![key], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    /// (created_at, last_activity, message_count) of `session_metadata`.
+    fn meta(backend: &SqliteSessionBackend, key: &str) -> (String, String, i64) {
+        let conn = backend.conn.lock();
+        conn.query_row(
+            "SELECT created_at, last_activity, message_count FROM session_metadata
+             WHERE session_key = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// Replace through the chosen route; the production route must report a write.
+    fn replace(
+        backend: &SqliteSessionBackend,
+        via_if_exists: bool,
+        key: &str,
+        messages: &[ChatMessage],
+        crumb: bool,
+    ) {
+        // The guarded route only writes to existing sessions: the first write creates it.
+        if via_if_exists && backend.session_exists(key) {
+            assert!(
+                backend
+                    .replace_conversation_state_if_exists(key, messages, crumb)
+                    .unwrap()
+            );
+        } else {
+            backend
+                .replace_conversation_state(key, messages, crumb)
+                .unwrap();
+        }
+    }
+
+    /// Persist `messages` one prefix at a time so each row gets its own time.
+    fn seed_sequentially(backend: &SqliteSessionBackend, key: &str, messages: &[ChatMessage]) {
+        for n in 1..=messages.len() {
+            backend
+                .replace_conversation_state(key, &messages[..n], false)
+                .unwrap();
+            nap();
+        }
+    }
+
+    fn u(text: &str) -> ChatMessage {
+        ChatMessage::user(text)
+    }
+
+    fn a(text: &str) -> ChatMessage {
+        ChatMessage::assistant(text)
+    }
+
+    #[test]
+    fn t01_append_keeps_created_at_of_retained_rows_on_both_routes() {
+        for via_if_exists in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+            replace(&backend, via_if_exists, "k", &[u("q1"), a("a1")], false);
+            let before = stamped(&backend, "k");
+            nap();
+            replace(
+                &backend,
+                via_if_exists,
+                "k",
+                &[u("q1"), a("a1"), u("q2"), a("a2")],
+                false,
+            );
+            let after = stamped(&backend, "k");
+            assert_eq!(contents(&after), ["q1", "a1", "q2", "a2"]);
+            assert_eq!(after[0].1, before[0].1, "route if_exists={via_if_exists}");
+            assert_eq!(after[1].1, before[1].1, "route if_exists={via_if_exists}");
+            assert!(after[2].1 > after[1].1, "new rows get a later time");
+            assert!(after[3].1 >= after[2].1);
+        }
+    }
+
+    #[test]
+    fn t02_first_trim_inherits_body_and_stamps_breadcrumb_when_first_written() {
+        for via_if_exists in [false, true] {
+            for with_delta in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+                seed_sequentially(&backend, "k", &[u("q1"), a("a1"), u("q2"), a("a2")]);
+                let t = stamped(&backend, "k");
+                // The breadcrumb text is arbitrary: it is identified by the flag.
+                let mut next = vec![u("[older turns omitted]"), u("q2"), a("a2")];
+                if with_delta {
+                    next.extend([u("q3"), a("a3")]);
+                }
+                nap();
+                replace(&backend, via_if_exists, "k", &next, true);
+                let after = stamped(&backend, "k");
+                let ctx = format!("if_exists={via_if_exists} delta={with_delta}");
+                assert_eq!(after.len(), next.len(), "{ctx}");
+                assert_eq!(after[1].1, t[2].1, "q2 keeps its time ({ctx})");
+                assert_eq!(after[2].1, t[3].1, "a2 keeps its time ({ctx})");
+                assert!(after[0].1 > t[3].1, "breadcrumb is written now ({ctx})");
+                if with_delta {
+                    assert!(after[3].1 >= after[0].1, "{ctx}");
+                }
+                assert_eq!(meta(&backend, "k").2, next.len() as i64, "{ctx}");
+                assert_eq!(
+                    backend.get_session_trim_breadcrumb("k").unwrap(),
+                    Some(true)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn t03_successive_trims_never_change_a_time_once_seen() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let turn = |n: usize| [u(&format!("q{n}")), a(&format!("a{n}"))];
+        let mut known: std::collections::HashMap<String, chrono::DateTime<Utc>> =
+            std::collections::HashMap::new();
+        let mut crumb_time = None;
+        for n in 2..8 {
+            // Window of the last two turns behind a breadcrumb whose text
+            // changes on every trim.
+            let mut next = vec![u(&format!("[omitted before turn {n}]"))];
+            next.extend(turn(n - 1));
+            next.extend(turn(n));
+            nap();
+            replace(&backend, true, "k", &next, true);
+            let after = stamped(&backend, "k");
+            assert_eq!(after.len(), 5);
+            let crumb = *crumb_time.get_or_insert(after[0].1);
+            assert_eq!(after[0].1, crumb, "the kept breadcrumb keeps its own time");
+            for (content, at) in &after[1..] {
+                let first_seen = *known.entry(content.clone()).or_insert(*at);
+                assert_eq!(*at, first_seen, "{content} changed time at step {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn t04_repeated_messages_keep_their_own_times() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        seed_sequentially(&backend, "k", &[u("ok"), a("ok"), u("ok"), a("ok")]);
+        let t = stamped(&backend, "k");
+        assert!(t[0].1 < t[1].1 && t[1].1 < t[2].1 && t[2].1 < t[3].1);
+        nap();
+        replace(
+            &backend,
+            true,
+            "k",
+            &[u("ok"), a("ok"), u("ok"), a("ok"), u("ok"), a("ok")],
+            false,
+        );
+        let after = stamped(&backend, "k");
+        for i in 0..4 {
+            assert_eq!(after[i].1, t[i].1, "row {i} must keep its own time");
+        }
+        assert!(after[4].1 > t[3].1 && after[5].1 >= after[4].1);
+    }
+
+    #[test]
+    fn t05_ambiguous_repeats_after_a_trim_resolve_to_dropping_the_fewest_rows() {
+        // Known limit: after a trim that leaves only identical
+        // rows the surviving rows cannot be told apart from the dropped
+        // ones. The write resolves towards discarding the fewest old rows,
+        // so the retained rows inherit the EARLIEST candidate times.
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        seed_sequentially(&backend, "k", &[u("ok"), a("ok"), u("ok"), a("ok")]);
+        let t = stamped(&backend, "k");
+        nap();
+        replace(
+            &backend,
+            true,
+            "k",
+            &[u("ok"), a("ok"), u("ok"), a("ok")],
+            false,
+        );
+        let same = stamped(&backend, "k");
+        for i in 0..4 {
+            assert_eq!(same[i].1, t[i].1);
+        }
+        nap();
+        replace(
+            &backend,
+            true,
+            "k",
+            &[u("[omitted]"), u("ok"), a("ok"), u("ok")],
+            true,
+        );
+        let after = stamped(&backend, "k");
+        assert!(after[0].1 > t[3].1, "the breadcrumb is new");
+        assert_eq!(after[1].1, t[0].1);
+        assert_eq!(after[2].1, t[1].1);
+        assert_eq!(after[3].1, t[2].1);
+    }
+
+    #[test]
+    fn t06_append_only_replace_is_atomic_with_the_flag() {
+        let append = &[u("q1"), a("a1"), u("boom")][..];
+        let replacement = &[u("boom")][..];
+        // With the flag false on both sides every stored row stays in place
+        // and only the failing tail is inserted (the append-only branch). The
+        // other two cases delete and reinsert.
+        for (rows, incoming_crumb) in [(append, false), (append, true), (replacement, true)] {
+            let tmp = TempDir::new().unwrap();
+            let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+            seed_sequentially(&backend, "k", &[u("q1"), a("a1")]);
+            backend.set_session_trim_breadcrumb("k", false).unwrap();
+            let before = stamped(&backend, "k");
+            let meta_before = meta(&backend, "k");
+            {
+                let conn = backend.conn.lock();
+                conn.execute_batch(
+                    "CREATE TRIGGER poison_row BEFORE INSERT ON sessions
+                     WHEN NEW.content = 'boom'
+                     BEGIN SELECT RAISE(ABORT, 'simulated row write failure'); END;",
+                )
+                .unwrap();
+            }
+            nap();
+            assert!(
+                backend
+                    .replace_conversation_state("k", rows, incoming_crumb)
+                    .is_err()
+            );
+            assert!(
+                backend
+                    .replace_conversation_state_if_exists("k", rows, incoming_crumb)
+                    .is_err()
+            );
+            let after = stamped(&backend, "k");
+            assert_eq!(contents(&after), contents(&before));
+            assert_eq!(after, before);
+            assert_eq!(meta(&backend, "k"), meta_before);
+            assert_eq!(
+                backend.get_session_trim_breadcrumb("k").unwrap(),
+                Some(false)
+            );
+        }
+    }
+
+    #[test]
+    fn t07_legacy_flattened_rows_are_inherited_as_is_and_nothing_is_invented() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("k", &u("q1")).unwrap();
+        backend.append("k", &a("a1")).unwrap();
+        backend.append("k", &u("q2")).unwrap();
+        {
+            let conn = backend.conn.lock();
+            conn.execute(
+                "UPDATE sessions SET created_at = '2020-01-01T00:00:00+00:00'
+                 WHERE content = 'q1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET created_at = 'ayer' WHERE content = 'a1'",
+                [],
+            )
+            .unwrap();
+        }
+        let raw_before = raw_created_at(&backend, "k");
+        nap();
+        replace(
+            &backend,
+            true,
+            "k",
+            &[u("q1"), a("a1"), u("q2"), a("a2")],
+            false,
+        );
+        let raw_after = raw_created_at(&backend, "k");
+        assert_eq!(raw_after[..3], raw_before[..3], "inherited verbatim");
+        assert_eq!(raw_after[0], "2020-01-01T00:00:00+00:00");
+        assert_eq!(raw_after[1], "ayer");
+        let rows = backend.load_with_timestamps("k");
+        assert!(rows[1].created_at.is_none(), "unparseable stays unknown");
+        assert!(rows[3].created_at.unwrap() > rows[2].created_at.unwrap());
+
+        // Empty transcript: rows go away, metadata stays, nothing is touched.
+        let meta_before = meta(&backend, "k");
+        nap();
+        replace(&backend, true, "k", &[], true);
+        assert!(backend.load("k").is_empty());
+        let meta_after = meta(&backend, "k");
+        assert_eq!(meta_after.2, 0);
+        assert_eq!(meta_after.1, meta_before.1, "last_activity untouched");
+        assert_eq!(meta_after.0, meta_before.0);
+    }
+
+    #[test]
+    fn t08_last_activity_is_the_write_time_and_never_an_inherited_time() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        seed_sequentially(&backend, "k", &[u("q1"), a("a1"), u("q2"), a("a2")]);
+        let created = meta(&backend, "k").0;
+        let cases: [Vec<ChatMessage>; 3] = [
+            vec![u("[omitted]"), u("q2"), a("a2")],
+            vec![u("[omitted]"), u("q2"), a("a2"), u("q3"), a("a3")],
+            vec![u("[omitted]"), u("q3"), a("a3")],
+        ];
+        for next in cases {
+            nap();
+            let before_call = Utc::now();
+            replace(&backend, true, "k", &next, true);
+            let (created_now, last_activity, count) = meta(&backend, "k");
+            let last_activity = chrono::DateTime::parse_from_rfc3339(&last_activity)
+                .unwrap()
+                .with_timezone(&Utc);
+            assert!(last_activity >= before_call);
+            let newest_inherited = stamped(&backend, "k")
+                .iter()
+                .map(|(_, t)| *t)
+                .filter(|t| *t < before_call)
+                .max()
+                .unwrap();
+            assert!(last_activity > newest_inherited);
+            assert_eq!(created_now, created, "session creation time is untouched");
+            assert_eq!(count, next.len() as i64);
+        }
+    }
+
+    #[test]
+    fn t09_kept_breadcrumb_takes_the_new_text_and_keeps_its_time() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        replace(
+            &backend,
+            true,
+            "k",
+            &[u("[omitted v1]"), u("q"), a("a")],
+            true,
+        );
+        let first = stamped(&backend, "k");
+        nap();
+        replace(
+            &backend,
+            true,
+            "k",
+            &[u("[omitted v2]"), u("q"), a("a"), u("q2"), a("a2")],
+            true,
+        );
+        let after = stamped(&backend, "k");
+        assert_eq!(after[0].0, "[omitted v2]", "content comes from the write");
+        assert_eq!(after[0].1, first[0].1);
+        assert_eq!(after[1].1, first[1].1);
+        assert_eq!(after[2].1, first[2].1);
+        assert!(after[3].1 > first[2].1);
+    }
+
+    #[test]
+    fn t10_flag_true_without_a_breadcrumb_row_is_a_documented_limit() {
+        // Known limit: with both flags true the first row is
+        // assumed to be the breadcrumb. If the flag lies, the new first row
+        // inherits the time of the old first row.
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        for n in 1..=5 {
+            let all = [u("X"), u("u1"), a("a1"), u("u2"), a("a2")];
+            replace(&backend, true, "k", &all[..n], true);
+            nap();
+        }
+        let t = stamped(&backend, "k");
+        replace(
+            &backend,
+            true,
+            "k",
+            &[u("u1"), a("a1"), u("u2"), a("a2")],
+            true,
+        );
+        let after = stamped(&backend, "k");
+        assert_eq!(contents(&after), ["u1", "a1", "u2", "a2"]);
+        assert_eq!(after[0].1, t[0].1, "u1 inherits the time of X");
+        assert_eq!(after[1].1, t[2].1);
+        assert_eq!(after[2].1, t[3].1);
+        assert_eq!(after[3].1, t[4].1);
+    }
+
+    #[test]
+    fn t11_breadcrumb_is_identified_by_provenance_not_by_text() {
+        // (i) a plain user message that reads like a breadcrumb, flags false/false.
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        seed_sequentially(&backend, "i", &[u("[omitted]"), u("q"), a("a")]);
+        let t = stamped(&backend, "i");
+        replace(
+            &backend,
+            true,
+            "i",
+            &[u("[omitted]"), u("q"), a("a"), u("q2")],
+            false,
+        );
+        let after = stamped(&backend, "i");
+        for k in 0..3 {
+            assert_eq!(after[k].1, t[k].1, "(i) row {k}");
+        }
+
+        // (ii) legacy row, stored flag NULL: the incoming breadcrumb is new,
+        // no time is invented for it, and the body still inherits.
+        seed_sequentially(&backend, "ii", &[u("[legacy omitted]"), u("q"), a("a")]);
+        {
+            let conn = backend.conn.lock();
+            conn.execute(
+                "UPDATE session_metadata SET trim_breadcrumb = NULL WHERE session_key = 'ii'",
+                [],
+            )
+            .unwrap();
+        }
+        let t = stamped(&backend, "ii");
+        nap();
+        replace(
+            &backend,
+            true,
+            "ii",
+            &[u("[omitted]"), u("q"), a("a")],
+            true,
+        );
+        let after = stamped(&backend, "ii");
+        assert!(
+            after[0].1 > t[2].1,
+            "(ii) crumb is new, not the legacy time"
+        );
+        assert_eq!(after[1].1, t[1].1);
+        assert_eq!(after[2].1, t[2].1);
+
+        // (iii) the breadcrumb disappears (true -> false). The rows are seeded
+        // one at a time so that every row has a time of its own and the
+        // assertions below tell the breadcrumb's time from the body's.
+        seed_sequentially(&backend, "iii", &[u("[omitted]"), u("q"), a("a")]);
+        replace(
+            &backend,
+            true,
+            "iii",
+            &[u("[omitted]"), u("q"), a("a")],
+            true,
+        );
+        let t = stamped(&backend, "iii");
+        assert!(t[1].1 < t[2].1, "(iii) the body rows have distinct times");
+        nap();
+        replace(
+            &backend,
+            true,
+            "iii",
+            &[u("q"), a("a"), u("q2"), a("a2")],
+            false,
+        );
+        let after = stamped(&backend, "iii");
+        assert_eq!(after[0].1, t[1].1, "(iii) q");
+        assert_eq!(after[1].1, t[2].1, "(iii) a");
+
+        // (iv) rewrite_messages with the stored flag false (set by the write
+        // above) inherits like the other paths; the stored-flag-true case is
+        // t11b.
+        nap();
+        let t = stamped(&backend, "iii");
+        backend
+            .rewrite_messages("iii", &[u("q"), a("a"), u("q2"), a("a2"), u("q3")])
+            .unwrap();
+        let after = stamped(&backend, "iii");
+        assert_eq!(contents(&after), ["q", "a", "q2", "a2", "q3"]);
+        assert_eq!(after[0].1, t[0].1);
+        assert!(after[4].1 > t[3].1);
+    }
+
+    #[test]
+    fn t11b_bare_rewrite_keeps_the_times_of_a_stored_breadcrumb_and_its_rows() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let transcript = [u("[omitted]"), u("q"), a("a")];
+        for n in 1..=transcript.len() {
+            backend
+                .replace_conversation_state("k", &transcript[..n], true)
+                .unwrap();
+            nap();
+        }
+        let t = stamped(&backend, "k");
+
+        // An unchanged transcript keeps every time, the breadcrumb included.
+        nap();
+        backend.rewrite_messages("k", &transcript).unwrap();
+        let after = stamped(&backend, "k");
+        for k in 0..3 {
+            assert_eq!(after[k].1, t[k].1, "unchanged row {k}");
+        }
+
+        // A new turn on top: the retained rows keep their times, only the new one is stamped.
+        nap();
+        backend
+            .rewrite_messages("k", &[u("[omitted]"), u("q"), a("a"), u("q2"), a("a2")])
+            .unwrap();
+        let after = stamped(&backend, "k");
+        for k in 0..3 {
+            assert_eq!(after[k].1, t[k].1, "retained row {k}");
+        }
+        assert!(after[3].1 > t[2].1);
+
+        // Emptying the transcript while the flag is still set must not fail.
+        backend.rewrite_messages("k", &[]).unwrap();
+        assert!(backend.load("k").is_empty());
+    }
+
+    #[test]
+    fn t12_sessions_without_metadata_follow_the_existing_contract() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert!(
+            !backend
+                .replace_conversation_state_if_exists("nope", &[u("x")], false)
+                .unwrap()
+        );
+        assert!(backend.load("nope").is_empty());
+        assert!(!backend.session_exists("nope"));
+        backend
+            .replace_conversation_state("fresh", &[u("x"), a("y")], false)
+            .unwrap();
+        assert_eq!(meta(&backend, "fresh").2, 2);
+        assert_eq!(backend.load("fresh").len(), 2);
+    }
+
+    #[test]
+    fn t13_replacing_one_session_leaves_the_others_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        seed_sequentially(&backend, "k", &[u("q1"), a("a1")]);
+        seed_sequentially(&backend, "other", &[u("o1"), a("o2")]);
+        let other_rows = stamped(&backend, "other");
+        let other_ids = row_ids(&backend, "other");
+        let other_meta = meta(&backend, "other");
+        replace(&backend, true, "k", &[u("q1"), a("a1"), u("q2")], false);
+        replace(
+            &backend,
+            true,
+            "k",
+            &[u("[omitted]"), u("q2"), a("a2")],
+            true,
+        );
+        assert_eq!(stamped(&backend, "other"), other_rows);
+        assert_eq!(row_ids(&backend, "other"), other_ids);
+        assert_eq!(meta(&backend, "other"), other_meta);
+    }
+
+    #[test]
+    fn t20_a_trim_that_also_drops_the_stored_tail_keeps_the_retained_times() {
+        // A stream stopped mid-reply stores the partial text and the
+        // interruption marker as the last row, but the live agent never held
+        // that row. Its next write therefore lacks it, and it may trim the
+        // start in the same write.
+        for via_if_exists in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+            seed_sequentially(
+                &backend,
+                "k",
+                &[u("q1"), a("a1"), u("q2"), a("partial\n\n[interrupted]")],
+            );
+            let t = stamped(&backend, "k");
+            nap();
+            replace(
+                &backend,
+                via_if_exists,
+                "k",
+                &[u("[omitted]"), u("q2"), u("q3"), a("a3")],
+                true,
+            );
+            let after = stamped(&backend, "k");
+            assert_eq!(after.len(), 4);
+            assert!(after[0].1 > t[3].1, "the breadcrumb is new");
+            assert_eq!(
+                after[1].1, t[2].1,
+                "q2 survives the trim and keeps its time"
+            );
+            assert!(after[2].1 > t[3].1 && after[3].1 >= after[2].1);
+        }
+    }
+
+    #[test]
+    fn t14_longest_overlap_wins() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        seed_sequentially(&backend, "k", &[u("x"), u("a"), u("a")]);
+        let t = stamped(&backend, "k");
+        nap();
+        replace(&backend, true, "k", &[u("a"), u("a"), u("y")], false);
+        let after = stamped(&backend, "k");
+        assert_eq!(after[0].1, t[1].1);
+        assert_eq!(after[1].1, t[2].1);
+        assert!(after[2].1 > t[2].1);
+    }
+
+    #[test]
+    fn t15_append_only_replace_does_not_delete_rows() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        seed_sequentially(&backend, "k", &[u("q1"), a("a1")]);
+        {
+            let conn = backend.conn.lock();
+            conn.execute_batch(
+                "CREATE TRIGGER no_delete BEFORE DELETE ON sessions
+                 BEGIN SELECT RAISE(ABORT, 'rows must not be deleted'); END;",
+            )
+            .unwrap();
+        }
+        let ids = row_ids(&backend, "k");
+        replace(&backend, true, "k", &[u("q1"), a("a1"), u("q2")], false);
+        assert_eq!(row_ids(&backend, "k")[..2], ids[..]);
+        replace(&backend, true, "k", &[u("q1"), a("a1"), u("q2")], false);
+        assert_eq!(row_ids(&backend, "k").len(), 3);
+    }
+
+    #[test]
+    fn t18_same_text_with_another_role_is_a_new_message() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        replace(&backend, true, "k", &[u("x")], false);
+        let t = stamped(&backend, "k");
+        nap();
+        replace(&backend, true, "k", &[a("x")], false);
+        assert!(stamped(&backend, "k")[0].1 > t[0].1);
+    }
+
+    #[test]
+    fn replacement_keeps_the_full_text_index_in_sync() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        seed_sequentially(&backend, "k", &[u("alpha"), a("bravo"), u("charlie")]);
+        replace(
+            &backend,
+            true,
+            "k",
+            &[u("[omitted]"), a("bravo"), u("charlie"), a("delta")],
+            true,
+        );
+        let hits = |q: &str| {
+            backend
+                .search(&SessionQuery {
+                    keyword: Some(q.to_string()),
+                    limit: Some(10),
+                })
+                .len()
+        };
+        assert_eq!(hits("alpha"), 0, "a dropped row leaves the index");
+        assert_eq!(hits("bravo"), 1);
+        assert_eq!(hits("delta"), 1);
+        let conn = backend.conn.lock();
+        conn.execute(
+            "INSERT INTO sessions_fts(sessions_fts, rank) VALUES('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn rows_of(spec: &[&str]) -> Vec<StoredRow> {
+        spec.iter()
+            .enumerate()
+            .map(|(i, s)| StoredRow {
+                role: "user".into(),
+                content: (*s).into(),
+                created_at: format!("t{i}"),
+            })
+            .collect()
+    }
+
+    fn msgs_of(spec: &[&str]) -> Vec<ChatMessage> {
+        spec.iter().map(|s| u(s)).collect()
+    }
+
+    fn sources(old: &[&str], new: &[&str], old_crumb: bool, new_crumb: bool) -> Vec<Option<usize>> {
+        stamp_sources(&rows_of(old), &msgs_of(new), old_crumb, new_crumb)
+    }
+
+    #[test]
+    fn t16_stamp_sources_table() {
+        let n = None;
+        let s = Some;
+        assert_eq!(sources(&[], &[], false, false), vec![]);
+        assert_eq!(
+            sources(&["a", "b"], &["a", "b"], false, false),
+            [s(0), s(1)]
+        );
+        assert_eq!(
+            sources(&["a", "b"], &["a", "b", "c"], false, false),
+            [s(0), s(1), n]
+        );
+        assert_eq!(sources(&["a", "b"], &["x", "y"], false, false), [n, n]);
+        // First trim: the breadcrumb is new, the retained body inherits.
+        assert_eq!(
+            sources(
+                &["q1", "a1", "q2", "a2"],
+                &["C", "q2", "a2", "q3", "a3"],
+                false,
+                true
+            ),
+            [n, s(2), s(3), n, n]
+        );
+        // Both flags: the breadcrumb keeps its time whatever its text.
+        assert_eq!(
+            sources(&["C", "q2", "a2"], &["C2", "a2", "q3"], true, true),
+            [s(0), s(2), n]
+        );
+        // The breadcrumb disappears.
+        assert_eq!(
+            sources(&["C", "q", "a"], &["q", "a", "q2"], true, false),
+            [s(1), s(2), n]
+        );
+        // Guards: empty sides with breadcrumb flags set.
+        assert_eq!(sources(&[], &[], true, true), vec![]);
+        assert_eq!(sources(&["C"], &[], true, true), vec![]);
+        assert_eq!(sources(&[], &["x"], true, true), [n]);
+        assert_eq!(sources(&["C"], &["C2"], true, true), [s(0)]);
+        // Fallback after a full match must not index out of range.
+        assert_eq!(
+            sources(&["a", "b", "x", "a", "b", "a"], &["a", "b"], false, false),
+            [s(0), s(1)]
+        );
+        assert_eq!(
+            sources(&["a", "a", "a", "a"], &["a", "a"], false, false),
+            [s(0), s(1)]
+        );
+        // A trim that also changes the tail: the run that precedes the changed
+        // row still inherits.
+        assert_eq!(
+            sources(&["q1", "a1", "q2", "a2"], &["C", "q2", "a2x"], false, true),
+            [n, s(2), n]
+        );
+        // Equal runs: the earliest one is chosen, which drops the fewest rows.
+        assert_eq!(
+            sources(&["x", "a", "y", "a"], &["a", "z"], false, false),
+            [s(1), n]
+        );
+        // Content changed in the middle: only the common prefix inherits.
+        assert_eq!(
+            sources(
+                &["q1", "a1", "q2", "a2"],
+                &["q1", "a1x", "q2", "a2"],
+                false,
+                false
+            ),
+            [s(0), n, n, n]
+        );
+        // A changed tail keeps what precedes it.
+        assert_eq!(
+            sources(
+                &["q1", "a1", "q2", "a2"],
+                &["q1", "a1", "q2", "a2x"],
+                false,
+                false
+            ),
+            [s(0), s(1), s(2), n]
+        );
+    }
+
+    #[test]
+    fn t16_stamp_sources_is_linear_on_long_identical_input() {
+        let spec: Vec<&str> = vec!["ok"; 50_000];
+        let started = std::time::Instant::now();
+        let out = sources(&spec, &spec, false, false);
+        assert!(started.elapsed() < StdDuration::from_secs(5));
+        assert!(out.iter().enumerate().all(|(i, x)| *x == Some(i)));
+    }
+
+    /// Randomised appends, trims, cancellations, no-op rewrites and clears
+    /// over unique contents. Independent oracle: a message that is still in
+    /// the stored transcript keeps the time it was first seen with; the
+    /// transcript read back equals the transcript written; counts agree.
+    #[test]
+    fn c3_random_replacements_preserve_times_and_content() {
+        let seed: u64 = 0x5eed_c0de;
+        eprintln!("c3 seed = {seed:#x}");
+        let mut state = seed;
+        let mut rnd = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        for (route, key) in [(false, "plain"), (true, "guarded")] {
+            let mut fresh = 0usize;
+            let mut next_msg = |prefix: &str| {
+                fresh += 1;
+                if fresh.is_multiple_of(2) {
+                    a(&format!("{prefix}{fresh}"))
+                } else {
+                    u(&format!("{prefix}{fresh}"))
+                }
+            };
+            let mut current: Vec<ChatMessage> = Vec::new();
+            let mut crumb = false;
+            let mut crumb_time: Option<chrono::DateTime<Utc>> = None;
+            let mut known: std::collections::HashMap<(String, String), chrono::DateTime<Utc>> =
+                std::collections::HashMap::new();
+            for step in 0..250 {
+                let was_crumb = crumb;
+                let mut next = current.clone();
+                match rnd(10) {
+                    0..=3 => {
+                        for _ in 0..=rnd(3) {
+                            next.push(next_msg("m"));
+                        }
+                    }
+                    4..=6 if next.len() > 3 => {
+                        let first_body = usize::from(crumb);
+                        let drop = 1 + rnd((next.len() - first_body - 1).min(3));
+                        next.drain(first_body..first_body + drop);
+                        if crumb {
+                            next[0] = next_msg("crumb");
+                        } else {
+                            next.insert(0, next_msg("crumb"));
+                        }
+                        crumb = true;
+                        if rnd(2) == 0 {
+                            next.push(next_msg("m"));
+                        }
+                    }
+                    7 if next.len() > 1 + usize::from(crumb) => {
+                        let last = next.len() - 1;
+                        next[last] = next_msg("cancelled");
+                    }
+                    8 => {}
+                    9 if rnd(4) == 0 => {
+                        next.clear();
+                        crumb = false;
+                    }
+                    _ => next.push(next_msg("m")),
+                }
+                if next.is_empty() {
+                    crumb = false;
+                }
+                let before_max = known.values().max().copied();
+                replace(&backend, route, key, &next, crumb);
+                let after = stamped(&backend, key);
+                let expected: Vec<&str> = next.iter().map(|m| m.content.as_str()).collect();
+                assert_eq!(contents(&after), expected, "step {step}");
+                assert_eq!(
+                    backend
+                        .load(key)
+                        .iter()
+                        .map(|m| m.role.clone())
+                        .collect::<Vec<_>>(),
+                    next.iter().map(|m| m.role.clone()).collect::<Vec<_>>(),
+                    "roles at step {step}"
+                );
+                assert_eq!(meta(&backend, key).2, next.len() as i64, "step {step}");
+                assert_eq!(row_ids(&backend, key).len(), next.len(), "step {step}");
+                for (i, (content, at)) in after.iter().enumerate() {
+                    let is_crumb = crumb && i == 0;
+                    if is_crumb {
+                        if was_crumb && crumb_time.is_some() {
+                            assert_eq!(Some(*at), crumb_time, "crumb time, step {step}");
+                        } else {
+                            crumb_time = Some(*at);
+                        }
+                        continue;
+                    }
+                    let id = (content.clone(), next[i].role.clone());
+                    match known.get(&id) {
+                        Some(first) => assert_eq!(at, first, "{content} changed, step {step}"),
+                        None => {
+                            if let Some(max) = before_max {
+                                assert!(*at >= max, "new row older than known ones, step {step}");
+                            }
+                            known.insert(id, *at);
+                        }
+                    }
+                }
+                if !crumb {
+                    crumb_time = None;
+                }
+                current = next;
+            }
+        }
+    }
+
+    #[test]
+    fn t19_replacements_do_not_fail_with_database_is_locked_under_contention() {
+        let tmp = TempDir::new().unwrap();
+        let writer = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let other = SqliteSessionBackend::new(tmp.path()).unwrap();
+        writer
+            .replace_conversation_state("mine", &[u("seed")], false)
+            .unwrap();
+        let handle = std::thread::spawn(move || {
+            for i in 0..300 {
+                other
+                    .append("theirs", &u(&format!("noise {i}")))
+                    .expect("other handle write");
+            }
+        });
+        let mut transcript = vec![u("seed")];
+        for i in 0..300 {
+            transcript.push(u(&format!("turn {i}")));
+            assert!(
+                writer
+                    .replace_conversation_state_if_exists("mine", &transcript, false)
+                    .expect("replacement must not fail under contention")
+            );
+        }
+        handle.join().unwrap();
+        assert_eq!(writer.load("mine").len(), transcript.len());
     }
 }

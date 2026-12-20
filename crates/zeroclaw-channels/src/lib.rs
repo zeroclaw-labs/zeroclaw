@@ -1,19 +1,21 @@
 //! Channel implementations and orchestration for messaging platform integrations.
 
-#![allow(
-    clippy::to_string_in_format_args,
-    clippy::useless_format,
-    clippy::explicit_auto_deref
-)]
 #![cfg_attr(feature = "channel-matrix", recursion_limit = "256")]
+// Release builds abort on panic, so a `&text[a..b]` that misses a character
+// boundary ends the daemon. Slice with `get`, `split_once` and friends.
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod allowlist;
-#[cfg(any(feature = "channel-wechat", feature = "whatsapp-web"))]
+// Ungated: the reader-aligned paired-identity writer is now shared by every
+// writer of an `external_peers` grant, including the CLI/API bind core and the
+// Telegram and LINE pairing paths, none of which are wechat/whatsapp-web.
 pub(crate) mod identity_persist;
 pub mod listing;
 pub mod login_events;
 pub mod login_probe;
 pub mod login_relink;
+#[cfg(feature = "channel-telegram")]
+pub(crate) mod model_picker_delivery;
 pub mod orchestrator;
 pub mod paced_channel;
 pub mod util;
@@ -23,8 +25,6 @@ pub mod util;
 pub mod acp_channel;
 pub mod cli;
 pub mod link_enricher;
-pub mod transcription;
-pub mod tts;
 pub mod voice;
 
 // Feature-gated channels
@@ -50,8 +50,6 @@ pub mod git;
 pub mod gmail_push;
 #[cfg(feature = "channel-imessage")]
 pub mod imessage;
-#[cfg(feature = "channel-irc")]
-pub mod irc;
 #[cfg(feature = "channel-lark")]
 pub mod lark;
 #[cfg(feature = "channel-line")]
@@ -80,8 +78,6 @@ pub mod signal;
 pub mod slack;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;
-#[cfg(feature = "channel-twitch")]
-pub mod twitch;
 #[cfg(feature = "channel-twitter")]
 pub mod twitter;
 #[cfg(feature = "channel-voice-call")]

@@ -5,7 +5,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use zeroclaw_api::channel::{Channel, SendMessage};
-use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
 use zeroclaw_config::multi_agent::OutputModality;
 use zeroclaw_config::multi_agent::PeerGroupConfig;
 use zeroclaw_config::policy::{SecurityPolicy, ToolOperation};
@@ -43,6 +43,116 @@ pub struct TurnRoutingEntry {
 /// duration of the loop, and reads it back after the loop completes.
 pub type TurnRoutingHandle = Arc<Mutex<Vec<TurnRoutingEntry>>>;
 
+/// Routing needs a live reply consumer. A registered channel alone is not
+/// evidence that the current task owns a channel turn.
+fn has_turn_routing() -> bool {
+    TURN_ROUTING
+        .try_with(|handle| handle.is_some())
+        .unwrap_or(false)
+}
+
+fn description_for_routing(routing_available: bool) -> &'static str {
+    static ROUTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static BACKGROUND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let (cache, key) = if routing_available {
+        (&ROUTING, "tool-send-via-description-routing")
+    } else {
+        (&BACKGROUND, "tool-send-via-description-background")
+    };
+    cache
+        .get_or_init(|| crate::i18n::get_required_tool_string(key))
+        .as_str()
+}
+
+fn schema_for_routing(routing_available: bool) -> serde_json::Value {
+    let mut schema = json!({
+        "type": "object",
+        "properties": {
+            "target": {
+                "type": "string",
+                "description": crate::i18n::get_required_tool_string("tool-send-via-param-target")
+            },
+            "modality": {
+                "type": "string",
+                "enum": ["text", "voice"],
+                "description": crate::i18n::get_required_tool_string("tool-send-via-param-modality")
+            },
+            "body": {
+                "type": "string",
+                "description": crate::i18n::get_required_tool_string("tool-send-via-param-body")
+            }
+        }
+    });
+    if !routing_available {
+        schema["required"] = json!(["target", "body"]);
+        schema["properties"]["target"]["description"] = json!(
+            crate::i18n::get_required_tool_string("tool-send-via-param-background-target")
+        );
+        schema["properties"]["body"]["description"] = json!(crate::i18n::get_required_tool_string(
+            "tool-send-via-param-background-body"
+        ));
+        schema["properties"]["body"]["minLength"] = json!(1);
+    }
+    schema
+}
+
+fn description_for_current_turn() -> &'static str {
+    description_for_routing(has_turn_routing())
+}
+
+fn schema_for_current_turn() -> serde_json::Value {
+    schema_for_routing(has_turn_routing())
+}
+
+/// Re-project deferred discovery at read time, without changing a catalog shared
+/// by concurrent turns. The send tool remains the owner of its metadata.
+pub(crate) fn contextual_discovery_spec(spec: &ToolSpec) -> Option<ToolSpec> {
+    if spec.name != "send_via" {
+        return None;
+    }
+    let mut current = spec.clone();
+    current.description = description_for_current_turn().to_string();
+    current.parameters = Arc::new(schema_for_current_turn());
+    Some(current)
+}
+
+/// Static routing/modality wording that suggests a `send_via` call. Each entry
+/// is a multiword phrase that, taken whole, requests a destination or delivery
+/// modality — chosen to survive the trait's word-boundary matching contract
+/// without firing on ordinary prose. Deliberately excluded: bare deadline /
+/// style wording like "reply by" ("reply by Friday"), "respond by", "reply in"
+/// ("reply in 5 minutes"), and "reply as" ("reply as soon as you can"), which
+/// carry no routing intent. Live channel and peer-group names are added per
+/// call on top.
+const STATIC_INVOCATION_TRIGGERS: &[&str] = &[
+    "send this to",
+    "send it to",
+    "send that to",
+    "send to my",
+    "forward this to",
+    "forward it to",
+    "redirect to",
+    "reply by voice",
+    "reply by text",
+    "reply via",
+    "by voice",
+    "via voice",
+    "as voice",
+    "voice message",
+    "voice note",
+    "text only",
+    "via email",
+    "email this",
+    "email it",
+    "email me",
+];
+
+/// Dynamic trigger entries shorter than this are dropped. Word-boundary
+/// matching already stops `dev` from firing inside `device`, but very short
+/// names (1–2 characters) collide with too many standalone words to be useful
+/// triggers. Compared by character count, not byte length.
+const MIN_DYNAMIC_TRIGGER_LEN: usize = 3;
+
 /// Agent-callable tool for per-turn output routing and channel fanout.
 pub struct SendViaTool {
     security: Arc<SecurityPolicy>,
@@ -52,6 +162,19 @@ pub struct SendViaTool {
 }
 
 impl SendViaTool {
+    /// Project static channel-prompt metadata. The channel owner knows that
+    /// its real turns install a reply consumer; this does not install a fake
+    /// TURN_ROUTING handle or change execution/discovery for headless tasks.
+    pub fn channel_prompt_spec(spec: &ToolSpec) -> Option<ToolSpec> {
+        if spec.name != "send_via" {
+            return None;
+        }
+        let mut projected = spec.clone();
+        projected.description = description_for_routing(true).to_string();
+        projected.parameters = Arc::new(schema_for_routing(true));
+        Some(projected)
+    }
+
     pub fn new(
         security: Arc<SecurityPolicy>,
         channel_map: PerToolChannelHandle,
@@ -168,51 +291,51 @@ impl Tool for SendViaTool {
     }
 
     fn description(&self) -> &str {
-        "Control where and how this turn's reply is delivered, or send an extra message \
-         to another channel.\n\
-         \n\
-         WHEN TO USE: call this tool at the start of your response whenever the user requests \
-         a specific reply format or destination — e.g. \"reply by text\", \"send as voice\", \
-         \"text only\", \"send to my email\", \"redirect to Discord\". Do not wait for the user \
-         to name the tool; infer intent from natural language just as you would use a weather \
-         tool when asked for the weather.\n\
-         \n\
-         Without `body` (routing instruction — affects this turn's main reply):\n\
-         - `send_via(modality: \"text\")` — reply by text even on a voice-only peer\n\
-         - `send_via(modality: \"voice\")` — reply by voice even on a text-only peer\n\
-         - `send_via(target: \"discord.main\")` — redirect reply to another channel\n\
-         - `send_via(target: \"discord.main\", modality: \"voice\")` — redirect + force modality\n\
-         At least one of `target` or `modality` is required when `body` is absent.\n\
-         \n\
-         With `body` (immediate fanout — main reply still goes to originating channel):\n\
-         - `send_via(target: \"email.default\", body: \"...\")` — send separate content elsewhere\n\
-         `target` is required when `body` is present.\n\
-         \n\
-         `target` must be a channel alias (e.g. `telegram.default`) or a peer group name \
-         the active agent belongs to. `modality` defaults to the peer group's output_modality."
+        description_for_current_turn()
+    }
+
+    fn invocation_triggers(&self) -> Vec<String> {
+        let mut triggers: std::collections::BTreeSet<String> = STATIC_INVOCATION_TRIGGERS
+            .iter()
+            .map(|t| (*t).to_string())
+            .collect();
+
+        // Character count, not byte length: the rule excludes 1–2 *character*
+        // names, and a short multibyte name (e.g. a 1-char CJK alias) has a
+        // byte length >= 3 that a `.len()` check would wrongly admit. Counted
+        // on the ORIGINAL configured name, before lowercasing: Unicode
+        // lowercase can expand one scalar into several (e.g. 'İ' → "i̇"), and
+        // counting afterwards would let an excluded-length name through.
+        let long_enough = |s: &str| s.chars().count() >= MIN_DYNAMIC_TRIGGER_LEN;
+
+        // Live views, mirroring resolve_target: recomputed per call so config
+        // reloads (channels, peer groups) take effect without a registry rebuild.
+        for key in self.channel_map.read().keys() {
+            if let Some((channel_type, alias)) = key.split_once('.') {
+                if long_enough(channel_type) {
+                    triggers.insert(channel_type.to_lowercase());
+                }
+                let alias_lower = alias.to_lowercase();
+                // "default" is an implementation alias, not user wording.
+                if alias_lower != "default" && long_enough(alias) {
+                    triggers.insert(alias_lower);
+                }
+            }
+            if long_enough(key) {
+                triggers.insert(key.to_lowercase());
+            }
+        }
+        for group in (self.agent_peer_groups)().keys() {
+            if long_enough(group) {
+                triggers.insert(group.to_lowercase());
+            }
+        }
+
+        triggers.into_iter().collect()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "target": {
-                    "type": "string",
-                    "description": "Channel alias (e.g. telegram.default) or peer group name. \
-                                    Required when body is present. Optional otherwise (omit = same channel)."
-                },
-                "modality": {
-                    "type": "string",
-                    "enum": ["text", "voice"],
-                    "description": "Delivery modality. Omit to inherit from the peer group's output_modality."
-                },
-                "body": {
-                    "type": "string",
-                    "description": "Message content for an immediate fanout send. \
-                                    Omit to set a routing instruction for the current reply instead."
-                }
-            }
-        })
+        schema_for_current_turn()
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
@@ -330,6 +453,16 @@ impl Tool for SendViaTool {
         }
 
         // ── Routing instruction mode (no body) ───────────────────────────────
+        if !has_turn_routing() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::json(json!({
+                    "status": "rejected",
+                    "reason": crate::i18n::get_required_tool_string("tool-send-via-error-no-active-reply")
+                })),
+                error: None,
+            });
+        }
         if target.is_none() && explicit_modality.is_none() {
             return Ok(ToolResult {
                 success: false,
@@ -380,8 +513,19 @@ impl Tool for SendViaTool {
                 }
             }
         } else {
-            // No target → same channel, use explicit modality (already validated non-None above)
-            (None, explicit_modality.unwrap(), None)
+            // No target → same channel. Keep this branch total even if the
+            // validation above is later rearranged.
+            let Some(modality) = explicit_modality else {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::json(json!({
+                        "status": "rejected",
+                        "reason": "modality is required when target and body are absent"
+                    })),
+                    error: None,
+                });
+            };
+            (None, modality, None)
         };
 
         let entry = TurnRoutingEntry {
@@ -530,6 +674,219 @@ mod tests {
             output_modality: OutputModality::Text,
             ..PeerGroupConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn background_schema_requires_content_but_channel_turn_keeps_routing() {
+        let (tool, routing) = make_tool(vec![], HashMap::new());
+        let assert_background = || {
+            assert_eq!(
+                tool.inner.parameters_schema()["required"],
+                json!(["target", "body"])
+            );
+            assert!(tool.inner.description().contains("non-empty `body`"));
+        };
+        assert_background();
+        TURN_ROUTING
+            .scope(None, async { assert_background() })
+            .await;
+        TURN_ROUTING
+            .scope(Some(routing), async {
+                assert!(tool.inner.parameters_schema().get("required").is_none());
+                assert!(tool.inner.description().contains("routing instruction"));
+            })
+            .await;
+        assert_background();
+    }
+
+    #[tokio::test]
+    async fn background_missing_content_is_rejected_without_sending() {
+        let ch = Arc::new(StubChannel::new("telegram"));
+        let sent = Arc::clone(&ch.sent);
+        let groups = HashMap::from([(
+            "notifications".into(),
+            pg_with_peers("telegram", &["operator"], &["@recipient"]),
+        )]);
+        let (tool, _) = make_tool(vec![("telegram.default", ch)], groups);
+        for body in [serde_json::Value::Null, json!(""), json!("   ")] {
+            let result = tool
+                .inner
+                .execute(json!({"target": "notifications", "body": body}))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            assert!(result.output.contains("non-empty `body`"));
+            assert!(sent.read().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn background_send_starts_conversation_without_inbound_turn() {
+        let ch = Arc::new(StubChannel::new("telegram"));
+        let sent = Arc::clone(&ch.sent);
+        let groups = HashMap::from([(
+            "notifications".into(),
+            pg_with_peers("telegram", &["operator"], &["@recipient"]),
+        )]);
+        let (tool, _) = make_tool(vec![("telegram.default", ch)], groups);
+        // Bypass TestTool's channel-turn wrapper: no routing scope exists.
+        let result = tool
+            .inner
+            .execute(json!({
+                "target": "notifications", "body": "Scheduled notification"
+            }))
+            .await
+            .unwrap();
+        assert!(result.success);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["mode"], "immediate");
+        assert_eq!(output["status"], "ok");
+        assert_eq!(sent.read().len(), 1);
+        assert_eq!(sent.read()[0].recipient, "@recipient");
+
+        let denied = tool
+            .inner
+            .execute(json!({
+                "target": "unconfigured", "body": "Must not send"
+            }))
+            .await
+            .unwrap();
+        assert!(!denied.success);
+        assert_eq!(sent.read().len(), 1);
+    }
+
+    #[test]
+    fn invocation_triggers_combine_static_and_live_names() {
+        let (tool, _routing) = make_tool(
+            vec![
+                ("telegram.default", Arc::new(StubChannel::new("telegram"))),
+                ("email.work", Arc::new(StubChannel::new("email"))),
+            ],
+            HashMap::from([("Family".to_string(), pg("telegram", &["ana"]))]),
+        );
+        let triggers = tool.inner.invocation_triggers();
+        let has = |t: &str| triggers.iter().any(|x| x == t);
+
+        // Static routing/modality wording.
+        assert!(has("send it to"));
+        assert!(has("via voice"));
+        // Channel types, full keys, and non-default aliases.
+        assert!(has("telegram"));
+        assert!(has("telegram.default"));
+        assert!(has("email"));
+        assert!(has("email.work"));
+        assert!(has("work"));
+        // Peer-group names, lowercased.
+        assert!(has("family"));
+        // The implementation alias never becomes a bare trigger word.
+        assert!(!has("default"));
+        // Deadline / style wording that carries no routing intent must NOT be
+        // a trigger (would false-positive under the matching contract on
+        // "reply by Friday", "respond by noon", "reply as soon as you can").
+        for prose in [
+            "reply by",
+            "respond by",
+            "reply in",
+            "reply as",
+            "deliver to",
+        ] {
+            assert!(
+                !has(prose),
+                "ambiguous phrase must not be a trigger: {prose}"
+            );
+        }
+        // Everything is lowercase: the scan contract is case-insensitive
+        // matching against a lowercased message.
+        assert!(triggers.iter().all(|t| t == &t.to_lowercase()));
+        // Under word-boundary matching (zeroclaw_api::tool::
+        // invocation_trigger_matches), a short channel type like "email" is a
+        // safe whole-word trigger and must not be dropped for length.
+        assert!(has("email"));
+    }
+
+    #[test]
+    fn invocation_triggers_follow_live_config_changes() {
+        let map: PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        let groups: Arc<parking_lot::RwLock<HashMap<String, PeerGroupConfig>>> =
+            Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        let resolver: AgentPeerGroupResolver = {
+            let groups = Arc::clone(&groups);
+            Arc::new(move || groups.read().clone())
+        };
+        let tool = SendViaTool::new(
+            Arc::new(SecurityPolicy::default()),
+            Arc::clone(&map),
+            resolver,
+        );
+
+        let before = tool.invocation_triggers();
+        assert!(!before.iter().any(|t| t == "family"));
+        assert!(!before.iter().any(|t| t == "discord"));
+
+        map.write().insert(
+            "discord.main".to_string(),
+            Arc::new(StubChannel::new("discord")) as Arc<dyn Channel>,
+        );
+        groups
+            .write()
+            .insert("family".to_string(), pg("discord", &["ana"]));
+
+        let after = tool.invocation_triggers();
+        assert!(after.iter().any(|t| t == "discord"));
+        assert!(after.iter().any(|t| t == "main"));
+        assert!(after.iter().any(|t| t == "family"));
+    }
+
+    #[test]
+    fn short_multibyte_names_are_excluded_by_character_count() {
+        // A one-character CJK peer-group name is 3 bytes but 1 character; the
+        // min-length rule excludes 1–2 character names, so it must not become
+        // a trigger (a byte-length check would wrongly admit it). A
+        // three-character CJK name clears the rule.
+        let (tool, _routing) = make_tool(
+            vec![("telegram.default", Arc::new(StubChannel::new("telegram")))],
+            HashMap::from([
+                ("東".to_string(), pg("telegram", &["ana"])),
+                ("東京都".to_string(), pg("telegram", &["ana"])),
+            ]),
+        );
+        let triggers = tool.inner.invocation_triggers();
+        assert!(!triggers.iter().any(|t| t == "東"));
+        assert!(triggers.iter().any(|t| t == "東京都"));
+    }
+
+    #[test]
+    fn name_length_is_counted_before_lowercase_expansion() {
+        // Unicode lowercase can expand a scalar: 'İ' (U+0130) lowercases to
+        // "i\u{307}" (two scalars). A two-character configured name like "İs"
+        // becomes three scalars after lowercasing, so a post-lowercase count
+        // would wrongly admit a name the 1–2 character rule excludes. The
+        // floor must be applied to the original configured name.
+        let name = "İs";
+        assert_eq!(name.chars().count(), 2);
+        assert!(name.to_lowercase().chars().count() >= MIN_DYNAMIC_TRIGGER_LEN);
+
+        let (tool, _routing) = make_tool(
+            vec![("telegram.default", Arc::new(StubChannel::new("telegram")))],
+            HashMap::from([(name.to_string(), pg("telegram", &["ana"]))]),
+        );
+        let triggers = tool.inner.invocation_triggers();
+        assert!(
+            !triggers.iter().any(|t| t == &name.to_lowercase()),
+            "case-expanding two-character name must stay excluded; got {triggers:?}"
+        );
+
+        // A three-character name containing the same expanding scalar still
+        // clears the rule and lands lowercased.
+        let (tool, _routing) = make_tool(
+            vec![("telegram.default", Arc::new(StubChannel::new("telegram")))],
+            HashMap::from([("İst".to_string(), pg("telegram", &["ana"]))]),
+        );
+        let triggers = tool.inner.invocation_triggers();
+        assert!(
+            triggers.iter().any(|t| t == &"İst".to_lowercase()),
+            "three-character name must remain a trigger after lowercasing"
+        );
     }
 
     fn pg_with_peers(channel: &str, agents: &[&str], peers: &[&str]) -> PeerGroupConfig {

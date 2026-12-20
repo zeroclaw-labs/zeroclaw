@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/insta
 
 </div>
 
-The [canonical installation paths](../getting-started/quickstart.md#install) explain the fast and guided routes, source fallback, app selection, PATH handoff, and the next Quickstart step.
+The [canonical installation paths](../getting-started/quickstart.md#install) explain the fast and guided routes, explicit source builds, app selection, PATH handoff, and the next Quickstart step.
 
 ### Homebrew
 
@@ -60,7 +60,7 @@ Most features work with a stock macOS install. Optional extras:
 |---|---|
 | Docs translation | `brew install gettext` |
 | Browser tool | Playwright pulls Chromium automatically on first use |
-| Hardware | No native GPIO on macOS; use a USB peripheral like Aardvark. See [Hardware → Aardvark](../hardware/aardvark.md) |
+| Hardware | No native GPIO on macOS; use a USB-attached board. See [Hardware](../hardware/index.md) |
 | iMessage channel | Requires macOS 11+. See [Channels → Other chat platforms](../channels/chat-others.md) |
 
 ## Running as a service
@@ -107,6 +107,16 @@ Both methods produce the same end state, a loaded LaunchAgent that starts on log
 Full details: [Service management](./service.md).
 
 ## Update
+
+Standard release updates carry the native adapters for both minimal and full
+tool settings. Full stays the default for new and existing installations,
+including configurations without `[tools]`. Minimal, eleven tools in Chat and
+eight in Code/ACP, is opt-in through `optional = []`. Explicit selections are
+preserved; named entries select individual extras. Full preserves existing
+integration prerequisites and
+permission gates. Plain Cargo-default source builds, including a Homebrew formula
+that uses only those defaults, can still omit adapters. See
+[minimal/full tools and build recovery](../tools/overview.md#builds-and-upgrade-path).
 
 Re-run the installer, it detects the existing install and upgrades in place:
 
@@ -189,7 +199,7 @@ rm -rf ~/.zeroclaw ~/.config/zeroclaw
 
 - **Homebrew config path mismatch.** The `brew services` daemon reads config from `$HOMEBREW_PREFIX/var/zeroclaw/`, not `~/.zeroclaw/`. If your service is reading stale config, check which one the daemon sees and set `ZEROCLAW_WORKSPACE` accordingly.
 - **First launch of the browser tool** downloads Chromium (~150 MB) via Playwright.
-- **Apple Silicon and Intel:** the bootstrap script detects the architecture and uses a matching prebuilt release artifact when one is available. If the release has no matching artifact, it falls back to a source build. Homebrew selects the appropriate package for the host.
+- **Apple Silicon and Intel:** the bootstrap script detects the architecture and uses a matching prebuilt release artifact when one is available. If the release has no matching artifact, the installer stops. Use `--source` to compile locally. Homebrew selects the appropriate package for the host.
 
 ## Next
 

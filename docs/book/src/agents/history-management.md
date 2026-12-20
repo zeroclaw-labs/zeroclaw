@@ -7,25 +7,25 @@ on different representations:
 1. **Token-budget trimming** acts on the provider-facing `ChatMessage` working
    history and drops oldest whole turns until the estimated context fits the
    token budget.
-2. **Structured message-count trimming** mutates `Agent::history`
-   (`ConversationMessage`) used by RPC, gateway, and ACP `Agent` turns when it
-   exceeds the structured agent's effective message cap. Daemon channel loops
-   that call the legacy `agent::run` path use the separate raw-message cap
-   described below.
+2. **Whole-turn retention** applies the runtime profile's configured history
+   limit to structured `Agent::history` (`ConversationMessage`) and the
+   provider-facing `ChatMessage` history used by the legacy agent loop.
 
-Token-budget trimming and the structured message-count limit retain turns
-atomically. A turn starts at a real user message and includes the assistant
-response and any tool calls and tool results before the next user message.
-Trimming therefore does not split a tool call from its result.
+Both limits retain turns atomically. A turn starts at a real user message and
+includes the assistant response and any tool calls and tool results before the
+next user message. Trimming therefore does not split a tool call from its
+result. A user message whose text happens to begin with `[Tool results]` is
+treated as part of the turn before it, not as a new turn.
 
 ## Whole-turn retention
 
-`history_trim::trim_to_recent_turns` enforces the token budget, while
-`history_trim::trim_conversation_to_recent_turns` enforces the structured
-message-count limit. Each keeps the newest complete turn even when that turn by
-itself exceeds the relevant limit. This is intentional: preserving a complete
-current turn is safer than satisfying a numeric cap by dropping its newest
-messages or breaking a tool exchange.
+`history_trim::trim_to_recent_turns` enforces the token budget.
+`history_trim::trim_to_recent_turn_count` and
+`history_trim::trim_conversation_to_recent_turns` enforce the configured turn
+limit for the two history representations. Each keeps the newest complete turn
+even when the configured value is `0`. This is intentional: preserving a
+complete current turn is safer than dropping its newest messages or breaking a
+tool exchange.
 
 Leading system messages are retained. When no trim is needed, message order and
 shape are left unchanged.
@@ -34,59 +34,224 @@ shape are left unchanged.
 
 The token budget comes from `ResolvedRuntime::effective_context_budget()`:
 
+- Existing profiles retain the historical 32,000-token budget when neither
+  `max_context_tokens` nor `context_compact_ratio` is set, capped by the
+  selected model's configured capacity when that capacity is smaller.
+- `max_context_tokens` remains an absolute budget. An explicit value of `0`
+  disables proactive token-budget trimming.
+- Setting `context_compact_ratio` opts into a model-relative budget: the
+  selected provider alias/model's `context_window` (or a 32,000 fallback when
+  its capacity is unknown) multiplied by the ratio. Values outside `(0.0, 1.0]`
+  are treated as unset. When both settings are present, `max_context_tokens`
+  is a downward cap on the ratio-derived budget.
 - When `history_pruning.enabled` is set with a positive
-  `history_pruning.max_tokens`, the budget is the lower of that value and
-  `max_context_tokens`.
-- Otherwise the budget is `max_context_tokens`.
+  `history_pruning.max_tokens`, that value pulls the budget down (never up),
+  letting operators trim earlier.
+- Every positive effective budget is capped by the selected model's
+  *configured* capacity. The 32,000 fallback is a compatibility stub, not
+  model truth: when the provider profile declares no `context_window` and the
+  runtime profile sets a positive `max_context_tokens`, that budget is honored
+  and also becomes the window operand (so a ratio applies to it) instead of
+  being clamped down to 32,000. The explicit zero sentinel remains zero and
+  continues to disable proactive trimming.
+
+The effective budget is a proactive trimming target, not a hard request limit.
+After dropping all eligible older turns, the runtime retains the newest complete
+turn even if it remains above that target. It sends the request when the prepared
+messages, images, hooks, and tool schemas fit the resolved model context window.
+A request that still exceeds that capacity fails before provider dispatch; raising
+the proactive target alone cannot make it fit. This capacity check also applies
+when proactive trimming is disabled (`max_context_tokens = 0`) and to the final
+summary request after the tool iteration limit is reached.
+
+Capacity and budget are resolved together for the active provider/model route.
+Classifier hints and explicit session switches use the same route selection as
+provider dispatch, so the next model call, proactive trim, overflow diagnostic,
+cost attribution, and client context meter use the selected provider/model and
+its resolved pair. If the selected model does not match the model configured on
+that provider profile, capacity is treated as unknown instead of borrowing the
+profile's metadata for a different model. The internal 32,000 compatibility
+fallback remains available for safety calculations, but wire clients receive no
+`model_context_window` value for an unknown capacity.
 
 Token counts are estimated by `history::estimate_history_tokens`: roughly four
 characters per token plus four framing tokens per message. This is a heuristic,
-not a provider tokenizer.
+not a provider tokenizer. Loadable `[IMAGE:...]` markers are charged a fixed
+per-image cost only in messages whose images are dispatched: user turns and the
+tool results of the current user turn. A tool result's images are the
+attachments the tool declared, not marker text in its output. Older tool
+results are priced as their message bytes, and system and
+assistant text is priced as text.
 
-Token-budget trimming runs before the first provider call of a turn when
-history already exceeds the effective budget and at provider-call boundaries
-between tool-loop iterations, including reactively when a provider reports that
-the context window was exceeded. It retains whole turns, so it never splits a
+Proactive token-budget trimming runs before the first provider call of a turn
+when history already exceeds the effective budget and at provider-call
+boundaries between tool-loop iterations. If a provider reports a context-window
+overflow, the existing reactive recovery path retries after trimming to two
+thirds of the current estimated history size. It does not derive a new recovery
+target from model capacity. Both paths retain whole turns, so neither splits a
 tool exchange.
 
-## Structured message-count limit
+## Whole-turn limit
 
-`max_history_messages` is the configured value in the agent's runtime profile.
-An explicitly configured value is authoritative for both the legacy raw path
-and structured agent history, including `0`. Because structured trimming always
-retains the newest whole turn, a value of `0` removes older turns but does not
-erase the current turn.
+`max_history_messages` is the legacy name of the history setting in an agent's
+runtime profile. In structured agents and the legacy agent loop, its unit is a
+complete user turn rather than an individual message row. Tool calls and tool
+results remain part of their surrounding turn and do not consume independent
+slots.
 
-When `max_history_messages` is omitted, the legacy raw cap remains `50`. The
-structured agent's effective cap is derived from the tool-loop allowance:
+The default is `50` turns. An explicitly configured value is authoritative,
+including `0`; the newest complete turn is still retained. The field name is
+kept for schema compatibility and can be renamed in a future schema version.
 
-```text
-max(50, 2 * max_tool_iterations + 2)
-```
-
-Each tool iteration can add a tool call and a tool result; the extra two slots
-cover the user message and final assistant response. With the default
-`max_tool_iterations = 10`, the derived limit remains `50`.
+Channel sender caches remain a separate exception: they count individual
+message rows and preserve their existing `0`-means-default behavior.
 
 ## Visible trimming
 
-Whenever token-budget trimming or the structured message-count limit drops
-older turns, the runtime:
+Whenever token-budget trimming or the whole-turn limit drops older turns, the
+runtime:
 
 1. Inserts a breadcrumb before the first retained turn so the model knows that
    earlier context was omitted.
 2. Emits `HistoryTrimmed` with the number of dropped messages, retained turns,
-   and a reason identifying the token budget or message limit.
+   and a reason identifying the token budget or turn limit.
 
 The event is surfaced through the active client transport and through the
 observer path used by dashboards and event subscribers. Trimming is therefore
 not log-only and is not silent to either the model or connected clients.
 
-The legacy `agent::run` path in `loop_.rs` is an unchanged exception. Its raw
-`ChatMessage` cap in `history::trim_history` remains message-level and reports
-trimming through logs only, without the breadcrumb or `HistoryTrimmed` event.
-This path serves interactive use as well as one-shot and non-interactive daemon,
-cron, subagent, and SOP callers.
+### Client context in the breadcrumb
+
+A chat message on the gateway's operator WebSocket (`/ws/chat` with the paired
+operator token) may carry an optional `trim_context` string next to `content`:
+
+```json
+{"type": "message", "content": "…", "trim_context": "Sources read so far: …"}
+```
+
+If that turn trims history, the breadcrumb carries the text after its notice,
+so it stays in front of the model for the rest of the turn and for later turns,
+including a trim that happens between two tool calls of the same turn. A later
+trim in a turn that sends `trim_context` replaces the text in the existing
+breadcrumb. A turn without it leaves the breadcrumb as it is. The text is
+stored with the breadcrumb in the session history.
+
+A [summary compaction](#summary-compaction) counts as a trim here. Its summary
+takes the breadcrumb's place and the text follows it: the text this turn sent,
+or else the text the breadcrumb already carried. The text is not part of what
+the summarizer reads. Beside a summary, a `</summary>` in the text is written as
+`&lt;/summary>`, because that marker ends the summary.
+
+Nothing is added to requests until a trim happens. The trim has already changed
+the start of the request at that point, so the text costs no extra prompt-cache
+miss. The client owns the text, and it is treated like the user's own message
+content. The field is limited to 16 KiB. A value that is not a string, or that is
+too large, is rejected with `INVALID_TRIM_CONTEXT` or `TRIM_CONTEXT_TOO_LARGE`,
+and the turn does not run. A message sent while a turn is running steers that
+turn; it does not change the turn's `trim_context`.
+
+The text counts toward the token budget like the rest of the breadcrumb. When
+only the newest turn is left, a large `trim_context` can push that request over
+the model's context window, and the turn then fails as an oversized newest turn
+does today. Keep the text well below the window.
+
+The text stays in the client's own conversation. Delegated agents, subagents,
+SOP steps run by another agent and other separate agent runs started during the
+turn write their own plain breadcrumb. An SOP step the same agent runs on the
+conversation itself keeps the text. A signed-in dashboard chat runs through the
+core, which has no breadcrumb context, so it refuses a non-blank value with
+`TRIM_CONTEXT_UNSUPPORTED`. On both sockets an absent, null or blank value means
+no context.
+
+The legacy `agent::run` path in `loop_.rs` reports count-based trimming through
+logs only, without the breadcrumb or `HistoryTrimmed` event. This path serves
+interactive use as well as one-shot and non-interactive daemon, cron, subagent,
+and SOP callers.
+
+## Summary compaction
+
+With `context_compression.enabled = true` in the runtime profile, the oldest
+turns are summarized instead of dropped. After a turn's final answer, if the
+provider-reported input tokens (or the estimate, whichever is larger; the
+estimate alone when the response carries no usage) reach `threshold_ratio` of
+the token budget, the runtime:
+
+1. Keeps the newest turns that fit within 80% of that threshold, after reserving
+   room for the system prompt, tool schemas and the summary. The newest turn is
+   always kept. When the provider reports more tokens than the estimate, the
+   kept tail shrinks in proportion.
+2. Sends the older whole turns to the turn's own model as a plain-text
+   transcript, with no tool definitions, so every provider accepts it. Tool
+   results are cut to `tool_result_retrim_chars`, and the transcript is limited
+   to its newest `source_max_chars`. The summarizer is told to treat the
+   transcript as data, not instructions.
+3. Replaces those turns with one summary row in the breadcrumb slot. A later
+   compaction passes the existing summary back as `<previous-summary>` so the
+   model updates it rather than starting over; there is never more than one
+   summary row. The summary is capped at `summary_max_chars`.
+4. Emits `HistoryTrimmed` with the summarized reason.
+
+The summary call is metered and budget-gated like any other model call, honors
+turn cancellation, and gives up after `timeout_secs` (`0` disables the
+deadline). If it fails, times out, is cancelled or returns nothing, history is
+left unchanged and the regular token-budget trim runs as before. That trim
+always runs after compaction and remains the hard bound.
+
+When the token budget is `0`, the threshold applies to the model's configured
+context window; with an unknown window compaction does not run.
+
+Compaction applies to structured agent sessions and the interactive CLI, which
+both keep the rewritten history for the next turn. Channel conversations,
+one-shot runs and other callers rebuild history from their own stores, so they
+keep whole-turn trimming only. `protect_first_n`, `protect_last_n`,
+`max_passes`, `summary_provider`, `identifier_policy` and
+`tool_result_trim_exempt` are not read; setting them produces a
+`context_compression_unsupported` warning.
+
+## Tool context retention
+
+`keep_tool_context_turns` (runtime profile, default `2`) is the number of
+completed turns before the running one whose tool-call and tool-result rows are
+still sent to the model. Every older turn is sent as its user prompt and its
+closing assistant reply, so the model still sees what was asked and what was
+answered without the raw tool output, and user and assistant rows keep
+alternating on every provider. A turn that no reply closed (it ended on a call
+or a result) is sent as its prompt and one
+`[Tool exchange: N tool call(s) — results collapsed]` summary row, so the model
+sees that calls were made rather than a prompt answered by nothing. The running
+turn is always sent whole because the model needs its own results, so `0` keeps
+tool context for the running turn only; the local-model preset's `1` keeps it
+for one prior turn as well, and the `unbounded` preset uses `8`.
+
+This is a request-time bound, not a transcript edit. The tool loop builds each
+provider request from a collapsed copy; the working history and every store an
+owner persists from it (channel sender cache, ACP transcript, CLI session file)
+keep all their rows, so raising the value later shows older tool rows again. The
+summary row is the pruning marker the providers already recognise, and it only
+ever follows a user prompt, so no route sees two assistant rows in a row.
+
+A turn collapses as a unit, in both native (`role=tool`) and prompt-mode
+(`[Tool results]` carrier) shapes, so no orphan call or result is created. A
+turn that ended on a call or a result keeps only its prompt and the summary. An
+assistant row counts as a tool-call carrier when it names a tool the loop can
+execute, the same test the loop applies before it runs a call, so an interrupted
+exchange (a call whose results never arrived) is still summarised; a reply whose
+JSON merely contains a `tool_calls` array naming no such tool, such as a quoted
+API trace, executed nothing and is kept whole as the turn's reply.
+Leading system messages and the trim breadcrumb are copied through. Rows the
+loop itself appends inside a turn belong to the turn they interrupt and do not
+open a new one for retention: its mid-turn feedback row (`[Tool call parse
+error]`, user-role because no tool call id exists to attach it to) and the
+prompt of each live SOP step (`[SOP: …]`), so a caller that resumes after its
+steps still sends the tool round that opened its turn. Two loops that run on the
+caller's own history as part of the caller's turn never collapse: live SOP steps
+and the skill-review fork, since each step or review prompt is a user row and
+the caller's turn would otherwise look older from inside them. The first request of a turn that collapses anything logs a `Tool
+context collapsed` record with the row and turn counts; no `HistoryTrimmed`
+event is emitted because no turn is lost.
+
+On channels the same key also decides whether the current turn's tool rows are
+persisted into the sender cache at all (`0` skips them).
 
 ## Pairing safety
 
@@ -99,3 +264,30 @@ Tool-result length limits are separate. `max_tool_result_chars` bounds an
 individual result when it is recorded; it does not trim conversation history.
 Provider-side context enforcement is also separate, though a provider overflow
 can trigger the runtime's reactive token-budget trim.
+
+## Settings with no effect
+
+These runtime profile settings are accepted for compatibility but nothing in
+the runtime reads them, so changing them does not change what is sent to the
+model:
+
+| Setting | Status |
+|---|---|
+| `history_pruning.keep_recent` | No effect. No runtime path reads it. |
+| `history_pruning.collapse_tool_results` | No effect. No runtime path reads it. Use `keep_tool_context_turns` to control how much tool output older turns carry. |
+| `context_compression.protect_first_n`, `protect_last_n`, `max_passes`, `identifier_policy`, `tool_result_trim_exempt` | No effect. [Summary compaction](#summary-compaction) does not read them. |
+
+`history_pruning.enabled` and `history_pruning.max_tokens` are not in this list:
+together they can lower the token budget, as described in
+[Token budget](#token-budget). To bound context, use `max_context_tokens`,
+`context_compact_ratio`, `max_history_messages`, and `keep_tool_context_turns`.
+
+`context_compression.summary_provider` is not in this list. Summary compaction
+does not read it either, but it selects the provider that writes dashboard
+conversation titles for an agent that sets no `summary_provider` of its own.
+
+Config validation reports a `context_compression_unsupported` warning for each
+of those five `context_compression` fields, and for `summary_provider`, that a
+profile sets to a non-default value. Enabling summary compaction does not
+produce it. The warning is logged when the config loads and returned to
+dashboard callers. The two `history_pruning` settings above produce no warning.

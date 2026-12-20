@@ -1,20 +1,93 @@
 //! REST API handlers for the web dashboard.
 //! All `/api/*` routes require bearer token authentication (PairingGuard).
 
-use super::AppState;
+use super::{AppState, GW_SESSION_PREFIX, gateway_cancel_key, gateway_session_key};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::Duration;
 use zeroclaw_config::schema::{ChannelAliasInfo, Config};
+use zeroclaw_infra::session_backend::StaleSettlement;
 use zeroclaw_memory::MemoryEntry;
 
 const MEMORY_API_CONTENT_MAX_CHARS: usize = 4096;
+#[cfg(not(test))]
+const OPENROUTER_CREDITS_URL: &str = "https://openrouter.ai/api/v1/credits";
+
+// Per-test upstream injection reaches the public HTTP handler without adding
+// a production URL setting, global mutable test state or an auth bypass.
+#[cfg(test)]
+tokio::task_local! {
+    static OPENROUTER_CREDITS_TEST_URL: String;
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub struct OpenRouterCreditsResponse {
+    pub provider_alias: String,
+    pub total_credits: f64,
+    pub total_usage: f64,
+    pub remaining_credits: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterCreditsEnvelope {
+    data: OpenRouterCreditsData,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterCreditsData {
+    total_credits: f64,
+    total_usage: f64,
+}
+
+fn active_openrouter_management_key(config: &Config) -> Option<(String, String)> {
+    let mut agents: Vec<_> = config.agents.iter().collect();
+    agents.sort_by_key(|(left, _)| *left);
+
+    agents.into_iter().find_map(|(_, agent)| {
+        if !agent.enabled {
+            return None;
+        }
+        let (family, alias) = agent.model_provider.as_str().split_once('.')?;
+        if family != "openrouter" {
+            return None;
+        }
+        let provider = config.providers.models.openrouter.get(alias)?;
+        if !provider.credit_balance_enabled {
+            return None;
+        }
+        provider
+            .base
+            .api_key
+            .as_deref()
+            .filter(|key| !key.is_empty())?;
+        provider
+            .management_api_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .map(|key| (alias.to_owned(), key.to_owned()))
+    })
+}
+
+fn openrouter_credits_client(
+    proxy: &zeroclaw_config::schema::ProxyConfig,
+) -> anyhow::Result<reqwest::Client> {
+    proxy
+        .try_apply_to_reqwest_builder(
+            reqwest::Client::builder().timeout(Duration::from_secs(5)),
+            "model_provider.openrouter",
+        )?
+        .build()
+        .map_err(Into::into)
+}
 
 fn integration_entry_json(
-    entry: &zeroclaw_runtime::integrations::IntegrationEntry,
+    entry: &zeroclaw_providers::integrations::IntegrationEntry,
 ) -> serde_json::Value {
     serde_json::json!({
         "name": &entry.name,
@@ -22,6 +95,9 @@ fn integration_entry_json(
         "category": entry.category,
         "category_label": entry.category.label(),
         "status": entry.status,
+        // Canonical config map key (provider family key / ChannelsConfig map
+        // key) for deep links; null when the entry has no config section.
+        "key": &entry.key,
     })
 }
 
@@ -48,6 +124,12 @@ pub(crate) fn require_auth(
     // Defense-in-depth: reject empty tokens explicitly so a future
     // refactor of is_authenticated cannot accidentally treat "" as valid.
     if token.is_empty() {
+        // No bearer: a signed-in dashboard session may stand in for one,
+        // as classified by the session layer for this request. Only an
+        // administrator session is operator-equivalent.
+        if let Some(caller) = crate::dashboard_session::current_caller() {
+            return caller.admit_operator();
+        }
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
@@ -121,6 +203,10 @@ pub struct CronAddBody {
     pub job_type: Option<String>,
     pub prompt: Option<String>,
     pub delivery: Option<zeroclaw_runtime::cron::DeliveryConfig>,
+    /// Agent session context: `"isolated"` (default) or `"main"`. For agent jobs,
+    /// a present value that is not one of those two names is rejected; omitted
+    /// keeps the isolated default. Same contract as the `cron_add` tool. Shell
+    /// jobs ignore this field.
     pub session_target: Option<String>,
     pub model: Option<String>,
     pub allowed_tools: Option<Vec<String>>,
@@ -227,10 +313,82 @@ pub struct SessionMessagePostBody {
 
 // ── Handlers ────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub struct StatusNodes {
+    pub connected: Vec<String>,
+    pub mdns_peers: Vec<crate::nodes::mdns::MdnsPeerSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub struct StatusResponse {
+    pub version: String,
+    /// Dotted `<type>.<alias>` of the resolved model provider, or `null` when none is configured.
+    /// The unqualified provider name is reserved; this field is always qualified.
+    pub model_provider: Option<String>,
+    pub model: String,
+    /// Resolved model temperature, or `null` when no temperature is configured.
+    pub temperature: Option<f64>,
+    pub uptime_seconds: u64,
+    /// RFC 3339 UTC wall-clock time when the daemon started.
+    pub daemon_started_at: String,
+    pub gateway_port: u16,
+    pub locale: String,
+    pub memory_backend: String,
+    pub paired: bool,
+    pub channels: BTreeMap<String, bool>,
+    pub nodes: StatusNodes,
+    pub health: zeroclaw_runtime::health::HealthSnapshot,
+    /// Configured agent alias used for per-agent resolution, or `null` for the install-wide view.
+    pub agent_alias: Option<String>,
+    /// Self-process resource snapshot; unsupported hosts report zero memory and a null CPU value.
+    pub process: zeroclaw_runtime::process_stats::ProcessStats,
+    /// Whether the gateway polls for newer releases and shows an update indicator.
+    pub check_updates: bool,
+    /// Whether browser-triggered self-upgrade is enabled.
+    pub allow_self_upgrade: bool,
+    /// How the daemon is restarted after an upgrade: supervised, desktop_supervised,
+    /// self-respawn, or manual.
+    pub restart_mode: crate::version::RestartMode,
+    /// Operator-facing command or instruction for completing an upgrade restart.
+    pub restart_hint: String,
+}
+
 /// Query parameters for `GET /api/status`. Pass `?agent=<alias>` to
 /// have `model_provider`, `model`, `temperature`, and `memory_backend`
 /// reflect that specific agent's resolved config; omit it for the
 /// install-wide summary.
+/// The model a configured agent answers with, as the status page reports
+/// it.
+#[derive(Debug, Default)]
+pub(crate) struct AgentModel {
+    pub(crate) provider_ref: Option<String>,
+    pub(crate) model: String,
+    pub(crate) temperature: Option<f64>,
+}
+
+/// [`AgentModel`] for `alias`, or `None` when no such agent is configured.
+pub(crate) fn agent_model(config: &Config, alias: &str) -> Option<AgentModel> {
+    let agent = config.agent(alias)?;
+    let provider_ref = if agent.model_provider.is_empty() {
+        None
+    } else {
+        Some(agent.model_provider.as_str().to_string())
+    };
+    let resolved = config.resolved_model_provider_for_agent(alias);
+    let model = resolved
+        .as_ref()
+        .and_then(|(_, _, cfg)| cfg.model.clone())
+        .unwrap_or_default();
+    let temperature = resolved.as_ref().and_then(|(_, _, cfg)| cfg.temperature);
+    Some(AgentModel {
+        provider_ref,
+        model,
+        temperature,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 pub struct StatusQuery {
     #[serde(default)]
@@ -252,10 +410,10 @@ pub async fn handle_api_status(
 
     // Per-alias map keyed by composite `<type>.<alias>`. Every
     // populated `[channels.<type>.<alias>]` is a separate dashboard row.
-    let mut channels = serde_json::Map::new();
+    let mut channels = BTreeMap::new();
     for info in config.channels_by_alias() {
         let composite = format!("{}.{}", info.channel_type, info.alias);
-        channels.insert(composite, serde_json::Value::Bool(true));
+        channels.insert(composite, true);
     }
 
     let locale = config
@@ -272,24 +430,16 @@ pub async fn handle_api_status(
     let agent_alias = query.agent.as_deref().filter(|s| !s.trim().is_empty());
     let (model_provider, model, temperature, memory_backend) =
         match agent_alias.and_then(|alias| config.agent(alias).map(|a| (alias, a))) {
-            Some((alias, agent)) => {
-                let provider_ref = if agent.model_provider.is_empty() {
-                    None
-                } else {
-                    Some(agent.model_provider.as_str().to_string())
-                };
-                let resolved = config.resolved_model_provider_for_agent(alias);
-                let model = resolved
-                    .as_ref()
-                    .and_then(|(_, _, cfg)| cfg.model.clone())
-                    .unwrap_or_default();
-                let temperature: Option<f64> =
-                    resolved.as_ref().and_then(|(_, _, cfg)| cfg.temperature);
-                let backend_kind = agent.memory.backend;
-                let backend = serde_json::to_value(backend_kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_else(|| format!("{backend_kind:?}").to_lowercase());
+            Some((alias, _)) => {
+                let AgentModel {
+                    provider_ref,
+                    model,
+                    temperature,
+                } = agent_model(&config, alias).unwrap_or_default();
+                // Report the effective backend, not the per-agent selector:
+                // only markdown and none override the install-wide
+                // `[memory].backend`.
+                let backend = zeroclaw_memory::configured_memory_backend(&config, Some(alias));
                 (provider_ref, model, temperature, backend)
             }
             None => (
@@ -311,30 +461,30 @@ pub async fn handle_api_status(
     // the upgrade button, and which restart command to show afterwards.
     let restart = crate::version::detect_restart();
 
-    let body = serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "model_provider": model_provider,
-        "model": model,
-        "temperature": temperature,
-        "uptime_seconds": health.uptime_seconds,
-        "daemon_started_at": zeroclaw_runtime::health::daemon_started_at(),
-        "gateway_port": config.gateway.port,
-        "locale": locale,
-        "memory_backend": memory_backend,
-        "paired": state.pairing.is_paired(),
-        "channels": channels,
-        "nodes": {
-            "connected": state.node_registry.node_ids(),
-            "mdns_peers": state.mdns_peer_registry.snapshots(),
+    let body = StatusResponse {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        model_provider,
+        model,
+        temperature,
+        uptime_seconds: health.uptime_seconds,
+        daemon_started_at: zeroclaw_runtime::health::daemon_started_at(),
+        gateway_port: config.gateway.port,
+        locale,
+        memory_backend,
+        paired: state.pairing.is_paired(),
+        channels,
+        nodes: StatusNodes {
+            connected: state.node_registry.node_ids(),
+            mdns_peers: state.mdns_peer_registry.snapshots(),
         },
-        "health": health,
-        "agent_alias": agent_alias,
-        "process": process,
-        "check_updates": config.gateway.check_updates,
-        "allow_self_upgrade": config.gateway.allow_self_upgrade,
-        "restart_mode": restart.mode.as_str(),
-        "restart_hint": restart.hint,
-    });
+        health,
+        agent_alias: agent_alias.map(String::from),
+        process,
+        check_updates: config.gateway.check_updates,
+        allow_self_upgrade: config.gateway.allow_self_upgrade,
+        restart_mode: restart.mode,
+        restart_hint: restart.hint,
+    };
 
     Json(body).into_response()
 }
@@ -366,9 +516,13 @@ pub async fn handle_api_tools(
     let tools: Vec<serde_json::Value> = registry
         .iter()
         .map(|spec| {
+            let display_description =
+                zeroclaw_tools::mcp_context::unwrap_mcp_tool_description_for_display(
+                    &spec.description,
+                );
             let mut tool = serde_json::json!({
                 "name": spec.name,
-                "description": spec.description,
+                "description": display_description,
                 "parameters": spec.parameters,
             });
             if let Some(output) = &spec.output {
@@ -431,6 +585,21 @@ pub async fn handle_api_cron_add(
         shell_output_format,
     } = body;
 
+    let _reservation = match state
+        .agent_lifecycle
+        .reserve_config_mutation(agent_alias.trim())
+    {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": error.to_string()
+                })),
+            )
+                .into_response();
+        }
+    };
     let config = state.config.read().clone();
     if config.agent(&agent_alias).is_none() {
         return (
@@ -479,10 +648,13 @@ pub async fn handle_api_cron_add(
             }
         };
 
-        let session_target = session_target
-            .as_deref()
-            .map(zeroclaw_runtime::cron::SessionTarget::parse)
-            .unwrap_or_default();
+        let session_target = match session_target {
+            Some(raw) => match zeroclaw_runtime::cron::SessionTarget::try_parse(&raw) {
+                Ok(target) => target,
+                Err(e) => return bad_request(e).into_response(),
+            },
+            None => zeroclaw_runtime::cron::SessionTarget::Isolated,
+        };
 
         let default_delete = matches!(schedule, zeroclaw_runtime::cron::Schedule::At { .. });
         let delete_after_run = delete_after_run.unwrap_or(default_delete);
@@ -549,13 +721,20 @@ pub async fn handle_api_cron_runs(
     let limit = params.limit.unwrap_or(20).clamp(1, 100) as usize;
     let config = state.config.read().clone();
 
-    // Verify the job exists before listing runs.
+    // A missing job is not necessarily a missing history: a successful
+    // auto-delete one-shot removes its job row while its run record is
+    // retained durably. 404 only when neither the job nor any run exists.
     if let Err(e) = zeroclaw_runtime::cron::get_job(&config, &id) {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("Cron job not found: {e}")})),
-        )
-            .into_response();
+        let retained = zeroclaw_runtime::cron::list_runs(&config, &id, 1)
+            .map(|runs| !runs.is_empty())
+            .unwrap_or(false);
+        if !retained {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": format!("Cron job not found: {e}")})),
+            )
+                .into_response();
+        }
     }
 
     match zeroclaw_runtime::cron::list_runs(&config, &id, limit) {
@@ -571,6 +750,11 @@ pub async fn handle_api_cron_runs(
                         "status": r.status,
                         "output": r.output,
                         "duration_ms": r.duration_ms,
+                        "execution": r.execution,
+                        "delivery": r.delivery,
+                        "persistence": r.persistence,
+                        "principal": r.principal,
+                        "executing_agent": r.executing_agent,
                     })
                 })
                 .collect();
@@ -594,6 +778,11 @@ pub async fn handle_api_cron_run(
         return e.into_response();
     }
 
+    let selection = zeroclaw_runtime::live_config_authority::AgentExecutionCapability::from_parts(
+        state.config.clone(),
+        state.agent_lifecycle.clone(),
+    )
+    .capture_selection();
     let config = state.config.read().clone();
 
     let job = match zeroclaw_runtime::cron::get_job(&config, &id) {
@@ -608,11 +797,12 @@ pub async fn handle_api_cron_run(
     };
 
     let event_tx = Some(state.event_tx.clone());
-    let result = zeroclaw_runtime::cron::scheduler::run_manual_job(
+    let result = zeroclaw_runtime::cron::scheduler::run_manual_job_with_selection(
         &config,
         &job,
         zeroclaw_runtime::cron::scheduler::CronDeliveryContext::GatewayManual,
         &event_tx,
+        Some(selection),
     )
     .await;
 
@@ -812,12 +1002,23 @@ pub async fn handle_api_cron_settings_patch(
         return e.into_response();
     }
 
-    // Held through the swap below so a concurrent config writer can't land
-    // between this read and the save.
-    let _cfg_guard = std::sync::Arc::clone(&state.config_write_lock)
-        .lock_owned()
-        .await;
-    let mut config = state.config.read().clone();
+    // Admit one serialized config commit: held from this read through the
+    // save-and-publish below so a concurrent config writer can't land
+    // between them. The save runs retained on the commit, so a dropped
+    // request cannot abandon a dispatched save without its publication.
+    let commit = match state.begin_config_commit().await {
+        Ok(commit) => commit,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "config commit refused without any change: the daemon generation is closing"
+                })),
+            )
+                .into_response();
+        }
+    };
+    let mut config = commit.current_config();
 
     if let Some(v) = body.get("enabled").and_then(|v| v.as_bool()) {
         config.scheduler.enabled = v;
@@ -832,15 +1033,43 @@ pub async fn handle_api_cron_settings_patch(
         config.mark_dirty("scheduler.max-run-history");
     }
 
-    if let Err(e) = config.save_dirty().await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("Failed to save config: {e}")})),
-        )
-            .into_response();
-    }
-
-    *state.config.write() = config.clone();
+    let revision = match commit.next_revision() {
+        Ok(revision) => revision,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": format!("config revision unavailable: {e}")})),
+            )
+                .into_response();
+        }
+    };
+    let task =
+        zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
+            if let Err(e) = config.save_dirty().await {
+                return Err(format!("Failed to save config: {e}"));
+            }
+            commit
+                .publish(revision, config.clone())
+                .map_err(|e| format!("Failed to publish config: {e}"))?;
+            Ok(config)
+        }));
+    let config = match task.await {
+        Ok(Ok(config)) => config,
+        Ok(Err(message)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": message})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": format!("config commit task failed: {e}")})),
+            )
+                .into_response();
+        }
+    };
 
     Json(serde_json::json!({
         "status": "ok",
@@ -861,7 +1090,7 @@ pub async fn handle_api_integrations(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let integrations: Vec<serde_json::Value> = entries.iter().map(integration_entry_json).collect();
 
@@ -878,13 +1107,13 @@ pub async fn handle_api_integrations_settings(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let mut settings = serde_json::Map::new();
     for entry in &entries {
         let enabled = matches!(
             entry.status,
-            zeroclaw_runtime::integrations::IntegrationStatus::Active
+            zeroclaw_providers::integrations::IntegrationStatus::Active
         );
         settings.insert(
             entry.name.clone(),
@@ -1135,10 +1364,33 @@ pub struct CostQuery {
     pub to: Option<String>,
 }
 
+/// The spending limits the dashboard draws its cost bars against, from the
+/// config the budget check reads: the running tracker's when there is one,
+/// otherwise the live `[cost]` section. `tracking` is false when the gateway
+/// holds no tracker or `[cost].enabled` is off. A limit is `null` when it isn't a finite
+/// number, so the dashboard shows the amount without a bar. The warning
+/// percentage is capped at 100, as the budget check caps it.
+fn cost_budget(state: &AppState) -> serde_json::Value {
+    let (tracking, cost) = match &state.cost_tracker {
+        Some(tracker) => {
+            let cost = tracker.config();
+            (cost.enabled, cost)
+        }
+        None => (false, state.config.read().cost.clone()),
+    };
+    let limit = |usd: f64| usd.is_finite().then_some(usd);
+    serde_json::json!({
+        "tracking": tracking,
+        "daily_limit_usd": limit(cost.daily_limit_usd),
+        "monthly_limit_usd": limit(cost.monthly_limit_usd),
+        "warn_at_percent": cost.warn_at_percent.min(100),
+    })
+}
+
 /// GET /api/cost — cost summary over `[from, to)` (either bound omitted
-/// = unbounded on that side). Pass `?agent=<alias>` for the per-agent
-/// view, which ignores from/to and returns the alias's session+daily
-/// rollup.
+/// = unbounded on that side), plus the spending limits as `budget` (see
+/// `cost_budget`). Pass `?agent=<alias>` for the per-agent view, which
+/// ignores from/to and returns the alias's session+daily rollup.
 pub async fn handle_api_cost(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1162,7 +1414,11 @@ pub async fn handle_api_cost(
             None => tracker.get_summary_in_bounds(from, to),
         };
         match result {
-            Ok(summary) => Json(serde_json::json!({"cost": summary})).into_response(),
+            Ok(summary) => Json(serde_json::json!({
+                "cost": summary,
+                "budget": cost_budget(&state),
+            }))
+            .into_response(),
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": format!("Cost summary failed: {e}")})),
@@ -1177,12 +1433,117 @@ pub async fn handle_api_cost(
                 "monthly_cost_usd": 0.0,
                 "total_tokens": 0,
                 "request_count": 0,
+                "rejected_records": 0,
                 "by_model": {},
                 "by_agent": {},
-            }
+            },
+            "budget": cost_budget(&state),
         }))
         .into_response()
     }
+}
+
+/// GET /api/openrouter/credits — account credit totals for an active
+/// OpenRouter-backed agent. The dashboard treats 204 as unavailable and hides
+/// the card. Secrets and upstream response bodies never cross this boundary.
+pub async fn handle_api_openrouter_credits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e.into_response();
+    }
+
+    let (selection, proxy) = {
+        let config = state.config.read();
+        (
+            active_openrouter_management_key(&config),
+            config.proxy.clone(),
+        )
+    };
+    let Some((provider_alias, management_key)) = selection else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+
+    let client = match openrouter_credits_client(&proxy) {
+        Ok(client) => client,
+        Err(error) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                "failed to build OpenRouter credits client"
+            );
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    };
+
+    #[cfg(test)]
+    let credits_url = OPENROUTER_CREDITS_TEST_URL
+        .try_with(Clone::clone)
+        .expect("credits tests must scope a controlled upstream");
+    #[cfg(not(test))]
+    let credits_url = OPENROUTER_CREDITS_URL;
+
+    let response = match client
+        .get(credits_url)
+        .bearer_auth(management_key)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                "OpenRouter credits request failed"
+            );
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        let message = match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                "OpenRouter credits API rejected the configured management key"
+            }
+            _ => "OpenRouter credits API returned an unsuccessful status",
+        };
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"status": status.as_u16()})),
+            message
+        );
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
+    let credits = match response.json::<OpenRouterCreditsEnvelope>().await {
+        Ok(credits) => credits.data,
+        Err(error) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                "OpenRouter credits API returned an invalid response"
+            );
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    };
+
+    Json(OpenRouterCreditsResponse {
+        provider_alias,
+        total_credits: credits.total_credits,
+        total_usage: credits.total_usage,
+        remaining_credits: credits.total_credits - credits.total_usage,
+    })
+    .into_response()
 }
 
 /// GET /api/cli-tools — discovered CLI tools
@@ -1691,11 +2052,70 @@ pub async fn handle_api_sessions_list(
             if let Some(name) = meta.name {
                 entry["name"] = serde_json::Value::String(name);
             }
+            // A generated title is listed only while titling is on, so turning
+            // it off restores the id label without deleting stored titles.
+            if config.gateway.session_titles
+                && let Some(title) = meta.title.filter(|title| !title.is_empty())
+            {
+                entry["title"] = serde_json::Value::String(title);
+            }
             entry
         })
         .collect();
 
     Json(serde_json::json!({ "sessions": sessions })).into_response()
+}
+
+/// Resolve a path `{id}` to the persisted session key.
+///
+/// `GET /api/sessions` advertises both a display `session_id` (`gw_` stripped
+/// for gateway sessions) and the full DB `session_key` for API operations.
+/// Accept either form so callers that reuse `session_key` do not get a doubled
+/// `gw_` prefix (`gw_gw_<id>`).
+///
+/// Resolution prefers **key existence** over punctuation heuristics (WebSocket
+/// clients may pick display ids that contain `_`, e.g. `team_alpha` →
+/// `gw_team_alpha`):
+/// 1. exact `id` if it already exists as a session key
+/// 2. raw `gw_{id}` if it already exists
+/// 3. the canonical sanitized gateway key
+/// 4. namespace fallback: keep a `gw_`-prefixed id as-is; otherwise use the
+///    canonical sanitized gateway key
+fn resolve_gateway_session_key(id: &str, exists: impl Fn(&str) -> bool) -> String {
+    if exists(id) {
+        return id.to_string();
+    }
+    if !id.starts_with("gw_") {
+        let legacy_key = format!("{GW_SESSION_PREFIX}{id}");
+        if exists(&legacy_key) {
+            return legacy_key;
+        }
+        return gateway_session_key(id);
+    }
+    id.to_string()
+}
+
+/// Resolve an API session id to a live process-local cancellation key.
+///
+/// Cancellation registration deliberately keeps the accepted display id raw,
+/// because sanitization would make `team.alpha` and `team_alpha` share a
+/// token. A full persisted key is checked first so callers can pass the
+/// `session_key` returned by `GET /api/sessions`; when the caller passes a
+/// display id, the raw gateway prefix is added exactly once. There is no
+/// sanitized fallback here: guessing from a lossy key could abort a different
+/// live session.
+fn resolve_gateway_cancel_key(id: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+    if exists(id) {
+        return Some(id.to_string());
+    }
+
+    let display_key = gateway_cancel_key(id);
+    exists(&display_key).then_some(display_key)
+}
+
+/// Display session id used by WebSocket `?session_id=` / event filters.
+fn gateway_display_session_id(session_key: &str) -> &str {
+    session_key.strip_prefix("gw_").unwrap_or(session_key)
 }
 
 /// GET /api/sessions/{id}/messages — load persisted gateway WebSocket chat transcript
@@ -1717,14 +2137,7 @@ pub async fn handle_api_session_messages(
         .into_response();
     };
 
-    // Accept either the full DB key (channel-driven sessions like
-    // `discord.clamps_…`) or the stripped form (legacy callers that pass
-    // just the UUID for gateway sessions).
-    let session_key = if id.starts_with("gw_") || id.contains('_') {
-        id.clone()
-    } else {
-        format!("gw_{id}")
-    };
+    let session_key = resolve_gateway_session_key(&id, |key| backend.session_exists(key));
     let msgs = backend.load_with_timestamps(&session_key);
     let messages: Vec<serde_json::Value> = msgs
         .into_iter()
@@ -1772,12 +2185,8 @@ pub async fn handle_api_session_message_post(
             .into_response();
     };
 
-    let session_key = format!("gw_{id}");
-    if !backend
-        .list_sessions()
-        .iter()
-        .any(|key| key == &session_key)
-    {
+    let session_key = resolve_gateway_session_key(&id, |key| backend.session_exists(key));
+    if !backend.session_exists(&session_key) {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "Session not found"})),
@@ -1811,12 +2220,15 @@ pub async fn handle_api_session_message_post(
         )
             .into_response();
     }
+    state.session_queue.advance_generation(&session_key);
 
-    // Use the raw dashboard session ID here to match the WS `?session_id=`
-    // query parameter; the `gw_` storage key is only for persistence.
+    // Match WS `?session_id=` / `event_matches_session` (display id), not the
+    // path string — callers that pass the full `session_key` must still notify
+    // the connected WebSocket.
+    let display_session_id = gateway_display_session_id(&session_key);
     let event = serde_json::json!({
         "type": "message",
-        "session_id": id.clone(),
+        "session_id": display_session_id,
         "role": "assistant",
         "content": body.content.clone(),
         "source": "api",
@@ -1826,7 +2238,7 @@ pub async fn handle_api_session_message_post(
 
     Json(serde_json::json!({
         "status": "ok",
-        "session_id": id,
+        "session_id": display_session_id,
         "message": {
             "role": "assistant",
             "content": message.content,
@@ -1854,29 +2266,58 @@ pub async fn handle_api_session_delete(
             .into_response();
     };
 
-    let session_key = if id.starts_with("gw_") || id.contains('_') {
-        id.clone()
-    } else {
-        format!("gw_{id}")
-    };
+    let session_key = resolve_gateway_session_key(&id, |key| backend.session_exists(key));
 
-    let token = state
-        .cancel_tokens
-        .lock()
-        .expect("cancel_tokens lock poisoned")
-        .remove(&session_key);
-    if let Some(token) = token {
+    let cancellation = {
+        let mut tokens = state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned");
+        resolve_gateway_cancel_key(&id, |key| tokens.contains_key(key))
+            .and_then(|cancel_key| tokens.remove(&cancel_key).map(|token| (cancel_key, token)))
+    };
+    if let Some((cancel_key, token)) = cancellation {
         token.cancel();
         ::zeroclaw_log::record!(
             INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_attrs(::serde_json::json!({"session_key": session_key})),
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "session_key": session_key,
+                    "cancel_key": cancel_key,
+                })
+            ),
             "cancelled in-flight turn for deleted session"
         );
     }
 
+    // Take the same permit turns hold. The cancel above makes a running turn
+    // unwind; waiting here means neither a turn nor a reconnecting socket's
+    // history refresh can straddle the delete.
+    let _session_guard = match state.session_queue.acquire(&session_key).await {
+        Ok(guard) => guard,
+        Err(crate::session_queue::SessionQueueError::QueueFull { .. }) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({"error": "Session queue is full"})),
+            )
+                .into_response();
+        }
+        Err(crate::session_queue::SessionQueueError::Timeout { .. }) => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({"error": "Timed out waiting for session queue"})),
+            )
+                .into_response();
+        }
+    };
+
     match backend.delete_session(&session_key) {
-        Ok(true) => Json(serde_json::json!({"deleted": true, "session_id": id})).into_response(),
+        Ok(true) => {
+            // A connection still holding the deleted conversation must not
+            // mistake a recreation under the same key for its own history.
+            state.session_queue.advance_generation(&session_key);
+            Json(serde_json::json!({"deleted": true, "session_id": id})).into_response()
+        }
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "Session not found"})),
@@ -1918,11 +2359,10 @@ pub async fn handle_api_session_rename(
             .into_response();
     }
 
-    let session_key = format!("gw_{id}");
+    let session_key = resolve_gateway_session_key(&id, |key| backend.session_exists(key));
 
     // Verify the session exists before renaming
-    let sessions = backend.list_sessions();
-    if !sessions.contains(&session_key) {
+    if !backend.session_exists(&session_key) {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "Session not found"})),
@@ -1992,7 +2432,7 @@ pub async fn handle_api_session_state(
             .into_response();
     };
 
-    let session_key = format!("gw_{id}");
+    let session_key = resolve_gateway_session_key(&id, |key| backend.session_exists(key));
     match backend.get_session_state(&session_key) {
         Ok(Some(ss)) => {
             let mut resp = serde_json::json!({
@@ -2031,33 +2471,105 @@ pub async fn handle_api_session_abort(
         return e.into_response();
     }
 
-    let session_key = format!("gw_{id}");
+    // Resolve + look up under one lock so display ids and full session keys
+    // both address the raw, collision-safe cancellation key.
+    let (cancel_key, token) = {
+        let tokens = state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned");
+        let cancel_key = resolve_gateway_cancel_key(&id, |key| tokens.contains_key(key));
+        let token = cancel_key
+            .as_deref()
+            .and_then(|key| tokens.get(key).cloned());
+        (cancel_key, token)
+    };
 
-    // Look up and cancel the token. Hold the lock only long enough to
-    // clone the token — cancellation itself does not need the lock.
-    let token = state
-        .cancel_tokens
-        .lock()
-        .expect("cancel_tokens lock poisoned")
-        .get(&session_key)
-        .cloned();
-
-    if let Some(token) = token {
+    if let (Some(cancel_key), Some(token)) = (cancel_key, token) {
         token.cancel();
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_attrs(::serde_json::json!({"session_key": session_key})),
+                .with_attrs(::serde_json::json!({"cancel_key": cancel_key})),
             "session abort requested"
         );
+        Json(serde_json::json!({ "status": "aborted" })).into_response()
+    } else if settle_stale_running_state(&state, &id) {
         Json(serde_json::json!({ "status": "aborted" })).into_response()
     } else {
         Json(serde_json::json!({ "status": "no_active_response" })).into_response()
     }
 }
 
+/// Clear a stored `running` row that no registered turn owns, so a Stop request
+/// can end a session whose terminal state write was lost.
+///
+/// Returns true when the row was settled to `idle`. The whole decision runs
+/// under the cancel-token lock: the row's turn identity is read, checked
+/// against the registry, and settled before the lock is released. Turn
+/// admission takes the same lock before it publishes `running`, so no turn can
+/// be admitted between the stale check and the settlement, and the conditional
+/// write keeps a row that already switched to a newer turn id.
+///
+/// Only a `gw_` transcript row is a gateway row. The provider treats `gw_x`,
+/// `rpc_x` and `x` as one durable session, so the absence of a gateway cancel
+/// token says nothing about an RPC-owned turn: those rows are left alone.
+fn settle_stale_running_state(state: &AppState, id: &str) -> bool {
+    let Some(ref backend) = state.session_backend else {
+        return false;
+    };
+    let session_key = resolve_gateway_session_key(id, |key| backend.session_exists(key));
+    if !session_key.starts_with(GW_SESSION_PREFIX) {
+        return false;
+    }
+    let tokens = state
+        .cancel_tokens
+        .lock()
+        .expect("cancel_tokens lock poisoned");
+    let observed_turn_id = match backend.get_session_state(&session_key) {
+        Ok(Some(ref stored)) if stored.state == "running" => stored.turn_id.clone(),
+        _ => return false,
+    };
+    if tokens.contains_key(&session_key) {
+        return false;
+    }
+    match backend.settle_stale_session_state(&session_key, observed_turn_id.as_deref()) {
+        Ok(StaleSettlement::Settled) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                    .with_attrs(::serde_json::json!({
+                        "session_key": session_key,
+                        "turn_id": observed_turn_id,
+                    })),
+                "session abort settled a stale running state"
+            );
+            true
+        }
+        Ok(StaleSettlement::Superseded) => false,
+        Ok(StaleSettlement::Unsupported) => false,
+        Err(error) => {
+            // A failed settlement leaves the row to the next attempt; the
+            // failure is logged rather than reported as a successful abort.
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "session_key": session_key,
+                        "turn_id": observed_turn_id,
+                        "error": error.to_string(),
+                    })),
+                "session abort could not settle a stale running state"
+            );
+            false
+        }
+    }
+}
+
 // ── Claude Code hook endpoint ────────────────────────────────────
 
+#[cfg(feature = "tool-claude-code-runner")]
 pub async fn handle_claude_code_hook(
     State(state): State<AppState>,
     Json(payload): Json<zeroclaw_tools::claude_code_runner::ClaudeCodeHookEvent>,
@@ -2085,7 +2597,6 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
-    use parking_lot::RwLock;
     // Gated on every channel feature whose `AppState` fields below are built
     // with `HashMap::new()`, not just `channel-linq`. With only one of the
     // others enabled the import vanished while its uses remained, so
@@ -2100,10 +2611,480 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_memory::{Memory, MemoryCategory, MemoryEntry};
     use zeroclaw_providers::ModelProvider;
     use zeroclaw_runtime::security::pairing::PairingGuard;
+
+    #[test]
+    fn openrouter_credits_require_an_enabled_agent_and_both_keys() {
+        let mut config = Config::default();
+        let provider = zeroclaw_config::schema::OpenRouterModelProviderConfig {
+            base: zeroclaw_config::schema::ModelProviderConfig {
+                api_key: Some("inference-key".into()),
+                ..Default::default()
+            },
+            management_api_key: Some("management-key".into()),
+            credit_balance_enabled: true,
+        };
+        config
+            .providers
+            .models
+            .openrouter
+            .insert("primary".into(), provider);
+
+        let agent = zeroclaw_config::schema::AliasedAgentConfig {
+            model_provider: "openrouter.primary".into(),
+            ..Default::default()
+        };
+        config.agents.insert("assistant".into(), agent);
+
+        assert_eq!(
+            active_openrouter_management_key(&config),
+            Some(("primary".into(), "management-key".into()))
+        );
+
+        config
+            .providers
+            .models
+            .openrouter
+            .get_mut("primary")
+            .unwrap()
+            .credit_balance_enabled = false;
+        assert!(active_openrouter_management_key(&config).is_none());
+        // Disabling reporting retains both credentials and inference routing.
+        let provider = config
+            .providers
+            .models
+            .openrouter
+            .get_mut("primary")
+            .unwrap();
+        assert_eq!(provider.base.api_key.as_deref(), Some("inference-key"));
+        assert_eq!(
+            provider.management_api_key.as_deref(),
+            Some("management-key")
+        );
+        provider.credit_balance_enabled = true;
+        assert!(active_openrouter_management_key(&config).is_some());
+
+        config.agents.get_mut("assistant").unwrap().enabled = false;
+        assert!(active_openrouter_management_key(&config).is_none());
+    }
+
+    #[test]
+    fn openrouter_credits_ignore_orphaned_or_incomplete_provider_entries() {
+        let mut config = Config::default();
+        let provider = zeroclaw_config::schema::OpenRouterModelProviderConfig {
+            management_api_key: Some("management-key".into()),
+            credit_balance_enabled: true,
+            ..Default::default()
+        };
+        config
+            .providers
+            .models
+            .openrouter
+            .insert("primary".into(), provider);
+
+        let agent = zeroclaw_config::schema::AliasedAgentConfig {
+            model_provider: "openrouter.primary".into(),
+            ..Default::default()
+        };
+        config.agents.insert("assistant".into(), agent);
+
+        assert!(active_openrouter_management_key(&config).is_none());
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_client_uses_the_selected_service_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = zeroclaw_config::schema::ProxyConfig {
+            enabled: true,
+            scope: zeroclaw_config::schema::ProxyScope::Services,
+            services: vec!["model_provider.openrouter".into()],
+            all_proxy: Some(format!("http://{}", listener.local_addr().unwrap())),
+            ..Default::default()
+        };
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let size = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&request[..size]).into_owned()
+        });
+        let client = openrouter_credits_client(&proxy).unwrap();
+        assert!(
+            client
+                .get("https://balance-test.invalid/credits")
+                .send()
+                .await
+                .is_err()
+        );
+        let request = tokio::time::timeout(Duration::from_secs(6), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.starts_with("CONNECT balance-test.invalid:443"));
+    }
+
+    #[test]
+    fn openrouter_credits_return_the_selected_alias_with_its_key() {
+        let mut config = Config::default();
+        for (agent_alias, provider_alias) in [("a-agent", "first"), ("b-agent", "second")] {
+            config.providers.models.openrouter.insert(
+                provider_alias.into(),
+                zeroclaw_config::schema::OpenRouterModelProviderConfig {
+                    base: zeroclaw_config::schema::ModelProviderConfig {
+                        api_key: Some("inference-fixture".into()),
+                        ..Default::default()
+                    },
+                    management_api_key: Some(format!("key-{provider_alias}")),
+                    credit_balance_enabled: true,
+                },
+            );
+            config.agents.insert(
+                agent_alias.into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    model_provider: format!("openrouter.{provider_alias}").into(),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            active_openrouter_management_key(&config),
+            Some(("first".into(), "key-first".into()))
+        );
+        config.agents.get_mut("a-agent").unwrap().enabled = false;
+        assert_eq!(
+            active_openrouter_management_key(&config),
+            Some(("second".into(), "key-second".into()))
+        );
+    }
+
+    fn openrouter_credits_config() -> Config {
+        let mut config = Config::default();
+        config.providers.models.openrouter.insert(
+            "primary".into(),
+            zeroclaw_config::schema::OpenRouterModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    api_key: Some("inference-fixture".into()),
+                    ..Default::default()
+                },
+                management_api_key: Some("management-fixture".into()),
+                credit_balance_enabled: true,
+            },
+        );
+        config.agents.insert(
+            "assistant".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "openrouter.primary".into(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    async fn request_openrouter_credits(
+        config: Config,
+        url: String,
+        token: Option<&str>,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+        let mut state = test_state(config);
+        state.pairing = Arc::new(PairingGuard::new(
+            true,
+            &["gateway-fixture".to_string()],
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        ));
+        let app = axum::Router::new()
+            .route(
+                "/api/openrouter/credits",
+                axum::routing::get(handle_api_openrouter_credits),
+            )
+            .with_state(state);
+        let mut request = axum::http::Request::builder().uri("/api/openrouter/credits");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        OPENROUTER_CREDITS_TEST_URL
+            .scope(
+                url,
+                app.oneshot(request.body(axum::body::Body::empty()).expect("request")),
+            )
+            .await
+            .expect("HTTP response")
+    }
+
+    fn credits_payload() -> serde_json::Value {
+        serde_json::json!({"data":{"total_credits":40.0,"total_usage":7.5}})
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_endpoint_requires_valid_bearer_before_upstream_access() {
+        let server = wiremock::MockServer::start().await;
+        for token in [None, Some("wrong-token")] {
+            let response = request_openrouter_credits(
+                openrouter_credits_config(),
+                format!("{}/credits", server.uri()),
+                token,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_endpoint_maps_success_and_keeps_credentials_private() {
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{header as match_header, method, path},
+        };
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/credits"))
+            .and(match_header("authorization", "Bearer management-fixture"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(credits_payload()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let response = request_openrouter_credits(
+            openrouter_credits_config(),
+            format!("{}/credits", server.uri()),
+            Some("gateway-fixture"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await,
+            serde_json::json!({
+                "provider_alias":"primary","total_credits":40.0,"total_usage":7.5,"remaining_credits":32.5
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_endpoint_without_keys_is_empty_and_does_not_call_upstream() {
+        let server = wiremock::MockServer::start().await;
+        let response = request_openrouter_credits(
+            Config::default(),
+            format!("{}/credits", server.uri()),
+            Some("gateway-fixture"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes()
+                .is_empty()
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_endpoint_hides_upstream_http_failures() {
+        use wiremock::{Mock, ResponseTemplate, matchers::method};
+        for status in [401, 429, 500] {
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_string("upstream detail must not cross the API boundary"),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let response = request_openrouter_credits(
+                openrouter_credits_config(),
+                format!("{}/credits", server.uri()),
+                Some("gateway-fixture"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert!(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("body")
+                    .to_bytes()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_endpoint_hides_invalid_upstream_json() {
+        use wiremock::{Mock, ResponseTemplate, matchers::method};
+        for body in [
+            "not-json",
+            r#"{"data":{"total_credits":"invalid","total_usage":0}}"#,
+            r#"{"other":1}"#,
+        ] {
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let response = request_openrouter_credits(
+                openrouter_credits_config(),
+                format!("{}/credits", server.uri()),
+                Some("gateway-fixture"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert!(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("body")
+                    .to_bytes()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_endpoint_hides_transport_errors() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback port");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        let response = request_openrouter_credits(
+            openrouter_credits_config(),
+            format!("http://{address}/credits"),
+            Some("gateway-fixture"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_endpoint_uses_service_scoped_http_proxy() {
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let proxy = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/credits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(credits_payload()))
+            .expect(1)
+            .mount(&proxy)
+            .await;
+        let mut config = openrouter_credits_config();
+        config.proxy = zeroclaw_config::schema::ProxyConfig {
+            enabled: true,
+            http_proxy: Some(proxy.uri()),
+            scope: zeroclaw_config::schema::ProxyScope::Services,
+            services: vec!["model_provider.openrouter".into()],
+            ..Default::default()
+        };
+        let response = request_openrouter_credits(
+            config,
+            "http://openrouter.invalid/api/v1/credits".into(),
+            Some("gateway-fixture"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["remaining_credits"], 32.5);
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_endpoint_uses_https_proxy_without_direct_fallback() {
+        use wiremock::{Mock, ResponseTemplate, matchers::method};
+        let proxy = wiremock::MockServer::start().await;
+        Mock::given(method("CONNECT"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&proxy)
+            .await;
+        let mut config = openrouter_credits_config();
+        config.proxy = zeroclaw_config::schema::ProxyConfig {
+            enabled: true,
+            https_proxy: Some(proxy.uri()),
+            ..Default::default()
+        };
+        let response = request_openrouter_credits(
+            config,
+            "https://openrouter.invalid/api/v1/credits".into(),
+            Some("gateway-fixture"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_endpoint_invalid_proxy_never_falls_back_to_direct() {
+        let upstream = wiremock::MockServer::start().await;
+        let mut config = openrouter_credits_config();
+        config.proxy = zeroclaw_config::schema::ProxyConfig {
+            enabled: true,
+            all_proxy: Some("http://[invalid".into()),
+            ..Default::default()
+        };
+        let response = request_openrouter_credits(
+            config,
+            format!("{}/credits", upstream.uri()),
+            Some("gateway-fixture"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            upstream
+                .received_requests()
+                .await
+                .expect("requests")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_credits_http_disabled_returns_no_content_without_upstream() {
+        let upstream = wiremock::MockServer::start().await;
+        let mut config = openrouter_credits_config();
+        config
+            .providers
+            .models
+            .openrouter
+            .get_mut("primary")
+            .unwrap()
+            .credit_balance_enabled = false;
+        let response =
+            request_openrouter_credits(config, upstream.uri(), Some("gateway-fixture")).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
 
     #[derive(Default)]
     struct MockMemory {
@@ -2257,9 +3238,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_state(config: zeroclaw_config::schema::Config) -> AppState {
+        let state_authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
         AppState {
-            config: Arc::new(RwLock::new(config)),
-            config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config: state_authority.live_handle(),
+            config_authority: state_authority.clone(),
+            agent_lifecycle: state_authority.agent_lifecycle(),
             model_provider: Arc::new(MockModelProvider),
             model: "test-model".into(),
             temperature: None,
@@ -2272,8 +3255,11 @@ pub(crate) mod tests {
                 ),
             ),
             auto_save: false,
-            webhook_secret_hash: None,
-            pairing: Arc::new(PairingGuard::new(false, &[])),
+            pairing: Arc::new(PairingGuard::new(
+                false,
+                &[],
+                zeroclaw_config::pairing::PairingCodePolicy::default(),
+            )),
             trust_forwarded_headers: false,
             rate_limiter: Arc::new(GatewayRateLimiter::new(100, 100, 100)),
             auth_limiter: Arc::new(crate::auth_rate_limit::AuthRateLimiter::new()),
@@ -2304,7 +3290,6 @@ pub(crate) mod tests {
             session_backend: None,
             session_queue: Arc::new(crate::session_queue::SessionActorQueue::new(8, 30, 600)),
             device_registry: None,
-            pending_pairings: None,
             path_prefix: String::new(),
             web_dist_dir: None,
             canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),
@@ -2314,6 +3299,7 @@ pub(crate) mod tests {
             reload_tx: None,
             sop_engine: None,
             sop_audit: None,
+            sop_driver_handles: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         }
@@ -2339,8 +3325,71 @@ pub(crate) mod tests {
         serde_json::from_slice(&body).expect("valid json response")
     }
 
+    async fn cost_response(state: AppState) -> serde_json::Value {
+        let response = handle_api_cost(
+            State(state),
+            HeaderMap::new(),
+            Query(CostQuery {
+                agent: None,
+                from: None,
+                to: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        response_json(response).await
+    }
+
     #[tokio::test]
-    async fn api_status_includes_connected_nodes_and_mdns_peers() {
+    async fn api_cost_reports_the_limits_without_a_tracker() {
+        let json = cost_response(test_state(zeroclaw_config::schema::Config::default())).await;
+        assert_eq!(json["cost"]["daily_cost_usd"], serde_json::json!(0.0));
+        assert_eq!(
+            json["budget"],
+            serde_json::json!({
+                "tracking": false,
+                "daily_limit_usd": 10.0,
+                "monthly_limit_usd": 100.0,
+                "warn_at_percent": 80,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn api_cost_reports_the_running_trackers_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.cost.daily_limit_usd = 0.0;
+        config.cost.monthly_limit_usd = 55.5;
+        config.cost.warn_at_percent = 150;
+        let tracker =
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+        let mut state = test_state(config.clone());
+        state.cost_tracker = Some(Arc::new(tracker));
+        let json = cost_response(state).await;
+        assert_eq!(
+            json["budget"],
+            serde_json::json!({
+                "tracking": true,
+                "daily_limit_usd": 0.0,
+                "monthly_limit_usd": 55.5,
+                "warn_at_percent": 100,
+            }),
+            "an explicit zero limit stays a number, and the warning percentage is capped"
+        );
+
+        config.cost.enabled = false;
+        let tracker =
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+        let mut state = test_state(config);
+        state.cost_tracker = Some(Arc::new(tracker));
+        let json = cost_response(state).await;
+        assert_eq!(json["budget"]["tracking"], serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    async fn api_status_contract_includes_connected_nodes_and_mdns_peers() {
         let state = test_state(zeroclaw_config::schema::Config::default());
         let (invoke_tx, _invoke_rx) = tokio::sync::mpsc::channel(1);
         assert!(state.node_registry.register(nodes::NodeInfo {
@@ -2388,13 +3437,163 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn api_status_contract_preserves_nullable_and_nested_fields() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let response = handle_api_status(
+            State(state),
+            HeaderMap::new(),
+            Query(StatusQuery { agent: None }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let json = response_json(response).await;
+        let actual_fields: std::collections::BTreeSet<_> = json
+            .as_object()
+            .expect("status response object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_fields = [
+            "agent_alias",
+            "allow_self_upgrade",
+            "channels",
+            "check_updates",
+            "daemon_started_at",
+            "gateway_port",
+            "health",
+            "locale",
+            "memory_backend",
+            "model",
+            "model_provider",
+            "nodes",
+            "paired",
+            "process",
+            "restart_hint",
+            "restart_mode",
+            "temperature",
+            "uptime_seconds",
+            "version",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(actual_fields, expected_fields);
+        assert!(json["version"].as_str().is_some());
+        assert!(json["temperature"].is_null());
+        assert!(json["agent_alias"].is_null());
+        assert!(json["uptime_seconds"].is_u64());
+        assert!(json["daemon_started_at"].as_str().is_some());
+        assert!(json["channels"].is_object());
+        assert!(json["nodes"]["connected"].is_array());
+        assert!(json["nodes"]["mdns_peers"].is_array());
+        assert!(json["health"]["pid"].is_u64());
+        assert!(json["health"]["components"].is_object());
+        assert!(json["process"]["rss_bytes"].is_u64());
+        assert!(
+            json["process"]["cpu_percent"].is_null() || json["process"]["cpu_percent"].is_number()
+        );
+        assert!(json["check_updates"].is_boolean());
+        assert!(json["allow_self_upgrade"].is_boolean());
+        assert_eq!(
+            json["restart_mode"],
+            crate::version::detect_restart().mode.as_str()
+        );
+        assert!(json["restart_hint"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn api_status_reports_the_effective_memory_backend_for_an_agent() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.memory.backend = "postgres.default".into();
+        config.agents.insert(
+            "worker".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+
+        // Only markdown and none override the install-wide backend; every
+        // SQL/vector selector inherits `[memory].backend`. The install-wide
+        // value varies per case so postgres cannot pass by matching its own
+        // selector.
+        for (install_wide, selector, expected) in [
+            ("postgres.default", MemoryBackendKind::Sqlite, "postgres"),
+            ("postgres.default", MemoryBackendKind::Qdrant, "postgres"),
+            ("sqlite.default", MemoryBackendKind::Postgres, "sqlite"),
+            ("postgres.default", MemoryBackendKind::Markdown, "markdown"),
+            ("postgres.default", MemoryBackendKind::None, "none"),
+        ] {
+            config.memory.backend = install_wide.into();
+            config.agents.get_mut("worker").unwrap().memory.backend = selector;
+
+            let response = handle_api_status(
+                State(test_state(config.clone())),
+                HeaderMap::new(),
+                Query(StatusQuery {
+                    agent: Some("worker".into()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let json = response_json(response).await;
+            assert_eq!(
+                json["memory_backend"],
+                serde_json::json!(expected),
+                "selector {selector:?} under {install_wide} must report the effective backend"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_status_reports_markdown_for_an_unknown_install_wide_memory_backend() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.memory.backend = "custom.default".into();
+        config.agents.insert(
+            "worker".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+
+        for (selector, expected) in [
+            (MemoryBackendKind::Sqlite, "markdown"),
+            (MemoryBackendKind::Markdown, "markdown"),
+            (MemoryBackendKind::None, "none"),
+        ] {
+            config.agents.get_mut("worker").unwrap().memory.backend = selector;
+
+            let response = handle_api_status(
+                State(test_state(config.clone())),
+                HeaderMap::new(),
+                Query(StatusQuery {
+                    agent: Some("worker".into()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let json = response_json(response).await;
+            assert_eq!(
+                json["memory_backend"],
+                serde_json::json!(expected),
+                "selector {selector:?} must resolve the unknown install-wide kind"
+            );
+        }
+    }
+
     #[test]
     fn integration_entry_json_derives_category_label_from_category() {
-        let entry = zeroclaw_runtime::integrations::IntegrationEntry {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
             name: "Browser".into(),
             description: "Run browser automation".into(),
-            category: zeroclaw_runtime::integrations::IntegrationCategory::ToolsAutomation,
-            status: zeroclaw_runtime::integrations::IntegrationStatus::Active,
+            category: zeroclaw_providers::integrations::IntegrationCategory::ToolsAutomation,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Active,
+            key: None,
         };
 
         let json = integration_entry_json(&entry);
@@ -2402,10 +3601,27 @@ pub(crate) mod tests {
         assert_eq!(json["category"], "ToolsAutomation");
         assert_eq!(json["category_label"], "Tools & Automation");
         assert_eq!(json["status"], "Active");
+        assert!(json["key"].is_null());
+    }
+
+    #[test]
+    fn integration_entry_json_exposes_config_key() {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
+            name: "Z.AI".into(),
+            description: String::new(),
+            category: zeroclaw_providers::integrations::IntegrationCategory::AiModel,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Available,
+            key: Some("zai".into()),
+        };
+
+        let json = integration_entry_json(&entry);
+
+        assert_eq!(json["key"], "zai");
     }
 
     fn memory_entry_with_content(content: String) -> MemoryEntry {
         MemoryEntry {
+            principal_id: None,
             id: "entry-1".into(),
             key: "huge-memory".into(),
             content,
@@ -2565,6 +3781,36 @@ pub(crate) mod tests {
             tool_names(state.clone(), Some("   ")).await,
             vec!["default_tool".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn handle_api_tools_unwraps_mcp_description_fence_for_dashboard_display() {
+        use zeroclaw_api::tool::ToolSpec;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.require_pairing = false;
+        let mut state = test_state(config);
+
+        let wrapped = zeroclaw_tools::mcp_context::wrap_mcp_tool_description(
+            "fs__list_dir",
+            Some("List <dir> & files"),
+        );
+        state.tools_registry = Arc::new(vec![
+            ToolSpec::new("fs__list_dir", wrapped, serde_json::json!({})),
+            ToolSpec::new("shell", "Run shell command", serde_json::json!({})),
+        ]);
+
+        let response = handle_api_tools(
+            State(state),
+            HeaderMap::new(),
+            Query(ToolsQuery { agent: None }),
+        )
+        .await
+        .into_response();
+        let body = response_json(response).await;
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["description"], "List <dir> & files");
+        assert_eq!(tools[1]["description"], "Run shell command");
     }
 
     #[test]
@@ -2945,7 +4191,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn api_channel_relink_requires_bearer_auth_when_pairing_enabled() {
         let state = AppState {
-            pairing: Arc::new(PairingGuard::new(true, &[])),
+            pairing: Arc::new(PairingGuard::new(
+                true,
+                &[],
+                zeroclaw_config::pairing::PairingCodePolicy::default(),
+            )),
             ..test_state(config_with_telegram("default"))
         };
 
@@ -2960,14 +4210,14 @@ pub(crate) mod tests {
     }
 
     fn link_job_to_test_agent(state: &AppState, job_id: &str) {
-        state
-            .config
-            .write()
-            .agents
-            .get_mut("test-agent")
-            .expect("test-agent configured by with_test_agent")
-            .cron_jobs
-            .push(job_id.to_string());
+        state.publish_test_config(|config| {
+            config
+                .agents
+                .get_mut("test-agent")
+                .expect("test-agent configured by with_test_agent")
+                .cron_jobs
+                .push(job_id.to_string());
+        });
     }
 
     fn config_with_webhook(
@@ -3121,7 +4371,11 @@ pub(crate) mod tests {
         let config = config_with_webhook("paired", true, true, 42632, Some("/eyrie"));
         zeroclaw_runtime::health::mark_component_ok("channel:webhook.paired");
         let mut state = test_state(config.clone());
-        state.pairing = Arc::new(PairingGuard::new(true, &[]));
+        state.pairing = Arc::new(PairingGuard::new(
+            true,
+            &[],
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        ));
         let health = zeroclaw_runtime::health::snapshot();
         let info = first_channel_info(&config);
         let readiness = channel_readiness(&config, &info, &health, &state);
@@ -3182,7 +4436,11 @@ pub(crate) mod tests {
     fn require_auth_rejects_empty_bearer_token() {
         let config = zeroclaw_config::schema::Config::default();
         let mut state = test_state(config);
-        state.pairing = Arc::new(PairingGuard::new(true, &[]));
+        state.pairing = Arc::new(PairingGuard::new(
+            true,
+            &[],
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        ));
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -3233,6 +4491,72 @@ pub(crate) mod tests {
         let mut state = test_state(config);
         state.session_backend = Some(backend);
         state
+    }
+
+    #[tokio::test]
+    async fn sessions_list_shows_a_generated_title_only_while_titling_is_on() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        for key in ["gw_titled", "gw_named"] {
+            backend
+                .append(
+                    key,
+                    &zeroclaw_providers::ChatMessage::user("plan the migration"),
+                )
+                .unwrap();
+            backend.set_session_agent_alias(key, "default").unwrap();
+        }
+        assert!(
+            backend
+                .set_generated_session_title(
+                    "gw_titled",
+                    "Postgres migration",
+                    backend.transcript_token("gw_titled"),
+                )
+                .unwrap()
+        );
+        backend.set_session_name("gw_named", "Billing DB").unwrap();
+
+        let listed = |enabled: bool| {
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.gateway.session_titles = enabled;
+            let state = test_state_with_session_backend(config, backend.clone());
+            async move {
+                let response = handle_api_sessions_list(State(state), HeaderMap::new())
+                    .await
+                    .into_response();
+                assert_eq!(response.status(), StatusCode::OK);
+                let json = response_json(response).await;
+                let row = |id: &str| {
+                    json["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|s| s["session_id"] == id)
+                        .cloned()
+                        .unwrap()
+                };
+                (row("titled"), row("named"))
+            }
+        };
+
+        let (titled, named) = listed(true).await;
+        assert_eq!(titled["title"], "Postgres migration");
+        assert!(titled.get("name").is_none());
+        assert_eq!(named["name"], "Billing DB");
+        assert!(named.get("title").is_none());
+
+        // Turned off: the id label comes back and the stored title survives.
+        let (titled, _) = listed(false).await;
+        assert!(titled.get("title").is_none());
+        assert_eq!(
+            backend
+                .get_session_metadata("gw_titled")
+                .and_then(|meta| meta.title)
+                .as_deref(),
+            Some("Postgres migration")
+        );
     }
 
     #[tokio::test]
@@ -3412,6 +4736,985 @@ pub(crate) mod tests {
         assert_eq!(messages[1].content, "queued notification");
     }
 
+    #[test]
+    fn resolve_gateway_session_key_accepts_full_key_and_display_id() {
+        let none = |_key: &str| false;
+        assert_eq!(
+            resolve_gateway_session_key("operator-1", none),
+            "gw_operator-1"
+        );
+        assert_eq!(
+            resolve_gateway_session_key("gw_operator-1", none),
+            "gw_operator-1"
+        );
+        // Underscore-bearing display ids must still map into the gw_ namespace
+        // when no exact key exists (punctuation is not a session namespace).
+        assert_eq!(
+            resolve_gateway_session_key("team_alpha", none),
+            "gw_team_alpha"
+        );
+
+        let gateway_only = |key: &str| key == "gw_team_alpha";
+        assert_eq!(
+            resolve_gateway_session_key("team_alpha", gateway_only),
+            "gw_team_alpha"
+        );
+        assert_eq!(
+            resolve_gateway_session_key("gw_team_alpha", gateway_only),
+            "gw_team_alpha"
+        );
+
+        let channel_only = |key: &str| key == "discord.clamps_room";
+        assert_eq!(
+            resolve_gateway_session_key("discord.clamps_room", channel_only),
+            "discord.clamps_room"
+        );
+
+        // Exact match wins when both the bare id and gw_ form exist.
+        let both = |key: &str| key == "team_alpha" || key == "gw_team_alpha";
+        assert_eq!(
+            resolve_gateway_session_key("team_alpha", both),
+            "team_alpha"
+        );
+
+        let legacy_dotted = |key: &str| key == "gw_team.alpha";
+        assert_eq!(
+            resolve_gateway_session_key("team.alpha", legacy_dotted),
+            "gw_team.alpha",
+            "existing raw gateway keys remain addressable"
+        );
+        assert_eq!(
+            resolve_gateway_session_key("team.alpha", none),
+            "gw_team_alpha",
+            "new dotted display ids use the canonical sanitized gateway key"
+        );
+    }
+
+    #[test]
+    fn resolve_gateway_cancel_key_accepts_display_and_full_ids_without_collisions() {
+        let dotted = |key: &str| key == "gw_team.alpha";
+        assert_eq!(
+            resolve_gateway_cancel_key("team.alpha", dotted),
+            Some("gw_team.alpha".to_string())
+        );
+        assert_eq!(
+            resolve_gateway_cancel_key("gw_team.alpha", dotted),
+            Some("gw_team.alpha".to_string())
+        );
+
+        let both = |key: &str| key == "gw_team.alpha" || key == "gw_team_alpha";
+        assert_eq!(
+            resolve_gateway_cancel_key("team.alpha", both),
+            Some("gw_team.alpha".to_string()),
+            "dotted display ids must retain their raw cancellation identity"
+        );
+        assert_eq!(
+            resolve_gateway_cancel_key("team_alpha", both),
+            Some("gw_team_alpha".to_string()),
+            "underscored display ids must not collide with dotted ids"
+        );
+    }
+
+    #[test]
+    fn gateway_display_session_id_strips_gw_prefix() {
+        assert_eq!(gateway_display_session_id("gw_operator-1"), "operator-1");
+        assert_eq!(gateway_display_session_id("gw_team_alpha"), "team_alpha");
+        assert_eq!(
+            gateway_display_session_id("discord.clamps_room"),
+            "discord.clamps_room"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_abort_accepts_full_session_key_from_sessions_list() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let session_key = "gw_operator-1".to_string();
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(session_key.clone(), std::sync::Arc::new(token.clone()));
+
+        // Same id GET /api/sessions advertises as session_key for abort.
+        let response = handle_api_session_abort(State(state), HeaderMap::new(), Path(session_key))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(
+            json["status"], "aborted",
+            "full session_key must abort; doubled gw_ prefix yields no_active_response"
+        );
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn session_abort_still_accepts_display_session_id() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                "gw_operator-1".to_string(),
+                std::sync::Arc::new(token.clone()),
+            );
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "aborted");
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn session_abort_accepts_underscore_display_session_id() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                "gw_team_alpha".to_string(),
+                std::sync::Arc::new(token.clone()),
+            );
+
+        // List contract: session_id=team_alpha, session_key=gw_team_alpha.
+        // Treating "_" as "already a full key" would miss this cancel token.
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("team_alpha".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(
+            json["status"], "aborted",
+            "underscore display ids must resolve to gw_ + id, not the bare id"
+        );
+        assert!(token.is_cancelled());
+    }
+
+    /// A backend that keeps one row's state in memory, so the abort route can
+    /// be exercised without a SQLite file.
+    struct StateOnlyBackend {
+        /// The single stored row. Kept keyed so `session_exists` answers like a
+        /// real backend: the abort route resolves a display id against stored
+        /// keys, and a stand-in that claims every key exists would resolve it
+        /// past the row it is meant to test.
+        state: std::sync::Mutex<Option<(String, zeroclaw_infra::session_backend::SessionState)>>,
+    }
+
+    impl StateOnlyBackend {
+        fn with_state(state: &str) -> Self {
+            Self::with_state_at("gw_operator-1", state)
+        }
+
+        fn with_state_at(key: &str, state: &str) -> Self {
+            Self {
+                state: std::sync::Mutex::new(Some((
+                    key.to_string(),
+                    zeroclaw_infra::session_backend::SessionState {
+                        state: state.to_string(),
+                        turn_id: Some("turn-1".to_string()),
+                        turn_started_at: None,
+                    },
+                ))),
+            }
+        }
+
+        fn state(&self) -> String {
+            self.state
+                .lock()
+                .expect("state lock")
+                .as_ref()
+                .expect("row still exists")
+                .1
+                .state
+                .clone()
+        }
+
+        fn turn_id(&self) -> Option<String> {
+            self.state
+                .lock()
+                .expect("state lock")
+                .as_ref()
+                .expect("row still exists")
+                .1
+                .turn_id
+                .clone()
+        }
+    }
+
+    impl zeroclaw_infra::session_backend::SessionBackend for StateOnlyBackend {
+        fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+            Vec::new()
+        }
+        fn append(
+            &self,
+            _session_key: &str,
+            _message: &zeroclaw_providers::ChatMessage,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn session_exists(&self, session_key: &str) -> bool {
+            self.state
+                .lock()
+                .expect("state lock")
+                .as_ref()
+                .is_some_and(|(key, _)| key == session_key)
+        }
+        fn get_session_state(
+            &self,
+            session_key: &str,
+        ) -> std::io::Result<Option<zeroclaw_infra::session_backend::SessionState>> {
+            Ok(self
+                .state
+                .lock()
+                .expect("state lock")
+                .as_ref()
+                .filter(|(key, _)| key == session_key)
+                .map(|(_, stored)| stored.clone()))
+        }
+        fn set_session_state(
+            &self,
+            session_key: &str,
+            state: &str,
+            turn_id: Option<&str>,
+        ) -> std::io::Result<()> {
+            if let Some((key, stored)) = self.state.lock().expect("state lock").as_mut()
+                && key == session_key
+            {
+                stored.state = state.to_string();
+                stored.turn_id = turn_id.map(str::to_owned);
+            }
+            Ok(())
+        }
+        fn settle_stale_session_state(
+            &self,
+            session_key: &str,
+            observed_turn_id: Option<&str>,
+        ) -> std::io::Result<zeroclaw_infra::session_backend::StaleSettlement> {
+            // Mirror the SQLite predicate: only the observed turn is cleared.
+            let mut guard = self.state.lock().expect("state lock");
+            let Some((key, stored)) = guard.as_mut() else {
+                return Ok(zeroclaw_infra::session_backend::StaleSettlement::Superseded);
+            };
+            if key != session_key
+                || stored.state != "running"
+                || stored.turn_id.as_deref() != observed_turn_id
+            {
+                return Ok(zeroclaw_infra::session_backend::StaleSettlement::Superseded);
+            }
+            stored.state = "idle".to_string();
+            stored.turn_id = None;
+            Ok(zeroclaw_infra::session_backend::StaleSettlement::Settled)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_abort_settles_a_stale_running_row() {
+        // No turn is registered, but the row still says `running`: the
+        // terminal state write of an earlier turn was lost. Stop must clear it
+        // rather than answer `no_active_response` and leave every reader
+        // locked until the next start recovers the row.
+        let backend = std::sync::Arc::new(StateOnlyBackend::with_state("running"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "aborted");
+        assert_eq!(backend.state(), "idle", "the stale running row is cleared");
+    }
+
+    #[tokio::test]
+    async fn session_abort_leaves_an_idle_row_alone() {
+        let backend = std::sync::Arc::new(StateOnlyBackend::with_state("idle"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "no_active_response");
+        assert_eq!(backend.state(), "idle");
+    }
+
+    #[tokio::test]
+    async fn session_abort_does_not_settle_a_row_whose_turn_is_registered() {
+        // A live turn owns its row: the abort cancels it and leaves the state
+        // write to the turn, which is what clears `running` when it ends.
+        let backend = std::sync::Arc::new(StateOnlyBackend::with_state("running"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                "gw_operator-1".to_string(),
+                std::sync::Arc::new(token.clone()),
+            );
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "aborted");
+        assert!(token.is_cancelled());
+        assert_eq!(
+            backend.state(),
+            "running",
+            "the running turn, not the abort route, ends the turn's state"
+        );
+    }
+
+    /// A backend that admits a new turn exactly between the stale check and the
+    /// settlement, which is the interleaving the ownership check has to survive.
+    struct AdmissionRaceBackend {
+        inner: StateOnlyBackend,
+        key: &'static str,
+    }
+
+    impl zeroclaw_infra::session_backend::SessionBackend for AdmissionRaceBackend {
+        fn load(&self, key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+            self.inner.load(key)
+        }
+        fn append(
+            &self,
+            key: &str,
+            message: &zeroclaw_providers::ChatMessage,
+        ) -> std::io::Result<()> {
+            self.inner.append(key, message)
+        }
+        fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+            self.inner.remove_last(key)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            self.inner.list_sessions()
+        }
+        fn session_exists(&self, key: &str) -> bool {
+            self.inner.session_exists(key)
+        }
+        fn get_session_state(
+            &self,
+            key: &str,
+        ) -> std::io::Result<Option<zeroclaw_infra::session_backend::SessionState>> {
+            self.inner.get_session_state(key)
+        }
+        fn settle_stale_session_state(
+            &self,
+            session_key: &str,
+            observed_turn_id: Option<&str>,
+        ) -> std::io::Result<zeroclaw_infra::session_backend::StaleSettlement> {
+            // The caller already observed `turn-1`; a new gateway turn is
+            // admitted and publishes its own id right here, before the write.
+            self.inner
+                .set_session_state(self.key, "running", Some("turn-2"))?;
+            self.inner
+                .settle_stale_session_state(session_key, observed_turn_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_abort_leaves_a_turn_admitted_after_the_stale_check() {
+        // A turn can be admitted between the read of the row and the settlement.
+        // Settlement matches on the observed turn id, so the row the new turn
+        // published keeps its state instead of being closed by the abort.
+        let backend = std::sync::Arc::new(AdmissionRaceBackend {
+            inner: StateOnlyBackend::with_state("running"),
+            key: "gw_operator-1",
+        });
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let settled = settle_stale_running_state(&state, "operator-1");
+
+        assert!(!settled, "an abort must not claim a turn it did not stop");
+        assert_eq!(backend.inner.state(), "running");
+        assert_eq!(
+            backend.inner.turn_id().as_deref(),
+            Some("turn-2"),
+            "the newer turn keeps ownership of the row"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_abort_leaves_an_rpc_owned_row_alone() {
+        // The provider treats `rpc_x`, `gw_x` and `x` as one durable session, so
+        // a missing gateway cancel token does not prove an RPC turn is inactive.
+        // A stored row owned by the RPC turn, not by a gateway turn.
+        let backend =
+            std::sync::Arc::new(StateOnlyBackend::with_state_at("rpc_operator-1", "running"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let settled = settle_stale_running_state(&state, "rpc_operator-1");
+
+        assert!(!settled, "a gateway abort does not settle an RPC row");
+        assert_eq!(backend.state(), "running");
+    }
+
+    #[tokio::test]
+    async fn session_abort_does_not_report_success_when_settlement_fails() {
+        // A failed settlement leaves the row for the next attempt; answering
+        // `aborted` here would tell the operator the session stopped.
+        struct UnsupportedBackend(StateOnlyBackend);
+        impl zeroclaw_infra::session_backend::SessionBackend for UnsupportedBackend {
+            fn load(&self, key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+                self.0.load(key)
+            }
+            fn append(
+                &self,
+                key: &str,
+                message: &zeroclaw_providers::ChatMessage,
+            ) -> std::io::Result<()> {
+                self.0.append(key, message)
+            }
+            fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+                self.0.remove_last(key)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                self.0.list_sessions()
+            }
+            fn session_exists(&self, key: &str) -> bool {
+                self.0.session_exists(key)
+            }
+            fn get_session_state(
+                &self,
+                key: &str,
+            ) -> std::io::Result<Option<zeroclaw_infra::session_backend::SessionState>>
+            {
+                self.0.get_session_state(key)
+            }
+            // No `settle_stale_session_state` override: the default reports
+            // `Unsupported`, as a backend that cannot express the condition does.
+        }
+        let backend =
+            std::sync::Arc::new(UnsupportedBackend(StateOnlyBackend::with_state("running")));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "no_active_response");
+        assert_eq!(
+            backend.0.state(),
+            "running",
+            "an unsettled row stays running"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_abort_accepts_dotted_display_session_id() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                "gw_team.alpha".to_string(),
+                std::sync::Arc::new(token.clone()),
+            );
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("team.alpha".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "aborted");
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn session_abort_accepts_full_dotted_session_key() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                "gw_team.alpha".to_string(),
+                std::sync::Arc::new(token.clone()),
+            );
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("gw_team.alpha".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "aborted");
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn session_abort_keeps_dotted_and_underscored_ids_separate() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let dotted_token = tokio_util::sync::CancellationToken::new();
+        let underscored_token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                "gw_team.alpha".to_string(),
+                std::sync::Arc::new(dotted_token.clone()),
+            );
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                "gw_team_alpha".to_string(),
+                std::sync::Arc::new(underscored_token.clone()),
+            );
+
+        let dotted_response = handle_api_session_abort(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("team.alpha".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(dotted_response.status(), StatusCode::OK);
+        assert_eq!(response_json(dotted_response).await["status"], "aborted");
+        assert!(dotted_token.is_cancelled());
+        assert!(
+            !underscored_token.is_cancelled(),
+            "aborting team.alpha must not cancel team_alpha"
+        );
+
+        let underscored_response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("team_alpha".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(underscored_response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(underscored_response).await["status"],
+            "aborted"
+        );
+        assert!(underscored_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn session_delete_cancels_full_dotted_session_key() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_team.alpha",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert("gw_team.alpha".to_string(), Arc::new(token.clone()));
+
+        let response = handle_api_session_delete(
+            State(state),
+            HeaderMap::new(),
+            Path("gw_team.alpha".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(token.is_cancelled());
+        assert!(
+            !backend.session_exists("gw_team.alpha"),
+            "deletion must target the persisted dotted session key"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_delete_cancels_raw_dotted_turn_for_sanitized_persistence_key() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        // This is the persistence identity used by the streamed webhook
+        // path. The live cancellation identity must remain the raw dotted
+        // display id, so deletion has to resolve the two independently.
+        backend
+            .append(
+                "gw_team_alpha",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert("gw_team.alpha".to_string(), Arc::new(token.clone()));
+
+        let response = handle_api_session_delete(
+            State(state),
+            HeaderMap::new(),
+            Path("team.alpha".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            token.is_cancelled(),
+            "deletion must cancel the raw dotted turn even when persistence is sanitized"
+        );
+        assert!(!backend.session_exists("gw_team_alpha"));
+    }
+
+    #[tokio::test]
+    async fn session_message_post_accepts_full_session_key() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let mut rx = state.event_tx.subscribe();
+
+        let response = handle_api_session_message_post(
+            State(state),
+            HeaderMap::new(),
+            Path("gw_operator-1".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "via session_key"
+                }))
+                .expect("body should deserialize"),
+            ),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "ok");
+        assert_eq!(
+            json["session_id"], "operator-1",
+            "API response should use the display session id"
+        );
+        let messages = backend.load("gw_operator-1");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "via session_key");
+
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("broadcast event")
+            .expect("broadcast value");
+        assert_eq!(event["type"], "message");
+        assert_eq!(
+            event["session_id"], "operator-1",
+            "broadcast must use display id so the WS filter accepts it"
+        );
+        assert_eq!(event["content"], "via session_key");
+    }
+
+    #[tokio::test]
+    async fn session_message_post_accepts_underscore_display_session_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_team_alpha",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let mut rx = state.event_tx.subscribe();
+
+        let response = handle_api_session_message_post(
+            State(state),
+            HeaderMap::new(),
+            Path("team_alpha".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "underscore display id"
+                }))
+                .expect("body should deserialize"),
+            ),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let messages = backend.load("gw_team_alpha");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "underscore display id");
+
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("broadcast event")
+            .expect("broadcast value");
+        assert_eq!(event["session_id"], "team_alpha");
+    }
+
+    #[tokio::test]
+    async fn session_rename_accepts_full_session_key() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+
+        let response = handle_api_session_rename(
+            State(state),
+            HeaderMap::new(),
+            Path("gw_operator-1".to_string()),
+            Json(serde_json::json!({ "name": "ops" })),
+        )
+        .await
+        .into_response();
+
+        // Master doubles the prefix (`gw_gw_operator-1`) and returns 404.
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["name"], "ops");
+        assert!(
+            backend.list_sessions().iter().any(|k| k == "gw_operator-1"),
+            "rename must target the real session key, not a doubled gw_ prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_rename_accepts_underscore_display_session_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_team_alpha",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend);
+
+        let response = handle_api_session_rename(
+            State(state),
+            HeaderMap::new(),
+            Path("team_alpha".to_string()),
+            Json(serde_json::json!({ "name": "alpha desk" })),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["name"], "alpha desk");
+    }
+
+    #[tokio::test]
+    async fn session_state_accepts_full_session_key_and_underscore_display_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        // File SessionStore does not persist turn state; SQLite does.
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_team_alpha",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        backend
+            .set_session_state("gw_team_alpha", "running", Some("turn-1"))
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend);
+
+        let full_key_response = handle_api_session_state(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("gw_team_alpha".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(full_key_response.status(), StatusCode::OK);
+        let full_key_json = response_json(full_key_response).await;
+        assert_eq!(full_key_json["state"], "running");
+        assert_eq!(full_key_json["turn_id"], "turn-1");
+
+        let display_response = handle_api_session_state(
+            State(state),
+            HeaderMap::new(),
+            Path("team_alpha".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(display_response.status(), StatusCode::OK);
+        let display_json = response_json(display_response).await;
+        assert_eq!(
+            display_json["state"], "running",
+            "state handler must accept underscore display ids from the sessions list"
+        );
+        assert_eq!(display_json["turn_id"], "turn-1");
+    }
+
+    #[tokio::test]
+    async fn cron_add_refuses_alias_during_destructive_cleanup() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = with_test_agent(zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        });
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let state = test_state(config.clone());
+        let mut cleanup = state.agent_lifecycle.begin_delete("test-agent").unwrap();
+        cleanup.commit_destructive_mutation();
+        let body = || {
+            Json(
+                serde_json::from_value::<CronAddBody>(serde_json::json!({
+                    "agent": "test-agent", "schedule": "*/5 * * * *", "command": "echo hello"
+                }))
+                .unwrap(),
+            )
+        };
+        let response = handle_api_cron_add(State(state.clone()), HeaderMap::new(), body())
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(
+            zeroclaw_runtime::cron::list_jobs(&config)
+                .unwrap()
+                .is_empty()
+        );
+        drop(cleanup);
+        let response = handle_api_cron_add(State(state), HeaderMap::new(), body())
+            .await
+            .into_response();
+        let result = response_json(response).await;
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(zeroclaw_runtime::cron::list_jobs(&config).unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn cron_api_shell_roundtrip_includes_delivery() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -3499,6 +5802,174 @@ pub(crate) mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].job_type, zeroclaw_runtime::cron::JobType::Agent);
         assert_eq!(jobs[0].prompt.as_deref(), Some("summarize the latest logs"));
+        assert_eq!(
+            jobs[0].session_target,
+            zeroclaw_runtime::cron::SessionTarget::Isolated
+        );
+    }
+
+    #[tokio::test]
+    async fn cron_api_agent_job_persists_session_target_main() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let state = test_state(with_test_agent(config));
+
+        let response = handle_api_cron_add(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(
+                serde_json::from_value::<CronAddBody>(serde_json::json!({
+                    "name": "main-session-job",
+                    "agent": "test-agent",
+                    "schedule": "*/5 * * * *",
+                    "job_type": "agent",
+                    "prompt": "continue in the primary session",
+                    "session_target": "main"
+                }))
+                .expect("body should deserialize"),
+            ),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let config = state.config.read().clone();
+        let jobs = zeroclaw_runtime::cron::list_jobs(&config).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].session_target,
+            zeroclaw_runtime::cron::SessionTarget::Main
+        );
+    }
+
+    #[tokio::test]
+    async fn cron_api_agent_job_accepts_session_target_case_and_whitespace() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let state = test_state(with_test_agent(config));
+
+        let response = handle_api_cron_add(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(
+                serde_json::from_value::<CronAddBody>(serde_json::json!({
+                    "name": "main-session-job",
+                    "agent": "test-agent",
+                    "schedule": "*/5 * * * *",
+                    "job_type": "agent",
+                    "prompt": "continue in the primary session",
+                    "session_target": "  MAIN  "
+                }))
+                .expect("body should deserialize"),
+            ),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let jobs = zeroclaw_runtime::cron::list_jobs(&state.config.read().clone()).unwrap();
+        assert_eq!(
+            jobs[0].session_target,
+            zeroclaw_runtime::cron::SessionTarget::Main
+        );
+    }
+
+    #[tokio::test]
+    async fn cron_api_agent_job_rejects_invalid_session_target_as_bad_request() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let state = test_state(with_test_agent(config));
+
+        let response = handle_api_cron_add(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(
+                serde_json::from_value::<CronAddBody>(serde_json::json!({
+                    "name": "typo-session-job",
+                    "agent": "test-agent",
+                    "schedule": "*/5 * * * *",
+                    "job_type": "agent",
+                    "prompt": "should not be created",
+                    "session_target": "shared"
+                }))
+                .expect("body should deserialize"),
+            ),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let json = response_json(response).await;
+        let error = json["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("session_target"),
+            "error should name the field, got {error}"
+        );
+        assert!(
+            zeroclaw_runtime::cron::list_jobs(&state.config.read().clone())
+                .unwrap()
+                .is_empty(),
+            "invalid session_target must not persist a job"
+        );
+    }
+
+    #[tokio::test]
+    async fn cron_api_agent_job_rejects_empty_session_target_as_bad_request() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let state = test_state(with_test_agent(config));
+
+        let response = handle_api_cron_add(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(
+                serde_json::from_value::<CronAddBody>(serde_json::json!({
+                    "name": "empty-session-job",
+                    "agent": "test-agent",
+                    "schedule": "*/5 * * * *",
+                    "job_type": "agent",
+                    "prompt": "should not be created",
+                    "session_target": "   "
+                }))
+                .expect("body should deserialize"),
+            ),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let json = response_json(response).await;
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("session_target")
+        );
+        assert!(
+            zeroclaw_runtime::cron::list_jobs(&state.config.read().clone())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -4128,8 +6599,9 @@ pub(crate) mod tests {
             zeroclaw_config::schema::CronShellOutputFormat::Wrapped,
             "imperative jobs default to wrapped"
         );
-        // Imperative jobs get UUID ids; the scheduler resolves owning agent
-        // by reverse-lookup against `agent.cron_jobs`, same as
+        // The stored alias resolves ownership when `test-agent` is an enabled
+        // configured agent; the `cron_jobs` claim is the single-enabled-claimant
+        // fallback for rows without one, same as
         // `cron_api_run_executes_shell_job_and_records_run`.
         link_job_to_test_agent(&state, &job.id);
 
@@ -4442,8 +6914,9 @@ pub(crate) mod tests {
         )
         .expect("job added");
 
-        // Imperative jobs get UUID ids; the scheduler resolves owning
-        // agent by reverse-lookup against `agent.cron_jobs`.
+        // The stored alias resolves ownership when `test-agent` is an enabled
+        // configured agent; the `cron_jobs` claim is the single-enabled-claimant
+        // fallback for rows without one.
         link_job_to_test_agent(&state, &job.id);
 
         let response =
@@ -4467,6 +6940,70 @@ pub(crate) mod tests {
             .expect("runs listed");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].status, "ok");
+    }
+
+    #[tokio::test]
+    async fn cron_runs_endpoint_serves_retained_history_after_job_deletion() {
+        // A successful auto-delete one-shot removes its job row but keeps
+        // its run record; the runs endpoint must serve that durable record
+        // rather than 404 on the missing job — and still 404 when neither
+        // job nor history exists.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let state = test_state(with_test_agent(config));
+        let config = state.config.read().clone();
+
+        let now = chrono::Utc::now();
+        zeroclaw_runtime::cron::record_run(
+            &config,
+            "retained-one-shot",
+            now,
+            now + chrono::Duration::milliseconds(5),
+            "ok",
+            zeroclaw_runtime::cron::RunOutcomes {
+                execution: "ok",
+                delivery: "not_required",
+                persistence: "not_bound",
+            },
+            zeroclaw_runtime::cron::RunProvenance {
+                principal: None,
+                executing_agent: Some("test-agent"),
+                job_source: Some("imperative"),
+            },
+            Some("done"),
+            5,
+        )
+        .unwrap();
+
+        let response = handle_api_cron_runs(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("retained-one-shot".to_string()),
+            axum::extract::Query(CronRunsQuery { limit: None }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        let runs = json["runs"].as_array().expect("runs array");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["status"], "ok");
+        assert_eq!(runs[0]["executing_agent"], "test-agent");
+
+        let response = handle_api_cron_runs(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("never-existed".to_string()),
+            axum::extract::Query(CronRunsQuery { limit: None }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -4588,12 +7125,16 @@ pub(crate) mod tests {
             ..zeroclaw_config::schema::Config::default()
         };
 
-        let pairing = Arc::new(PairingGuard::new(true, &[]));
+        let pairing = Arc::new(PairingGuard::new(
+            true,
+            &[],
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        ));
         let code = pairing.pairing_code().unwrap();
         let token = pairing.try_pair(&code, "test").await.unwrap().unwrap();
         let token_hash = PairingGuard::token_hash(&token);
 
-        let registry = Arc::new(DeviceRegistry::new(&data_dir));
+        let registry = Arc::new(DeviceRegistry::new(&data_dir).unwrap());
         let device_id = "dev-1".to_string();
         registry
             .register(
@@ -4628,7 +7169,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn reconcile_backfills_orphan_token_hashes() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let registry = DeviceRegistry::new(tmp.path());
+        let registry = DeviceRegistry::new(tmp.path()).unwrap();
 
         // A real, already-registered device with a name.
         let known_hash = "a".repeat(64);
@@ -4678,7 +7219,11 @@ pub(crate) mod tests {
         let data_dir = tmp.path().join("workspace");
         std::fs::create_dir_all(&data_dir).unwrap();
 
-        let pairing = PairingGuard::new(true, &[]);
+        let pairing = PairingGuard::new(
+            true,
+            &[],
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        );
         let code = pairing.pairing_code().unwrap();
         let token = pairing
             .try_pair(&code, "legacy-client")
@@ -4688,7 +7233,7 @@ pub(crate) mod tests {
         assert!(pairing.is_authenticated(&token));
 
         // Simulate the `/pair` orphan: token is paired but never registered.
-        let registry = DeviceRegistry::new(&data_dir);
+        let registry = DeviceRegistry::new(&data_dir).unwrap();
         assert_eq!(registry.device_count(), 0);
 
         let inserted = registry
@@ -4724,6 +7269,7 @@ pub(crate) mod tests {
 
         let response = rotate_device_token(
             State(state.clone()),
+            None,
             bearer_headers(&old_token),
             Path(device_id.clone()),
         )
@@ -4749,6 +7295,7 @@ pub(crate) mod tests {
 
         let response = rotate_device_token(
             State(state.clone()),
+            None,
             bearer_headers(&old_token),
             Path(device_id),
         )
@@ -4770,11 +7317,12 @@ pub(crate) mod tests {
 
         let code = state
             .pairing
-            .generate_new_pairing_code()
+            .generate_new_pairing_code(crate::live_pairing_code_policy(&state))
             .expect("require_pairing was enabled");
 
         let response = submit_pairing_enhanced(
             State(state.clone()),
+            axum::extract::ConnectInfo("127.0.0.1:40002".parse().unwrap()),
             HeaderMap::new(),
             Json(serde_json::json!({ "code": code, "device_name": "repaired" })),
         )
@@ -4804,6 +7352,7 @@ pub(crate) mod tests {
 
         let response = revoke_device(
             State(state.clone()),
+            None,
             bearer_headers(&old_token),
             Path(device_id),
         )
@@ -4827,6 +7376,243 @@ pub(crate) mod tests {
         );
     }
 
+    /// A guarded RPC write holds the config write lock from its credential
+    /// check to its commit, so a device revocation or rotation changes the
+    /// live token set only once it holds that lock. While another writer
+    /// holds it, the handler waits with the token still authenticating, and
+    /// the revocation lands once the lock is released.
+    #[tokio::test]
+    async fn device_revoke_and_rotate_remove_the_live_token_only_under_the_config_write_lock() {
+        for rotate in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (state, old_token, device_id) = paired_state_with_device(&tmp).await;
+
+            let in_flight = state.config_authority.lock_config_writer().await;
+            let mut revoke = if rotate {
+                Box::pin(async {
+                    rotate_device_token(
+                        State(state.clone()),
+                        None,
+                        bearer_headers(&old_token),
+                        Path(device_id.clone()),
+                    )
+                    .await
+                    .into_response()
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+            } else {
+                Box::pin(async {
+                    revoke_device(
+                        State(state.clone()),
+                        None,
+                        bearer_headers(&old_token),
+                        Path(device_id.clone()),
+                    )
+                    .await
+                    .into_response()
+                })
+            };
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::future::Future::poll(revoke.as_mut(), &mut cx).is_pending(),
+                "rotate={rotate}: the revocation must wait for the config write lock"
+            );
+            assert!(
+                state.pairing.is_authenticated(&old_token),
+                "rotate={rotate}: the token stays live while the revocation waits"
+            );
+            assert!(
+                device_listed(&state, &device_id),
+                "rotate={rotate}: the device stays while the revocation waits"
+            );
+
+            drop(in_flight);
+            let response = revoke.await;
+            assert_eq!(response.status(), StatusCode::OK, "rotate={rotate}");
+            assert!(
+                !state.pairing.is_authenticated(&old_token),
+                "rotate={rotate}: the token is revoked once the lock is released"
+            );
+            assert!(!device_listed(&state, &device_id), "rotate={rotate}");
+        }
+    }
+
+    fn device_listed(state: &AppState, device_id: &str) -> bool {
+        state
+            .device_registry
+            .as_ref()
+            .expect("the fixture has a device registry")
+            .list()
+            .expect("the device registry lists")
+            .iter()
+            .any(|device| device.id == device_id)
+    }
+
+    /// Pair one more device on `state` and return its bearer token.
+    async fn add_paired_device(state: &AppState, device_id: &str) -> String {
+        let code = state
+            .pairing
+            .generate_new_pairing_code(zeroclaw_config::pairing::PairingCodePolicy::default())
+            .expect("pairing is enabled");
+        let token = state
+            .pairing
+            .try_pair(&code, device_id)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .device_registry
+            .as_ref()
+            .expect("the fixture has a device registry")
+            .register(
+                PairingGuard::token_hash(&token),
+                DeviceInfo {
+                    id: device_id.to_string(),
+                    name: None,
+                    device_type: None,
+                    paired_at: Utc::now(),
+                    last_seen: Utc::now(),
+                    ip_address: None,
+                    capabilities: None,
+                },
+            )
+            .expect("test device registry insert");
+        token
+    }
+
+    /// A device request is authenticated when it arrives, but it acts only
+    /// once it holds the config write lock, and a revocation queued ahead of
+    /// it can revoke its caller meanwhile. Device B deletes device A while A,
+    /// still valid when it asked, waits to rotate or delete B. A must be
+    /// refused once the lock is held: B keeps its device and its token, and
+    /// A is not handed a new pairing code.
+    #[tokio::test]
+    async fn a_device_request_queued_behind_its_callers_revocation_is_refused() {
+        for rotate in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (state, token_a, device_a) = paired_state_with_device(&tmp).await;
+            let token_b = add_paired_device(&state, "dev-b").await;
+            assert!(
+                state.pairing.pairing_code().is_none(),
+                "the pairing-code slot starts empty"
+            );
+
+            let in_flight = state.config_authority.lock_config_writer().await;
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut delete_a = Box::pin({
+                let state = state.clone();
+                let token_b = token_b.clone();
+                let device_a = device_a.clone();
+                async move {
+                    revoke_device(State(state), None, bearer_headers(&token_b), Path(device_a))
+                        .await
+                        .into_response()
+                }
+            });
+            assert!(std::future::Future::poll(delete_a.as_mut(), &mut cx).is_pending());
+            let mut against_b = Box::pin({
+                let state = state.clone();
+                let token_a = token_a.clone();
+                async move {
+                    let path = Path("dev-b".to_string());
+                    if rotate {
+                        rotate_device_token(State(state), None, bearer_headers(&token_a), path)
+                            .await
+                            .into_response()
+                    } else {
+                        revoke_device(State(state), None, bearer_headers(&token_a), path)
+                            .await
+                            .into_response()
+                    }
+                }
+            });
+            assert!(
+                std::future::Future::poll(against_b.as_mut(), &mut cx).is_pending(),
+                "rotate={rotate}: A's request passes its first check and waits"
+            );
+
+            drop(in_flight);
+            assert_eq!(delete_a.await.status(), StatusCode::OK);
+            assert!(!state.pairing.is_authenticated(&token_a));
+
+            let refused = against_b.await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::UNAUTHORIZED,
+                "rotate={rotate}: the revoked caller is refused under the lock"
+            );
+            assert!(device_listed(&state, "dev-b"), "rotate={rotate}");
+            assert!(state.pairing.is_authenticated(&token_b), "rotate={rotate}");
+            assert!(
+                state.pairing.pairing_code().is_none(),
+                "rotate={rotate}: no pairing code is issued to the revoked caller"
+            );
+        }
+    }
+
+    /// The gateway's request timeout drops a handler future that is still
+    /// waiting. A revoke or rotate dropped while it waits for the config
+    /// write lock must leave the device row and its token as they were, so
+    /// the same request retried later still finds the device and revokes
+    /// both.
+    #[tokio::test]
+    async fn device_revoke_and_rotate_dropped_while_waiting_can_be_retried() {
+        for rotate in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (state, old_token, device_id) = paired_state_with_device(&tmp).await;
+            let call = |state: AppState, token: String, device_id: String| async move {
+                if rotate {
+                    rotate_device_token(State(state), None, bearer_headers(&token), Path(device_id))
+                        .await
+                        .into_response()
+                } else {
+                    revoke_device(State(state), None, bearer_headers(&token), Path(device_id))
+                        .await
+                        .into_response()
+                }
+            };
+
+            let in_flight = state.config_authority.lock_config_writer().await;
+            let mut waiting = Box::pin(call(state.clone(), old_token.clone(), device_id.clone()));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::future::Future::poll(waiting.as_mut(), &mut cx).is_pending(),
+                "rotate={rotate}: the revocation must wait for the config write lock"
+            );
+            drop(waiting);
+            drop(in_flight);
+
+            assert!(
+                device_listed(&state, &device_id),
+                "rotate={rotate}: a dropped revocation must not delete the device"
+            );
+            assert!(
+                state.pairing.is_authenticated(&old_token),
+                "rotate={rotate}: a dropped revocation must not strand a half-revoked token"
+            );
+
+            let response = call(state.clone(), old_token.clone(), device_id.clone()).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "rotate={rotate}: the retry"
+            );
+            assert!(!device_listed(&state, &device_id), "rotate={rotate}");
+            assert!(
+                !state.pairing.is_authenticated(&old_token),
+                "rotate={rotate}"
+            );
+            assert!(
+                !state
+                    .config
+                    .read()
+                    .gateway
+                    .paired_tokens
+                    .contains(&PairingGuard::token_hash(&old_token)),
+                "rotate={rotate}: the retry persists the revocation"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn rotate_unknown_device_returns_not_found() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -4834,6 +7620,7 @@ pub(crate) mod tests {
 
         let response = rotate_device_token(
             State(state.clone()),
+            None,
             bearer_headers(&token),
             Path("does-not-exist".into()),
         )
@@ -4853,11 +7640,12 @@ pub(crate) mod tests {
 
         let pending_code = state
             .pairing
-            .generate_new_pairing_code()
+            .generate_new_pairing_code(crate::live_pairing_code_policy(&state))
             .expect("require_pairing was enabled");
 
         let response = rotate_device_token(
             State(state.clone()),
+            None,
             bearer_headers(&token),
             Path(device_id.clone()),
         )
@@ -4891,15 +7679,19 @@ pub(crate) mod tests {
             ..zeroclaw_config::schema::Config::default()
         };
 
-        let pairing = Arc::new(PairingGuard::new(true, &[]));
+        let pairing = Arc::new(PairingGuard::new(
+            true,
+            &[],
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        ));
         let code = pairing.pairing_code().unwrap();
         let admin_token = pairing.try_pair(&code, "admin").await.unwrap().unwrap();
 
-        let registry = Arc::new(DeviceRegistry::new(&data_dir));
+        let registry = Arc::new(DeviceRegistry::new(&data_dir).unwrap());
         for id in ["dev-a", "dev-b"] {
             // Each device needs its own paired token so revoke has a hash.
             let code = pairing
-                .generate_new_pairing_code()
+                .generate_new_pairing_code(zeroclaw_config::pairing::PairingCodePolicy::default())
                 .expect("pairing enabled");
             let tok = pairing.try_pair(&code, id).await.unwrap().unwrap();
             registry
@@ -4928,12 +7720,12 @@ pub(crate) mod tests {
         let h2 = bearer_headers(&admin_token);
         let (r1, r2) = tokio::join!(
             async move {
-                rotate_device_token(State(s1), h1, Path("dev-a".into()))
+                rotate_device_token(State(s1), None, h1, Path("dev-a".into()))
                     .await
                     .into_response()
             },
             async move {
-                rotate_device_token(State(s2), h2, Path("dev-b".into()))
+                rotate_device_token(State(s2), None, h2, Path("dev-b".into()))
                     .await
                     .into_response()
             },
@@ -5051,7 +7843,11 @@ pub(crate) mod tests {
             };
             config.agents.insert("maker".to_string(), agent);
             let mut state = test_state(config);
-            state.pairing = Arc::new(PairingGuard::new(true, &[TOKEN.to_string()]));
+            state.pairing = Arc::new(PairingGuard::new(
+                true,
+                &[TOKEN.to_string()],
+                zeroclaw_config::pairing::PairingCodePolicy::default(),
+            ));
             state
         }
 

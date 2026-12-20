@@ -1,21 +1,19 @@
-//! Out-of-band SOP approval surface (EPIC C, C6; EPIC G broker).
+//! Out-of-band SOP approval surface, routed through the approval broker.
 //!
-//! `GET /admin/sop/pending`, `POST /admin/sop/approve`, `POST /admin/sop/deny`.
+//! `GET /admin/sop/pending`, `GET /admin/sop/logs`, `POST /admin/sop/approve`,
+//! `POST /admin/sop/deny`.
 //! Auth reuses the vetted `/admin/reload` gate: loopback is always allowed and
 //! attributed as `cli` UNLESS pairing is required and it also presents a valid
 //! bearer token, in which case it is attributed as `http` (the authenticated
 //! subject); a non-loopback caller needs `gateway.allow_remote_admin` + pairing
 //! and passes `require_auth`, attributed as an `http` principal. The principal
 //! is ALWAYS derived from the transport here, never from the request body.
-//! Resolution funnels through `resolve_via_broker` (EPIC G's authorization/
-//! quorum layer over the shared engine's `resolve_gate` chokepoint - a no-op
-//! pass-through when no `[sop.approval]` policy applies); `sop_engine = None`
-//! yields 503.
+//! Resolution funnels through `resolve_via_broker`; `sop_engine = None` yields 503.
 
 use std::net::SocketAddr;
 
 use axum::Json;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use serde::Deserialize;
@@ -34,6 +32,19 @@ pub struct SopResolveBody {
     run_id: String,
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SopLogsQuery {
+    run_id: String,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    until_line_offset: Option<u64>,
+    /// Segment-aware cursor from a previous page's `next_segment_cursor`, so a
+    /// run's history pages across rotated archives exactly as `/api/logs` does.
+    #[serde(default)]
+    until_segment_cursor: Option<String>,
 }
 
 fn sop_disabled() -> JsonErr {
@@ -57,9 +68,16 @@ fn authorize(
     peer: &SocketAddr,
     headers: &HeaderMap,
 ) -> Result<ApprovalPrincipal, JsonErr> {
-    let allow_remote = state.config.read().gateway.allow_remote_admin;
+    let (allow_remote, trust_forwarded) = {
+        let cfg = state.config.read();
+        (
+            cfg.gateway.allow_remote_admin,
+            cfg.gateway.trust_forwarded_headers,
+        )
+    };
     let require_pairing = state.pairing.require_pairing();
-    match admin_reload_gate(peer.ip().is_loopback(), allow_remote, require_pairing) {
+    let is_local = crate::request_is_local(Some(*peer), headers, trust_forwarded);
+    match admin_reload_gate(is_local, allow_remote, require_pairing) {
         AdminReloadGate::Allow => {
             // A loopback caller is always allowed, but if pairing is actually
             // REQUIRED and it ALSO presents a valid paired bearer token, capture
@@ -167,6 +185,55 @@ pub async fn handle_sop_pending(
     ))
 }
 
+/// GET /admin/sop/logs - read one run-filtered page from the same persisted,
+/// scrubbed event store used by `/api/logs`. This route exists so the local CLI
+/// can use the established admin transport policy without needing a dashboard
+/// bearer token.
+pub async fn handle_sop_logs(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<SopLogsQuery>,
+) -> Result<impl IntoResponse, JsonErr> {
+    authorize(&state, &peer, &headers)?;
+    if query.run_id.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "run_id must not be empty" })),
+        ));
+    }
+
+    let segment_cursor = match query.until_segment_cursor.as_deref() {
+        None | Some("") => None,
+        Some(raw) => Some(zeroclaw_log::SegmentCursor::from_wire(raw).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "invalid until_segment_cursor: value is not a valid segment cursor",
+                })),
+            )
+        })?),
+    };
+
+    let filter = zeroclaw_log::LogFilter {
+        until_line_offset: query.until_line_offset,
+        field_eq: std::collections::BTreeMap::from([("sop_run_id".to_string(), query.run_id)]),
+        ..Default::default()
+    };
+    let response = crate::api_logs::load_logs_response(
+        &filter,
+        query.limit.unwrap_or(200),
+        segment_cursor.as_ref(),
+    )
+    .map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("log read failed: {err:#}") })),
+        )
+    })?;
+    Ok((StatusCode::OK, Json(response)))
+}
+
 /// POST /admin/sop/approve - clear a waiting gate out-of-band.
 pub async fn handle_sop_approve(
     State(state): State<AppState>,
@@ -205,10 +272,9 @@ fn resolve(
     let engine = state.sop_engine.as_ref().ok_or_else(sop_disabled)?;
     let outcome = {
         let mut guard = engine.lock().map_err(|_| lock_poisoned())?;
-        // EPIC G: route through the broker (membership + quorum). With no
-        // `[sop.approval]` policy this is exactly `resolve_gate`.
+        // Route through the broker (membership + quorum).
         guard
-            .resolve_via_broker(run_id, decision, principal)
+            .resolve_via_broker_deferred(run_id, decision, principal)
             .map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -216,12 +282,19 @@ fn resolve(
                 )
             })?
     };
-    let config = state.config.read();
-    zeroclaw_runtime::sop::drive_resumed_broker_action(
+    let config = state.config.read().clone();
+    zeroclaw_runtime::sop::drive_resumed_broker_action_with_capability(
         &config,
         std::sync::Arc::clone(engine),
         state.sop_audit.clone(),
+        state.sop_driver_handles.as_ref(),
         &outcome,
+        Some(
+            zeroclaw_runtime::live_config_authority::AgentExecutionCapability::from_parts(
+                state.config.clone(),
+                state.agent_lifecycle.clone(),
+            ),
+        ),
     );
     let (code, label) = broker_outcome_response(&outcome);
     Ok((
@@ -354,6 +427,7 @@ pub(crate) mod tests {
             admission_policy: SopAdmissionPolicy::Parallel,
             max_pending_approvals: 0,
             agent: None,
+            decision: None,
         };
         let mut engine = SopEngine::new(SopConfig {
             approval,
@@ -381,7 +455,11 @@ pub(crate) mod tests {
         config.gateway.allow_remote_admin = true;
         let mut state = crate::api::test_state(config);
         state.sop_engine = Some(Arc::new(Mutex::new(engine)));
-        state.pairing = Arc::new(PairingGuard::new(true, &[token.to_string()]));
+        state.pairing = Arc::new(PairingGuard::new(
+            true,
+            &[token.to_string()],
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        ));
         (state, run_id)
     }
 
@@ -420,6 +498,7 @@ pub(crate) mod tests {
             std::sync::Arc::new(zeroclaw_runtime::security::pairing::PairingGuard::new(
                 true,
                 &[token.to_string(), other.to_string()],
+                zeroclaw_config::pairing::PairingCodePolicy::default(),
             ));
         let resp = handle_sop_approve(
             State(state_other),
@@ -547,9 +626,12 @@ pub(crate) mod tests {
         // Pairing is now OFF - `is_authenticated` accepts any token, so the SAME
         // token string that legitimately satisfied membership when paired must NOT
         // grant an authenticated identity anymore.
-        state.pairing = std::sync::Arc::new(
-            zeroclaw_runtime::security::pairing::PairingGuard::new(false, &[]),
-        );
+        state.pairing =
+            std::sync::Arc::new(zeroclaw_runtime::security::pairing::PairingGuard::new(
+                false,
+                &[],
+                zeroclaw_config::pairing::PairingCodePolicy::default(),
+            ));
         let loopback: SocketAddr = "127.0.0.1:9".parse().unwrap();
 
         let resp = handle_sop_approve(

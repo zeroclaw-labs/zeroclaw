@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Activity, ExternalLink, Loader2 } from 'lucide-react';
-import { runStatusBadge, type SopRunSummary } from '@/lib/sops';
+import { Activity, ExternalLink, Loader2, Square } from 'lucide-react';
+import { cancelSop, isTerminalRunStatus, runStatusBadge, type SopRunSummary } from '@/lib/sops';
 import { basePath } from '@/lib/basePath';
-import { getToken } from '@/lib/auth';
+import { AUTH_EVENTS, getToken } from '@/lib/auth';
+import { routeSessionClose } from '@/lib/ws';
 import { formatRelative } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import { Badge, Card, PageHeader } from '@/components/ui';
+import { confirmsCancellation, runsStreamEffect } from './runs.logic';
 
 type RunsFrame =
   | { type: 'snapshot'; runs: SopRunSummary[] }
@@ -15,20 +17,31 @@ type RunsFrame =
   | { type: 'lagged'; missed: number }
   | { type: 'error'; error: string };
 
+type RunRow = SopRunSummary & { cancelError?: string };
+
 function count(n: number): string {
   return (n === 1 ? t('runs.count_one') : t('runs.count_other')).replace('{n}', String(n));
 }
 
-function sortRuns(map: Map<string, SopRunSummary>): SopRunSummary[] {
+function sortRuns(map: Map<string, RunRow>): RunRow[] {
   return [...map.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
 }
 
+function updateRunRow(run: SopRunSummary, previous: RunRow | undefined): RunRow {
+  const cancelError = previous?.cancelError;
+  if (cancelError && !confirmsCancellation(run.status, isTerminalRunStatus(run.status))) {
+    return { ...run, cancelError };
+  }
+  return run;
+}
+
 export default function Runs() {
-  const [runs, setRuns] = useState<Map<string, SopRunSummary>>(new Map());
+  const [runs, setRuns] = useState<Map<string, RunRow>>(new Map());
   const [connected, setConnected] = useState(false);
   const [ready, setReady] = useState(false);
   const [disabled, setDisabled] = useState(false);
   const [activeOnly, setActiveOnly] = useState(false);
+  const [cancellingIds, setCancellingIds] = useState<Set<string>>(new Set());
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -39,16 +52,25 @@ export default function Runs() {
 
     let stopped = false;
     let retry: number | undefined;
+    // Stopped by a signed-in session's close code or a pending re-auth; one
+    // reconnect follows when the session is usable again.
+    let halted = false;
 
     const connect = () => {
       if (stopped) return;
+      halted = false;
       const ws = new WebSocket(url, protocols);
       wsRef.current = ws;
 
       ws.onopen = () => setConnected(true);
-      ws.onclose = () => {
+      ws.onclose = (event: CloseEvent) => {
         setConnected(false);
-        if (!stopped) retry = window.setTimeout(connect, 2000);
+        if (stopped) return;
+        if (routeSessionClose(event.code)) {
+          halted = true;
+          return;
+        }
+        retry = window.setTimeout(connect, 2000);
       };
       ws.onerror = () => ws.close();
 
@@ -59,27 +81,40 @@ export default function Runs() {
         } catch {
           return;
         }
-        if (frame.type === 'snapshot') {
-          const next = new Map<string, SopRunSummary>();
-          for (const r of frame.runs) next.set(r.run_id, r);
-          setRuns(next);
-          setReady(true);
-        } else if (frame.type === 'run') {
+        const effect = runsStreamEffect(frame.type);
+        if (effect === 'replace' && frame.type === 'snapshot') {
           setRuns((prev) => {
-            const next = new Map(prev);
-            next.set(frame.run.run_id, frame.run);
+            const next = new Map<string, RunRow>();
+            for (const run of frame.runs) {
+              next.set(run.run_id, updateRunRow(run, prev.get(run.run_id)));
+            }
             return next;
           });
-        } else if (frame.type === 'disabled') {
+          setReady(true);
+        } else if (effect === 'upsert' && frame.type === 'run') {
+          const { run } = frame;
+          setRuns((prev) => new Map(prev).set(run.run_id, updateRunRow(run, prev.get(run.run_id))));
+        } else if (effect === 'disable') {
           setDisabled(true);
           setReady(true);
+        } else if (effect === 'resync') {
+          // The missed frame may be the only terminal transition for a row.
+          // Reconnect so the server sends a fresh authoritative snapshot.
+          setReady(false);
+          ws.close();
         }
       };
     };
 
+    const onResumed = () => {
+      if (halted) connect();
+    };
+    window.addEventListener(AUTH_EVENTS.resumed, onResumed);
+
     connect();
     return () => {
       stopped = true;
+      window.removeEventListener(AUTH_EVENTS.resumed, onResumed);
       if (retry) window.clearTimeout(retry);
       wsRef.current?.close();
       wsRef.current = null;
@@ -90,6 +125,43 @@ export default function Runs() {
     const list = sortRuns(runs);
     return activeOnly ? list.filter((r) => r.active) : list;
   }, [runs, activeOnly]);
+
+  // Show the HTTP result while waiting for the live feed. A terminal frame can
+  // arrive before that response, so reconcile against the row at settle time.
+  const handleCancel = useCallback((sopName: string, runId: string) => {
+    setCancellingIds((prev) => new Set(prev).add(runId));
+    setRuns((prev) => {
+      const current = prev.get(runId);
+      if (!current?.cancelError) return prev;
+      return new Map(prev).set(runId, { ...current, cancelError: undefined });
+    });
+    cancelSop(sopName, runId)
+      .then((result) => {
+        setRuns((prev) => {
+          const current = prev.get(runId);
+          if (!current || isTerminalRunStatus(current.status)) return prev;
+          return new Map(prev).set(runId, result.run);
+        });
+      })
+      .catch((e: unknown) => {
+        console.error('cancelSop failed', e);
+        const cancelError = t('sops.stop_error');
+        setRuns((prev) => {
+          const current = prev.get(runId);
+          if (!current || confirmsCancellation(current.status, isTerminalRunStatus(current.status))) {
+            return prev;
+          }
+          return new Map(prev).set(runId, { ...current, cancelError });
+        });
+      })
+      .finally(() => {
+        setCancellingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(runId);
+          return next;
+        });
+      });
+  }, []);
 
   return (
     <div className="space-y-4">
@@ -162,13 +234,39 @@ export default function Runs() {
                     {r.run_id.slice(0, 8)}
                   </td>
                   <td className="px-4 py-2.5 text-right">
-                    <Link
-                      to={`/runs/${encodeURIComponent(r.sop_name)}/${encodeURIComponent(r.run_id)}`}
-                      className="inline-flex items-center gap-1 text-xs text-pc-accent hover:underline"
-                    >
-                      {t('runs.open')}
-                      <ExternalLink className="h-3 w-3" aria-hidden />
-                    </Link>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {!isTerminalRunStatus(r.status) ? (
+                        <button
+                          type="button"
+                          disabled={
+                            cancellingIds.has(r.run_id) || r.status === 'cancel_requested'
+                          }
+                          onClick={() => handleCancel(r.sop_name, r.run_id)}
+                          className="inline-flex items-center gap-1 rounded border border-status-error/25 bg-status-error/10 px-2 py-1 text-xs text-status-error hover:bg-status-error/15 disabled:opacity-40"
+                        >
+                          {cancellingIds.has(r.run_id) || r.status === 'cancel_requested' ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                          ) : (
+                            <Square className="h-3 w-3" aria-hidden fill="currentColor" />
+                          )}
+                          {r.status === 'cancel_requested'
+                            ? t('sops.stopping')
+                            : t('sops.stop')}
+                        </button>
+                      ) : null}
+                      <Link
+                        to={`/runs/${encodeURIComponent(r.sop_name)}/${encodeURIComponent(r.run_id)}`}
+                        className="inline-flex items-center gap-1 text-xs text-pc-accent hover:underline"
+                      >
+                        {t('runs.open')}
+                        <ExternalLink className="h-3 w-3" aria-hidden />
+                      </Link>
+                      {r.cancelError ? (
+                        <span className="w-full text-xs text-status-error">
+                          {r.cancelError}
+                        </span>
+                      ) : null}
+                    </div>
                   </td>
                 </tr>
               ))}

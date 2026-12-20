@@ -1,0 +1,16 @@
+[package]
+name = "zeroclaw-buildinfo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Compile-time build provenance for ZeroClaw binaries."
+repository.workspace = true
+homepage.workspace = true
+publish = true
+
+[dependencies]
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

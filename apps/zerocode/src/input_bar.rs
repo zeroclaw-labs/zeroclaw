@@ -1,8 +1,9 @@
 //! Reusable input bar widget with text editing, file attachments,
 //! file explorer, and clipboard paste support.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use directories::UserDirs;
 
@@ -15,7 +16,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
 };
 
-use crate::attachment::PendingAttachment;
+use crate::attachment::{CleanupReport, PendingAttachment, remove_clipboard_temp};
 use crate::clipboard;
 use crate::file_explorer::{ExplorerAction, FileExplorerState};
 use crate::mouse;
@@ -27,6 +28,11 @@ use crate::turn_status::TurnStatus;
 /// Maximum number of visible content rows before the input bar scrolls.
 const MAX_INPUT_ROWS: u16 = 5;
 
+const MAX_EDIT_HISTORY: usize = 100;
+
+/// Spaces stay in a typing run; pausing to think starts a fresh undo group.
+const TYPING_GROUP_IDLE: Duration = Duration::from_secs(2);
+
 /// Maximum number of attachment rows visible in the manager before it scrolls.
 const MAX_ATTACHMENT_MANAGER_ROWS: usize = 8;
 
@@ -37,11 +43,14 @@ enum SlashCommandId {
     Attach,
     ListAttachments,
     Detach,
+    ChangeDirectory,
     ClearQueue,
     Browse,
     Help,
+    LoadSession,
     Model,
     ModelProvider,
+    ReloadContext,
     RestartSession,
     ToggleThinking,
 }
@@ -73,6 +82,11 @@ const LOCAL_COMMANDS: &[LocalCommandDescriptor] = &[
         aliases: &[],
     },
     LocalCommandDescriptor {
+        id: SlashCommandId::ChangeDirectory,
+        name: "change-directory",
+        aliases: &[],
+    },
+    LocalCommandDescriptor {
         id: SlashCommandId::ClearQueue,
         name: "clear-queue",
         aliases: &[],
@@ -83,8 +97,18 @@ const LOCAL_COMMANDS: &[LocalCommandDescriptor] = &[
         aliases: &[],
     },
     LocalCommandDescriptor {
+        id: SlashCommandId::LoadSession,
+        name: "load-session",
+        aliases: &[],
+    },
+    LocalCommandDescriptor {
         id: SlashCommandId::ModelProvider,
         name: "model-provider",
+        aliases: &[],
+    },
+    LocalCommandDescriptor {
+        id: SlashCommandId::ReloadContext,
+        name: "reload-context",
         aliases: &[],
     },
     LocalCommandDescriptor {
@@ -163,8 +187,7 @@ impl SlashCommandRegistry {
             (SlashCommandId::Attach, argument) => {
                 SlashCommand::Attach(argument.unwrap_or_default())
             }
-            (SlashCommandId::Detach, None) => SlashCommand::Detach(None),
-            (SlashCommandId::Detach, Some(argument)) => SlashCommand::Detach(argument.parse().ok()),
+            (SlashCommandId::Detach, argument) => SlashCommand::Detach(argument),
             (SlashCommandId::ListAttachments, None) => SlashCommand::ListAttachments,
             (SlashCommandId::ClearQueue, None) => SlashCommand::ClearQueue(None),
             (SlashCommandId::ClearQueue, Some(argument)) => {
@@ -172,7 +195,13 @@ impl SlashCommandRegistry {
                 // clear-all, so a typo cannot wipe the whole queue.
                 SlashCommand::ClearQueue(Some(argument.parse().unwrap_or(0)))
             }
+            (SlashCommandId::ChangeDirectory, None) => SlashCommand::ChangeDirectory,
+            // The new root is always chosen in the picker, so a path argument
+            // would be a second, conflicting source of truth. Reject it as a
+            // non-command instead of silently ignoring the text the user typed.
+            (SlashCommandId::ChangeDirectory, Some(_)) => SlashCommand::NotACommand,
             (SlashCommandId::RestartSession, None) => SlashCommand::RestartSession,
+            (SlashCommandId::ReloadContext, None) => SlashCommand::ReloadContext,
             (SlashCommandId::ToggleThinking, None) => SlashCommand::ToggleThinking,
             (SlashCommandId::Browse, None) => SlashCommand::EnterBrowseMode,
             (SlashCommandId::Help, None) => SlashCommand::OpenHelp,
@@ -180,9 +209,17 @@ impl SlashCommandRegistry {
             (SlashCommandId::ModelProvider, Some(name)) => SlashCommand::ModelProvider(name),
             (SlashCommandId::Model, None | Some("")) => SlashCommand::ModelPicker,
             (SlashCommandId::Model, Some(name)) => SlashCommand::Model(name),
+            (SlashCommandId::LoadSession, None | Some("")) => SlashCommand::LoadSessionPicker,
+            (SlashCommandId::LoadSession, Some(query)) => SlashCommand::LoadSession(query),
             _ => SlashCommand::NotACommand,
         }
     }
+}
+
+/// Commands whose completion fills `"<command> "` and waits for an argument
+/// instead of submitting.
+fn command_takes_argument(choice: &str) -> bool {
+    matches!(choice, "/model" | "/model-provider" | "/load-session")
 }
 
 fn shared_command_id(id: &str) -> Option<SlashCommandId> {
@@ -205,11 +242,13 @@ pub(crate) enum InputBarAction {
         text: Option<String>,
         attachments: Vec<PendingAttachment>,
     },
-    /// User requested immediate injection (Ctrl+Enter) — skip the queue.
+    /// User requested immediate injection (platform-primary Enter) — skip the queue.
     Inject {
         text: Option<String>,
         attachments: Vec<PendingAttachment>,
     },
+    /// The pane's message queue has no room; the draft remains in the composer.
+    QueueFull,
     /// Empty Enter (no text, no attachments). Carries no payload but is still
     /// a deliberate keystroke — the parent uses it to resume a paused queue so
     /// a silent pause can never trap the user.
@@ -217,6 +256,19 @@ pub(crate) enum InputBarAction {
     /// User typed `/restart-session`, `/new-session`, or `/new` — parent should close
     /// the current session and open a fresh one for the same agent/workspace.
     RestartSession,
+    /// User typed `/reload-context` — parent asks the daemon to re-read the
+    /// agent's personality files (`AGENTS.md`, `SOUL.md`, ...) for this
+    /// session. Sessions otherwise keep the text from their first turn so an
+    /// edit doesn't invalidate the prompt cache.
+    ReloadContext,
+    /// User typed `/change-directory` — parent should open a directory picker
+    /// and start a new session in the selected directory. Takes no argument:
+    /// the root is always chosen interactively.
+    ChangeDirectory,
+    /// `/load-session` with no argument — open the pane's session picker.
+    OpenSessionPicker,
+    /// `/load-session <query>` — resolve and resume a saved session.
+    LoadSession(String),
     /// User typed `/clear-queue [N]`. The input bar doesn't own the queue, so
     /// it hands removal up to the parent. None = clear all; Some(N) = the
     /// 1-based queue position (Some(0) is an invalid-index sentinel).
@@ -249,7 +301,7 @@ pub(crate) enum InputBarAction {
 
 enum SlashCommand<'a> {
     Attach(&'a str),
-    Detach(Option<usize>),
+    Detach(Option<&'a str>),
     ListAttachments,
     /// `/clear-queue` (None = clear all) or `/clear-queue N` (Some(N), 1-based).
     /// A malformed index parses to `Some(0)` so the handler can reject it
@@ -265,17 +317,25 @@ enum SlashCommand<'a> {
     /// `/model-provider` (no arg) — open the two-stage model_provider picker.
     ModelProviderPicker,
     RestartSession,
+    /// `/reload-context` — re-read the agent's personality files.
+    ReloadContext,
+    /// `/change-directory` — open the directory picker for a new session.
+    ChangeDirectory,
     EnterBrowseMode,
     OpenHelp,
+    /// `/load-session <query>` — resume a saved session by name or id.
+    LoadSession(&'a str),
+    /// `/load-session` (no arg) — open the session picker.
+    LoadSessionPicker,
     NotACommand,
 }
 
 // ── Wrap geometry helpers ────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct VisualLine {
-    start: usize,
-    end: usize,
+pub(crate) struct VisualLine {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     width: u16,
 }
 
@@ -286,7 +346,7 @@ fn str_cell_width(text: &str) -> u16 {
 }
 
 fn grapheme_is_whitespace(grapheme: &str) -> bool {
-    grapheme.chars().next().is_some_and(char::is_whitespace)
+    grapheme == "\u{200b}" || (grapheme != "\u{00a0}" && grapheme.chars().all(char::is_whitespace))
 }
 
 fn push_hard_wrapped(
@@ -467,7 +527,7 @@ fn push_wrapped_physical_line(
     }
 }
 
-fn wrap_visual_lines(text: &str, width: u16) -> Vec<VisualLine> {
+pub(crate) fn wrap_visual_lines(text: &str, width: u16) -> Vec<VisualLine> {
     if width == 0 {
         return vec![VisualLine {
             start: 0,
@@ -661,6 +721,16 @@ fn attachment_manager_key_labels() -> (Vec<String>, Vec<String>, Vec<String>) {
 
 // ── State ────────────────────────────────────────────────────────
 
+/// Historical text only: attachments and their temporary files keep their
+/// existing owner and are never restored by undo.
+#[derive(Debug)]
+struct EditSnapshot {
+    input: String,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    selection_anchor: Option<usize>,
+}
+
 /// Input bar state. Each pane (Chat, ACP) owns its own instance.
 #[derive(Debug)]
 pub(crate) struct InputBarState {
@@ -669,6 +739,10 @@ pub(crate) struct InputBarState {
     /// Byte offset of the editing cursor within `input`.
     /// Kept on a grapheme boundary after each completed edit operation.
     cursor: usize,
+    undo: VecDeque<EditSnapshot>,
+    redo: Vec<EditSnapshot>,
+    /// Only consecutive typing may extend the latest undo transaction.
+    last_typing_at: Option<Instant>,
     pending_attachments: Vec<PendingAttachment>,
     attachment_manager: Option<AttachmentManagerState>,
     /// Latest composer and modal list geometry for mouse hit-testing.
@@ -676,6 +750,7 @@ pub(crate) struct InputBarState {
     last_attachment_manager_area: Option<Rect>,
     file_explorer: Option<FileExplorerState>,
     clipboard_temps: Vec<PathBuf>,
+    cleanup_report: CleanupReport,
 
     // Phase 1: Soft-wrap / dynamic height
     /// Vertical scroll offset within the input bar (0-based row index of first visible line).
@@ -684,6 +759,12 @@ pub(crate) struct InputBarState {
     last_input_area: Rect,
     /// Cached inner width from the most recent render.
     last_inner_width: u16,
+    /// Rect of the autocomplete popup from the most recent render, for
+    /// mouse hit-testing. `None` when the popup was not drawn.
+    last_autocomplete_area: Option<Rect>,
+    /// Index of the first match drawn in the popup. The popup can be shorter
+    /// than the match list; render scrolls this to keep the highlight visible.
+    autocomplete_scroll: usize,
 
     // Phase 4: Text selection
     /// Text selection range as byte offsets (start, end) where start <= end.
@@ -740,15 +821,21 @@ impl InputBarState {
             command_registry: SlashCommandRegistry::new(shared),
             input: String::new(),
             cursor: 0,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            last_typing_at: None,
             pending_attachments: Vec::new(),
             attachment_manager: None,
             last_attachment_area: None,
             last_attachment_manager_area: None,
             file_explorer: None,
             clipboard_temps: Vec::new(),
+            cleanup_report: CleanupReport::default(),
             scroll_offset: 0,
             last_input_area: Rect::default(),
             last_inner_width: 0,
+            last_autocomplete_area: None,
+            autocomplete_scroll: 0,
             selection: None,
             selection_anchor: None,
             autocomplete_matches: Vec::new(),
@@ -781,6 +868,17 @@ impl InputBarState {
         &self.pending_attachments
     }
 
+    /// Copy only durable, user-selected attachments for a reconnect snapshot.
+    /// Clipboard attachments point at temporary files owned by this input bar
+    /// and must never cross a transport rebuild.
+    pub(crate) fn reconnect_file_attachments(&self) -> Vec<PendingAttachment> {
+        self.pending_attachments
+            .iter()
+            .filter(|attachment| attachment.source == crate::attachment::AttachmentSource::File)
+            .cloned()
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn clipboard_temps(&self) -> &[PathBuf] {
         &self.clipboard_temps
@@ -799,6 +897,19 @@ impl InputBarState {
         self.attachment_manager.is_some()
     }
 
+    /// Open an explorer with one selected path for parent-level key-routing
+    /// tests, so the test can exercise a real explorer confirmation result.
+    #[cfg(test)]
+    pub(crate) fn open_file_explorer_for_test(&mut self, path: PathBuf) {
+        let start_dir = path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let mut explorer = FileExplorerState::new(start_dir);
+        explorer.select_path_for_test(path);
+        self.file_explorer = Some(explorer);
+    }
+
     /// Whether the input bar is in text-input mode (input non-empty or an
     /// input-owned modal open). Used to suppress single-char keybindings.
     pub fn wants_text_input(&self) -> bool {
@@ -807,7 +918,73 @@ impl InputBarState {
 
     // ── Selection helpers ────────────────────────────────────
 
+    pub(crate) fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|(start, end)| start < end)
+    }
+
+    /// Purely local clipboard output; safe without a daemon connection.
+    pub(crate) fn copy_selection(&self) -> Option<std::io::Result<clipboard::CopyOutcome>> {
+        let (start, end) = self.selection.filter(|(start, end)| start < end)?;
+        Some(clipboard::copy_text(&self.input[start..end]))
+    }
+
+    /// Resolve ownership through the same configured action table as dispatch.
+    pub(crate) fn claims_edit_key(&self, key: &KeyEvent) -> bool {
+        use crate::keymap::InputBarAction as A;
+        match A::from_chord(key) {
+            Some(A::CopySelection | A::Cut) => self.has_selection(),
+            Some(A::HistoryPrev | A::HistoryNext) => !self.input.is_empty(),
+            // Tab and Esc are completion keys while the popup is open. Esc is
+            // also a chat browse chord, and non-character chords otherwise
+            // bypass the composer.
+            Some(A::AutocompleteAccept | A::AutocompleteCancel) => self.autocomplete_active,
+            Some(
+                A::Undo
+                | A::Redo
+                | A::SelectAll
+                | A::SelectLeft
+                | A::SelectRight
+                | A::SelectUp
+                | A::SelectDown
+                | A::SelectStart
+                | A::SelectEnd
+                | A::SelectWordLeft
+                | A::SelectWordRight
+                | A::DeleteNextWord,
+            ) => true,
+            _ => false,
+        }
+    }
+
+    fn select_to(&mut self, cursor: usize) {
+        self.last_typing_at = None;
+        let anchor = *self.selection_anchor.get_or_insert(self.cursor);
+        self.cursor = cursor;
+        self.selection = (anchor != cursor).then_some((anchor.min(cursor), anchor.max(cursor)));
+    }
+
+    fn select_vertical(&mut self, delta: i32) {
+        self.last_typing_at = None;
+        let width = self.last_inner_width;
+        if width > 0 {
+            let (row, col) = cursor_to_visual(&self.input, self.cursor, width);
+            let last = wrapped_line_count(&self.input, width).saturating_sub(1);
+            let row = (i32::from(row) + delta).clamp(0, i32::from(last)) as u16;
+            self.select_to(visual_to_cursor(&self.input, row, col, width));
+        }
+    }
+
+    fn line_edge(&self, end: bool) -> usize {
+        let width = self.last_inner_width;
+        if width == 0 {
+            return if end { self.input.len() } else { 0 };
+        }
+        let (row, _) = cursor_to_visual(&self.input, self.cursor, width);
+        visual_to_cursor(&self.input, row, if end { width } else { 0 }, width)
+    }
+
     fn clear_selection(&mut self) {
+        self.last_typing_at = None;
         self.selection = None;
         self.selection_anchor = None;
     }
@@ -836,6 +1013,10 @@ impl InputBarState {
         // Command-name completion: a single `/token` with no space yet.
         if text.starts_with('/') && !text.contains(' ') {
             let prefix = text.as_str();
+            let exact_match = self
+                .command_registry
+                .command_names()
+                .any(|cmd| cmd == prefix);
             self.autocomplete_target = AutocompleteTarget::Command;
             self.autocomplete_matches = self
                 .command_registry
@@ -843,7 +1024,7 @@ impl InputBarState {
                 .filter(|cmd| cmd.starts_with(prefix) && *cmd != prefix)
                 .map(str::to_string)
                 .collect();
-            self.finalize_autocomplete();
+            self.finalize_autocomplete(exact_match);
             return;
         }
 
@@ -875,6 +1056,7 @@ impl InputBarState {
             AutocompleteTarget::ModelProviderArg => &self.provider_catalog,
             AutocompleteTarget::Command => return,
         };
+        let exact_match = catalog.iter().any(|value| value == partial.trim_end());
         let needle = partial.to_ascii_lowercase();
         self.autocomplete_target = target;
         self.autocomplete_matches = catalog
@@ -883,21 +1065,27 @@ impl InputBarState {
             .filter(|c| c.as_str() != partial)
             .cloned()
             .collect();
-        self.finalize_autocomplete();
+        self.finalize_autocomplete(exact_match);
     }
 
-    /// Shared tail of the autocomplete update: toggle visibility and clamp the
-    /// highlighted index.
-    fn finalize_autocomplete(&mut self) {
+    /// A complete name stays selected in the composer. Longer alternatives
+    /// stay available for Tab, the arrow keys, or the mouse.
+    fn finalize_autocomplete(&mut self, exact_match: bool) {
         self.autocomplete_active = !self.autocomplete_matches.is_empty();
-        if self.autocomplete_active && self.autocomplete_index.is_none() {
-            self.autocomplete_index = Some(0);
-        }
-        if let Some(idx) = self.autocomplete_index
-            && idx >= self.autocomplete_matches.len()
-        {
-            self.autocomplete_index = Some(self.autocomplete_matches.len().saturating_sub(1));
-        }
+        let max = self.autocomplete_matches.len().saturating_sub(1);
+        self.autocomplete_index = (self.autocomplete_active && !exact_match)
+            .then(|| self.autocomplete_index.unwrap_or(0).min(max));
+    }
+
+    fn move_autocomplete_selection(&mut self, up: bool) {
+        let max = self.autocomplete_matches.len().saturating_sub(1);
+        self.autocomplete_index = Some(self.autocomplete_index.map_or(0, |index| {
+            if up {
+                index.saturating_sub(1)
+            } else {
+                (index + 1).min(max)
+            }
+        }));
     }
 
     /// Replace the input's catalog cache for argument autocomplete. Called by
@@ -923,99 +1111,256 @@ impl InputBarState {
         self.provider_catalog = providers;
     }
 
+    /// Popup state for tests outside this module: (entry count, highlighted
+    /// index, open).
+    #[cfg(test)]
+    pub(crate) fn autocomplete_snapshot(&self) -> (usize, Option<usize>, bool) {
+        (
+            self.autocomplete_matches.len(),
+            self.autocomplete_index,
+            self.autocomplete_active,
+        )
+    }
+
     fn dismiss_autocomplete(&mut self) {
+        self.autocomplete_scroll = 0;
         self.autocomplete_active = false;
         self.autocomplete_matches.clear();
         self.autocomplete_index = None;
     }
 
     /// Apply a chosen popup entry to the input. A command choice replaces the
-    /// whole line (and, for the model commands, appends a space so argument
-    /// autocomplete kicks in immediately). An argument choice rewrites only the
-    /// value after the command prefix.
+    /// whole line (and, for commands that take an argument, appends a space so
+    /// argument autocomplete, where the command has any, kicks in immediately).
+    /// An argument choice rewrites only the value after the command prefix.
     fn apply_autocomplete_choice(&mut self, choice: &str) {
-        match self.autocomplete_target {
-            AutocompleteTarget::Command => {
-                let takes_arg = choice == "/model" || choice == "/model-provider";
-                self.input = if takes_arg {
-                    format!("{choice} ")
-                } else {
-                    choice.to_string()
-                };
+        self.edit(|state| {
+            match state.autocomplete_target {
+                AutocompleteTarget::Command => {
+                    let takes_arg = command_takes_argument(choice);
+                    state.input = if takes_arg {
+                        format!("{choice} ")
+                    } else {
+                        choice.to_string()
+                    };
+                }
+                AutocompleteTarget::ModelArg => {
+                    state.input = format!("/model {choice}");
+                }
+                AutocompleteTarget::ModelProviderArg => {
+                    state.input = format!("/model-provider {choice}");
+                }
             }
-            AutocompleteTarget::ModelArg => {
-                self.input = format!("/model {choice}");
-            }
-            AutocompleteTarget::ModelProviderArg => {
-                self.input = format!("/model-provider {choice}");
-            }
-        }
-        self.cursor = self.input.len();
+            state.cursor = state.input.len();
+        });
     }
 
-    fn accept_completion_on_submit(&mut self) -> InputBarAction {
+    /// Mouse over the completion popup: a left click on a row fills the
+    /// input with that entry (like Tab), the wheel moves the highlight, and
+    /// anything else inside the popup is swallowed so it can't reach the
+    /// transcript underneath. Returns false when the event is outside it.
+    fn handle_autocomplete_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if !self.autocomplete_active {
+            return false;
+        }
+        let Some(area) = self.last_autocomplete_area else {
+            return false;
+        };
+        if !mouse::in_rect(mouse.column, mouse.row, area) {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(index) = mouse::panel_list_click_index(
+                    mouse.column,
+                    mouse.row,
+                    area,
+                    self.autocomplete_scroll,
+                    self.autocomplete_matches.len(),
+                ) && let Some(choice) = self.autocomplete_matches.get(index).cloned()
+                {
+                    self.autocomplete_index = Some(index);
+                    self.apply_autocomplete_choice(&choice);
+                    self.dismiss_autocomplete();
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.move_autocomplete_selection(mouse.kind == MouseEventKind::ScrollUp);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn accept_completion_on_submit(&mut self, message_fits: bool) -> InputBarAction {
         let Some(idx) = self.autocomplete_index else {
-            return self.handle_enter();
+            return self.handle_enter_with_message_capacity(message_fits);
         };
         let Some(choice) = self.autocomplete_matches.get(idx).cloned() else {
-            return self.handle_enter();
+            return self.handle_enter_with_message_capacity(message_fits);
         };
         let target = self.autocomplete_target;
         self.apply_autocomplete_choice(&choice);
         self.dismiss_autocomplete();
-        let fills_only = target == AutocompleteTarget::Command
-            && (choice == "/model" || choice == "/model-provider");
+        let fills_only = target == AutocompleteTarget::Command && command_takes_argument(&choice);
         if fills_only {
             return InputBarAction::Consumed;
         }
-        self.handle_enter()
+        self.handle_enter_with_message_capacity(message_fits)
     }
 
     // ── Text editing ─────────────────────────────────────────
 
+    fn snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            input: self.input.clone(),
+            cursor: self.cursor,
+            selection: self.selection,
+            selection_anchor: self.selection_anchor,
+        }
+    }
+
+    /// Every semantic text mutation enters here, including non-key callers.
+    /// A replacement's deletion and insertion are one undo transaction.
+    fn edit(&mut self, change: impl FnOnce(&mut Self)) {
+        self.edit_grouped(false, change);
+    }
+
+    fn edit_grouped(&mut self, extend_typing: bool, change: impl FnOnce(&mut Self)) -> bool {
+        // Only a plain character insertion can extend typing. It always changes
+        // text, and the group's initial snapshot already owns its undo point.
+        let before = (!extend_typing).then(|| self.snapshot());
+        let replaced_selection = self.has_selection();
+        change(self);
+        self.cursor = crate::text_navigation::normalize_grapheme_cursor(&self.input, self.cursor);
+        self.clear_selection();
+        self.update_autocomplete();
+        let changed = before
+            .as_ref()
+            .is_none_or(|before| before.input != self.input);
+        if changed || replaced_selection {
+            self.redo.clear();
+        }
+        if changed && let Some(before) = before {
+            self.undo.push_back(before);
+            if self.undo.len() > MAX_EDIT_HISTORY {
+                self.undo.pop_front();
+            }
+        }
+        changed
+    }
+
+    fn restore(&mut self, snapshot: EditSnapshot) {
+        self.input = snapshot.input;
+        self.cursor = snapshot.cursor;
+        self.selection = snapshot.selection;
+        self.selection_anchor = snapshot.selection_anchor;
+        self.scroll_offset = 0;
+        self.update_autocomplete();
+    }
+
+    fn undo(&mut self) {
+        self.last_typing_at = None;
+        if let Some(previous) = self.undo.pop_back() {
+            self.redo.push(self.snapshot());
+            self.restore(previous);
+        }
+    }
+
+    fn redo(&mut self) {
+        self.last_typing_at = None;
+        if let Some(next) = self.redo.pop() {
+            self.undo.push_back(self.snapshot());
+            self.restore(next);
+        }
+    }
+
+    fn reset_edit_history(&mut self) {
+        self.last_typing_at = None;
+        self.undo.clear();
+        self.redo.clear();
+    }
+
     /// Insert `c` at the cursor position and advance the cursor.
     pub fn push_input_char(&mut self, c: char) {
-        self.delete_selection();
-        self.input.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
-        self.cursor = crate::text_navigation::normalize_grapheme_cursor(&self.input, self.cursor);
-        self.update_autocomplete();
+        let now = Instant::now();
+        let typing = c != '\n';
+        let extend_typing = typing
+            && !self.has_selection()
+            && self
+                .last_typing_at
+                .is_some_and(|previous| now.duration_since(previous) < TYPING_GROUP_IDLE);
+        let changed = self.edit_grouped(extend_typing, |state| {
+            state.delete_selection();
+            state.input.insert(state.cursor, c);
+            state.cursor += c.len_utf8();
+        });
+        // No-op replacement must not make later typing reuse an older entry.
+        if typing && changed {
+            self.last_typing_at = Some(now);
+        }
     }
 
     /// Delete the grapheme cluster immediately before the cursor (backspace).
     pub fn pop_input_char(&mut self) {
-        if self.selection.is_some() {
-            self.delete_selection();
-            self.cursor =
-                crate::text_navigation::normalize_grapheme_cursor(&self.input, self.cursor);
-            self.update_autocomplete();
+        self.last_typing_at = None;
+        if self.cursor == 0 && !self.has_selection() {
             return;
         }
-        if self.cursor > 0 {
-            let prev_start =
-                crate::text_navigation::previous_grapheme_boundary(&self.input, self.cursor);
-            self.input.replace_range(prev_start..self.cursor, "");
-            self.cursor =
-                crate::text_navigation::normalize_grapheme_cursor(&self.input, prev_start);
-            self.update_autocomplete();
+        self.edit(|state| {
+            if state.delete_selection().is_none() && state.cursor > 0 {
+                let prev_start =
+                    crate::text_navigation::previous_grapheme_boundary(&state.input, state.cursor);
+                state.input.replace_range(prev_start..state.cursor, "");
+                state.cursor = prev_start;
+            }
+        });
+    }
+
+    /// Delete the grapheme cluster immediately after the cursor (forward
+    /// delete). A selection deletes the whole range instead; at the end of the
+    /// input there is nothing after the cursor, so it is a no-op rather than a
+    /// cursor move.
+    pub fn delete_next_char(&mut self) {
+        self.last_typing_at = None;
+        if self.cursor == self.input.len() && !self.has_selection() {
+            return;
         }
+        self.edit(|state| {
+            if state.delete_selection().is_none() && state.cursor < state.input.len() {
+                let next_end =
+                    crate::text_navigation::next_grapheme_boundary(&state.input, state.cursor);
+                state.input.replace_range(state.cursor..next_end, "");
+            }
+        });
     }
 
     pub fn delete_previous_word(&mut self) {
-        if self.selection.is_some() {
-            self.delete_selection();
-            self.cursor =
-                crate::text_navigation::normalize_grapheme_cursor(&self.input, self.cursor);
-            self.update_autocomplete();
+        self.last_typing_at = None;
+        if self.cursor == 0 && !self.has_selection() {
             return;
         }
-        if self.cursor == 0 {
+        self.edit(|state| {
+            if state.delete_selection().is_none() {
+                let start =
+                    crate::text_navigation::previous_word_boundary(&state.input, state.cursor);
+                state.input.replace_range(start..state.cursor, "");
+                state.cursor = start;
+            }
+        });
+    }
+
+    fn delete_next_word(&mut self) {
+        self.last_typing_at = None;
+        if self.cursor == self.input.len() && !self.has_selection() {
             return;
         }
-        let delete_from = crate::text_navigation::previous_word_boundary(&self.input, self.cursor);
-        self.input.replace_range(delete_from..self.cursor, "");
-        self.cursor = crate::text_navigation::normalize_grapheme_cursor(&self.input, delete_from);
-        self.update_autocomplete();
+        self.edit(|state| {
+            if state.delete_selection().is_none() {
+                let end = crate::text_navigation::next_word_boundary(&state.input, state.cursor);
+                state.input.replace_range(state.cursor..end, "");
+            }
+        });
     }
 
     pub fn move_cursor_left(&mut self) {
@@ -1071,6 +1416,7 @@ impl InputBarState {
 
     /// Extract the input text and reset the cursor.
     pub fn take_input(&mut self) -> String {
+        self.reset_edit_history();
         self.cursor = 0;
         self.scroll_offset = 0;
         self.clear_selection();
@@ -1080,11 +1426,29 @@ impl InputBarState {
 
     /// Insert a string at the cursor position (bulk paste).
     pub fn insert_text(&mut self, text: &str) {
-        self.delete_selection();
-        self.input.insert_str(self.cursor, text);
-        self.cursor += text.len();
-        self.cursor = crate::text_navigation::normalize_grapheme_cursor(&self.input, self.cursor);
-        self.update_autocomplete();
+        self.edit(|state| {
+            state.delete_selection();
+            state.input.insert_str(state.cursor, text);
+            state.cursor += text.len();
+        });
+    }
+
+    /// Append text to the composer without replacing or inserting into the
+    /// user's current draft selection. This is used for transcript context,
+    /// which must preserve the draft and leave the cursor at the end.
+    pub(crate) fn append_text_at_end(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.edit(|state| {
+            if !state.input.is_empty() {
+                state.input.push_str("\n\n");
+            }
+            state.input.push_str(text);
+            state.cursor = state.input.len();
+        });
+        self.dismiss_autocomplete();
+        true
     }
 
     pub fn claims_pane_navigation(&self, key: &KeyEvent) -> bool {
@@ -1100,6 +1464,7 @@ impl InputBarState {
     }
 
     pub fn load_for_edit(&mut self, text: String, attachments: Vec<PendingAttachment>) {
+        self.reset_edit_history();
         self.input = text;
         self.cursor = self.input.len();
         self.scroll_offset = 0;
@@ -1124,7 +1489,8 @@ impl InputBarState {
         let removed = self.pending_attachments.remove(index);
         if removed.source == crate::attachment::AttachmentSource::Clipboard {
             self.clipboard_temps.retain(|path| path != &removed.path);
-            let _ = std::fs::remove_file(removed.path);
+            self.cleanup_report
+                .merge(remove_clipboard_temp(&removed.path));
         }
 
         if self.pending_attachments.is_empty() {
@@ -1161,6 +1527,7 @@ impl InputBarState {
 
     /// Reset all input state (called when switching sessions).
     pub fn reset(&mut self) {
+        self.reset_edit_history();
         self.input.clear();
         self.cursor = 0;
         self.scroll_offset = 0;
@@ -1174,27 +1541,56 @@ impl InputBarState {
         self.cleanup_temps();
     }
 
-    /// Clear the typed text without disturbing pending attachments, history,
+    /// Clear text as one undoable edit without disturbing pending attachments
     /// or clipboard temps. Bound to the ClearInput action.
     pub fn clear_input(&mut self) {
-        self.input.clear();
-        self.cursor = 0;
-        self.scroll_offset = 0;
-        self.clear_selection();
-        self.dismiss_autocomplete();
+        self.edit(|state| {
+            state.input.clear();
+            state.cursor = 0;
+            state.scroll_offset = 0;
+        });
     }
 
     /// Remove clipboard temp files (called after turn completes).
     pub fn cleanup_temps(&mut self) {
         for path in self.clipboard_temps.drain(..) {
-            let _ = std::fs::remove_file(path);
+            self.cleanup_report.merge(remove_clipboard_temp(&path));
         }
+    }
+
+    /// Take cleanup failures accumulated by attachment removal or lifecycle
+    /// cleanup. The caller surfaces the bounded report through the info bar.
+    pub(crate) fn take_cleanup_report(&mut self) -> CleanupReport {
+        std::mem::take(&mut self.cleanup_report)
     }
 
     // ── Key handling ─────────────────────────────────────────
 
     /// Process a key event. Returns an action for the parent pane.
     pub fn handle_key(&mut self, key: KeyEvent) -> InputBarAction {
+        self.handle_key_with_message_capacity(key, true)
+    }
+
+    pub(crate) fn handle_key_with_message_capacity(
+        &mut self,
+        key: KeyEvent,
+        message_fits: bool,
+    ) -> InputBarAction {
+        use crate::keymap::{GlobalAction, InputBarAction as IbWidgetAction};
+        let action = IbWidgetAction::from_chord(&key);
+
+        // Even a consumed/no-op command ends typing (for example Left at the
+        // start or a completion-popup navigation key).
+        if !matches!(key.code, KeyCode::Char(_))
+            || key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+            || action.is_some()
+            || self.file_explorer.is_some()
+            || self.attachment_manager.is_some()
+        {
+            self.last_typing_at = None;
+        }
         // File explorer overlay intercepts all keys when open.
         if let Some(explorer) = &mut self.file_explorer {
             match explorer.handle_key(key) {
@@ -1235,19 +1631,85 @@ impl InputBarState {
             return self.handle_attachment_manager_key(key);
         }
 
-        use crate::keymap::{GlobalAction, InputBarAction as IbWidgetAction};
-        let action = IbWidgetAction::from_chord(&key);
-
-        if GlobalAction::from_chord(&key) == Some(GlobalAction::Quit) {
-            if let Some((start, end)) = self.selection {
-                let selected = &self.input[start..end];
-                mouse::copy_osc52(selected);
-                return InputBarAction::Consumed;
-            }
+        if GlobalAction::from_chord(&key) == Some(GlobalAction::Quit) && !self.claims_edit_key(&key)
+        {
             return InputBarAction::NotHandled;
         }
 
         match action {
+            Some(IbWidgetAction::Undo) => {
+                self.undo();
+                return InputBarAction::Consumed;
+            }
+            Some(IbWidgetAction::Redo) => {
+                self.redo();
+                return InputBarAction::Consumed;
+            }
+            Some(IbWidgetAction::CopySelection | IbWidgetAction::Cut) => {
+                return match self.copy_selection() {
+                    Some(Ok(outcome)) => {
+                        if action == Some(IbWidgetAction::Cut) {
+                            self.edit(|state| {
+                                state.delete_selection();
+                            });
+                        }
+                        InputBarAction::StatusMessage(outcome.notice())
+                    }
+                    Some(Err(error)) => {
+                        InputBarAction::StatusMessage(clipboard::copy_failure_notice(&error))
+                    }
+                    None => InputBarAction::NotHandled,
+                };
+            }
+            Some(IbWidgetAction::SelectAll) => {
+                self.selection_anchor = Some(0);
+                self.select_to(self.input.len());
+                return InputBarAction::Consumed;
+            }
+            Some(IbWidgetAction::SelectLeft) => {
+                self.select_to(crate::text_navigation::previous_grapheme_boundary(
+                    &self.input,
+                    self.cursor,
+                ));
+                return InputBarAction::Consumed;
+            }
+            Some(IbWidgetAction::SelectRight) => {
+                self.select_to(crate::text_navigation::next_grapheme_boundary(
+                    &self.input,
+                    self.cursor,
+                ));
+                return InputBarAction::Consumed;
+            }
+            Some(IbWidgetAction::SelectWordLeft) => {
+                self.select_to(crate::text_navigation::previous_word_boundary(
+                    &self.input,
+                    self.cursor,
+                ));
+                return InputBarAction::Consumed;
+            }
+            Some(IbWidgetAction::SelectWordRight) => {
+                self.select_to(crate::text_navigation::next_word_boundary(
+                    &self.input,
+                    self.cursor,
+                ));
+                return InputBarAction::Consumed;
+            }
+            Some(IbWidgetAction::SelectUp | IbWidgetAction::SelectDown) => {
+                self.select_vertical(if action == Some(IbWidgetAction::SelectUp) {
+                    -1
+                } else {
+                    1
+                });
+                return InputBarAction::Consumed;
+            }
+            Some(IbWidgetAction::SelectStart | IbWidgetAction::SelectEnd) => {
+                self.select_to(self.line_edge(action == Some(IbWidgetAction::SelectEnd)));
+                return InputBarAction::Consumed;
+            }
+            Some(IbWidgetAction::DeleteNextWord) => {
+                self.delete_next_word();
+                return InputBarAction::Consumed;
+            }
             Some(IbWidgetAction::Paste) => {
                 return self.handle_clipboard_image();
             }
@@ -1256,40 +1718,34 @@ impl InputBarState {
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::AutocompleteAccept) if self.autocomplete_active => {
-                if let Some(idx) = self.autocomplete_index
-                    && idx < self.autocomplete_matches.len()
+                if let Some(choice) = self
+                    .autocomplete_matches
+                    .get(self.autocomplete_index.unwrap_or(0))
+                    .cloned()
                 {
-                    let choice = self.autocomplete_matches[idx].clone();
                     self.apply_autocomplete_choice(&choice);
                     self.dismiss_autocomplete();
                 }
                 return InputBarAction::Consumed;
             }
-            Some(IbWidgetAction::HistoryPrev) if self.autocomplete_active => {
-                if let Some(idx) = self.autocomplete_index {
-                    self.autocomplete_index = Some(idx.saturating_sub(1));
-                }
-                return InputBarAction::Consumed;
-            }
-            Some(IbWidgetAction::HistoryNext) if self.autocomplete_active => {
-                if let Some(idx) = self.autocomplete_index {
-                    let max = self.autocomplete_matches.len().saturating_sub(1);
-                    self.autocomplete_index = Some((idx + 1).min(max));
-                }
+            Some(IbWidgetAction::HistoryPrev | IbWidgetAction::HistoryNext)
+                if self.autocomplete_active =>
+            {
+                self.move_autocomplete_selection(action == Some(IbWidgetAction::HistoryPrev));
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::Submit) if self.autocomplete_active => {
-                return self.accept_completion_on_submit();
+                return self.accept_completion_on_submit(message_fits);
             }
             Some(IbWidgetAction::NewLine) => {
                 self.push_input_char('\n');
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::Submit) => {
-                return self.handle_enter();
+                return self.handle_enter_with_message_capacity(message_fits);
             }
             Some(IbWidgetAction::Inject) => {
-                return self.handle_inject();
+                return self.handle_inject(message_fits);
             }
             Some(IbWidgetAction::HistoryPrev) => {
                 self.move_cursor_up();
@@ -1313,22 +1769,13 @@ impl InputBarState {
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::CursorStart) => {
-                let width = self.last_inner_width;
-                if width > 0 {
-                    let (row, _) = cursor_to_visual(&self.input, self.cursor, width);
-                    self.cursor = visual_to_cursor(&self.input, row, 0, width);
-                    self.clear_selection();
-                }
+                self.cursor = self.line_edge(false);
+                self.clear_selection();
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::CursorEnd) => {
-                let width = self.last_inner_width;
-                if width > 0 {
-                    let (row, _) = cursor_to_visual(&self.input, self.cursor, width);
-                    // Move to the end of this visual row by targeting max col.
-                    self.cursor = visual_to_cursor(&self.input, row, width, width);
-                    self.clear_selection();
-                }
+                self.cursor = self.line_edge(true);
+                self.clear_selection();
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::CursorLeft) => {
@@ -1355,6 +1802,10 @@ impl InputBarState {
                 self.delete_previous_word();
                 return InputBarAction::Consumed;
             }
+            Some(IbWidgetAction::DeleteForward) => {
+                self.delete_next_char();
+                return InputBarAction::Consumed;
+            }
             Some(IbWidgetAction::ClearInput) => {
                 self.clear_input();
                 return InputBarAction::Consumed;
@@ -1363,7 +1814,9 @@ impl InputBarState {
         }
 
         if let KeyCode::Char(c) = key.code
-            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
         {
             self.push_input_char(c);
             return InputBarAction::Consumed;
@@ -1374,6 +1827,7 @@ impl InputBarState {
 
     /// Handle bracketed paste event.
     pub fn handle_paste(&mut self, text: &str) -> InputBarAction {
+        self.last_typing_at = None;
         let trimmed = text.trim();
         if clipboard::looks_like_file_path(trimmed)
             && let Ok(att) = PendingAttachment::from_path(trimmed)
@@ -1392,6 +1846,12 @@ impl InputBarState {
     /// Handle mouse events for the input bar.
     /// Returns `true` if the event was consumed.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::Drag(_)
+        ) {
+            self.last_typing_at = None;
+        }
         // File explorer overlay takes priority.
         if let Some(explorer) = &mut self.file_explorer {
             let action = explorer.handle_mouse(mouse);
@@ -1462,6 +1922,10 @@ impl InputBarState {
             return true;
         }
 
+        if self.handle_autocomplete_mouse(mouse) {
+            return true;
+        }
+
         // Input bar interactions.
         if !mouse::in_rect(mouse.column, mouse.row, self.last_input_area) {
             return false;
@@ -1519,6 +1983,21 @@ impl InputBarState {
 
     // ── Private helpers ──────────────────────────────────────
 
+    fn has_message_to_send(&self) -> bool {
+        (!self.input.trim().is_empty() || self.has_pending_attachments())
+            && matches!(
+                self.command_registry.parse(&self.input),
+                SlashCommand::NotACommand
+            )
+    }
+
+    fn handle_enter_with_message_capacity(&mut self, message_fits: bool) -> InputBarAction {
+        if !message_fits && self.has_message_to_send() {
+            return InputBarAction::QueueFull;
+        }
+        self.handle_enter()
+    }
+
     fn handle_enter(&mut self) -> InputBarAction {
         let msg = self.take_input();
         if !msg.is_empty() {
@@ -1553,26 +2032,34 @@ impl InputBarState {
                         }
                     }
                 }
-                SlashCommand::Detach(idx) => {
+                SlashCommand::Detach(argument) => {
                     let atts = &self.pending_attachments;
                     if atts.is_empty() {
                         InputBarAction::StatusMessage(crate::i18n::t(
                             "zc-input-no-pending-attachments",
                         ))
                     } else {
-                        let i = idx.unwrap_or(atts.len() - 1);
-                        if i < atts.len() {
-                            let name = atts[i].filename.clone();
-                            self.remove_attachment(i);
-                            InputBarAction::StatusMessage(crate::i18n::t_args(
-                                "zc-input-detached",
-                                &[("name", &name)],
-                            ))
-                        } else {
-                            InputBarAction::StatusMessage(crate::i18n::t_args(
+                        let index = match argument {
+                            Some(raw) => raw
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|&i| i < atts.len())
+                                .ok_or(raw),
+                            None => Ok(atts.len() - 1),
+                        };
+                        match index {
+                            Ok(i) => {
+                                let name = atts[i].filename.clone();
+                                self.remove_attachment(i);
+                                InputBarAction::StatusMessage(crate::i18n::t_args(
+                                    "zc-input-detached",
+                                    &[("name", &name)],
+                                ))
+                            }
+                            Err(raw) => InputBarAction::StatusMessage(crate::i18n::t_args(
                                 "zc-input-invalid-index",
-                                &[("index", &i.to_string())],
-                            ))
+                                &[("index", &raw.escape_debug().to_string())],
+                            )),
                         }
                     }
                 }
@@ -1588,6 +2075,10 @@ impl InputBarState {
                 }
                 SlashCommand::ClearQueue(idx) => InputBarAction::ClearQueue(idx),
                 SlashCommand::RestartSession => InputBarAction::RestartSession,
+                SlashCommand::ReloadContext => InputBarAction::ReloadContext,
+                SlashCommand::ChangeDirectory => InputBarAction::ChangeDirectory,
+                SlashCommand::LoadSession(query) => InputBarAction::LoadSession(query.to_string()),
+                SlashCommand::LoadSessionPicker => InputBarAction::OpenSessionPicker,
                 SlashCommand::ToggleThinking => InputBarAction::ToggleThinking,
                 SlashCommand::EnterBrowseMode => InputBarAction::EnterBrowseMode,
                 SlashCommand::OpenHelp => InputBarAction::OpenHelp,
@@ -1622,7 +2113,10 @@ impl InputBarState {
         self.handle_enter()
     }
 
-    fn handle_inject(&mut self) -> InputBarAction {
+    fn handle_inject(&mut self, message_fits: bool) -> InputBarAction {
+        if !message_fits && self.has_message_to_send() {
+            return InputBarAction::QueueFull;
+        }
         let msg = self.take_input();
         if !msg.is_empty() {
             if matches!(self.command_registry.parse(&msg), SlashCommand::NotACommand) {
@@ -1650,13 +2144,15 @@ impl InputBarState {
         match clipboard::read_clipboard_image() {
             Some((bytes, mime)) => {
                 let ext = mime.rsplit('/').next().unwrap_or("png");
-                let tmp_path = clipboard::clipboard_temp_path(ext);
-                if let Err(e) = std::fs::write(&tmp_path, &bytes) {
-                    return InputBarAction::StatusMessage(crate::i18n::t_args(
-                        "zc-input-clipboard-error",
-                        &[("error", &e.to_string())],
-                    ));
-                }
+                let tmp_path = match clipboard::write_clipboard_temp_file(ext, &bytes) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        return InputBarAction::StatusMessage(crate::i18n::t_args(
+                            "zc-input-clipboard-error",
+                            &[("error", &e.to_string())],
+                        ));
+                    }
+                };
                 match PendingAttachment::from_path(tmp_path.to_str().unwrap_or("")) {
                     Ok(mut att) => {
                         att.source = crate::attachment::AttachmentSource::Clipboard;
@@ -1669,7 +2165,7 @@ impl InputBarState {
                         ))
                     }
                     Err(e) => {
-                        let _ = std::fs::remove_file(&tmp_path);
+                        self.cleanup_report.merge(remove_clipboard_temp(&tmp_path));
                         InputBarAction::StatusMessage(crate::i18n::t_args(
                             "zc-input-clipboard-error",
                             &[("error", &e.to_string())],
@@ -1874,11 +2370,23 @@ impl InputBarState {
 
         let label_owned = turn_status.label(turn_started_at);
         let label: &str = &label_owned;
+        // The composer is the place you act, so its border carries the theme's
+        // title colour while it accepts input. During a turn it recedes to the
+        // quiet border; the turn label still reports the live state.
+        let border_style = if turn_in_flight {
+            theme::dim_style()
+        } else {
+            theme::input_border_style()
+        };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(theme::dim_style())
+            .border_style(border_style)
             .title(Span::styled(label, theme::title_style()))
             .title_bottom(Span::styled("?=help", theme::dim_style()));
+        f.render_widget(
+            ratatui::widgets::Block::default().style(theme::fill_style()),
+            input_area,
+        );
 
         if self.input.is_empty() && !turn_in_flight {
             // A paused queue takes the empty input line as ghost text in the
@@ -2035,36 +2543,23 @@ impl InputBarState {
             })
             .collect::<Vec<_>>();
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme::overlay_border_style())
-            .style(theme::fill_style())
-            .title(Span::styled(format!(" {title} "), theme::heading_style()))
+        let block = theme::outlined_popup_block(&title)
             .title_bottom(Span::styled(format!(" {hint} "), theme::dim_style()));
+        let inner = block.inner(modal);
         f.render_widget(Clear, modal);
         f.render_widget(List::new(items).block(block), modal);
-        self.last_attachment_manager_area = Some(Rect::new(
-            modal.x + 1,
-            modal.y + 1,
-            inner_width,
-            visible_rows as u16,
-        ));
-
-        let buf = f.buffer_mut();
-        if manager.scroll > 0 {
-            buf[(modal.x + modal.width - 1, modal.y)]
-                .set_char('▲')
-                .set_style(theme::accent_style());
-        }
-        if manager.scroll + visible_rows < self.pending_attachments.len() {
-            buf[(modal.x + modal.width - 1, modal.y + modal.height - 1)]
-                .set_char('▼')
-                .set_style(theme::accent_style());
-        }
+        self.last_attachment_manager_area = Some(inner);
+        crate::widgets::render_scroll_track(
+            f,
+            inner,
+            self.pending_attachments.len(),
+            manager.scroll,
+        );
     }
 
     /// Render the auto-complete popup above the input bar if active.
-    pub fn render_autocomplete_popup(&self, f: &mut Frame) {
+    pub fn render_autocomplete_popup(&mut self, f: &mut Frame) {
+        self.last_autocomplete_area = None;
         if !self.autocomplete_active || self.autocomplete_matches.is_empty() {
             return;
         }
@@ -2093,11 +2588,27 @@ impl InputBarState {
         }
 
         f.render_widget(Clear, popup_rect);
+        self.last_autocomplete_area = Some(popup_rect);
+
+        // A short terminal clips the popup. Scroll so the highlighted entry
+        // stays in view, and draw only the visible slice.
+        let visible = usize::from(popup_rect.height.saturating_sub(2)).max(1);
+        let max_scroll = self.autocomplete_matches.len().saturating_sub(visible);
+        if let Some(idx) = self.autocomplete_index {
+            if idx < self.autocomplete_scroll {
+                self.autocomplete_scroll = idx;
+            } else if idx >= self.autocomplete_scroll + visible {
+                self.autocomplete_scroll = idx + 1 - visible;
+            }
+        }
+        self.autocomplete_scroll = self.autocomplete_scroll.min(max_scroll);
 
         let items: Vec<ListItem> = self
             .autocomplete_matches
             .iter()
             .enumerate()
+            .skip(self.autocomplete_scroll)
+            .take(visible)
             .map(|(i, cmd)| {
                 let style = if Some(i) == self.autocomplete_index {
                     theme::selected_style()
@@ -2108,15 +2619,16 @@ impl InputBarState {
             })
             .collect();
 
-        let fill = theme::fill_style();
-        let list = List::new(items).style(fill).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(theme::dim_style())
-                .style(fill)
-                .title(Span::styled(" Commands ", theme::heading_style())),
-        );
+        let block = theme::drawer_block("Commands");
+        let inner = block.inner(popup_rect);
+        let list = List::new(items).block(block);
         f.render_widget(list, popup_rect);
+        crate::widgets::render_scroll_track(
+            f,
+            inner,
+            self.autocomplete_matches.len(),
+            self.autocomplete_scroll,
+        );
     }
 
     /// Render the file explorer overlay on top of everything.
@@ -2258,6 +2770,370 @@ mod tests {
     }
 
     #[test]
+    fn replacement_undo_restores_graphemes_cursor_and_selection() {
+        let mut bar = input_bar_with_shared_commands();
+        let original = "a e\u{301}👩‍💻 z";
+        bar.load_for_edit(original.into(), vec![test_attachment("image.png")]);
+        bar.cursor = 2;
+        bar.select_to(original.len() - 2);
+        let selection = bar.selection;
+        let cursor = bar.cursor;
+        bar.handle_paste("replacement");
+        assert_eq!(bar.input(), "a replacement z");
+        bar.undo();
+        assert_eq!(bar.input(), original);
+        assert_eq!(bar.selection, selection);
+        assert_eq!(bar.selection_anchor, Some(2));
+        assert_eq!(bar.cursor, cursor);
+        bar.redo();
+        assert_eq!(bar.input(), "a replacement z");
+        assert_eq!(bar.selection, None);
+        assert_eq!(bar.pending_attachments().len(), 1);
+        bar.undo();
+        bar.clear_input();
+        bar.undo();
+        assert_eq!(bar.input(), original);
+        assert_eq!(bar.pending_attachments().len(), 1);
+    }
+
+    #[test]
+    fn typing_groups_keep_prior_text_and_break_after_idle() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("existing ".into(), Vec::new());
+        for c in "several new words e\u{301}👩‍💻".chars() {
+            bar.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let typed = bar.input().to_owned();
+        bar.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(bar.input(), "existing ");
+        bar.redo();
+        assert_eq!(bar.input(), typed);
+
+        bar.push_input_char('!');
+        bar.last_typing_at = Some(Instant::now() - TYPING_GROUP_IDLE);
+        bar.push_input_char('?');
+        bar.undo();
+        assert_eq!(bar.input(), format!("{typed}!"));
+        bar.undo();
+        assert_eq!(bar.input(), typed, "typing after redo starts a new group");
+    }
+
+    #[test]
+    fn typing_groups_end_on_navigation_and_atomic_edits() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("original ".into(), Vec::new());
+        for c in "first run".chars() {
+            bar.push_input_char(c);
+        }
+        bar.move_cursor_left();
+        bar.move_cursor_right();
+        for c in " second run".chars() {
+            bar.push_input_char(c);
+        }
+        bar.undo();
+        assert_eq!(bar.input(), "original first run");
+        bar.push_input_char('!');
+        bar.redo();
+        assert_eq!(bar.input(), "original first run!");
+        bar.undo();
+        assert_eq!(bar.input(), "original first run");
+
+        bar.insert_text(" pasted");
+        bar.push_input_char('x');
+        bar.pop_input_char();
+        bar.push_input_char('y');
+        bar.undo();
+        assert_eq!(bar.input(), "original first run pasted");
+        bar.undo();
+        assert_eq!(bar.input(), "original first run pastedx");
+        bar.undo();
+        assert_eq!(bar.input(), "original first run pasted");
+        bar.undo();
+        assert_eq!(bar.input(), "original first run");
+        bar.undo();
+        assert_eq!(bar.input(), "original ");
+    }
+
+    #[test]
+    fn typed_replacement_groups_restore_selection_without_reusing_noop_history() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("old e\u{301}👩‍💻".into(), Vec::new());
+        bar.select_to(0);
+        let original_selection = bar.selection;
+        for c in "new words".chars() {
+            bar.push_input_char(c);
+        }
+        bar.undo();
+        assert_eq!(bar.input(), "old e\u{301}👩‍💻");
+        assert_eq!(bar.selection, original_selection);
+        bar.redo();
+        assert_eq!(bar.input(), "new words");
+
+        bar.select_to(bar.input.len() - 1);
+        bar.push_input_char('s'); // Same text, but the selection is consumed.
+        bar.push_input_char('!');
+        bar.undo();
+        assert_eq!(
+            bar.input(),
+            "new words",
+            "do not undo the older replacement"
+        );
+        bar.select_to(bar.input.len() - 1);
+        bar.push_input_char('s');
+        bar.redo();
+        assert_eq!(
+            bar.input(),
+            "new words",
+            "same-text replacement discards redo"
+        );
+    }
+
+    #[test]
+    fn mouse_click_at_cursor_ends_typing_group() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("old ".into(), Vec::new());
+        bar.push_input_char('x');
+        render_input_bar(&mut bar, 40, 12);
+        let area = bar.last_input_area;
+        assert!(bar.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 1 + bar.cursor() as u16,
+            row: area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        bar.push_input_char('y');
+        bar.undo();
+        assert_eq!(bar.input(), "old x");
+        bar.undo();
+        assert_eq!(bar.input(), "old ");
+    }
+
+    #[test]
+    fn history_is_bounded_and_movement_does_not_invalidate_redo() {
+        let mut bar = input_bar_with_shared_commands();
+        for _ in 0..MAX_EDIT_HISTORY + 1 {
+            bar.insert_text("x");
+        }
+        for _ in 0..MAX_EDIT_HISTORY + 1 {
+            bar.undo();
+        }
+        assert_eq!(bar.input(), "x", "evict only complete oldest edits");
+        bar.move_cursor_left();
+        bar.redo();
+        assert_eq!(bar.input(), "xx");
+        bar.undo();
+        bar.push_input_char('y');
+        let edited = bar.input().to_owned();
+        bar.redo();
+        assert_eq!(
+            bar.input(),
+            edited,
+            "a new edit discards the old redo branch"
+        );
+        assert_eq!(bar.undo.len() + bar.redo.len(), 1);
+    }
+
+    #[test]
+    fn draft_boundaries_do_not_resurrect_previous_text() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("submitted");
+        assert_eq!(bar.take_input(), "submitted");
+        bar.undo();
+        assert!(bar.input().is_empty());
+        bar.insert_text("discarded");
+        bar.reset();
+        bar.undo();
+        assert!(bar.input().is_empty());
+        bar.insert_text("previous draft");
+        bar.undo();
+        bar.load_for_edit("queued draft".into(), Vec::new());
+        bar.undo();
+        bar.redo();
+        assert_eq!(bar.input(), "queued draft");
+    }
+
+    #[test]
+    fn completion_is_atomic_but_submitting_completion_resets_history() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/mod");
+        assert!(matches!(
+            bar.accept_completion_on_submit(true),
+            InputBarAction::Consumed
+        ));
+        assert_eq!(bar.input(), "/model ");
+        bar.undo();
+        assert_eq!(bar.input(), "/mod");
+        assert!(bar.autocomplete_active);
+        bar.redo();
+        assert_eq!(bar.input(), "/model ");
+        bar.load_for_edit("/hel".into(), Vec::new());
+        bar.update_autocomplete();
+        assert!(matches!(
+            bar.accept_completion_on_submit(true),
+            InputBarAction::OpenHelp
+        ));
+        bar.undo();
+        assert!(bar.input().is_empty());
+    }
+
+    #[test]
+    fn failed_copy_and_cut_preserve_selected_draft_and_consume_keys() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        for key in ['c', 'x'] {
+            let mut bar = input_bar_with_shared_commands();
+            bar.load_for_edit("selected draft".into(), Vec::new());
+            bar.selection = Some((0, bar.input.len()));
+            bar.selection_anchor = Some(0);
+            let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer rejected copy");
+            let expected = clipboard::copy_failure_notice(&error);
+            let action = clipboard::with_copy_result(Err(error), || {
+                bar.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL))
+            });
+            assert!(
+                matches!(action, InputBarAction::StatusMessage(message) if message == expected)
+            );
+            assert_eq!(bar.input(), "selected draft");
+            assert_eq!(bar.selection, Some((0, bar.input.len())));
+            assert_eq!(bar.selection_anchor, Some(0));
+        }
+    }
+
+    #[test]
+    fn terminal_requested_cut_reports_delivery_and_remains_undoable() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("selected draft".into(), Vec::new());
+        bar.selection = Some((0, bar.input.len()));
+        bar.selection_anchor = Some(0);
+        let outcome = clipboard::CopyOutcome::TerminalRequested;
+        let action = clipboard::with_copy_result(Ok(outcome), || {
+            bar.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+        });
+        assert!(
+            matches!(action, InputBarAction::StatusMessage(message) if message == outcome.notice())
+        );
+        assert!(bar.input().is_empty());
+        bar.undo();
+        assert_eq!(bar.input(), "selected draft");
+        assert_eq!(bar.selection, Some((0, bar.input.len())));
+    }
+
+    #[test]
+    fn keyboard_selection_cut_and_undo_use_resolved_actions() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("e\u{301}👩‍💻".into(), Vec::new());
+        bar.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(bar.selection, Some((3, bar.input.len())));
+        bar.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        assert!(!bar.has_selection());
+        bar.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(bar.selection, Some((0, bar.input.len())));
+        assert!(!bar.has_file_explorer());
+        bar.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(bar.input(), "");
+        bar.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(bar.input(), "e\u{301}👩‍💻");
+        assert!(bar.has_selection());
+        bar.handle_key(KeyEvent::new(
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(bar.input(), "");
+        bar.undo();
+        bar.handle_key(KeyEvent::new(
+            KeyCode::Char('z'),
+            crate::keymap::Chord::primary('z').effective_modifiers() | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(
+            bar.input(),
+            "",
+            "enhanced lowercase shifted events also redo"
+        );
+    }
+
+    #[test]
+    fn explicit_input_binding_replaces_selection_default_and_claim() {
+        use crate::keymap::{Chord, InputBarAction as KeymapInputBarAction, overrides};
+
+        let _guard = overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        overrides::reset();
+        let key = KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT);
+        overrides::set_row(
+            KeymapInputBarAction::TAG,
+            "cursor_left",
+            vec![Chord::shift(KeyCode::Left)],
+        );
+        let mut bar = InputBarState::with_shared_commands(&[]);
+        bar.insert_text("draft");
+        assert_eq!(
+            KeymapInputBarAction::from_chord(&key),
+            Some(KeymapInputBarAction::CursorLeft)
+        );
+        assert!(!bar.claims_edit_key(&key));
+
+        overrides::reset();
+        overrides::set_row(KeymapInputBarAction::TAG, "copy_selection", Vec::new());
+        let mut bar = InputBarState::with_shared_commands(&[]);
+        bar.insert_text("draft");
+        bar.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(bar.has_selection());
+        let copy = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!bar.claims_edit_key(&copy));
+        assert!(matches!(bar.handle_key(copy), InputBarAction::NotHandled));
+        overrides::reset();
+    }
+
+    #[test]
+    fn keyboard_selection_uses_visual_rows_and_word_boundaries() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("hello world\nnext".into(), Vec::new());
+        bar.last_inner_width = 20;
+        bar.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT));
+        assert_eq!(bar.selection, Some((12, 16)));
+        bar.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(bar.selection, Some((0, 16)));
+        bar.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(bar.selection, Some((12, 16)));
+        bar.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT));
+        assert!(!bar.has_selection());
+        bar.move_cursor_word_left();
+        bar.handle_key(KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(
+            &bar.input[bar.selection.unwrap().0..bar.selection.unwrap().1],
+            "world\n"
+        );
+        bar.move_cursor_left();
+        let original = bar.input.clone();
+        bar.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::ALT));
+        assert_ne!(bar.input(), original);
+        bar.undo();
+        assert_eq!(bar.input(), original);
+    }
+
+    #[test]
     fn input_append_and_take() {
         let mut bar = input_bar_with_shared_commands();
         bar.push_input_char('h');
@@ -2280,24 +3156,158 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_u_clears_input() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn primary_u_clears_input() {
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("scratch this");
-        let act = bar.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let act = bar.handle_key(KeyEvent::new(
+            KeyCode::Char('u'),
+            crate::keymap::Chord::primary('u').effective_modifiers(),
+        ));
         assert!(matches!(act, InputBarAction::Consumed));
         assert_eq!(bar.input(), "");
     }
 
     #[test]
-    fn ctrl_w_deletes_previous_word() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn unbound_super_modified_character_falls_through_without_typing() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut bar = input_bar_with_shared_commands();
+
+        let action = bar.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::SUPER));
+
+        assert!(matches!(action, InputBarAction::NotHandled));
+        assert_eq!(bar.input(), "");
+    }
+
+    #[test]
+    fn primary_w_deletes_previous_word() {
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("hello world");
-        let action = bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        let action = bar.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            crate::keymap::Chord::primary('w').effective_modifiers(),
+        ));
         assert!(matches!(action, InputBarAction::Consumed));
         assert_eq!(bar.input(), "hello ");
         assert_eq!(bar.cursor(), 6);
+    }
+
+    #[test]
+    fn alt_backspace_deletes_previous_word() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("hello world");
+
+        let action = bar.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+
+        assert!(matches!(action, InputBarAction::Consumed));
+        assert_eq!(bar.input(), "hello ");
+        assert_eq!(bar.cursor(), 6);
+    }
+
+    #[test]
+    fn plain_backspace_still_deletes_one_grapheme() {
+        // The word-delete chord differs from Backspace only by ALT, so an
+        // over-permissive match would silently turn every Backspace into a
+        // word delete.
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("hello world");
+
+        let action = bar.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+
+        assert!(matches!(action, InputBarAction::Consumed));
+        assert_eq!(bar.input(), "hello worl");
+        assert_eq!(bar.cursor(), bar.input().len());
+    }
+
+    #[test]
+    fn plain_delete_removes_the_grapheme_after_the_cursor() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("hello world");
+        bar.move_cursor_left();
+        bar.move_cursor_left();
+
+        let action = bar.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+
+        assert!(matches!(action, InputBarAction::Consumed));
+        // Cursor sits between the two `l`s after two steps back from the end.
+        assert_eq!(bar.input(), "hello word");
+        assert_eq!(bar.cursor(), "hello wor".len());
+    }
+
+    #[test]
+    fn plain_delete_at_the_end_of_the_input_is_a_no_op() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("hello");
+
+        let action = bar.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+
+        assert!(matches!(action, InputBarAction::Consumed));
+        assert_eq!(bar.input(), "hello");
+        assert_eq!(bar.cursor(), bar.input().len());
+    }
+
+    #[test]
+    fn plain_delete_removes_the_selection_when_one_is_active() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("hello world");
+        bar.selection = Some((6, 11));
+
+        let action = bar.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+
+        assert!(matches!(action, InputBarAction::Consumed));
+        assert_eq!(bar.input(), "hello ");
+        assert!(bar.selection.is_none());
+        assert_eq!(bar.cursor(), "hello ".len());
+    }
+
+    #[test]
+    fn plain_delete_removes_whole_grapheme_clusters() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("🇺x🇸");
+        bar.cursor = "🇺".len();
+
+        let action = bar.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+
+        assert!(matches!(action, InputBarAction::Consumed));
+        // The two regional indicators rejoin into one cluster, so the cursor
+        // has to be renormalized onto the new boundary.
+        assert_eq!(bar.input(), "🇺🇸");
+        assert_eq!(bar.cursor(), bar.input().len());
+    }
+
+    #[test]
+    fn alt_backspace_deletes_the_selection_when_one_is_active() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("hello world");
+        bar.selection = Some((6, 11));
+
+        let action = bar.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+
+        assert!(matches!(action, InputBarAction::Consumed));
+        assert_eq!(bar.input(), "hello ");
+        assert!(bar.selection.is_none());
+    }
+
+    #[test]
+    fn alt_backspace_normalizes_cursor_after_joining_emoji_graphemes() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("🇺x🇸");
+        bar.move_cursor_left();
+
+        let action = bar.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+
+        assert!(matches!(action, InputBarAction::Consumed));
+        assert_eq!(bar.input(), "🇺🇸");
+        assert_eq!(bar.cursor(), bar.input().len());
     }
 
     #[test]
@@ -2363,12 +3373,15 @@ mod tests {
 
     #[test]
     fn delete_previous_word_normalizes_cursor_after_joining_emoji_graphemes() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("🇺x🇸");
         bar.move_cursor_left();
 
-        let action = bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        let action = bar.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            crate::keymap::Chord::primary('w').effective_modifiers(),
+        ));
 
         assert!(matches!(action, InputBarAction::Consumed));
         assert_eq!(bar.input(), "🇺🇸");
@@ -2377,7 +3390,7 @@ mod tests {
 
     #[test]
     fn backspace_normalizes_cursor_after_joining_emoji_graphemes_with_selection() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("🇺x🇸");
         let selection_start = "🇺".len();
@@ -2392,13 +3405,16 @@ mod tests {
 
     #[test]
     fn delete_previous_word_normalizes_cursor_after_joining_emoji_graphemes_with_selection() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("🇺x🇸");
         let selection_start = "🇺".len();
         bar.selection = Some((selection_start, selection_start + 1));
 
-        let action = bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        let action = bar.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            crate::keymap::Chord::primary('w').effective_modifiers(),
+        ));
 
         assert!(matches!(action, InputBarAction::Consumed));
         assert_eq!(bar.input(), "🇺🇸");
@@ -2418,65 +3434,83 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_w_deletes_trailing_space_and_word() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn primary_w_deletes_trailing_space_and_word() {
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("hello world   ");
-        bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        bar.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            crate::keymap::Chord::primary('w').effective_modifiers(),
+        ));
         assert_eq!(bar.input(), "hello ");
         assert_eq!(bar.cursor(), 6);
     }
 
     #[test]
-    fn ctrl_w_deletes_word_before_cursor() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn primary_w_deletes_word_before_cursor() {
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("hello brave world");
         for _ in 0..5 {
             bar.move_cursor_left();
         }
-        bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        bar.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            crate::keymap::Chord::primary('w').effective_modifiers(),
+        ));
         assert_eq!(bar.input(), "hello world");
         assert_eq!(bar.cursor(), 6);
     }
 
     #[test]
-    fn ctrl_w_deletes_selection() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn primary_w_deletes_selection() {
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("hello world");
         bar.selection = Some((6, 11));
-        bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        bar.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            crate::keymap::Chord::primary('w').effective_modifiers(),
+        ));
         assert_eq!(bar.input(), "hello ");
         assert_eq!(bar.cursor(), 6);
     }
 
     #[test]
-    fn ctrl_w_deletes_punctuation_run_like_vim() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn primary_w_deletes_punctuation_run_like_vim() {
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("hello world...");
-        bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        bar.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            crate::keymap::Chord::primary('w').effective_modifiers(),
+        ));
         assert_eq!(bar.input(), "hello world");
         assert_eq!(bar.cursor(), 11);
     }
 
     #[test]
-    fn ctrl_w_deletes_word_after_punctuation_like_vim() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn primary_w_deletes_word_after_punctuation_like_vim() {
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("hello-world");
-        bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        bar.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            crate::keymap::Chord::primary('w').effective_modifiers(),
+        ));
         assert_eq!(bar.input(), "hello-");
         assert_eq!(bar.cursor(), 6);
     }
 
     #[test]
-    fn ctrl_w_deletes_only_whitespace_before_cursor() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    fn primary_w_deletes_only_whitespace_before_cursor() {
+        use crossterm::event::{KeyCode, KeyEvent};
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("   ");
-        bar.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        bar.handle_key(KeyEvent::new(
+            KeyCode::Char('w'),
+            crate::keymap::Chord::primary('w').effective_modifiers(),
+        ));
         assert_eq!(bar.input(), "");
         assert_eq!(bar.cursor(), 0);
     }
@@ -2509,6 +3543,75 @@ mod tests {
         bar.move_cursor_left();
         bar.insert_text("XX");
         assert_eq!(bar.input(), "helXXlo");
+    }
+
+    #[test]
+    fn append_text_at_end_populates_empty_draft_without_separator() {
+        let mut bar = input_bar_with_shared_commands();
+
+        assert!(bar.append_text_at_end("> selected"));
+        assert_eq!(bar.input(), "> selected");
+        assert_eq!(bar.cursor(), bar.input().len());
+    }
+
+    #[test]
+    fn append_text_at_end_preserves_draft_selection_attachments_and_unicode_cursor() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("draft 世界");
+        bar.move_cursor_left();
+        bar.selection = Some((0, "draft".len()));
+        bar.add_attachment(PendingAttachment {
+            path: PathBuf::from("keep.png"),
+            mime_type: "image/png".to_string(),
+            filename: "keep.png".to_string(),
+            size_bytes: 4,
+            source: crate::attachment::AttachmentSource::File,
+        });
+
+        assert!(bar.append_text_at_end("> 引用\n> \n> é"));
+        assert_eq!(bar.input(), "draft 世界\n\n> 引用\n> \n> é");
+        assert_eq!(bar.cursor(), bar.input().len());
+        assert!(bar.selection.is_none());
+        assert_eq!(bar.pending_attachments().len(), 1);
+        assert_eq!(bar.pending_attachments()[0].filename, "keep.png");
+    }
+
+    #[test]
+    fn append_text_at_end_is_separate_from_typing_in_undo_history() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("saved ".into(), Vec::new());
+        for c in "draft".chars() {
+            bar.push_input_char(c);
+        }
+
+        assert!(bar.append_text_at_end("> selected"));
+        bar.push_input_char('!');
+        bar.undo();
+        assert_eq!(bar.input(), "saved draft\n\n> selected");
+        bar.undo();
+        assert_eq!(bar.input(), "saved draft");
+        bar.redo();
+        assert_eq!(bar.input(), "saved draft\n\n> selected");
+        bar.undo();
+        bar.undo();
+        assert_eq!(bar.input(), "saved ");
+    }
+
+    #[test]
+    fn append_text_at_end_invalidates_stale_redo() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("draft");
+        bar.insert_text(" abandoned");
+        bar.undo();
+        assert_eq!(bar.input(), "draft");
+
+        assert!(bar.append_text_at_end("> selected"));
+        bar.redo();
+        assert_eq!(bar.input(), "draft\n\n> selected");
+        bar.undo();
+        assert_eq!(bar.input(), "draft");
+        bar.redo();
+        assert_eq!(bar.input(), "draft\n\n> selected");
     }
 
     #[test]
@@ -2575,6 +3678,30 @@ mod tests {
     }
 
     #[test]
+    fn removing_clipboard_attachment_surfaces_failed_cleanup() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut bar = input_bar_with_shared_commands();
+        bar.clipboard_temps.push(dir.path().to_path_buf());
+        bar.add_attachment(PendingAttachment {
+            path: dir.path().to_path_buf(),
+            mime_type: "image/png".into(),
+            filename: "clip.png".into(),
+            size_bytes: 0,
+            source: crate::attachment::AttachmentSource::Clipboard,
+        });
+
+        bar.remove_attachment(0);
+
+        assert!(bar.pending_attachments().is_empty());
+        assert!(bar.clipboard_temps().is_empty());
+        assert_eq!(bar.take_cleanup_report().failed_count(), 1);
+        assert!(
+            dir.path().exists(),
+            "failed cleanup must leave the path visible"
+        );
+    }
+
+    #[test]
     fn removing_file_attachment_preserves_user_file() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("user-file.png");
@@ -2595,6 +3722,32 @@ mod tests {
             path.exists(),
             "removal must not delete a user-selected file"
         );
+    }
+
+    #[test]
+    fn invalid_detach_index_keeps_attachments_and_clipboard_temp() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("clipboard.png");
+        std::fs::write(&path, b"clipboard").expect("write clipboard temp");
+        let mut bar = input_bar_with_shared_commands();
+        bar.add_attachment(test_attachment("file.png"));
+        bar.clipboard_temps.push(path.clone());
+        bar.add_attachment(PendingAttachment {
+            path: path.clone(),
+            source: crate::attachment::AttachmentSource::Clipboard,
+            ..test_attachment("clipboard.png")
+        });
+
+        for index in ["1x", "-1", "18446744073709551616", "2"] {
+            bar.insert_text(&format!("/detach {index}"));
+            assert!(matches!(
+                bar.handle_enter(),
+                InputBarAction::StatusMessage(status)
+                    if status == crate::i18n::t_args("zc-input-invalid-index", &[("index", index)])
+            ));
+            assert_eq!(bar.pending_attachments().len(), 2);
+            assert!(path.exists());
+        }
     }
 
     #[test]
@@ -2801,7 +3954,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_slash_command("/detach 2"),
-            SlashCommand::Detach(Some(2))
+            SlashCommand::Detach(Some("2"))
         ));
         assert!(matches!(
             parse_slash_command("/attachments"),
@@ -2824,12 +3977,28 @@ mod tests {
             SlashCommand::RestartSession
         ));
         assert!(matches!(
+            parse_slash_command("/reload-context"),
+            SlashCommand::ReloadContext
+        ));
+        assert!(matches!(
+            parse_slash_command("/reload-context now"),
+            SlashCommand::NotACommand
+        ));
+        assert!(matches!(
             parse_slash_command("/new-session"),
             SlashCommand::RestartSession
         ));
         assert!(matches!(
             parse_slash_command("/new"),
             SlashCommand::RestartSession
+        ));
+        assert!(matches!(
+            parse_slash_command("/change-directory"),
+            SlashCommand::ChangeDirectory
+        ));
+        assert!(matches!(
+            parse_slash_command("/change-directory /tmp/project"),
+            SlashCommand::NotACommand
         ));
         assert!(matches!(
             parse_slash_command("/toggle-thinking"),
@@ -2879,18 +4048,21 @@ mod tests {
     }
 
     #[test]
-    fn derived_slash_command_set_matches_expected_twelve_entries() {
+    fn derived_slash_command_set_matches_expected_entries() {
         let expected: Vec<&str> = vec![
             "/attach",
             "/attachments",
             "/browse",
+            "/change-directory",
             "/clear-queue",
             "/detach",
             "/help",
+            "/load-session",
             "/model",
             "/model-provider",
             "/new",
             "/new-session",
+            "/reload-context",
             "/restart-session",
             "/toggle-thinking",
         ];
@@ -3055,13 +4227,62 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_command_returns_open_action() {
+    fn enter_submits_complete_names_instead_of_longer_completions() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
         let mut bar = input_bar_with_shared_commands();
-        bar.insert_text("/model");
-        assert!(matches!(
-            bar.handle_enter(),
-            InputBarAction::OpenModelPicker
-        ));
+        bar.set_model_catalog(
+            "openai.default".into(),
+            vec!["gpt-4o".into(), "gpt-4o-mini".into()],
+        );
+        bar.set_provider_catalog(vec!["local".into(), "local.proxy".into()]);
+
+        for command in [
+            "/model",
+            "/model gpt-4o",
+            "/model-provider local",
+            "/attach",
+        ] {
+            for c in command.chars() {
+                assert!(matches!(
+                    bar.handle_key(KeyEvent::from(KeyCode::Char(c))),
+                    InputBarAction::Consumed
+                ));
+            }
+            let action = bar.handle_key(KeyEvent::from(KeyCode::Enter));
+            match command {
+                "/model" => assert!(matches!(action, InputBarAction::OpenModelPicker)),
+                "/model gpt-4o" => {
+                    assert!(matches!(action, InputBarAction::SetModel(value) if value == "gpt-4o"));
+                }
+                "/model-provider local" => {
+                    assert!(
+                        matches!(action, InputBarAction::SetModelProvider(value) if value == "local")
+                    );
+                }
+                "/attach" => assert!(bar.has_file_explorer()),
+                _ => unreachable!(),
+            }
+            assert_eq!(bar.input(), "", "{command} should submit in one keystroke");
+        }
+
+        let mut bar = input_bar_with_shared_commands();
+        bar.set_model_catalog(
+            "openai.default".into(),
+            vec!["gpt-4o".into(), "gpt-4o-mini".into()],
+        );
+        for selection in [KeyCode::Tab, KeyCode::Down] {
+            bar.insert_text("/model gpt-4o");
+            assert!(bar.autocomplete_active);
+            assert_eq!(bar.autocomplete_index, None);
+            bar.handle_key(KeyEvent::from(selection));
+            assert!(matches!(
+                bar.handle_key(KeyEvent::from(KeyCode::Enter)),
+                InputBarAction::SetModel(value) if value == "gpt-4o-mini"
+            ));
+        }
     }
 
     #[test]
@@ -3090,6 +4311,69 @@ mod tests {
         // picker or submit.
         assert!(matches!(action, InputBarAction::Consumed));
         assert_eq!(bar.input(), "/model ");
+    }
+
+    #[test]
+    fn parse_load_session_with_and_without_argument() {
+        assert!(matches!(
+            parse_slash_command("/load-session"),
+            SlashCommand::LoadSessionPicker
+        ));
+        assert!(matches!(
+            parse_slash_command("/load-session   "),
+            SlashCommand::LoadSessionPicker
+        ));
+        assert!(matches!(
+            parse_slash_command("/load-session 9f3a"),
+            SlashCommand::LoadSession("9f3a")
+        ));
+        assert!(matches!(
+            parse_slash_command("/load-session   my  session  "),
+            SlashCommand::LoadSession("my  session")
+        ));
+    }
+
+    #[test]
+    fn load_session_submit_maps_to_actions() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("/load-session release notes".into(), Vec::new());
+        bar.dismiss_autocomplete();
+        let action = bar.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(action, InputBarAction::LoadSession(q) if q == "release notes"));
+
+        bar.load_for_edit("/load-session".into(), Vec::new());
+        bar.dismiss_autocomplete();
+        let action = bar.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(action, InputBarAction::OpenSessionPicker));
+    }
+
+    #[test]
+    fn enter_on_load_session_completion_fills_without_submitting() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/load-s");
+        assert!(bar.autocomplete_active);
+        let action = bar.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(action, InputBarAction::Consumed));
+        assert_eq!(bar.input(), "/load-session ");
+        assert!(
+            !bar.autocomplete_active,
+            "/load-session has no argument completion"
+        );
+    }
+
+    #[test]
+    fn second_enter_after_load_session_completion_opens_the_picker() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/load-s");
+        assert!(matches!(
+            bar.handle_key(KeyEvent::from(KeyCode::Enter)),
+            InputBarAction::Consumed
+        ));
+        assert_eq!(bar.input(), "/load-session ");
+        assert!(matches!(
+            bar.handle_key(KeyEvent::from(KeyCode::Enter)),
+            InputBarAction::OpenSessionPicker
+        ));
     }
 
     #[test]
@@ -3245,6 +4529,12 @@ mod tests {
     #[test]
     fn wrapped_line_count_word_wraps_like_paragraph() {
         assert_eq!(wrapped_line_count("hello world", 10), 2);
+    }
+
+    #[test]
+    fn copy_wrapping_whitespace_matches_ratatui_for_nbsp_and_zwsp() {
+        assert!(!grapheme_is_whitespace("\u{00a0}"));
+        assert!(grapheme_is_whitespace("\u{200b}"));
     }
 
     #[test]
@@ -3409,6 +4699,264 @@ mod tests {
 
     // ── Auto-complete tests ──────────────────────────────────
 
+    /// Draw the bar in the lower rows of a terminal and the completion popup
+    /// above it, the way the chat pane does.
+    fn render_bar_with_popup(bar: &mut InputBarState) {
+        let backend = TestBackend::new(60, 20);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = Rect::new(0, 16, 60, 4);
+                bar.render(
+                    frame,
+                    area,
+                    false,
+                    false,
+                    &TurnStatus::Idle,
+                    Instant::now(),
+                    None,
+                );
+                bar.render_autocomplete_popup(frame);
+            })
+            .expect("draw input bar");
+    }
+
+    fn left_click(column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn composer_claims_completion_keys_only_while_the_popup_is_open() {
+        let mut bar = input_bar_with_shared_commands();
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+
+        bar.insert_text("hello");
+        assert!(!bar.autocomplete_active);
+        assert!(!bar.claims_edit_key(&tab));
+        assert!(!bar.claims_edit_key(&esc));
+
+        bar.clear_input();
+        bar.insert_text("/");
+        assert!(bar.autocomplete_active);
+        assert!(bar.claims_edit_key(&tab));
+        assert!(bar.claims_edit_key(&esc));
+    }
+
+    #[test]
+    fn clicking_an_autocomplete_row_fills_that_command() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/");
+        assert!(bar.autocomplete_matches.len() >= 2);
+        let second = bar.autocomplete_matches[1].clone();
+        render_bar_with_popup(&mut bar);
+        let area = bar.last_autocomplete_area.expect("popup rendered");
+
+        // Row 0 is the top border; row 2 is the second entry.
+        assert!(bar.handle_mouse(left_click(area.x + 2, area.y + 2)));
+
+        assert_eq!(bar.input(), second);
+        assert!(!bar.autocomplete_active);
+    }
+
+    #[test]
+    fn clicking_the_autocomplete_border_keeps_the_popup_open() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/");
+        render_bar_with_popup(&mut bar);
+        let area = bar.last_autocomplete_area.expect("popup rendered");
+
+        assert!(bar.handle_mouse(left_click(area.x + 2, area.y)));
+
+        assert_eq!(bar.input(), "/");
+        assert!(bar.autocomplete_active);
+    }
+
+    #[test]
+    fn scrolling_over_autocomplete_moves_the_highlight() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/");
+        render_bar_with_popup(&mut bar);
+        let area = bar.last_autocomplete_area.expect("popup rendered");
+        let scroll = |kind| MouseEvent {
+            kind,
+            column: area.x + 2,
+            row: area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        assert!(bar.handle_mouse(scroll(MouseEventKind::ScrollDown)));
+        assert_eq!(bar.autocomplete_index, Some(1));
+        assert!(bar.handle_mouse(scroll(MouseEventKind::ScrollUp)));
+        assert_eq!(bar.autocomplete_index, Some(0));
+    }
+
+    /// Draw the bar at the bottom of a short terminal, so the popup is
+    /// clipped to fewer rows than there are matches, and return the buffer.
+    fn render_short_popup(bar: &mut InputBarState) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(60, 8);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                bar.render(
+                    frame,
+                    Rect::new(0, 4, 60, 4),
+                    false,
+                    false,
+                    &TurnStatus::Idle,
+                    Instant::now(),
+                    None,
+                );
+                bar.render_autocomplete_popup(frame);
+            })
+            .expect("draw input bar");
+        terminal.backend().buffer().clone()
+    }
+
+    fn row_text(buffer: &ratatui::buffer::Buffer, area: Rect, row: u16) -> String {
+        (area.x..area.right())
+            .map(|x| buffer[(x, row)].symbol().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn clipped_autocomplete_scrolls_to_keep_the_highlight_visible() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/");
+        let count = bar.autocomplete_matches.len();
+        render_short_popup(&mut bar);
+        let area = bar.last_autocomplete_area.expect("popup rendered");
+        let visible = usize::from(area.height - 2);
+        assert!(
+            visible >= 2 && count > visible + 1,
+            "need a clipped popup: {visible} rows for {count} matches"
+        );
+
+        // Move the highlight one past the last row the popup can show.
+        let target = visible;
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        for _ in 0..target {
+            bar.handle_key(down);
+        }
+        assert_eq!(bar.autocomplete_index, Some(target));
+        let buffer = render_short_popup(&mut bar);
+        let selected = bar.autocomplete_matches[target].clone();
+        let last_row = area.y + area.height - 2;
+        let shown = row_text(&buffer, area, last_row);
+        assert!(
+            shown.contains(&format!("{selected} ")) || shown.trim_end().ends_with(&selected),
+            "highlighted {selected:?} must be on the last visible row, got {shown:?}"
+        );
+
+        // A click on the first visible row picks the scrolled-to entry,
+        // not the first match.
+        let first_visible = bar.autocomplete_matches[1].clone();
+        assert!(bar.handle_mouse(left_click(area.x + 2, area.y + 1)));
+        assert_eq!(bar.input(), first_visible);
+    }
+
+    #[test]
+    fn utility_overlays_render_borderless_tinted_surfaces_with_scroll_tracks() {
+        let _guard = theme::set_active_for_test(theme::theme_by_name("operator_light").unwrap());
+        let expected_bg = theme::panel_surface_style().bg;
+
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/");
+        let popup_buf = render_short_popup(&mut bar);
+        let popup_area = bar.last_autocomplete_area.expect("popup rendered");
+        assert_eq!(
+            Some(popup_buf[(popup_area.x, popup_area.y)].bg),
+            expected_bg
+        );
+        for y in popup_area.y..popup_area.bottom() {
+            for x in popup_area.x..popup_area.right() {
+                assert!(
+                    !popup_buf[(x, y)]
+                        .symbol()
+                        .contains(['┌', '┐', '└', '┘', '│', '─']),
+                    "autocomplete popup should be borderless at ({x}, {y})"
+                );
+            }
+        }
+        assert!(
+            (popup_area.y + 1..popup_area.bottom() - 1)
+                .any(|y| matches!(popup_buf[(popup_area.right() - 1, y)].symbol(), "░" | "█")),
+            "overflowing autocomplete popup should render a hatched scroll track"
+        );
+        // Clicking the right scrollbar track or left inset must be consumed
+        // by the popup without applying a completion or dismissing it.
+        assert!(bar.handle_mouse(left_click(popup_area.right() - 1, popup_area.y + 1)));
+        assert!(bar.autocomplete_active);
+        assert_eq!(bar.input(), "/");
+        assert!(bar.handle_mouse(left_click(popup_area.x, popup_area.y + 1)));
+        assert!(bar.autocomplete_active);
+        assert_eq!(bar.input(), "/");
+
+        let mut manager_bar = input_bar_with_shared_commands();
+        for index in 0..10 {
+            manager_bar.add_attachment(test_attachment(&format!("item-{index}.png")));
+        }
+        manager_bar.open_attachment_manager();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                manager_bar.render(
+                    frame,
+                    area,
+                    false,
+                    false,
+                    &TurnStatus::Idle,
+                    Instant::now(),
+                    None,
+                );
+                manager_bar.render_attachment_manager(frame, area);
+            })
+            .expect("draw attachment manager");
+        let mgr_buf = terminal.backend().buffer();
+        let inner = manager_bar
+            .last_attachment_manager_area
+            .expect("attachment manager rendered");
+        let corner = &mgr_buf[(inner.x - 1, inner.y - 1)];
+        assert_eq!(corner.symbol(), "┌");
+        assert_eq!(corner.style().fg, theme::input_border_style().fg);
+        // The first row is selected; the next row retains the canvas fill.
+        assert_eq!(
+            Some(mgr_buf[(inner.x, inner.y)].bg),
+            theme::selected_style().bg
+        );
+        assert_eq!(
+            Some(mgr_buf[(inner.x, inner.y + 1)].bg),
+            theme::fill_style().bg
+        );
+        assert!(
+            (inner.y..inner.bottom())
+                .any(|y| matches!(mgr_buf[(inner.right(), y)].symbol(), "░" | "█")),
+            "overflowing attachment manager should render a hatched scroll track"
+        );
+    }
+
+    #[test]
+    fn closed_autocomplete_does_not_capture_clicks() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/");
+        render_bar_with_popup(&mut bar);
+        let area = bar.last_autocomplete_area.expect("popup rendered");
+        bar.insert_text(" ");
+        assert!(!bar.autocomplete_active);
+        render_bar_with_popup(&mut bar);
+        assert_eq!(bar.last_autocomplete_area, None);
+
+        assert!(!bar.handle_mouse(left_click(area.x + 2, area.y + 2)));
+        assert_eq!(bar.input(), "/ ");
+    }
+
     #[test]
     fn autocomplete_triggers_on_slash() {
         let mut bar = input_bar_with_shared_commands();
@@ -3500,6 +5048,17 @@ mod tests {
         bar.insert_text("/restart-session");
         let action = bar.handle_enter();
         assert!(matches!(action, InputBarAction::RestartSession));
+        assert_eq!(bar.input(), "");
+    }
+
+    #[test]
+    fn slash_change_directory_returns_action() {
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/change-directory");
+        assert!(matches!(
+            bar.handle_enter(),
+            InputBarAction::ChangeDirectory
+        ));
         assert_eq!(bar.input(), "");
     }
 

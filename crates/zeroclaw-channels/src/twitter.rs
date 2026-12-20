@@ -16,7 +16,7 @@ pub struct TwitterChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Message deduplication set.
     dedup: Arc<RwLock<HashSet<String>>>,
@@ -49,9 +49,24 @@ impl TwitterChannel {
         zeroclaw_config::schema::build_runtime_proxy_client("channel.twitter")
     }
 
+    /// Single-identifier convenience kept for the unit tests; the polling
+    /// path authorizes the whole identity set at once.
+    #[cfg(test)]
     fn is_user_allowed(&self, user_id: &str) -> bool {
+        self.is_author_allowed(&[user_id])
+    }
+
+    /// A tweet carries both a username and a numeric author ID for the same
+    /// account, so they are evaluated together against one snapshot of the
+    /// peer list. Checking them separately lets a deny on one be defeated by a
+    /// wildcard reached through the other.
+    fn is_author_allowed(&self, identities: &[&str]) -> bool {
         let peers = (self.peer_resolver)();
-        crate::allowlist::is_user_allowed(&peers, user_id, crate::allowlist::Match::Sensitive)
+        crate::allowlist::is_identity_allowed(
+            &peers,
+            identities,
+            crate::allowlist::Match::Sensitive,
+        )
     }
 
     /// Check and insert tweet ID for deduplication.
@@ -86,11 +101,7 @@ impl TwitterChannel {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Twitter users/me failed ({status}): {err}");
-        }
+        let resp = crate::util::ensure_success(resp, "Twitter users/me").await?;
 
         let data: serde_json::Value = resp.json().await?;
         let user_id = data
@@ -131,11 +142,7 @@ impl TwitterChannel {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Twitter create tweet failed ({status}): {err}");
-        }
+        let resp = crate::util::ensure_success(resp, "Twitter create tweet").await?;
 
         let data: serde_json::Value = resp.json().await?;
         let tweet_id = data
@@ -164,11 +171,7 @@ impl TwitterChannel {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Twitter DM send failed ({status}): {err}");
-        }
+        crate::util::ensure_success(resp, "Twitter DM send").await?;
 
         Ok(())
     }
@@ -311,8 +314,7 @@ impl Channel for TwitterChannel {
                                 .cloned()
                                 .unwrap_or_else(|| author_id.to_string());
 
-                            if !self.is_user_allowed(&username) && !self.is_user_allowed(author_id)
-                            {
+                            if !self.is_author_allowed(&[&username, author_id]) {
                                 ::zeroclaw_log::record!(
                                     DEBUG,
                                     ::zeroclaw_log::Event::new(
@@ -400,7 +402,15 @@ impl Channel for TwitterChannel {
                         continue;
                     }
                     let err = resp.text().await.unwrap_or_default();
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"error": format!("{}", err), "status": status.to_string()})), "mentions request failed");
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(
+                                ::serde_json::json!({"error": err, "status": status.to_string()})
+                            ),
+                        "mentions request failed"
+                    );
                 }
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -447,11 +457,17 @@ fn split_tweet_text(text: &str, max_len: usize) -> Vec<String> {
         }
 
         // Find last space within limit.
-        let limit = crate::util::floor_char_boundary(remaining, max_len);
-        let split_at = remaining[..limit].rfind(' ').unwrap_or(limit);
+        let limit = remaining.floor_char_boundary(max_len);
+        let window = remaining.get(..limit).unwrap_or(remaining);
+        let split_at = window.rfind(' ').unwrap_or(limit);
 
-        chunks.push(remaining[..split_at].to_string());
-        remaining = remaining[split_at..].trim_start();
+        // `split_at` is a char boundary: from `floor_char_boundary` or an
+        // ASCII space. The fallback keeps the whole rest as the last chunk.
+        let (chunk, rest) = remaining
+            .split_at_checked(split_at)
+            .unwrap_or((remaining, ""));
+        chunks.push(chunk.to_string());
+        remaining = rest.trim_start();
     }
 
     chunks
@@ -475,6 +491,45 @@ mod tests {
             Arc::new(|| vec!["*".into()]),
         );
         assert!(ch.is_user_allowed("anyone"));
+    }
+
+    #[test]
+    fn twitter_deny_on_the_username_is_not_defeated_by_the_author_id() {
+        // A tweet is authorized from both identifiers, so a deny naming one of
+        // them must not lose to the wildcard evaluated against the other.
+        let ch = TwitterChannel::new(
+            "token".into(),
+            "twitter_test_alias",
+            Arc::new(|| vec!["*".into(), "!spammer".into()]),
+        );
+        assert!(!ch.is_author_allowed(&["spammer", "1234567890"]));
+        assert!(ch.is_author_allowed(&["someone", "999"]));
+    }
+
+    /// A tweet with no `author_id` yields `""`, and the username falls back to
+    /// that same empty value, so the gate saw a non-empty slice naming nobody
+    /// and the wildcard admitted it.
+    #[test]
+    fn twitter_wildcard_does_not_admit_a_blank_author() {
+        let ch = TwitterChannel::new(
+            "token".into(),
+            "twitter_test_alias",
+            Arc::new(|| vec!["*".into()]),
+        );
+        assert!(!ch.is_author_allowed(&["", ""]));
+        assert!(!ch.is_author_allowed(&[" ", ""]));
+        // A usable identifier still authorizes, blank sibling or not.
+        assert!(ch.is_author_allowed(&["", "1234567890"]));
+    }
+
+    #[test]
+    fn twitter_deny_on_the_author_id_is_not_defeated_by_the_username() {
+        let ch = TwitterChannel::new(
+            "token".into(),
+            "twitter_test_alias",
+            Arc::new(|| vec!["*".into(), "!1234567890".into()]),
+        );
+        assert!(!ch.is_author_allowed(&["spammer", "1234567890"]));
     }
 
     #[test]

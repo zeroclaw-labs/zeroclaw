@@ -73,8 +73,11 @@ async fn handle_reindex(config: &Config) -> Result<()> {
     let count = mem.reindex().await?;
     if count == 0 {
         println!(
-            "{} FTS rebuilt. No embeddings to fill in (either everything is already embedded or the backend has no embedder configured).",
-            style("✓").green()
+            "{}",
+            mt(
+                "cli-memory-reindex-zero",
+                "FTS rebuilt. Re-embedded 0 entries."
+            )
         );
     } else {
         println!(
@@ -307,7 +310,7 @@ fn unsupported_clear_backend_message(backend: &str) -> String {
     #[cfg(not(feature = "agent-runtime"))]
     {
         format!(
-            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite, lucid, or postgres)"
+            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite or postgres)"
         )
     }
 }
@@ -471,6 +474,53 @@ fn truncate_content(s: &str, max_len: usize) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(feature = "agent-runtime")]
+    #[tokio::test]
+    async fn list_does_not_run_hygiene_on_retention_protected_row() {
+        use rusqlite::params;
+        use zeroclaw_memory::SqliteMemory;
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.data_dir = tmp.path().to_path_buf();
+        config.memory.backend = "sqlite".into();
+        config.memory.hygiene_enabled = true;
+        config.memory.conversation_retention_days = 30;
+        config
+            .memory
+            .policy
+            .retention_days_by_category
+            .insert("conversation".into(), 0);
+
+        let seed = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+        seed.store(
+            "protected",
+            "an old conversation",
+            MemoryCategory::Conversation,
+            None,
+        )
+        .await
+        .unwrap();
+        drop(seed);
+        let db_path = tmp.path().join("memory/brain.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE memories SET updated_at = ?1 WHERE key = ?2",
+            params!["2020-01-01T00:00:00+00:00", "protected"],
+        )
+        .unwrap();
+        drop(conn);
+
+        handle_list(&config, None, None, 10, 0).await.unwrap();
+
+        let reopened = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+        assert!(reopened.get("protected").await.unwrap().is_some());
+        assert!(
+            !tmp.path().join("state/memory_hygiene_state.json").exists(),
+            "CLI inspection must not start runtime hygiene"
+        );
+    }
 
     #[test]
     fn parse_category_known_variants() {

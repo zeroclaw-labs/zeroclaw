@@ -42,11 +42,7 @@ pub(crate) async fn discord_defer_interaction(
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err = resp.text().await.unwrap_or_default();
-        anyhow::bail!("interaction defer failed ({status}): {err}");
-    }
+    crate::util::ensure_success(resp, "interaction defer").await?;
     Ok(())
 }
 
@@ -75,11 +71,7 @@ pub(crate) async fn discord_open_modal(
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err = resp.text().await.unwrap_or_default();
-        anyhow::bail!("modal open failed ({status}): {err}");
-    }
+    crate::util::ensure_success(resp, "modal open").await?;
     Ok(())
 }
 
@@ -106,11 +98,7 @@ pub(crate) async fn discord_answer_autocomplete(
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err = resp.text().await.unwrap_or_default();
-        anyhow::bail!("interaction autocomplete answer failed ({status}): {err}");
-    }
+    crate::util::ensure_success(resp, "interaction autocomplete answer").await?;
     Ok(())
 }
 
@@ -140,6 +128,17 @@ pub(crate) async fn discord_reject_interaction(
     interaction_token: &str,
     message: &str,
 ) -> anyhow::Result<()> {
+    discord_ephemeral_interaction_reply(client, interaction_id, interaction_token, message).await
+}
+
+/// Answer an interaction immediately with a message only the invoker sees
+/// (type 4, flags 64).
+pub(crate) async fn discord_ephemeral_interaction_reply(
+    client: &reqwest::Client,
+    interaction_id: &str,
+    interaction_token: &str,
+    message: &str,
+) -> anyhow::Result<()> {
     let url = format!(
         "https://discord.com/api/v10/interactions/{interaction_id}/{interaction_token}/callback"
     );
@@ -157,11 +156,7 @@ pub(crate) async fn discord_reject_interaction(
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err = resp.text().await.unwrap_or_default();
-        anyhow::bail!("interaction reject failed ({status}): {err}");
-    }
+    crate::util::ensure_success(resp, "interaction ephemeral reply").await?;
     Ok(())
 }
 
@@ -176,8 +171,8 @@ pub(crate) async fn discord_edit_interaction_response(
 ) -> anyhow::Result<()> {
     let url = format!("{api_base}/webhooks/{app_id}/{interaction_token}/messages/@original");
     // No truncation: the caller chunks (deliver_interaction_answer) and this edit
-    // carries the first ≤2000-char chunk plus any embeds (EPIC C) and any
-    // interactive action rows (EPIC B). `to_rest_json` omits whichever are empty,
+    // carries the first ≤2000-char chunk plus any embeds and any
+    // interactive action rows. `to_rest_json` omits whichever are empty,
     // so a plain text reply stays byte-identical.
     let payload = DiscordOutgoing {
         content: Some(content.to_string()),
@@ -192,11 +187,7 @@ pub(crate) async fn discord_edit_interaction_response(
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err = resp.text().await.unwrap_or_default();
-        anyhow::bail!("interaction followup edit failed ({status}): {err}");
-    }
+    crate::util::ensure_success(resp, "interaction followup edit").await?;
     Ok(())
 }
 
@@ -217,11 +208,7 @@ pub(crate) async fn discord_post_interaction_followup(
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err = resp.text().await.unwrap_or_default();
-        anyhow::bail!("interaction followup post failed ({status}): {err}");
-    }
+    crate::util::ensure_success(resp, "interaction followup post").await?;
     Ok(())
 }
 

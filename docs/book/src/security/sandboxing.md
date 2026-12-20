@@ -4,20 +4,45 @@ The runtime can wrap tool invocations in an OS-level sandbox that restricts file
 
 Sandbox settings live on a risk profile. Each agent points at a risk profile via `agents.<alias>.risk_profile`; the agent's sandbox enable/backend are read from that profile.
 
-`sandbox_enabled = false` (or `sandbox_backend = "none"`) disables sandboxing for tools running under this profile. See the canonical [Minimal working example](../providers/configuration.md#minimal-working-example) for how a risk profile slots into the rest of the config.
+**CLI model providers (for example `grok_cli`):** the external CLI is outside
+ZeroClaw's native tool-approval path. Risk-profile sandboxing above does not
+confine it. The `grok_cli` ACP provider therefore injects `--sandbox strict`,
+`--permission-mode dontAsk`, and an empty built-in tool set by default, and it
+rejects ACP permission requests (selecting `reject_once` when the CLI offers
+it, otherwise cancelling the request). Explicit bypass flags in alias
+`extra_args` instead select the request's `allow_once` option; this does not
+disable Grok's active OS sandbox or override its deny rules. Other permission
+modes remain fail closed. See
+[Catalog → Grok Build CLI](../providers/catalog.md#grok-build-cli-slot-grok_cli).
+
+`sandbox_enabled = false` (or `sandbox_backend = "none"`) disables the
+profile's additional OS-level sandbox wrapper. Under the native runtime, that
+leaves tools without an OS sandbox. Under `[runtime] kind = "docker"`, the
+Docker runtime remains the container boundary and is reported as
+`docker-runtime`; these settings prevent a second sandbox container from
+wrapping the runtime's own `docker run`. See the canonical
+[Minimal working example](../providers/configuration.md#minimal-working-example)
+for how a risk profile slots into the rest of the config.
 
 ## Auto-detection
 
-`sandbox_backend = "auto"` picks the best available backend at startup:
+`sandbox_backend = "auto"` resolves a backend when the sandbox is created. The order depends on the platform, on the sandbox features the binary was compiled with, and on the runtime kind:
 
-| Platform | Preferred order |
+| Platform | Order tried |
 |---|---|
-| Linux | Landlock (kernel 5.13+) → Bubblewrap → Firejail → Docker → none |
-| macOS | Seatbelt (`sandbox-exec`, native) → Docker → none |
-| Windows | AppContainer (experimental) → Docker → none |
-| Any | Docker (if daemon reachable) → none |
+| Linux | Landlock (only when compiled with `sandbox-landlock`) → Firejail |
+| macOS | Bubblewrap (only when compiled with `sandbox-bubblewrap`) → Seatbelt (`sandbox-exec`) |
+| Windows | No OS-level backend |
 
-To force a specific backend, set `sandbox_backend` to one of the literal values listed above.
+Bubblewrap is not in the Linux auto-detection chain; it is only reachable by naming it explicitly. Landlock and Bubblewrap are compile-time features, and a build that does not enable one skips that backend entirely. Neither feature is in the `default` feature set or in the `dist` set the release build uses, so a stock build starts the Linux list at Firejail and the macOS list at Seatbelt.
+
+`auto` never selects the Docker sandbox backend. With `[runtime] kind = "native"` (the default), Docker is not part of the automatic fallback even when the daemon is reachable; set `sandbox_backend = "docker"` to use it. With `kind = "docker"`, the runtime container is already the boundary.
+
+When nothing on the list is available, selection ends at `none` on the native runtime: no OS-level sandbox wraps tool calls, and only the application-layer security described above applies. On the Docker runtime it ends at `docker-runtime` instead, keeping the container boundary with no second sandbox wrapper.
+
+Naming a backend explicitly does not walk this list. If the requested backend is not compiled in, does not work on the platform, is not compatible with the runtime kind, or fails its availability probe, selection goes straight to `none` (native) or `docker-runtime` (Docker runtime), not to the next backend.
+
+To force a specific backend, set `sandbox_backend` to a backend name: `landlock`, `firejail`, `bubblewrap`, `docker`, `sandbox-exec`, or `none`.
 
 ## What the sandbox confines
 
@@ -25,19 +50,32 @@ To force a specific backend, set `sandbox_backend` to one of the literal values 
 
 - **Read access**: restricted to the workspace, `/usr`, `/lib`, `/etc` (read-only), and explicitly-listed extra paths.
 - **Write access**: restricted to the workspace and `/tmp`.
-- **Forbidden paths**: anything listed in `[risk_profiles.<alias>].forbidden_paths`.
+- **Forbidden paths**: absolute component-prefix rules from
+  `[risk_profiles.<alias>].forbidden_paths`. Competing allow and deny prefixes
+  use most-specific-match precedence, with deny winning ties; see
+  [Autonomy path rules](./autonomy.md#path-rules).
 
 ### Network
 
-By default, sandboxed tools have full network egress but no inbound listening. Per-backend caveats:
+Network access is per backend, and most of them leave it alone:
 
-- Landlock does not control network, it is filesystem-only.
-- Bubblewrap and Firejail can block network when configured.
-- Docker container network mode follows `[runtime.docker].network` when `[runtime].kind = "docker"`.
+- **Landlock** controls filesystem access only, so network egress is unchanged.
+- **Firejail** runs with `--noprofile` and no network flags, so it leaves network access unchanged too.
+- **Bubblewrap** runs with `--unshare-all` and never `--share-net`, so the sandbox gets no network.
+- **Seatbelt** denies outbound network by default and allows only DNS resolution through `/var/run/mDNSResponder` and connections to `localhost`.
+- **Docker** passes `--network none` for the `docker` sandbox backend; the Docker runtime passes `[runtime.docker].network`, which defaults to `none`.
 
 Tool-specific network gates (browser, HTTP, web_fetch) live on those tools' own config blocks (`[browser].allowed_domains`, `[http_request].allowed_domains`, `[web_fetch].allowed_domains`).
 
 For `http_request`, private/local targets remain blocked by default. Use `[http_request].allowed_private_hosts` to allow only named private/local hosts such as `localhost` or `10.0.0.1` while keeping `[http_request].allowed_domains` non-empty; `allowed_domains = []` still disables requests. The existing `[http_request].allow_private_hosts = true` setting remains a broader compatibility opt-in.
+
+`[web_fetch].allowed_domains = ["*"]` lets the model build any public address, and a model-built path or query can carry conversation data out without a click. `[web_fetch].provenance` adds a rule keyed on who pointed at the address. In `enforce` mode a URL is fetched only when one of these holds:
+
+1. It is an exact link that reached the conversation from outside the model: in an operator or channel message (a message sent while a turn is running included), a `web_search_tool` result, or a page `web_fetch` returned. The comparison drops the scheme, a leading `www.`, the default port, a trailing slash and the fragment, but keeps the path and query.
+2. Its host was named by the trusted principal in this conversation. Hosts in untrusted input don't count: a channel message, a message through the gateway's `/webhook`, channel webhook or A2A routes (authenticating the caller doesn't show who wrote the text), or a message that steers a running turn. The message that opens a CLI, WebSocket, ACP or RPC turn counts as the trusted principal's, including the text of resources attached to it.
+3. Its host, or a parent domain of it, is listed in `[web_fetch].known_hosts_file` (one host per line, `#` comments). The file is read on each checked fetch.
+
+Otherwise the fetch is refused before any DNS lookup or request, with an error that tells the model to search and open a result link. A redirect to a different host has to pass the same rule before it is followed (`example.com` to `www.example.com` doesn't count as different), and links on a redirected page belong to the host that served it. Redirects that the optional Firecrawl fallback follows on its own servers are not checked. Hosts never join rule 2 or 3 automatically. Links on hosts that the model's own search query or fetch URL names are not recorded, so a page that repeats its query does not make an address count as seen. The comparison ignores spelling and punctuation, so a very short host can be skipped by chance; another wording of the search gets round that. Links to an IP address in a search result or on another site's page are never recorded. Not covered: a site that stores the text it is sent and shows it on a later page, and a site that reads a non-ASCII query in a legacy character set or converts an internationalised host by older rules (`ß` to `ss`). `record` mode logs each would-be refusal (host only) and fetches anyway; `off`, the default, skips the rule. The record of links is kept in memory per conversation: a chat session, a channel or webhook room, a `/webhook` session id, or one run of the interactive CLI, up to its next `/clear`. A `/webhook` caller that sends the `X-Session-Id` of a gateway chat shares that chat's record, the hosts its operator named included. An A2A task has a record of its own. After a restart earlier links must be seen again. Leave hosts that pass data on off the list: archivers, translation proxies, URL shorteners, form and paste services, and request catchers.
 
 ### Environment
 
@@ -49,16 +87,41 @@ Per-tool wall-time timeouts live on the tool's own config block (`[shell_tool].t
 
 ### Shell binary
 
-By default, the native runtime invokes commands via `/bin/sh`. Set `[runtime].shell` to use a different shell:
+When `[runtime].shell` is unset, the native runtime detects a platform default. Windows tries `pwsh`, then `powershell`, then `cmd.exe`. macOS first uses the current user's passwd login shell, then tries `zsh`, `bash`, and `/bin/sh`. Linux first uses the passwd login shell, then tries `bash`, `zsh`, and `/bin/sh`. Android remains pinned to `/system/bin/sh`. Set `[runtime].shell` to choose an interpreter explicitly:
 
 ```toml
 [runtime]
 shell = "bash"      # resolves through PATH, or use an absolute path
 ```
 
-The shell is called as `<shell> -c "<command>"`, so any POSIX-compatible shell works. The value must be either a bare command name found on `PATH` (e.g. `"bash"`) or an absolute path to an executable (e.g. `"/bin/bash"`); relative paths with separators (e.g. `"./sh"`, `"bin/sh"`) are rejected. It is validated when the runtime starts, so an empty, missing, non-executable, or malformed shell fails fast with a clear error instead of breaking the first command. Defaults to `"sh"` when unset.
+On Unix, POSIX-compatible shells are called as `<shell> -c "<command>"`. `powershell`/`pwsh` select PowerShell syntax and policy on every supported desktop host and run as `<interpreter> -NoProfile -NonInteractive -Command <command>`, so profile scripts cannot redefine commands behind policy's back and prompts cannot block execution. The value must be either a bare command name found on `PATH` (e.g. `"bash"` or `"pwsh"`) or an absolute path to an executable (e.g. `"/bin/bash"`); configuration validation rejects empty values and relative paths with separators (e.g. `"./sh"`, `"bin/sh"`). Before spawn, ZeroClaw canonicalizes an absolute shell path again for each command and resolves a bare name against the effective `PATH` when one is supplied; a runtime factory may resolve and retain a bare name's canonical launcher earlier, while other paths use the retained or ambient resolution during command preparation. The target must be a regular executable file, and failure returns from runtime construction or command preparation before execution. Explicit configuration takes precedence over default detection. Unix login-shell lookup uses `getpwuid_r`; if it fails or names an unavailable executable, the platform fallback order is used. If an injected `PATH` omits a selected bare default, preparation fails rather than switching interpreters.
 
-Only applies to the native runtime kind. Docker uses its container's shell, and Windows (always `cmd.exe`) and Android (always `/system/bin/sh`) ignore the setting and do not validate it.
+Firejail, Bubblewrap, and macOS Seatbelt replace the host command with a sandbox launcher. When the requested shell identity differs from the canonical executable path, the wrapper must preserve that identity (for example, `sh` selecting a BusyBox applet or Bash compatibility mode) while executing the validated canonical target. On Linux, Firejail and Bubblewrap require a GNU-compatible `env` or `genv` with `--argv0` support on the host process's absolute `PATH` entries. ZeroClaw probes each candidate for up to two seconds; the helper and its libraries must be accessible inside the sandbox. On macOS, Seatbelt uses the system `/bin/bash` with a fixed `exec -a` trampoline, so a separate GNU coreutils installation is not required. The trampoline passes the requested identity and command arguments as process arguments, not interpolated shell source. ZeroClaw does not widen filesystem access or fall back to an unsandboxed command when a required helper cannot execute. The Linux host-helper lookup does not use the TUI-only environment overlay.
+
+For these identity-preserving wrapped launches, canonical shell paths containing `=` remain rejected; on Linux, `env` would interpret such operands as environment assignments. Linux helper paths containing `=` are rejected for the same reason, and missing or unsupported helpers produce a preparation error. Direct native execution, Landlock, and Docker's separate in-container shell selection do not require a host identity helper.
+
+On **Windows**, the value selects the interpreter family by its file name:
+
+```toml
+[runtime]
+shell = "pwsh"        # PowerShell 7+   -> pwsh -NoProfile -NonInteractive -Command <cmd>
+# shell = "powershell"  # Windows PowerShell 5.x
+# shell = "cmd"         # explicit cmd.exe /C "<cmd>"
+```
+
+`powershell` and `pwsh` (as a bare name resolved via `PATH`, or an absolute path such as `"C:\\Program Files\\PowerShell\\7\\pwsh.exe"`) run through PowerShell; any other explicit value runs through `cmd.exe /C`, matching the historical behaviour. Only an empty/whitespace value is rejected on Windows; the interpreter is located at spawn time.
+
+The shell tool, shell-backed skill tools, and cron/schedule shell jobs all use this runtime selection. The runtime also reports the shell dialect to security policy, so policy validates the same language that will execute the command.
+
+POSIX shells disagree on a few forms that decide where a heredoc body ends or whether text runs as a command: bash expands a `<<$'EOF'` delimiter, joins a backslash-continued body line into its terminator, and reads `((x << 1))` as arithmetic, while dash ends that heredoc at a literal `$EOF` line, does not join the terminator, and runs `((...))` as nested subshells. Security policy reads commands in bash's grammar only when it can tell that bash runs them: the runtime is native, the configured `[runtime].shell` (or the detected default) is an absolute path that canonicalizes to an executable named `bash` (such as `/bin/bash`, or `/bin/sh` linked to bash), and the risk profile's sandbox cannot be a container. A bare name such as `bash` does not count, because it resolves on whichever `PATH` the command runs with, and a connected TUI forwards its own. `auto` counts as possibly a container, because it may select Docker, which runs its image's program at the configured name or path. In every other case, including the Docker runtime, policy refuses the forms the shells read differently. A `$'...'` delimiter whose escapes changed meaning between bash versions (`\c`, `\u`, `\U`) is refused for bash too.
+
+The same runtime selection is reported to the model. The system prompt's `## Runtime` line carries a `Shell:` field naming the configured interpreter (`bash`, `zsh`, `pwsh`, `powershell`, `cmd`), and when a registered tool takes a model-authored command (`shell`, `cron_add`, `cron_update`, `schedule`) a `## Shell` section lists the command forms that dialect accepts, so the model writes `Get-ChildItem` under PowerShell and `dir /a` under `cmd.exe` instead of guessing from the OS name. Both come from the same adapter that builds the command, so the reported shell cannot drift from the executed one. Runtimes without shell access (such as WASM) omit both. Deletion advice in the safety section follows the dialect too: `trash` is only suggested where it exists.
+
+PowerShell policy accepts a bounded grammar: simple command invocations, plain or quoted arguments, and pipelines. Simple variable reads such as `$PSHOME` and `$PSVersionTable.PSVersion` are limited to a standalone `Write-Output`/`echo` command so they cannot hide filesystem paths from later commands. Expressions and alternate invocation forms, including subexpressions, parentheses, script blocks, type literals/static method calls, call operators, redirection, statement separators, backtick escapes, scoped variables such as `$env:NAME`, PowerShell provider paths, direct script execution, and nested command interpreters, are classified as high risk. PowerShell-only command names are not added to the cross-dialect default allowlist; add the cmdlets you need to `allowed_commands`, or opt into `"*"` with the corresponding approval and high-risk settings. Known mutation cmdlets follow the medium/high-risk approval gates; unknown bare commands and `Verb-Noun` cmdlets are high risk by default.
+
+Cron shell jobs inherit the global runtime boundary at both validation and execution time. Native jobs use the configured native shell, while Docker jobs run through the configured image, mount, network, CPU, memory, and read-only-root settings. A cron row stores the command, not a copied runtime or dialect. After a daemon reload recreates the scheduler and tool registry, existing jobs therefore use the newly loaded `[runtime]` configuration on their next run. Scheduled cron runs are revalidated and are never pre-approved.
+
+Only applies to the native runtime kind. Docker uses its container's shell, and Android (always `/system/bin/sh`) ignores the setting and does not validate it.
 
 ## Per-backend notes
 
@@ -73,7 +136,7 @@ Limitations:
 
 ### Bubblewrap (`bwrap`)
 
-User-namespace-based sandbox from Flatpak. Confines filesystem and can block network. Requires `bubblewrap` installed.
+User-namespace-based sandbox from Flatpak. Confines filesystem and runs without network access. Requires `bubblewrap` installed.
 
 <div class="os-tabs-src">
 
@@ -111,11 +174,11 @@ sudo apt install firejail
 
 </div>
 
-Firejail's default profile is fairly permissive; ZeroClaw applies a custom profile. Pass extra args with `firejail_args` on the risk profile.
+Firejail's default profile is fairly permissive, and ZeroClaw skips it with `--noprofile`, passing an explicit flag set instead.
 
 ### Docker
 
-Works anywhere Docker does. The Docker runtime kind (`[runtime] kind = "docker"`) runs each shell invocation in an ephemeral container; see the `[runtime.docker]` block above for image and resource controls.
+Works anywhere Docker does. The Docker runtime kind (`[runtime] kind = "docker"`) runs each shell invocation in an ephemeral container; see the `[runtime.docker]` block above for image and resource controls. `git_operations` does not execute inside that container: write-classified Git commands are rejected for the Docker runtime, while read-classified commands retain their existing host-side read isolation. Use the shell tool for Git commands that must run inside the container.
 
 <div class="os-tabs-src">
 
@@ -141,12 +204,12 @@ No sandboxing. Tools run with the full privileges of the ZeroClaw service user. 
 
 ## Troubleshooting
 
-- **"Sandbox backend unavailable"** on startup: check `zeroclaw service status` and the journal; the auto-detect logs which backends it tried.
+- **No sandbox is active**: check `zeroclaw service status` and the journal. Selection logs the backend it settled on ("Landlock sandbox enabled (Linux kernel 5.13+)", "No sandbox backend available, using application-layer security"), and a backend requested explicitly that isn't available warns with its name ("Firejail requested but not available, falling back to application-layer"). The log names the outcome, not every backend it tried.
 - **Tools working on dev, failing in service**: the service user often differs from the CLI user. Verify both have whatever sandbox-adjacent permissions are needed (Landlock: nothing; Bubblewrap: userns enabled; Docker: service user in `docker` group).
 - **Slow tool invocations** on the Docker runtime: first invocation pulls the image, subsequent are fast. Pre-pull with `docker pull <image>`.
 
 ## Code reference
 
-- Detection: `crates/zeroclaw-runtime/src/security/detect.rs`
-- Backends: `crates/zeroclaw-runtime/src/security/sandbox/` (one file per backend)
+- Detection: `crates/zeroclaw-security/src/security/detect.rs`
+- Backends: `crates/zeroclaw-security/src/security/` (`landlock.rs`, `firejail.rs`, `bubblewrap.rs`, `docker.rs`, `seatbelt.rs`)
 - Schema: `RiskProfileConfig` and `DockerRuntimeConfig` in `crates/zeroclaw-config/src/schema.rs`

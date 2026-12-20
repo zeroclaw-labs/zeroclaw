@@ -10,7 +10,7 @@ pub struct LinqChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     client: reqwest::Client,
 }
@@ -29,7 +29,7 @@ impl LinqChannel {
             from_phone,
             alias: alias.into(),
             peer_resolver,
-            client: reqwest::Client::new(),
+            client: zeroclaw_config::schema::build_runtime_proxy_client("channel.linq"),
         }
     }
 

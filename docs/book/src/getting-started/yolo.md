@@ -32,7 +32,7 @@ Name the YOLO posture explicitly on a dedicated risk profile (`yolo` is a good i
 | Forbidden paths | `/etc`, `/sys`, `/boot`, `~/.ssh` etc. blocked | No path is off-limits |
 | Sandbox | Docker / Firejail / Landlock / Seatbelt isolates tool execution | Tools run as the ZeroClaw process user |
 | OTP gating | Gated actions require a code | No gate |
-| Emergency stop | `zeroclaw estop` halts running ops | No halt semantics beyond `SIGTERM` |
+| Emergency stop | None in any mode: `zeroclaw estop` is not enforced | No change: only `SIGTERM` halts the agent |
 | Gateway pairing | Clients must pair first | Anyone who reaches the port owns the agent |
 
 ## What you keep
@@ -40,7 +40,7 @@ Name the YOLO posture explicitly on a dedicated risk profile (`yolo` is a good i
 YOLO mode doesn't lobotomise the agent:
 
 - **[Tool receipts](../security/tool-receipts.md)** still protect successful tool-result claims when enabled. They are conversation-visible receipts, not a durable receipt log.
-- **[Audit logging](../ops/observability.md)** still works if enabled (`[security.audit] enabled = true`). Strongly recommended in YOLO.
+- **Command audit logging is not currently implemented.** `[security.audit]` records certificate issuance and renewal, not tool commands, so it never tells you what the agent ran. Do not rely on it as a compensating control in YOLO mode; if you need a record of what ran, use an external supervisor or logging wrapper that explicitly observes the ZeroClaw process, or enable OS-level process accounting.
 - **Conversation memory** still persists: there's still a record of what happened.
 
 You're not turning off the logs, you're turning off the approval gates and path enforcement.

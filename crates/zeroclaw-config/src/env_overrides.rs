@@ -7,6 +7,32 @@ use std::sync::LazyLock;
 
 const PREFIX: &str = "ZEROCLAW_";
 const SEP: &str = "__";
+const OPENAI_STT_API_KEY_PATH: &str = "transcription.openai.api_key";
+
+/// `[todotracker]` was a daemon schema section in v0.8.3 only; TodoWrite
+/// display config now lives in ZeroCode's `zerocode-config.toml`. Removing the
+/// schema section would make these previously valid env vars unresolved, and
+/// an unresolved path is a hard error — so a working deployment would stop
+/// starting after an upgrade. Recognized legacy fields are therefore accepted
+/// and ignored (with a migration warning) instead of failing startup.
+///
+/// This is an exact allowlist: an unknown `ZEROCLAW_todotracker__*` field is
+/// still a hard error, so genuine typos keep surfacing.
+const LEGACY_TODOTRACKER_FIELDS: [&str; 5] = [
+    "enabled",
+    "enabled_at_start",
+    "location",
+    "width",
+    "max_height",
+];
+
+/// True when `tail` names a recognized legacy `[todotracker]` field that must
+/// no longer block daemon startup.
+fn is_recognized_legacy_todotracker(tail: &str) -> bool {
+    tail.strip_prefix("todotracker")
+        .and_then(|rest| rest.strip_prefix(SEP))
+        .is_some_and(|field| LEGACY_TODOTRACKER_FIELDS.contains(&field))
+}
 
 static NON_OVERRIDABLE_PATHS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| HashSet::from(["schema_version"]));
@@ -37,6 +63,43 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
     let mut paths: HashSet<String> = HashSet::with_capacity(entries.len());
     let mut snapshots: HashMap<String, String> = HashMap::with_capacity(entries.len());
     for (env_name, value, tail) in entries {
+        // Recognized legacy `[todotracker]` vars are accepted and ignored so an
+        // upgrade cannot turn a previously working deployment into a daemon
+        // that refuses to start. The value has no effect: TodoWrite display is
+        // now owned by ZeroCode's `zerocode-config.toml`.
+        if is_recognized_legacy_todotracker(&tail) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"env_var": env_name})),
+                "ignoring removed [todotracker] env override; move this setting into zerocode-config.toml"
+            );
+            continue;
+        }
+        // A retired key has no schema property any more. Failing on it would
+        // turn a deployment that set it into one that refuses to start, so
+        // ignore it and say so, as the file migration does for the same key.
+        let segments: Vec<&str> = tail.split(SEP).collect();
+        if let Some(retired) = crate::migration::retired_key_covering(&segments) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"env_var": env_name})),
+                &format!(
+                    "ignoring env override for a retired config key: {}",
+                    retired.reason
+                )
+            );
+            config
+                .migration_notices
+                .push(crate::migration::MigrationNotice::IgnoredEnvOverride {
+                    variable: env_name,
+                    reason: retired.reason,
+                });
+            continue;
+        }
         let path = resolve_path(&tail, config)
             .with_context(|| format!("{env_name} did not resolve to a schema path"))?;
         if NON_OVERRIDABLE_PATHS.contains(path.as_str()) {
@@ -77,6 +140,51 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
         }
         paths.insert(path);
     }
+
+    // Keep the ecosystem-standard names as a narrow bridge into the canonical
+    // typed config field. This runs after ZEROCLAW_<path> overrides, so the
+    // schema-mirror value remains authoritative when both are set. Explicit
+    // config (including a decrypted secret) wins because the bridge only fills
+    // a missing or whitespace-only key.
+    let has_openai_stt_key = config
+        .transcription
+        .openai
+        .as_ref()
+        .and_then(|openai| openai.api_key.as_deref())
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    if config.transcription.openai.is_some()
+        && !paths.contains(OPENAI_STT_API_KEY_PATH)
+        && !has_openai_stt_key
+        && let Some((env_name, value)) = ["TRANSCRIPTION_API_KEY", "OPENAI_API_KEY"]
+            .into_iter()
+            .find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| (name, value.trim().to_string()))
+                    .filter(|(_, value)| !value.is_empty())
+            })
+    {
+        let snapshot = raw_value_for_path(config, OPENAI_STT_API_KEY_PATH).unwrap_or_default();
+        snapshots
+            .entry(OPENAI_STT_API_KEY_PATH.to_string())
+            .or_insert(snapshot);
+        if let Some(openai) = config.transcription.openai.as_mut() {
+            openai.api_key = Some(value);
+        }
+        paths.insert(OPENAI_STT_API_KEY_PATH.to_string());
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "path": OPENAI_STT_API_KEY_PATH,
+                    "env_var": env_name,
+                })),
+            "Secret applied from OpenAI STT environment bridge"
+        );
+    }
+
     if !paths.is_empty() {
         ::zeroclaw_log::record!(
             INFO,
@@ -124,7 +232,7 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
                     .with_attrs(::serde_json::json!({
                         "section": section.path,
                         "alias": alias,
-                        "error": format!("{}", e),
+                        "error": e,
                     })),
                 "env override alias rejected by validator"
             );
@@ -175,7 +283,10 @@ pub(crate) fn raw_value_for_path(source: &Config, path: &str) -> Option<String> 
     }
     Some(match current {
         toml::Value::String(s) => s.clone(),
-        other => other.to_string(),
+        // `set_prop` accepts raw strings for scalar fields, but structured
+        // fields must be restored in the same JSON grammar used by the
+        // override setter. TOML inline tables are not valid input there.
+        other => serde_json::to_string(other).ok()?,
     })
 }
 
@@ -184,15 +295,9 @@ pub fn mask_env_overrides_for_save(
     snapshots: &HashMap<String, String>,
 ) -> Result<()> {
     for (path, value) in snapshots {
-        if let Err(err) = config_to_save.set_prop(path, value) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"path": path, "error": format!("{}", err)})),
-                "Save-mask reset failed; field retains default"
-            );
-        }
+        config_to_save
+            .set_prop(path, value)
+            .with_context(|| format!("failed to restore env-overridden path {path} before save"))?;
     }
     Ok(())
 }
@@ -206,7 +311,8 @@ pub(crate) async fn env_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::Config;
+    use crate::multi_agent::MemoryGrant;
+    use crate::schema::{AliasedAgentConfig, Config};
 
     struct EnvVarGuard(&'static str);
     impl EnvVarGuard {
@@ -220,6 +326,41 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: tests serialize on `env_test_lock()`.
             unsafe { std::env::remove_var(self.0) };
+        }
+    }
+
+    struct EnvSnapshot(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl EnvSnapshot {
+        fn clear(names: &[&'static str]) -> Self {
+            let previous = names
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+            let snapshot = Self(previous);
+            for name in names {
+                // SAFETY: callers serialize on `env_test_lock()`.
+                unsafe { std::env::remove_var(name) };
+            }
+            snapshot
+        }
+
+        fn set(&self, name: &'static str, value: &str) {
+            // SAFETY: callers serialize on `env_test_lock()`.
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+
+    impl Drop for EnvSnapshot {
+        fn drop(&mut self) {
+            for (name, value) in &self.0 {
+                // SAFETY: callers serialize on `env_test_lock()`.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
         }
     }
 
@@ -250,6 +391,56 @@ mod tests {
                 .get("default")
                 .and_then(|c| c.base.api_key.as_deref()),
             Some("sk-ant-fixture"),
+        );
+    }
+
+    #[tokio::test]
+    async fn walker_resolves_web_search_perplexity_api_key() {
+        let _guard = super::env_test_lock().await;
+        const NAME: &str = "ZEROCLAW_web_search__perplexity_api_key";
+        let env = EnvSnapshot::clear(&[NAME]);
+        env.set(NAME, "env-key");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.perplexity_api_key"));
+        assert_eq!(
+            config.web_search.perplexity_api_key.as_deref(),
+            Some("env-key")
+        );
+
+        // A blank value stays a recorded override with no key.
+        env.set(NAME, "");
+        let mut config = Config::default();
+        config.web_search.perplexity_api_key = Some("stored-key".to_string());
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.perplexity_api_key"));
+        assert_eq!(config.web_search.perplexity_api_key, None);
+    }
+
+    #[tokio::test]
+    async fn walker_resolves_grok_cli_stdout_limit() {
+        let _guard = super::env_test_lock().await;
+        let _v = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__grok_cli__default__max_acp_stdout_bytes",
+            "8388608",
+        );
+
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+
+        assert!(
+            applied
+                .paths
+                .contains("providers.models.grok_cli.default.max_acp_stdout_bytes"),
+        );
+        assert_eq!(
+            config
+                .providers
+                .models
+                .grok_cli
+                .get("default")
+                .and_then(|entry| entry.max_acp_stdout_bytes),
+            Some(8_388_608)
         );
     }
 
@@ -288,6 +479,35 @@ mod tests {
         assert_eq!(
             entry.base.model.as_deref(),
             Some("anthropic/claude-sonnet-4-6"),
+        );
+    }
+
+    #[tokio::test]
+    async fn walker_preserves_legacy_memory_grant_input_and_mixed_json() {
+        let _guard = super::env_test_lock().await;
+        let _v = EnvVarGuard::set(
+            "ZEROCLAW_agents__alpha__workspace__read_memory_from",
+            r#"["beta", {"agent":"gamma", "categories":["facts"]}]"#,
+        );
+
+        let mut config = Config::default();
+        config
+            .agents
+            .insert("alpha".into(), AliasedAgentConfig::default());
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+
+        assert!(
+            applied
+                .paths
+                .contains("agents.alpha.workspace.read_memory_from")
+        );
+        let grants = &config.agents["alpha"].workspace.read_memory_from;
+        assert_eq!(grants.len(), 2);
+        assert!(matches!(grants[0], MemoryGrant::Agent(_)));
+        assert_eq!(grants[1].as_str(), "gamma");
+        assert_eq!(
+            grants[1].categories(),
+            Some(["facts".to_string()].as_slice())
         );
     }
 
@@ -422,6 +642,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mask_restores_structured_memory_grant_snapshot() {
+        let _guard = super::env_test_lock().await;
+        let _v = EnvVarGuard::set(
+            "ZEROCLAW_agents__alpha__workspace__read_memory_from",
+            "beta",
+        );
+
+        let mut config = Config::default();
+        for alias in ["alpha", "beta", "gamma"] {
+            config
+                .agents
+                .insert(alias.to_string(), AliasedAgentConfig::default());
+        }
+        config
+            .agents
+            .get_mut("alpha")
+            .expect("alpha agent")
+            .workspace
+            .read_memory_from = vec![MemoryGrant::Scoped {
+            agent: crate::multi_agent::AgentAlias::new("gamma"),
+            categories: Some(vec!["facts".to_string()]),
+        }];
+
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        let path = "agents.alpha.workspace.read_memory_from";
+        assert!(applied.snapshots[path].starts_with('['));
+
+        let mut to_save = config.clone();
+        mask_env_overrides_for_save(&mut to_save, &applied.snapshots)
+            .expect("structured snapshot restores");
+        assert_eq!(
+            to_save.agents["alpha"].workspace.read_memory_from,
+            vec![MemoryGrant::Scoped {
+                agent: crate::multi_agent::AgentAlias::new("gamma"),
+                categories: Some(vec!["facts".to_string()]),
+            }]
+        );
+    }
+
+    #[tokio::test]
     async fn schema_version_override_rejected() {
         let _guard = super::env_test_lock().await;
         let _v = EnvVarGuard::set("ZEROCLAW_schema_version", "99");
@@ -433,5 +693,308 @@ mod tests {
             msg.contains("schema_version") && msg.contains("not overridable"),
             "error must name the path and the reason: {msg}",
         );
+    }
+    // ── Legacy `[todotracker]` compatibility ────────────────────────────────
+    //
+    // The section moved out of the daemon schema into ZeroCode's
+    // `zerocode-config.toml`. Recognized legacy env vars must not become
+    // unresolved paths, because an unresolved path is fatal and would stop a
+    // previously working daemon from starting after an upgrade.
+
+    #[tokio::test]
+    async fn recognized_legacy_todotracker_env_does_not_block_startup() {
+        let _guard = super::env_test_lock().await;
+        let _a = EnvVarGuard::set("ZEROCLAW_todotracker__enabled", "false");
+        let _b = EnvVarGuard::set("ZEROCLAW_todotracker__enabled_at_start", "true");
+        let _c = EnvVarGuard::set("ZEROCLAW_todotracker__location", "left");
+        let _d = EnvVarGuard::set("ZEROCLAW_todotracker__width", "40");
+        let _e = EnvVarGuard::set("ZEROCLAW_todotracker__max_height", "8");
+
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config)
+            .expect("recognized legacy todotracker vars must not fail daemon startup");
+
+        // Accepted-and-ignored: no schema path is touched by these vars.
+        assert!(
+            !applied.paths.iter().any(|p| p.starts_with("todotracker")),
+            "legacy vars must not resolve to a schema path: {:?}",
+            applied.paths,
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_legacy_todotracker_field_still_errors() {
+        let _guard = super::env_test_lock().await;
+        // Not on the exact allowlist: a typo must still surface loudly rather
+        // than being silently swallowed by the compatibility shim.
+        let _v = EnvVarGuard::set("ZEROCLAW_todotracker__wdith", "40");
+
+        let mut config = Config::default();
+        let err = apply_env_overrides(&mut config).expect_err("unknown field must hard-error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("ZEROCLAW_todotracker__wdith") && msg.contains("did not resolve"),
+            "error must name the env var and the failure: {msg}",
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_shim_does_not_shadow_other_sections() {
+        let _guard = super::env_test_lock().await;
+        // A section that merely *starts with* the legacy name must not be
+        // captured by the allowlist prefix check.
+        let _v = EnvVarGuard::set("ZEROCLAW_todotracker_extra__enabled", "false");
+
+        let mut config = Config::default();
+        let err = apply_env_overrides(&mut config).expect_err("must hard-error");
+        assert!(format!("{err:#}").contains("did not resolve"));
+    }
+
+    /// A deployment that sets a key since retired keeps starting: the
+    /// variable is ignored with a notice instead of failing as unknown.
+    #[tokio::test]
+    async fn an_env_override_for_a_retired_key_is_ignored_not_fatal() {
+        let _lock = env_test_lock().await;
+        let _var = EnvVarGuard::set(
+            "ZEROCLAW_runtime_profiles__fast__context_compression__summary_model",
+            "haiku",
+        );
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("a retired key does not fail");
+        assert!(applied.paths.is_empty());
+        assert!(config.migration_notices.iter().any(|notice| matches!(
+            notice,
+            crate::migration::MigrationNotice::IgnoredEnvOverride { variable, .. }
+                if variable == "ZEROCLAW_runtime_profiles__fast__context_compression__summary_model"
+        )));
+        assert!(
+            config
+                .migration_notices
+                .iter()
+                .all(|notice| !notice.changes_file()),
+            "an ignored variable is not a change to write"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_env_override_for_a_retired_voice_duplex_channel_is_ignored() {
+        let _lock = env_test_lock().await;
+        let _var = EnvVarGuard::set("ZEROCLAW_channels__voice_duplex__default__enabled", "true");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("a retired key does not fail");
+        assert!(applied.paths.is_empty());
+        assert!(config.migration_notices.iter().any(|notice| matches!(
+            notice,
+            crate::migration::MigrationNotice::IgnoredEnvOverride { variable, .. }
+                if variable == "ZEROCLAW_channels__voice_duplex__default__enabled"
+        )));
+    }
+
+    #[tokio::test]
+    async fn openai_stt_environment_does_not_enable_an_absent_provider() {
+        let _guard = super::env_test_lock().await;
+        let env = EnvSnapshot::clear(&[
+            "TRANSCRIPTION_API_KEY",
+            "OPENAI_API_KEY",
+            "ZEROCLAW_transcription__openai__api_key",
+        ]);
+        env.set("TRANSCRIPTION_API_KEY", "transcription-key");
+        env.set("OPENAI_API_KEY", "openai-key");
+
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+
+        assert!(
+            config.transcription.openai.is_none(),
+            "ecosystem aliases must not enable a provider that was not configured",
+        );
+        assert!(
+            !applied.paths.contains(OPENAI_STT_API_KEY_PATH),
+            "an unused environment alias must not be reported as an applied override",
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_stt_environment_bridge_uses_config_precedence_and_fills_existing_table() {
+        let _guard = super::env_test_lock().await;
+        let env = EnvSnapshot::clear(&[
+            "TRANSCRIPTION_API_KEY",
+            "OPENAI_API_KEY",
+            "ZEROCLAW_transcription__openai__api_key",
+        ]);
+        env.set("TRANSCRIPTION_API_KEY", "  transcription-key  ");
+        env.set("OPENAI_API_KEY", "openai-key");
+
+        let mut configured = Config::default();
+        configured.transcription.openai = Some(crate::schema::OpenAiSttConfig {
+            api_key: Some("configured-key".to_string()),
+            model: "whisper-1".to_string(),
+        });
+        let configured_overrides = apply_env_overrides(&mut configured).expect("apply succeeds");
+        assert_eq!(
+            configured
+                .transcription
+                .openai
+                .as_ref()
+                .and_then(|openai| openai.api_key.as_deref()),
+            Some("configured-key"),
+            "an explicit config credential must beat ecosystem env vars",
+        );
+        assert!(!configured_overrides.paths.contains(OPENAI_STT_API_KEY_PATH),);
+
+        let mut existing_table = Config::default();
+        existing_table.transcription.openai = Some(crate::schema::OpenAiSttConfig {
+            api_key: None,
+            model: "custom-whisper-model".to_string(),
+        });
+        let applied = apply_env_overrides(&mut existing_table).expect("apply succeeds");
+        let openai = existing_table
+            .transcription
+            .openai
+            .as_ref()
+            .expect("existing table stays present");
+        assert_eq!(openai.api_key.as_deref(), Some("transcription-key"));
+        assert_eq!(openai.model, "custom-whisper-model");
+        assert!(applied.paths.contains(OPENAI_STT_API_KEY_PATH));
+        assert!(Config::prop_is_secret(OPENAI_STT_API_KEY_PATH));
+    }
+
+    #[tokio::test]
+    async fn openai_stt_bridge_falls_back_to_openai_key_and_masks_existing_table() {
+        let _guard = super::env_test_lock().await;
+        let env = EnvSnapshot::clear(&[
+            "TRANSCRIPTION_API_KEY",
+            "OPENAI_API_KEY",
+            "ZEROCLAW_transcription__openai__api_key",
+        ]);
+        env.set("TRANSCRIPTION_API_KEY", "  ");
+        env.set("OPENAI_API_KEY", "  openai-key  ");
+
+        let mut config = Config::default();
+        config.transcription.openai = Some(crate::schema::OpenAiSttConfig {
+            api_key: None,
+            model: "whisper-1".to_string(),
+        });
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert_eq!(
+            config
+                .transcription
+                .openai
+                .as_ref()
+                .and_then(|openai| openai.api_key.as_deref()),
+            Some("openai-key"),
+        );
+        assert!(applied.paths.contains(OPENAI_STT_API_KEY_PATH));
+
+        let mut to_save = config.clone();
+        mask_env_overrides_for_save(&mut to_save, &applied.snapshots).expect("mask succeeds");
+        assert!(
+            to_save
+                .transcription
+                .openai
+                .as_ref()
+                .is_some_and(|openai| openai.api_key.is_none()),
+            "saving must restore the existing table's missing key",
+        );
+        assert!(
+            !toml::to_string(&to_save)
+                .expect("serialize config")
+                .contains("openai-key"),
+            "the environment credential must not be serialized",
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_stt_bridge_does_not_persist_an_environment_key() {
+        let _guard = super::env_test_lock().await;
+        let env = EnvSnapshot::clear(&[
+            "TRANSCRIPTION_API_KEY",
+            "OPENAI_API_KEY",
+            "ZEROCLAW_transcription__openai__api_key",
+        ]);
+        env.set("TRANSCRIPTION_API_KEY", "bridge-only-fixture");
+
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let config_path = directory.path().join("config.toml");
+        let mut config = Config {
+            config_path: config_path.clone(),
+            data_dir: directory.path().join("data"),
+            ..Config::default()
+        };
+        config.transcription.enabled = true;
+        config.transcription.openai = Some(crate::schema::OpenAiSttConfig {
+            api_key: None,
+            model: "whisper-1".to_string(),
+        });
+        config.save().await.expect("write the pre-bridge config");
+        config.loaded_from = Some(config_path.clone());
+
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        config.env_overridden_paths = applied.paths;
+        config.pre_override_snapshots = applied.snapshots;
+        config
+            .set_prop_persistent("gateway.request_timeout_secs", "91")
+            .expect("mark an unrelated config edit dirty");
+        config.save().await.expect("save the unrelated config edit");
+
+        let contents = std::fs::read_to_string(&config_path).expect("saved config exists");
+        assert!(
+            contents.contains("[transcription.openai]"),
+            "the explicitly configured provider section must remain durable: {contents}",
+        );
+        assert!(
+            !contents.contains("bridge-only-fixture"),
+            "the bridged credential must not be serialized",
+        );
+        let reloaded = crate::migration::migrate_to_current(&contents)
+            .expect("saved config can be loaded again");
+        let openai = reloaded
+            .transcription
+            .openai
+            .expect("the explicitly configured provider remains enabled");
+        assert!(openai.api_key.is_none());
+        assert_eq!(openai.model, "whisper-1");
+        assert_eq!(reloaded.gateway.request_timeout_secs, 91);
+    }
+
+    #[tokio::test]
+    async fn schema_mirror_openai_stt_key_beats_native_bridge() {
+        let _guard = super::env_test_lock().await;
+        let env = EnvSnapshot::clear(&[
+            "TRANSCRIPTION_API_KEY",
+            "OPENAI_API_KEY",
+            "ZEROCLAW_transcription__openai__api_key",
+        ]);
+        env.set("TRANSCRIPTION_API_KEY", "transcription-key");
+        env.set("OPENAI_API_KEY", "openai-key");
+        env.set("ZEROCLAW_transcription__openai__api_key", "zeroclaw-key");
+
+        let mut config = Config::default();
+        config.transcription.openai = Some(crate::schema::OpenAiSttConfig::default());
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert_eq!(
+            config
+                .transcription
+                .openai
+                .as_ref()
+                .and_then(|openai| openai.api_key.as_deref()),
+            Some("zeroclaw-key"),
+        );
+        assert!(applied.paths.contains(OPENAI_STT_API_KEY_PATH));
+
+        env.set("ZEROCLAW_transcription__openai__api_key", "");
+        let mut explicitly_cleared = Config::default();
+        explicitly_cleared.transcription.openai = Some(crate::schema::OpenAiSttConfig::default());
+        let cleared = apply_env_overrides(&mut explicitly_cleared).expect("apply succeeds");
+        assert!(
+            explicitly_cleared
+                .transcription
+                .openai
+                .as_ref()
+                .and_then(|openai| openai.api_key.as_deref())
+                .is_none(),
+            "an explicit empty schema-mirror value must not be refilled by native aliases",
+        );
+        assert!(cleared.paths.contains(OPENAI_STT_API_KEY_PATH));
     }
 }

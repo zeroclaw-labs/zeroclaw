@@ -33,13 +33,22 @@ pub async fn maybe_run_skill_review(
     provider: &dyn ModelProvider,
     provider_name: &str,
     model_name: &str,
+    // Sampling temperature for the review fork. Callers pass the same value
+    // the parent turn used (the agent's provider temperature, thinking-adjusted),
+    // so `None` keeps the field off the wire for models that reject it.
+    temperature: Option<f64>,
     observer: &dyn Observer,
     multimodal: &MultimodalConfig,
     pacing: &PacingConfig,
     max_tool_result_chars: usize,
-    max_context_tokens: usize,
+    context_token_budget: usize,
     cancellation_token: Option<&CancellationToken>,
     agent_alias: Option<&str>,
+    // The capabilities and principal of the turn under review. The review
+    // loop reuses that turn's provider and history, so a provider change it
+    // makes itself (the vision route for an image in the history) must ask
+    // the same source.
+    capability_binding: Option<&crate::composition::BoundCapabilities>,
 ) {
     if !config.enabled {
         return;
@@ -66,27 +75,71 @@ pub async fn maybe_run_skill_review(
         return;
     }
 
-    let tools: Vec<Box<dyn Tool>> =
-        build_review_tools(workspace_dir.clone(), config.clone(), allow_scripts);
+    let review_tools = build_review_tools(workspace_dir.clone(), config.clone(), allow_scripts);
+    // Seal the fixed 3-tool review harness through the one assembly seam so the
+    // engine receives a `ScopedToolRegistry` like every other turn path. The
+    // policy is `SecurityPolicy::default()` (no allow/deny lists), which makes
+    // `assemble`'s built-in filter a provable identity over the harness tools -
+    // the review sub-turn still sees exactly those 3 tools (`skills_list`,
+    // `skill_view`, `skill_manage`), reproducing today's unfiltered behavior. A
+    // real agent policy (`for_agent`) is deliberately NOT used: it could drop a
+    // skill tool and would only be probably-neutral. Every assembly divergence
+    // is off (no peripherals, no MCP, no skills, no memory strip), so `config` /
+    // `agent_alias` are never read beyond satisfying the signature.
+    let review_default_config = zeroclaw_config::schema::Config::default();
+    let review_config_ref = full_config.unwrap_or(&review_default_config);
+    let review_alias = agent_alias.unwrap_or("default");
+    let review_security = Arc::new(zeroclaw_config::policy::SecurityPolicy::default());
+    let assembled_review =
+        crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            config: review_config_ref,
+            agent_alias: review_alias,
+            security: &review_security,
+            built: crate::tools::AllToolsResult::from_prebuilt_tools(review_tools),
+            skills: &[],
+            runtime: Arc::new(crate::platform::NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await;
+    let tools = assembled_review.registry;
     let review_input = build_review_input(&failed_slugs);
 
     let mut review_history = history;
-    let fork_start_len = review_history.len();
     review_history.push(ChatMessage::user(&review_input));
 
     let receipts: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let turn_id = uuid::Uuid::new_v4().to_string();
+    // The review fork owns a fresh transcript: no prior trim ran, so no
+    // crumb exists and none can outlive this scoped loop.
+    let mut fork_crumb_present = false;
+
+    // The tool loop can compact/trim `review_history` in place (hard-cap and
+    // reported-budget trimming both shrink the history vec during the loop).
+    // A slice taken from a pre-loop length would then be out of range, so we
+    // capture the fork's appended messages into a separate, append-only vec
+    // instead of slicing `review_history` after the fact.
+    let mut fork_messages: Vec<ChatMessage> = Vec::new();
 
     let result = SKILL_REVIEW_ACTIVE
         .scope((), async {
             crate::agent::loop_::run_tool_call_loop(crate::agent::loop_::ToolLoop {
+                served_route_sink: None,
                 sop_reassembly: None,
+                capability_binding,
                 exec: crate::agent::loop_::ResolvedAgentExecution::resolve(
                     crate::agent::loop_::ResolvedModelAccess {
                         model_provider: provider,
                         provider_name,
                         model: model_name,
-                        temperature: Some(0.3),
+                        dispatch_model: model_name,
+                        temperature,
                     },
                     crate::agent::loop_::ResolvedIo {
                         tools_registry: &tools,
@@ -100,6 +153,13 @@ pub async fn maybe_run_skill_review(
                         activated_tools: None,
                         model_switch_callback: None,
                         receipt_generator: None,
+                        // `None` on purpose: the review loop's latest user
+                        // message is the runtime-synthesized review prompt,
+                        // never a user-authored marker, so the gate takes no
+                        // branch here and any marker-shaped tool-result echo
+                        // fails closed to the placeholder degrade instead of
+                        // probing the filesystem.
+                        security: None,
                     },
                     crate::agent::loop_::ResolvedRuntimeKnobs {
                         max_tool_iterations: config.max_review_iterations as usize,
@@ -111,11 +171,32 @@ pub async fn maybe_run_skill_review(
                         parallel_tools: false,
                         // sequential for the mutation-capable fork
                         max_tool_result_chars,
-                        context_token_budget: max_context_tokens,
+                        // The fork reviews the parent's tool usage, so the
+                        // parent's tool rows must reach the reviewing model.
+                        keep_tool_context_turns: usize::MAX,
+                        context_limits: full_config.zip(agent_alias).map_or_else(
+                            || {
+                                zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(
+                                    context_token_budget,
+                                )
+                            },
+                            |(config, alias)| {
+                                config.resolved_context_limits_for_route(
+                                    alias,
+                                    provider_name,
+                                    model_name,
+                                )
+                            },
+                        ),
+                        context_limits_resolver: None,
                         knobs: &crate::agent::loop_::LoopKnobs::default(),
                     },
                 ),
                 history: &mut review_history,
+                // The review fork owns a fresh transcript: no prior trim ran,
+                // so no crumb exists and none can outlive this scoped loop.
+                history_has_trim_breadcrumb: &mut fork_crumb_present,
+                injected_memory_preamble: &mut None,
                 // no human in the loop here
                 channel_name: "skill_review",
                 channel_reply_target: None,
@@ -126,7 +207,7 @@ pub async fn maybe_run_skill_review(
                 collected_receipts: Some(&receipts),
                 event_tx: None,
                 steering: None,
-                new_messages_out: None,
+                new_messages_out: Some(&mut fork_messages),
                 image_cache: None,
                 // Phase 1: stamp Internal/Trusted. Per-transport
                 // stamping lands in a later phase.
@@ -142,8 +223,7 @@ pub async fn maybe_run_skill_review(
 
     match result {
         Ok(final_text) => {
-            let summary =
-                summarize_actions(&receipts, &review_history[fork_start_len..], &final_text);
+            let summary = summarize_actions(&receipts, &fork_messages, &final_text);
             if !summary.is_empty() {
                 println!(
                     "{}",
@@ -192,8 +272,8 @@ fn build_review_input(failed_slugs: &[String]) -> String {
 }
 
 /// `nudge_interval_iterations == 0` disables iteration-based triggering.
-/// Otherwise, count `role == "tool"` messages in history — each represents a
-/// completed tool call. Fire if we've crossed the threshold.
+/// Otherwise, count completed tool rounds in history and fire once the
+/// threshold is crossed.
 fn should_trigger(history: &[ChatMessage], threshold: u32) -> bool {
     if threshold == 0 {
         return false;
@@ -201,8 +281,20 @@ fn should_trigger(history: &[ChatMessage], threshold: u32) -> bool {
     count_tool_iterations(history) >= threshold as usize
 }
 
+/// Native tool delivery stores one `role == "tool"` message per completed
+/// call. Prompt-mode providers (XML `<tool_call>` text instead of native tool calls)
+/// have no tool role: a whole round comes back as one `user` message that
+/// starts with the `[Tool results]` carrier prefix. Count those too, or the
+/// review never fires for providers without native tool calling.
 fn count_tool_iterations(history: &[ChatMessage]) -> usize {
-    history.iter().filter(|m| m.role == "tool").count()
+    history
+        .iter()
+        .filter(|m| {
+            m.role == "tool"
+                || (m.role == "user"
+                    && zeroclaw_api::tool_carrier::is_prompt_tool_carrier(&m.content))
+        })
+        .count()
 }
 
 fn summarize_actions(
@@ -243,7 +335,7 @@ fn summarize_actions(
         // Use floor_char_boundary to avoid panicking on multi-byte chars.
         let max = 80.min(first_line.len());
         let end = first_line.floor_char_boundary(max);
-        first_line[..end].to_string()
+        first_line.get(..end).unwrap_or_default().to_string()
     }
 }
 
@@ -263,10 +355,9 @@ fn extract_action_summary(receipt: &str) -> Option<String> {
 }
 
 fn extract_quoted_slug(s: &str) -> Option<String> {
-    let start = s.find('\'')?;
-    let rest = &s[start + 1..];
-    let end = rest.find('\'')?;
-    Some(rest[..end].to_string())
+    let (_, rest) = s.split_once('\'')?;
+    let (slug, _) = rest.split_once('\'')?;
+    Some(slug.to_string())
 }
 
 #[cfg(test)]
@@ -291,6 +382,51 @@ mod tests {
             msg("tool", "ok"),
         ];
         assert_eq!(count_tool_iterations(&history), 2);
+    }
+
+    #[test]
+    fn count_tool_iterations_counts_prompt_mode_tool_result_carriers() {
+        let history = vec![
+            msg("system", "..."),
+            msg("user", "go"),
+            msg("assistant", "<tool_call>{}</tool_call>"),
+            msg(
+                "user",
+                "[Tool results]\n[Tool attachments: 0]\n<tool_result>a</tool_result>",
+            ),
+            msg("assistant", "<tool_call>{}</tool_call>"),
+            msg(
+                "user",
+                "[Tool results]\n[Tool attachments: 0]\n<tool_result>b</tool_result>",
+            ),
+            msg("user", "a plain follow-up question"),
+        ];
+        assert_eq!(count_tool_iterations(&history), 2);
+        assert!(should_trigger(&history, 2));
+        assert!(!should_trigger(&history, 3));
+    }
+
+    #[test]
+    fn count_ignores_assistant_messages_that_start_with_carrier_prefix() {
+        let history = vec![
+            msg("assistant", "[Tool results]\nquoted by the model"),
+            msg("user", "[Tool results]\nreal round"),
+        ];
+        assert_eq!(count_tool_iterations(&history), 1);
+    }
+
+    #[test]
+    fn count_mixes_native_and_prompt_mode_rounds() {
+        let history = vec![
+            msg("tool", "native result"),
+            msg("assistant", "<tool_call>{}</tool_call>"),
+            msg("user", "[Tool results]\nprompt round"),
+            msg("tool", "native result"),
+            msg("user", "plain user text"),
+        ];
+        assert_eq!(count_tool_iterations(&history), 3);
+        assert!(should_trigger(&history, 3));
+        assert!(!should_trigger(&history, 4));
     }
 
     #[test]
@@ -409,6 +545,114 @@ mod tests {
         assert_eq!(
             extract_action_summary(receipt),
             Some("archived old-thing".to_string())
+        );
+    }
+
+    struct RecordingTemperatureProvider {
+        temperatures: Mutex<Vec<Option<f64>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for RecordingTemperatureProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.temperatures.lock().unwrap().push(temperature);
+            Ok("Nothing to save.".into())
+        }
+
+        async fn chat(
+            &self,
+            _request: zeroclaw_providers::ChatRequest<'_>,
+            _model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            self.temperatures.lock().unwrap().push(temperature);
+            Ok(zeroclaw_providers::ChatResponse {
+                text: Some("Nothing to save.".into()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for RecordingTemperatureProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "RecordingTemperatureProvider"
+        }
+    }
+
+    async fn review_fork_temperatures(temperature: Option<f64>) -> Vec<Option<f64>> {
+        let provider = RecordingTemperatureProvider {
+            temperatures: Mutex::new(Vec::new()),
+        };
+        let workspace = tempfile::TempDir::new().unwrap();
+        let review_config = SkillImprovementConfig {
+            enabled: true,
+            cooldown_secs: 0,
+            nudge_interval_iterations: 1,
+            max_review_iterations: 2,
+        };
+        // One completed tool call so should_trigger at threshold 1 fires.
+        let history = vec![
+            msg("system", "test"),
+            msg("user", "hello"),
+            msg("assistant", "..."),
+            msg("tool", "ok"),
+        ];
+        maybe_run_skill_review(
+            None,
+            workspace.path().to_path_buf(),
+            review_config,
+            false,
+            history,
+            Vec::new(),
+            &provider,
+            "mock-provider",
+            "mock-model",
+            temperature,
+            &crate::observability::noop::NoopObserver,
+            &MultimodalConfig::default(),
+            &PacingConfig::default(),
+            0,
+            0,
+            None,
+            None,
+            None,
+        )
+        .await;
+        provider.temperatures.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn skill_review_fork_omits_temperature_when_the_parent_turn_did() {
+        let seen = review_fork_temperatures(None).await;
+        assert!(!seen.is_empty(), "the review fork should call the provider");
+        assert!(
+            seen.iter().all(|t| t.is_none()),
+            "unset parent temperature must stay off the review fork wire, got {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_review_fork_uses_the_parent_turns_temperature() {
+        let seen = review_fork_temperatures(Some(0.7)).await;
+        assert!(!seen.is_empty(), "the review fork should call the provider");
+        assert!(
+            seen.iter().all(|t| *t == Some(0.7)),
+            "the review fork must reuse the parent turn temperature, got {seen:?}"
         );
     }
 }

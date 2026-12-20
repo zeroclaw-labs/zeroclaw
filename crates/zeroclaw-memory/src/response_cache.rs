@@ -1,5 +1,6 @@
 //! Response cache — avoid burning tokens on repeated prompts.
 
+use crate::sqlite_permissions::{check_sqlite_storage, prepare_sqlite_storage};
 use anyhow::Result;
 use chrono::{Duration, Local};
 use parking_lot::Mutex;
@@ -37,11 +38,12 @@ impl ResponseCache {
         max_entries: usize,
         hot_max_entries: usize,
     ) -> Result<Self> {
-        let db_dir = workspace_dir.join("memory");
-        std::fs::create_dir_all(&db_dir)?;
-        let db_path = db_dir.join("response_cache.db");
+        let db_path = prepare_sqlite_storage(workspace_dir, "response_cache.db")?;
 
-        let conn = Connection::open(&db_path)?;
+        let flags = rusqlite::OpenFlags::default();
+        #[cfg(unix)]
+        let flags = flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(&db_path, flags)?;
 
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -62,6 +64,7 @@ impl ResponseCache {
             CREATE INDEX IF NOT EXISTS idx_rc_accessed ON response_cache(accessed_at);
             CREATE INDEX IF NOT EXISTS idx_rc_created ON response_cache(created_at);",
         )?;
+        check_sqlite_storage(&db_path)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -89,7 +92,6 @@ impl ResponseCache {
     /// Look up a cached response. Returns `None` on miss or expired entry.
     /// Two-tier lookup: checks the in-memory hot cache first, then falls
     /// through to SQLite. On a SQLite hit the entry is promoted to hot cache.
-    #[allow(clippy::cast_sign_loss)]
     pub fn get(&self, key: &str) -> Result<Option<String>> {
         // Tier 1: hot cache (with TTL check)
         {
@@ -176,7 +178,6 @@ impl ResponseCache {
         )?;
 
         // LRU eviction if over max_entries
-        #[allow(clippy::cast_possible_wrap)]
         let max = self.max_entries as i64;
         conn.execute(
             "DELETE FROM response_cache WHERE prompt_hash IN (
@@ -250,7 +251,6 @@ impl ResponseCache {
             |row| row.get(0),
         )?;
 
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         Ok((count as usize, hits as u64, tokens_saved as u64))
     }
 
@@ -268,10 +268,141 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn assert_owner_only_sqlite_storage(memory_dir: &Path, db_path: &Path) {
+        assert_eq!(mode(memory_dir), 0o700);
+        assert_eq!(mode(db_path), 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = crate::sqlite_permissions::sqlite_sidecar_path(db_path, suffix);
+            if sidecar.exists() {
+                assert_eq!(mode(&sidecar), 0o600);
+            }
+        }
+    }
+
     fn temp_cache(ttl_minutes: u32) -> (TempDir, ResponseCache) {
         let tmp = TempDir::new().unwrap();
         let cache = ResponseCache::new(tmp.path(), ttl_minutes, 1000).unwrap();
         (tmp, cache)
+    }
+
+    #[test]
+    fn response_cache_reopens_unicode_response_and_persists_hot_overwrite() {
+        let tmp = TempDir::new().unwrap();
+        let key = ResponseCache::cache_key("test-model", None, "中文 🦀 e\u{301}\n\"prompt\"");
+        let first = "  中文 🦀\r\ne\u{301}\t\"quoted\"\\tail  ";
+        let replacement = "更新 🦀\n  café\r\n";
+
+        let cache = ResponseCache::new(tmp.path(), 60, 1000).unwrap();
+        cache.put(&key, "test-model", first, 17).unwrap();
+        assert_eq!(cache.get(&key).unwrap().as_deref(), Some(first));
+        drop(cache);
+
+        let cache = ResponseCache::new(tmp.path(), 60, 1000).unwrap();
+        // The first read must come from disk; the next uses the promoted entry.
+        assert_eq!(cache.get(&key).unwrap().as_deref(), Some(first));
+        assert_eq!(cache.get(&key).unwrap().as_deref(), Some(first));
+        cache.put(&key, "test-model", replacement, 23).unwrap();
+        assert_eq!(cache.get(&key).unwrap().as_deref(), Some(replacement));
+        drop(cache);
+
+        let conn = Connection::open(tmp.path().join("memory/response_cache.db")).unwrap();
+        let stored: (String, String, u32) = conn
+            .query_row(
+                "SELECT model, response, token_count FROM response_cache WHERE prompt_hash = ?1",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, ("test-model".into(), replacement.into(), 23));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM response_cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(conn);
+
+        let cache = ResponseCache::new(tmp.path(), 60, 1000).unwrap();
+        assert_eq!(cache.get(&key).unwrap().as_deref(), Some(replacement));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_cache_hardens_fresh_storage_permissions() {
+        let tmp = TempDir::new().unwrap();
+        let memory_dir = tmp.path().join("memory");
+        let db_path = memory_dir.join("response_cache.db");
+
+        let _cache = ResponseCache::new(tmp.path(), 60, 1000).unwrap();
+
+        assert_owner_only_sqlite_storage(&memory_dir, &db_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_cache_rejects_permissive_storage_and_reopens_after_operator_repair() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let memory_dir = tmp.path().join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        std::fs::set_permissions(&memory_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let db_path = memory_dir.join("response_cache.db");
+        let seeding_conn = Connection::open(&db_path).unwrap();
+        seeding_conn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE IF NOT EXISTS response_cache (
+                     prompt_hash TEXT PRIMARY KEY,
+                     model TEXT NOT NULL,
+                     response TEXT NOT NULL,
+                     token_count INTEGER NOT NULL DEFAULT 0,
+                     created_at TEXT NOT NULL,
+                     accessed_at TEXT NOT NULL,
+                     hit_count INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO response_cache
+                     (prompt_hash, model, response, created_at, accessed_at)
+                 VALUES ('seed', 'local', 'private output', '2026-01-01', '2026-01-01');",
+            )
+            .unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = crate::sqlite_permissions::sqlite_sidecar_path(&db_path, suffix);
+            if sidecar.exists() {
+                std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o666)).unwrap();
+            }
+        }
+
+        assert!(ResponseCache::new(tmp.path(), 60, 1000).is_err());
+        assert_eq!(mode(&db_path), 0o666);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = crate::sqlite_permissions::sqlite_sidecar_path(&db_path, suffix);
+            if sidecar.exists() {
+                assert_eq!(mode(&sidecar), 0o666);
+                std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cache = ResponseCache::new(tmp.path(), 60, 1000).unwrap();
+        assert_owner_only_sqlite_storage(&memory_dir, &db_path);
+        let response: String = cache
+            .conn
+            .lock()
+            .query_row(
+                "SELECT response FROM response_cache WHERE prompt_hash = 'seed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(response, "private output");
     }
 
     #[test]

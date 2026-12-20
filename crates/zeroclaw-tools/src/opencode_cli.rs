@@ -8,13 +8,8 @@ use zeroclaw_config::schema::OpenCodeCliConfig;
 
 use crate::coding_cli::{
     CodingCliCommand, CodingCliExecutionError, CodingCliExecutor, DirectCodingCliExecutor,
-    add_safe_env,
+    add_coding_cli_env, resolve_working_directory,
 };
-
-/// Environment variables safe to pass through to the `opencode` subprocess.
-const SAFE_ENV_VARS: &[&str] = &[
-    "PATH", "HOME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "USER", "SHELL", "TMPDIR",
-];
 
 pub struct OpenCodeCliTool {
     security: Arc<SecurityPolicy>,
@@ -76,10 +71,10 @@ impl Tool for OpenCodeCliTool {
         // Rate limiting is applied by the RateLimitedTool wrapper at
         // registration time (see zeroclaw-runtime::tools::mod).
 
-        // Enforce act policy
+        // The production wrapper owns accounting; the adapter owns authorization.
         if let Err(error) = self
             .security
-            .enforce_tool_operation(ToolOperation::Act, "opencode_cli")
+            .authorize_tool_operation(ToolOperation::Act, "opencode_cli")
         {
             return Ok(ToolResult {
                 success: false,
@@ -100,65 +95,16 @@ impl Tool for OpenCodeCliTool {
             anyhow::Error::msg("Missing 'prompt' parameter")
         })?;
 
-        // Validate working directory — require both paths to exist (reject
-        // non-existent paths instead of falling back to the raw value, which
-        // could bypass the workspace containment check via symlinks or
-        // specially-crafted path components).
-        let work_dir = if let Some(wd) = args.get("working_directory").and_then(|v| v.as_str()) {
-            let wd_path = std::path::PathBuf::from(wd);
-            let wd_path = if wd_path.is_relative() {
-                self.security.workspace_dir.join(&wd_path)
-            } else {
-                wd_path
-            };
-            let workspace = &self.security.workspace_dir;
-            let canonical_wd = match wd_path.canonicalize() {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "working_directory '{}' does not exist or is not accessible",
-                            wd
-                        )),
-                    });
-                }
-            };
-            let canonical_ws = match workspace.canonicalize() {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "workspace directory '{}' does not exist or is not accessible",
-                            workspace.display()
-                        )),
-                    });
-                }
-            };
-            if !canonical_wd.starts_with(&canonical_ws) {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!(
-                        "working_directory '{}' is outside the workspace '{}'",
-                        wd,
-                        workspace.display()
-                    )),
-                });
-            }
-            canonical_wd
-        } else {
-            self.security.workspace_dir.clone()
+        let work_dir = match resolve_working_directory(&self.security.workspace_dir, &args) {
+            Ok(dir) => dir,
+            Err(refusal) => return Ok(refusal),
         };
 
         // Build CLI command
         let mut cmd = CodingCliCommand::new("opencode", work_dir.clone(), self.config.timeout_secs);
         cmd.arg("run").arg(prompt);
 
-        add_safe_env(&mut cmd, SAFE_ENV_VARS, &self.config.env_passthrough);
+        add_coding_cli_env(&mut cmd, &self.config.env_passthrough);
 
         match self.executor.output(cmd).await {
             Ok(output) => {
@@ -265,7 +211,10 @@ mod tests {
             workspace_dir: std::env::temp_dir(),
             ..SecurityPolicy::default()
         });
-        let tool = OpenCodeCliTool::new(security, test_config());
+        let tool = crate::wrappers::RateLimitedTool::new(
+            OpenCodeCliTool::new(security.clone(), test_config()),
+            security,
+        );
         let result = tool
             .execute(json!({"prompt": "hello"}))
             .await

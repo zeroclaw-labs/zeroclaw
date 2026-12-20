@@ -23,6 +23,75 @@ Local-bound by default. Over-the-network access requires TLS termination at
 the gateway or in front of it; the per-property and PATCH endpoints are not
 safe to expose unauthenticated regardless of TLS posture.
 
+## Generic webhook request timeout
+
+`POST /webhook` without SSE streaming waits for the agent's final JSON answer.
+It uses `gateway.long_running_request_timeout_secs` (default 600 seconds), the
+same request budget as manual cron runs and A2A tasks. Ordinary gateway routes
+use `gateway.request_timeout_secs` (default 30 seconds).
+
+The longer deadline covers the entire `/webhook` request until response creation,
+including body extraction and the SOP-first and SSE branches. It does not set a
+total lifetime for the SSE response body or change cancellation on disconnect.
+Separate channel, plugin and `/sop/*` webhook admission routes retain their own
+timeout behavior. Authentication, rate limits, body limits and idempotency are
+unchanged.
+
+Previously, `/webhook` used the ordinary request timeout. Existing deployments
+that relied on that deadline must set the long-running timeout accordingly;
+that setting also affects manual cron and A2A task routes. Timeout middleware is
+configured when the gateway starts, so apply timeout changes through daemon
+reload or standalone gateway restart.
+
+Longer deadlines allow connections, including incomplete request bodies, to
+remain open longer. Client and reverse-proxy timeouts are independent and may
+expire first. A timeout does not prove that external tool effects were rolled
+back, and an idempotency reservation does not retrieve a completed answer.
+
+The duplicate-marker lifetime is independently controlled by
+`gateway.idempotency_ttl_secs` (default 300 seconds). It is not extended while
+an agent turn is active. Consequently, the default 600-second request budget
+can outlast its duplicate marker: retrying the same key after expiry can start
+another turn while the original is still running. Choose a marker lifetime
+covering the expected request and retry window, and avoid automatic retries
+of actions with uncertain outcomes. Markers are also bounded and held in
+memory, so this configuration does not guarantee exactly-once processing or
+survival across restarts. Rate limits do not cap concurrent turns.
+
+## Channel-plugin webhook ingress
+
+Builds with WASM plugin support expose `GET` and `POST /plugin/{path}` when a running,
+explicitly configured channel plugin claims that path. This is a raw transport
+boundary: the gateway preserves the HTTP method, raw query, body bytes, and
+lowercase UTF-8 headers in a typed request to the component's `parse-webhook`
+export. The component verifies its platform request with its scoped secret and
+returns either normalized messages or an explicit challenge reply. The request
+never runs an agent turn inline; replies never enter the agent queue.
+
+A claimed path must be 1–64 ASCII letters, digits,
+hyphens, or underscores. Duplicate or invalid claimants are rejected before the
+daemon atomically publishes its runtime route map.
+
+| Status | Public body | Meaning |
+|---|---|---|
+| `200` | empty or challenge text | The verified request delivered authorized messages, ignored duplicates/denied senders, or returned a response-only challenge of at most 4096 UTF-8 bytes. |
+| `400` | `invalid webhook` | The guest authenticated the request but rejected its payload shape. |
+| `401` | `unauthorized webhook` | Guest platform-authenticity verification failed. |
+| `404` | `webhook not found` | No live plugin channel owns the path. |
+| `405` | empty, `Allow: GET, POST` header | `HEAD` or another unsupported method; the component is not invoked. |
+| `429` | rate-limit JSON or `webhook queue full` | The canonical per-client webhook limit or the route's bounded queue rejected admission. |
+| `502` | `invalid webhook response` | A component response exceeded the 4096-byte limit. |
+| `503` | `webhook unavailable` | The component, host service, or downstream channel receiver is unavailable. |
+| `504` | `webhook processing timed out` | The ten-second request lifetime cancelled parsing or delivery. |
+
+The gateway never returns guest, Wasmtime, secret, config, or downstream error
+detail on this unauthenticated surface. Those details are bounded and logged
+with plugin attribution. The standard 64 KiB gateway body ceiling applies.
+After guest authentication, the host applies the live peer group for
+`plugin.<alias>` before idempotency reservation and delivery. Stable message IDs
+use route-namespaced, ownership-safe reservations: an in-flight duplicate waits
+for commit or rollback instead of being acknowledged prematurely.
+
 ## Discovering the surface
 
 Two endpoints answer the question "what can I do here?":
@@ -39,6 +108,26 @@ Two endpoints answer the question "what can I do here?":
 CORS preflight requests (those carrying `Access-Control-Request-Method`) get
 the standard preflight response and short-circuit before the schema body is
 returned.
+
+`GET /api/plugins` returns the authenticated, read-only package catalog used by
+the dashboard. It materializes one row per package name from host-admitted
+installed manifests and the already-cached registry, using the same unpinned
+registry selection rule as `plugin install`. Installed and registry records
+remain separate so clients can show both versions without guessing that an
+upgrade exists. The endpoint performs no registry fetch and no mutation.
+
+The route exists in every gateway build. When WASM plugin support is absent it
+returns `wasm_plugins_available: false` and an empty package source rather than
+a 404. `[plugins].enabled` is reported as configuration intent, not runtime
+health. Stable `issues` codes distinguish source failures from a valid empty
+catalog while detailed diagnostics remain in gateway logs. Registry download
+URLs and the cached registry URL are never returned; an available record only
+exposes inert `name@version` install identity.
+
+Catalog discovery runs on a blocking worker because host admission reads and
+verifies installed WASM payloads. Only one scan runs at a time; a concurrent
+request receives `503 Service Unavailable` and may retry. The endpoint does not
+cache admitted package state between requests.
 
 ## Per-property CRUD
 
@@ -121,6 +210,57 @@ If the Scalar bundle can't load from the CDN (offline / air-gapped install),
 the page degrades gracefully and points you at the raw spec at
 `/api/openapi.json` so you can use any compatible viewer
 (Insomnia, Postman, Swagger UI, etc.).
+
+## Chat WebSocket: questions and messages
+
+A client of `/ws/chat` can let the agent ask it questions and send it messages.
+It opts in with the `ask_user` capability in the `connect` frame, which must be
+the first frame on the socket:
+
+```json
+{ "type": "connect", "capabilities": ["ask_user"] }
+```
+
+With the capability, `ask_user` (with choices or free-form) and
+`escalate_to_human` (with or without `wait_for_response`) work on the
+conversation. Without it, the socket behaves as if these frames did not exist:
+the tools fail there, and an `ask_response` frame is answered with
+`UNKNOWN_MESSAGE_TYPE`. The `poll` tool is not supported on this socket either
+way.
+
+The gateway sends a question as `ask_request`. An empty `choices` list means a
+free-form question. `timeout_secs` is how long the tool waits.
+
+```json
+{ "type": "ask_request", "request_id": "<uuid>", "question": "Deploy now?", "choices": ["Yes", "No"], "timeout_secs": 300 }
+```
+
+The client replies with either an answer or a dismissal:
+
+```json
+{ "type": "ask_response", "request_id": "<uuid>", "answer": "Yes" }
+{ "type": "ask_response", "request_id": "<uuid>", "dismissed": true }
+```
+
+A response carries exactly one of `answer` or `dismissed: true`. An `answer`
+must be a non-empty string, and for a question with choices it must equal one of
+them. An invalid response gets an `error` frame with the code
+`INVALID_ASK_RESPONSE` and the question stays pending. A response for an unknown
+or expired `request_id` is ignored.
+
+A message that needs no reply, such as an escalation sent without waiting,
+arrives as `channel_message`:
+
+```json
+{ "type": "channel_message", "content": "..." }
+```
+
+`ask_request` and `channel_message` can arrive before the `tool_call` or `chunk`
+frames that precede them in the turn. A question does not survive a reconnect:
+closing the socket, or aborting the turn, fails the waiting tool at once.
+
+A dashboard sign-in session that is not an administrator session chats through
+the daemon core instead. The capability has no effect on that path.
 
 ## Event stream contract
 

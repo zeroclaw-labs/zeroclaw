@@ -17,7 +17,16 @@ struct Cli {
 enum Cmd {
     /// Render the gateway's OpenAPI spec and regenerate the TS client.
     GenApi,
-    /// Run `npm install` in web/.
+    /// Dump the OpenAPI spec plus the Rust-rendered TS helpers
+    /// (`openapi.json`, `api-descriptions.ts`, `api-enums.ts`) into `--out`
+    /// without touching npm. Hermetic step for Nix builds; `api-generated.ts`
+    /// is produced from `openapi.json` by `openapi-typescript` downstream.
+    SpecDump {
+        /// Directory receiving the dumped files.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Install web/ dependencies from the lockfile (`npm ci --ignore-scripts`).
     Install,
     /// Regenerate the TS client and run `npm run build`.
     Build,
@@ -35,6 +44,7 @@ fn main() -> Result<()> {
     let spec_path = root.join("target/openapi.json");
     match cli.cmd {
         Cmd::GenApi => gen_api(&web_dir, &spec_path),
+        Cmd::SpecDump { out } => spec_dump(&out),
         Cmd::Install => npm_install(&web_dir),
         Cmd::Build => {
             gen_api(&web_dir, &spec_path)?;
@@ -51,10 +61,26 @@ fn main() -> Result<()> {
     }
 }
 
+/// Installs exactly what `web/package-lock.json` pins, with dependency
+/// lifecycle scripts off. Install scripts are how npm worms spread, and no
+/// package the dashboard needs requires one (the only package in the lockfile
+/// that declares one is `fsevents`, a macOS-only optional dependency used for
+/// dev-server file watching). CI, the release, the container builds and the
+/// gateway's build script install with these same flags; the architecture test
+/// `npm_installs_in_ci_and_containers_run_no_lifecycle_scripts` checks the
+/// workflows and container files.
 fn npm_install(web_dir: &Path) -> Result<()> {
     require_tool("npm", "https://nodejs.org/ or `nvm install --lts`")?;
-    println!("==> npm install ({})", web_dir.display());
-    run_cmd(Command::new(bin("npm")).current_dir(web_dir).arg("install"))
+    println!("==> npm ci --ignore-scripts ({})", web_dir.display());
+    run_cmd(&mut npm_install_command(web_dir))
+}
+
+fn npm_install_command(web_dir: &Path) -> Command {
+    let mut command = Command::new(bin("npm"));
+    command
+        .current_dir(web_dir)
+        .args(["ci", "--ignore-scripts"]);
+    command
 }
 
 fn node_modules_needs_install(web_dir: &Path) -> bool {
@@ -89,6 +115,35 @@ fn npx(web_dir: &Path, args: &[&str]) -> Result<()> {
     let mut cmd = Command::new(bin("npx"));
     cmd.current_dir(web_dir).arg("--no-install").args(args);
     run_cmd(&mut cmd)
+}
+
+/// Hermetic spec dump for Nix builds: writes `openapi.json` plus the two
+/// Rust-rendered TS helpers. The single source of truth stays
+/// `zeroclaw_gateway::openapi::build_spec()`; `api-generated.ts` is derived
+/// from `openapi.json` via `openapi-typescript` in the npm build step.
+fn spec_dump(out_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("create output directory {}", out_dir.display()))?;
+
+    let spec_value = zeroclaw_gateway::openapi::build_spec();
+    let spec = serde_json::to_string(&spec_value).context("serialize openapi spec to JSON")?;
+    std::fs::write(out_dir.join("openapi.json"), &spec)
+        .with_context(|| format!("write openapi spec to {}", out_dir.display()))?;
+    println!("==> spec-dump → {}", out_dir.join("openapi.json").display());
+
+    let desc_ts = render_descriptions(&spec_value);
+    std::fs::write(out_dir.join("api-descriptions.ts"), &desc_ts)
+        .with_context(|| format!("write field descriptions to {}", out_dir.display()))?;
+    println!(
+        "==> spec-dump → {}",
+        out_dir.join("api-descriptions.ts").display()
+    );
+
+    let enums_ts = render_enum_values(&spec_value);
+    std::fs::write(out_dir.join("api-enums.ts"), &enums_ts)
+        .with_context(|| format!("write enum values to {}", out_dir.display()))?;
+    println!("==> spec-dump → {}", out_dir.join("api-enums.ts").display());
+    Ok(())
 }
 
 fn gen_api(web_dir: &Path, spec_path: &Path) -> Result<()> {
@@ -308,7 +363,7 @@ fn collect_property_descriptions(
 
 #[cfg(test)]
 mod tests {
-    use super::node_modules_needs_install;
+    use super::{bin, node_modules_needs_install, npm_install_command};
     use std::fs;
     use std::thread::sleep;
     use std::time::Duration;
@@ -383,5 +438,15 @@ mod tests {
         fs::create_dir(&nm).unwrap();
         fs::write(nm.join(".package-lock.json"), "{}").unwrap();
         assert!(!node_modules_needs_install(dir.path()));
+    }
+
+    #[test]
+    fn npm_install_uses_the_lockfile_without_lifecycle_scripts() {
+        let web_dir = std::path::Path::new("web");
+        let command = npm_install_command(web_dir);
+        assert_eq!(command.get_program(), bin("npm").as_str());
+        assert_eq!(command.get_current_dir(), Some(web_dir));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["ci", "--ignore-scripts"]);
     }
 }

@@ -52,8 +52,50 @@ There is no `api_key` field; `requires_openai_auth = true` is the switch that
 reads the stored Codex login rather than a key on the entry. See
 [Configuration → OAuth and subscription auth](./configuration.md#oauth-and-subscription-auth).
 
+### Astra on the Codex subscription backend
+
+Treat Astra availability here as a separate backend/account check. The public
+API serves `gpt-6-astra`, but that does not prove that the Codex subscription
+catalog serves the same ID, or any Astra ID, to this account. Query the live
+Codex catalog as described below, then use the exact returned string:
+
+```toml
+[providers.models.openai.astra_subscription]
+model                = "<exact-astra-id-from-codex-catalog>"
+wire_api             = "responses"
+requires_openai_auth = true
+```
+
+Keep `api_key` and `temperature` unset. `requires_openai_auth = true` selects
+the stored Codex login; it is not an alternative spelling for API-key auth.
+Use a reasoning level shared by the current ZeroClaw validator and the selected
+backend, such as `low`, `medium`, `high`, or `xhigh`, and verify it with a real
+request. Follow the [Astra configuration checklist](./configuration.md#openai-astra-setup)
+for the distinct context, output, history, iteration, image-input, and pending
+capability boundaries.
+
+Record this route as verified only after `zeroclaw auth status` succeeds, the
+live catalog contains the configured ID, and an agent request returns output.
+API-key verification and Codex-subscription verification are independent.
+
 The alias half (`coding`, `review`) is operator-chosen; pick whatever fits.
 Reference it from an agent with `model_provider = "openai.coding"`.
+
+## Check subscription usage
+
+Use the configured native Codex route to check quota before starting a turn:
+
+```bash
+zeroclaw auth usage --model-provider openai.coding
+zeroclaw auth usage --model-provider openai.coding --json
+```
+
+The command uses ZeroClaw's stored Codex OAuth profile and reports the five-hour
+and weekly usage percentages and UTC reset times when available. In JSON, a
+missing window or field is `null`, not zero. The lookup sends one read-only
+request to an undocumented ChatGPT usage endpoint. It does not start inference,
+refresh credentials, or accept a custom endpoint. If the access token has
+expired, run `zeroclaw auth refresh --model-provider openai-codex` separately.
 
 ## Models
 
@@ -101,6 +143,37 @@ Served catalog (2026-06-02; verify against the endpoint before pinning):
 To avoid editing config on every model bump, resolve roles to current served
 IDs dynamically (enumerate `codex/models`, pick the newest match per role)
 rather than pinning a version.
+
+### System prompt placement on GPT-6.2 and newer
+
+For OpenAI `gpt-6.2` and newer (`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.10`,
+`gpt-7`), the Responses request omits the top-level `instructions` key. This
+also applies with an exact `openai/`, `openai.` or `<region>.openai.` qualifier;
+other prefixes keep the legacy shape. The same nonempty system prompt (or the
+Codex fallback identity when there is no system message) is sent once, as the
+first `input` item: a typed `message` with `role: "developer"` and one
+`input_text` part. An explicitly empty system prompt adds no developer item.
+`gpt-6.1` and older keep their previous `instructions` behavior. The same rule
+applies to the API-key `openai` Responses provider, streaming and non-streaming.
+
+OpenAI's [GPT-6.2 migration guide](https://developers.openai.com/api/docs/guides/latest-model#gpt-6.2-astra-update-api-and-model-parameters)
+recommends putting reusable instructions in a `developer` message at the start
+of `input`. Starting with GPT-6.2, the Responses API appends top-level
+`instructions` after `input`, beyond eligible cache breakpoints. Earlier input
+can still hit the cache even when those trailing instructions do not. See
+[OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works)
+for how prefix matching works.
+
+[Hermes's Codex OAuth tests](https://github.com/NousResearch/hermes-agent/pull/157705)
+provide separate evidence for the subscription endpoint. ZeroClaw's automated
+request tests verify the wire format, not cache-hit rates, latency, or
+subscription allowance.
+
+Scope: the rule keys on the model ID only, so a custom or compatible Responses
+endpoint serving such an ID also receives the developer-message shape. Replayed
+history here contains only message, reasoning, function-call and
+function-call-output items (no compaction checkpoint items), so the developer
+item is always first.
 
 ## Cost and routing
 

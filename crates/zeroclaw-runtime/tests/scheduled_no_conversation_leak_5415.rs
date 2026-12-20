@@ -8,6 +8,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 use zeroclaw_memory::{Memory, MemoryCategory, SqliteMemory};
 
+#[path = "common/install_config_backed.rs"]
+mod install_config_backed;
+
 // Unique sentinel that exists ONLY in the planted Conversation entry: it must
 // not appear in the cron prompt or any system prompt. If it surfaces in the
 // captured request body, the only path it could have taken is the engine's
@@ -38,6 +41,7 @@ async fn spawn_mock_provider() -> (SocketAddr, CapturedBodies) {
 
 #[tokio::test]
 async fn scheduled_run_does_not_leak_conversation_memory_into_provider_request() {
+    install_config_backed::install();
     let tmp = TempDir::new().unwrap();
     let workspace_dir = tmp.path().join("workspace");
     tokio::fs::create_dir_all(&workspace_dir).await.unwrap();
@@ -143,7 +147,23 @@ async fn scheduled_run_does_not_leak_conversation_memory_into_provider_request()
         assert!(
             !body.contains(SECRET_SENTINEL),
             "Conversation memory leaked into scheduled-run LLM request #{i}: \
-             sentinel {SECRET_SENTINEL:?} found in body. Full body:\n{body}"
+            sentinel {SECRET_SENTINEL:?} found in body. Full body:\n{body}"
         );
     }
+    drop(bodies);
+
+    // Observe the real store after the scheduled turn. The planted row must
+    // remain, but a daemon-origin prompt must never create a `user_msg*`
+    // Conversation entry even though autosave is enabled by default.
+    let mem = SqliteMemory::new("sqlite", &workspace_dir).unwrap();
+    let conversation_entries = mem
+        .list(Some(&MemoryCategory::Conversation), None)
+        .await
+        .unwrap();
+    assert!(
+        conversation_entries
+            .iter()
+            .all(|entry| !zeroclaw_memory::is_user_autosave_key(&entry.key)),
+        "scheduled run created an autosaved user message: {conversation_entries:#?}"
+    );
 }

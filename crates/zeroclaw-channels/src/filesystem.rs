@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 use zeroclaw_config::schema::FilesystemConfig;
 use zeroclaw_runtime::sop::audit::SopAuditLogger;
-use zeroclaw_runtime::sop::dispatch::dispatch_untrusted_fan_in;
+use zeroclaw_runtime::sop::dispatch::dispatch_untrusted_fan_in_driven;
 use zeroclaw_runtime::sop::engine::SopEngine;
 use zeroclaw_runtime::sop::types::{FilesystemEventKind, SopTriggerSource};
 
@@ -27,6 +27,7 @@ pub struct FilesystemChannel {
     alias: String,
     engine: Arc<Mutex<SopEngine>>,
     audit: Arc<SopAuditLogger>,
+    driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 }
 
 /// Construction parameters for [`FilesystemChannel`].
@@ -35,6 +36,7 @@ pub struct FilesystemChannelConfig {
     pub alias: String,
     pub engine: Arc<Mutex<SopEngine>>,
     pub audit: Arc<SopAuditLogger>,
+    pub driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 }
 
 impl FilesystemChannel {
@@ -44,6 +46,7 @@ impl FilesystemChannel {
             alias: cfg.alias,
             engine: cfg.engine,
             audit: cfg.audit,
+            driver_sink: cfg.driver_sink,
         }
     }
 
@@ -51,10 +54,10 @@ impl FilesystemChannel {
         &self.alias
     }
 
-    async fn watch_and_dispatch(&self) -> anyhow::Result<()> {
+    async fn watch_and_dispatch(&self, tx: &mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         use zeroclaw_log::Instrument;
         let span = zeroclaw_log::attribution_span!(self);
-        self.watch_and_dispatch_inner().instrument(span).await
+        self.watch_and_dispatch_inner(tx).instrument(span).await
     }
 
     fn compile_globs_or_log(
@@ -72,13 +75,27 @@ impl FilesystemChannel {
         })
     }
 
-    async fn watch_and_dispatch_inner(&self) -> anyhow::Result<()> {
+    async fn watch_and_dispatch_inner(
+        &self,
+        tx: &mpsc::Sender<ChannelMessage>,
+    ) -> anyhow::Result<()> {
         let config = &self.config;
         config.validate()?;
+        // `validate` reads each path as written. Also refuse one that resolves
+        // on disk to a broad root, but keep watching the path as written so
+        // event paths and trigger matching stay the same.
+        for path in &config.paths {
+            config.validate_resolved_path(path)?;
+        }
         let include = self.compile_globs_or_log(&config.include, "include")?;
         let exclude = self.compile_globs_or_log(&config.exclude, "exclude")?;
 
-        let (raw_tx, raw_rx) = std::sync::mpsc::channel::<Event>();
+        // Bridge watcher callbacks (which run on notify's own thread) into an
+        // async channel so the listener awaits instead of parking a Tokio
+        // worker in a blocking `recv()`. A blocked worker stalled unrelated
+        // daemon work between filesystem events and made an idle listener
+        // impossible to cancel without a synthetic event.
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(event) = res {
                 let _ = raw_tx.send(event);
@@ -102,6 +119,21 @@ impl FilesystemChannel {
 
         zeroclaw_runtime::health::mark_component_ok("filesystem");
 
+        self.dispatch_loop(raw_rx, tx, &include, &exclude).await
+    }
+
+    /// Core event loop, separated from watcher construction so tests can
+    /// drive it with synthetic events. Returns when the event source ends or
+    /// when every receiver of `tx` is gone (supervisor shutdown) — including
+    /// while completely idle.
+    async fn dispatch_loop(
+        &self,
+        mut raw_rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
+        tx: &mpsc::Sender<ChannelMessage>,
+        include: &[glob::Pattern],
+        exclude: &[glob::Pattern],
+    ) -> anyhow::Result<()> {
+        let config = &self.config;
         let enabled_events = parse_event_kinds(&config.events);
         let debounce = Duration::from_millis(config.debounce_ms);
         let settle = Duration::from_millis(config.settle_ms);
@@ -109,9 +141,12 @@ impl FilesystemChannel {
         let mut pending_from: Option<PathBuf> = None;
 
         loop {
-            let event = match raw_rx.recv() {
-                Ok(e) => e,
-                Err(_) => return Ok(()),
+            let event = tokio::select! {
+                maybe_event = raw_rx.recv() => match maybe_event {
+                    Some(event) => event,
+                    None => return Ok(()),
+                },
+                () = tx.closed() => return Ok(()),
             };
 
             let (kind, path, old_path) = match classify(&event, &mut pending_from) {
@@ -128,7 +163,7 @@ impl FilesystemChannel {
 
             let path_str = path.to_string_lossy().to_string();
 
-            if !matches_globs(&path_str, &include, &exclude) {
+            if !matches_globs(&path_str, include, exclude) {
                 continue;
             }
 
@@ -158,9 +193,10 @@ impl FilesystemChannel {
                 "Filesystem channel: dispatching '' ''"
             );
 
-            dispatch_untrusted_fan_in(
+            dispatch_untrusted_fan_in_driven(
                 &self.engine,
                 &self.audit,
+                self.driver_sink.as_ref(),
                 SopTriggerSource::Filesystem,
                 Some(&path_str),
                 Some(&payload.to_string()),
@@ -188,8 +224,8 @@ impl Channel for FilesystemChannel {
         false
     }
 
-    async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
-        self.watch_and_dispatch().await
+    async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+        self.watch_and_dispatch(&tx).await
     }
 
     fn self_handle(&self) -> Option<String> {
@@ -862,7 +898,341 @@ mod tests {
         assert_eq!(payload["content"], "{\"id\":1}");
     }
 
-    #[allow(clippy::await_holding_lock)]
+    fn test_channel(config: FilesystemConfig, alias: &str) -> FilesystemChannel {
+        use std::sync::Arc;
+        use zeroclaw_runtime::sop::engine::SopEngine;
+
+        let memory = Arc::new(zeroclaw_memory::NoneMemory::new(alias));
+        FilesystemChannel::new(FilesystemChannelConfig {
+            config,
+            alias: alias.into(),
+            engine: Arc::new(Mutex::new(SopEngine::new(Default::default()))),
+            audit: Arc::new(SopAuditLogger::new(memory)),
+            driver_sink: None,
+        })
+    }
+
+    /// A configured path that reads as an ordinary folder but resolves on
+    /// disk to a broad root must stop the listener before it watches anything.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listener_refuses_path_that_resolves_to_broad_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("whole-disk");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let channel = test_channel(
+            FilesystemConfig {
+                paths: vec![link.to_string_lossy().to_string()],
+                ..FilesystemConfig::default()
+            },
+            "fs-resolved-root",
+        );
+
+        let (probe_tx, _probe_rx) = mpsc::channel(1);
+        let err = channel
+            .watch_and_dispatch(&probe_tx)
+            .await
+            .expect_err("a path that resolves to `/` must fail the listener closed");
+        assert!(
+            err.to_string().contains("resolves to broad system root"),
+            "got: {err}"
+        );
+    }
+
+    /// Regression for the blocking `std::sync::mpsc::Receiver::recv()` in the
+    /// listener: an idle filesystem channel must exit promptly when the
+    /// supervisor's message channel closes, without needing a synthetic
+    /// filesystem event to unblock it. Before the async bridge, this test
+    /// hangs until its timeout because the listener parks a runtime worker in
+    /// the blocking receive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_listener_exits_on_shutdown_without_a_filesystem_event() {
+        let watched = tempfile::tempdir().unwrap();
+        let channel = test_channel(
+            FilesystemConfig {
+                paths: vec![watched.path().to_string_lossy().to_string()],
+                ..FilesystemConfig::default()
+            },
+            "fs-idle-cancel",
+        );
+
+        let (tx, rx) = mpsc::channel(1);
+        let listener = ::zeroclaw_spawn::spawn!(async move { channel.listen(tx).await });
+
+        // Close the supervisor side while the watcher is completely idle.
+        drop(rx);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), listener)
+            .await
+            .expect("idle listener must exit promptly on shutdown, not wait for an event")
+            .expect("listener task must not panic");
+        result.expect("shutdown is a clean exit");
+    }
+
+    /// The dispatch loop still processes synthetic watcher events, reaches the
+    /// SOP dispatch boundary, and exits cleanly when the event source ends.
+    /// Asserting only clean exit is not enough: a future refactor could drop
+    /// `dispatch_untrusted_fan_in_driven` and this test would still pass.
+    #[tokio::test]
+    async fn dispatch_loop_delivers_events_then_exits_when_source_ends() {
+        use notify::event::{CreateKind, EventKind};
+        use zeroclaw_api::memory_traits::{Memory, MemoryCategory, MemoryEntry};
+        use zeroclaw_runtime::sop::types::{
+            Sop, SopExecutionMode, SopPriority, SopRun, SopStep, SopTrigger, SopTriggerSource,
+        };
+
+        #[derive(Default)]
+        struct RecordingMemory {
+            entries: Mutex<std::collections::HashMap<String, MemoryEntry>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Memory for RecordingMemory {
+            fn name(&self) -> &str {
+                "recording-memory"
+            }
+
+            async fn store(
+                &self,
+                key: &str,
+                content: &str,
+                category: MemoryCategory,
+                session_id: Option<&str>,
+            ) -> anyhow::Result<()> {
+                self.entries.lock().unwrap().insert(
+                    key.to_string(),
+                    MemoryEntry {
+                        principal_id: None,
+                        id: key.to_string(),
+                        key: key.to_string(),
+                        content: content.to_string(),
+                        category,
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        session_id: session_id.map(str::to_string),
+                        score: None,
+                        namespace: "default".into(),
+                        importance: None,
+                        superseded_by: None,
+                        kind: None,
+                        pinned: false,
+                        tenant_id: None,
+                        agent_alias: None,
+                        agent_id: None,
+                    },
+                );
+                Ok(())
+            }
+
+            async fn recall(
+                &self,
+                _query: &str,
+                limit: usize,
+                _session_id: Option<&str>,
+                _since: Option<&str>,
+                _until: Option<&str>,
+            ) -> anyhow::Result<Vec<MemoryEntry>> {
+                Ok(self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            }
+
+            async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
+                Ok(self.entries.lock().unwrap().get(key).cloned())
+            }
+
+            async fn list(
+                &self,
+                category: Option<&MemoryCategory>,
+                _session_id: Option<&str>,
+            ) -> anyhow::Result<Vec<MemoryEntry>> {
+                Ok(self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|entry| {
+                        category
+                            .is_none_or(|wanted| entry.category.to_string() == wanted.to_string())
+                    })
+                    .cloned()
+                    .collect())
+            }
+
+            async fn forget(&self, key: &str) -> anyhow::Result<bool> {
+                Ok(self.entries.lock().unwrap().remove(key).is_some())
+            }
+
+            async fn forget_for_agent(&self, key: &str, _agent_id: &str) -> anyhow::Result<bool> {
+                self.forget(key).await
+            }
+
+            async fn count(&self) -> anyhow::Result<usize> {
+                Ok(self.entries.lock().unwrap().len())
+            }
+
+            async fn health_check(&self) -> bool {
+                true
+            }
+
+            async fn store_with_agent(
+                &self,
+                key: &str,
+                content: &str,
+                category: MemoryCategory,
+                session_id: Option<&str>,
+                _namespace: Option<&str>,
+                _importance: Option<f64>,
+                agent_id: Option<&str>,
+            ) -> anyhow::Result<()> {
+                self.entries.lock().unwrap().insert(
+                    key.to_string(),
+                    MemoryEntry {
+                        principal_id: None,
+                        id: key.to_string(),
+                        key: key.to_string(),
+                        content: content.to_string(),
+                        category,
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        session_id: session_id.map(str::to_string),
+                        score: None,
+                        namespace: "default".into(),
+                        importance: None,
+                        superseded_by: None,
+                        kind: None,
+                        pinned: false,
+                        tenant_id: None,
+                        agent_alias: agent_id.map(str::to_string),
+                        agent_id: agent_id.map(str::to_string),
+                    },
+                );
+                Ok(())
+            }
+
+            async fn recall_for_agents(
+                &self,
+                _allowed_agent_ids: &[&str],
+                query: &str,
+                limit: usize,
+                session_id: Option<&str>,
+                since: Option<&str>,
+                until: Option<&str>,
+            ) -> anyhow::Result<Vec<MemoryEntry>> {
+                self.recall(query, limit, session_id, since, until).await
+            }
+        }
+
+        impl zeroclaw_api::attribution::Attributable for RecordingMemory {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Memory(
+                    zeroclaw_api::attribution::MemoryKind::InMemory,
+                )
+            }
+            fn alias(&self) -> &str {
+                "recording"
+            }
+        }
+
+        let watched = tempfile::tempdir().unwrap();
+        let watch_root = watched.path().to_string_lossy().to_string();
+        let file = watched.path().join("order-1.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let file_path = file.to_string_lossy().to_string();
+
+        let sop = Sop {
+            name: "fs-delivery".into(),
+            description: "Observe filesystem delivery".into(),
+            version: "1.0.0".into(),
+            priority: SopPriority::Normal,
+            execution_mode: SopExecutionMode::Deterministic,
+            triggers: vec![SopTrigger::Filesystem {
+                // Exact file path (not the directory): directory-child matching
+                // uses a `/` suffix and fails on Windows native separators.
+                path: file_path.clone(),
+                events: vec![],
+                condition: None,
+            }],
+            steps: vec![SopStep {
+                number: 1,
+                title: "Observe".into(),
+                body: "noop".into(),
+                suggested_tools: vec![],
+                requires_confirmation: false,
+                kind: zeroclaw_runtime::sop::SopStepKind::default(),
+                schema: None,
+                ..SopStep::default()
+            }],
+            cooldown_secs: 0,
+            max_concurrent: 1,
+            location: None,
+            deterministic: true,
+            admission_policy: zeroclaw_runtime::sop::types::SopAdmissionPolicy::Parallel,
+            max_pending_approvals: 0,
+            agent: None,
+            decision: None,
+        };
+
+        let memory = Arc::new(RecordingMemory::default());
+        let mut engine = SopEngine::new(Default::default());
+        engine.set_sops_for_test(vec![sop]);
+        let channel = FilesystemChannel::new(FilesystemChannelConfig {
+            config: FilesystemConfig {
+                paths: vec![watch_root],
+                settle_ms: 0,
+                ..FilesystemConfig::default()
+            },
+            alias: "fs-loop".into(),
+            engine: Arc::new(Mutex::new(engine)),
+            audit: Arc::new(SopAuditLogger::new(memory.clone())),
+            driver_sink: None,
+        });
+
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        raw_tx
+            .send(Event::new(EventKind::Create(CreateKind::File)).add_path(file.clone()))
+            .unwrap();
+        drop(raw_tx);
+
+        let (tx, _rx) = mpsc::channel(1);
+        let include = compile_globs(&[]).unwrap();
+        let exclude = compile_globs(&[]).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            channel.dispatch_loop(raw_rx, &tx, &include, &exclude),
+        )
+        .await
+        .expect("loop must exit once the event source ends")
+        .expect("processing a delivered event is not an error");
+
+        let runs: Vec<SopRun> = memory
+            .list(Some(&MemoryCategory::Custom("sop".into())), None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.key.starts_with("sop_run_"))
+            .filter_map(|entry| serde_json::from_str(&entry.content).ok())
+            .collect();
+        assert_eq!(
+            runs.len(),
+            1,
+            "exactly one filesystem SOP run must be audited"
+        );
+        let run = &runs[0];
+        assert_eq!(run.sop_name, "fs-delivery");
+        assert_eq!(run.trigger_event.source, SopTriggerSource::Filesystem);
+        assert_eq!(run.trigger_event.topic.as_deref(), Some(file_path.as_str()));
+        let payload: serde_json::Value =
+            serde_json::from_str(run.trigger_event.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["event"], "created");
+        assert_eq!(payload["path"], file_path);
+        assert_eq!(payload["file_name"], "order-1.json");
+        assert_eq!(payload["extension"], "json");
+    }
+
     #[tokio::test]
     async fn invalid_glob_rejection_is_span_attributed() {
         use std::sync::Arc;
@@ -882,14 +1252,16 @@ mod tests {
         };
         let memory = Arc::new(zeroclaw_memory::NoneMemory::new("fs-proof"));
         let channel = FilesystemChannel::new(FilesystemChannelConfig {
+            driver_sink: None,
             config,
             alias: "fs-proof".into(),
             engine: Arc::new(Mutex::new(SopEngine::new(Default::default()))),
             audit: Arc::new(SopAuditLogger::new(memory)),
         });
 
+        let (probe_tx, _probe_rx) = mpsc::channel(1);
         let err = channel
-            .watch_and_dispatch()
+            .watch_and_dispatch(&probe_tx)
             .await
             .expect_err("invalid include glob must fail the listener closed");
         assert!(

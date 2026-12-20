@@ -9,6 +9,10 @@ import {
   type VersionCheckResponse,
   type UpgradeStatusResponse,
 } from '@/lib/api';
+import {
+  canAutoRestart,
+  type UpgradeRestartMode,
+} from './UpgradeDialog.logic';
 
 export interface UpgradeDialogProps {
   /** Whether the dialog is mounted/visible. */
@@ -25,9 +29,9 @@ export interface UpgradeDialogProps {
   checkUpdatesEnabled: boolean;
   /** `gateway.allow_self_upgrade` — gates the Upgrade button. */
   allowSelfUpgrade: boolean;
-  /** How a restart is achieved here; `supervised` and `self_respawn` can
-   *  auto-restart, `manual` cannot. */
-  restartMode?: 'supervised' | 'self_respawn' | 'manual';
+  /** How a restart is achieved here; desktop/system supervisors and
+   *  `self_respawn` can auto-restart, `manual` cannot. */
+  restartMode?: UpgradeRestartMode;
   /** Manual-restart command to show after a swap. */
   restartHint?: string;
   /** Trigger a forced re-check against the upstream release feed, bypassing
@@ -59,11 +63,10 @@ const RESTART_TIMEOUT_MS = 60_000;
 const RELOAD_AFTER_RECONCILE_MS = 800;
 
 /**
- * Upgrade dialog covering the read-only info view (Phase 1), applying an upgrade
- * (Phase 2), and supervised exit-to-restart with version reconciliation
- * (Phase 3). The gateway only ever exits to restart; relaunch is the
- * supervisor's job, so the `restarting` view polls `/api/status` (not the
- * upgrade endpoint) until the new version reports in.
+ * Upgrade dialog covering the read-only info view, applying an upgrade, and
+ * the restart that follows, with version reconciliation. With a baseline
+ * version, the dialog polls `/api/status` (not the upgrade endpoint) across
+ * the restart until the new version reports in or the restart check times out.
  */
 export function UpgradeDialog({
   open,
@@ -96,8 +99,7 @@ export function UpgradeDialog({
    *  itself is not used — only the re-render it triggers matters. */
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const [, setRestartTick] = useState(0);
-  const canAutoRestart =
-    restartMode === 'supervised' || restartMode === 'self_respawn';
+  const autoRestartAvailable = canAutoRestart(restartMode);
   const [autoRestart, setAutoRestart] = useState(true);
   /** Version that was running when the upgrade started (or when we re-attached
    *  to an in-progress restart). Kept as both a ref (stable closure capture in
@@ -118,7 +120,7 @@ export function UpgradeDialog({
     setError(null);
     setReconciled(false);
     setPollTimedOut(false);
-    setAutoRestart(canAutoRestart);
+    setAutoRestart(autoRestartAvailable);
     restartStartedAtRef.current = null;
     setBaseline(null);
     getUpgradeStatus()
@@ -137,7 +139,7 @@ export function UpgradeDialog({
         }
       })
       .catch(() => setView('info'));
-  }, [open, canAutoRestart]);
+  }, [open, autoRestartAvailable]);
 
   useEffect(() => {
     if (!open) return;
@@ -273,7 +275,7 @@ export function UpgradeDialog({
     try {
       const res = await startUpgrade({
         version: info?.latest_version ?? null,
-        auto_restart: autoRestart && canAutoRestart,
+        auto_restart: autoRestart && autoRestartAvailable,
       });
       setHandoffId(res.handoff_id);
       // Capture baseline before setStatus(null) — info?.current_version is the
@@ -328,7 +330,6 @@ export function UpgradeDialog({
             )}
           </div>
 
-          {/* ── Version summary (always shown except terminal states) ── */}
           {(view === 'info' || view === 'confirm') &&
             (loading && info == null ? (
               <div className="text-xs text-pc-text-muted">{t('upgrade.checking')}</div>
@@ -374,7 +375,7 @@ export function UpgradeDialog({
                 {isNewer && !allowSelfUpgrade && (
                   <div className="text-xs text-pc-text-muted">{t('upgrade.disabled')}</div>
                 )}
-                {isNewer && allowSelfUpgrade && canAutoRestart && view === 'info' && (
+                {isNewer && allowSelfUpgrade && autoRestartAvailable && view === 'info' && (
                   <div className="flex flex-col gap-1">
                     <label className="flex items-center gap-2 text-xs text-pc-text-muted">
                       <input
@@ -391,7 +392,7 @@ export function UpgradeDialog({
                     )}
                   </div>
                 )}
-                {isNewer && allowSelfUpgrade && !canAutoRestart && view === 'info' && (
+                {isNewer && allowSelfUpgrade && !autoRestartAvailable && view === 'info' && (
                   <div className="text-xs text-pc-text-muted">
                     {t('upgrade.manual_note')}
                     {restartHint && (
@@ -402,14 +403,12 @@ export function UpgradeDialog({
               </>
             ))}
 
-          {/* ── Confirm ── */}
           {view === 'confirm' && (
             <div className="text-xs text-pc-text-muted rounded-[var(--radius-md)] border border-pc-border bg-pc-surface px-3 py-2">
               {t('upgrade.confirm_body')}
             </div>
           )}
 
-          {/* ── Progress (active upgrade) ── */}
           {view === 'progress' && (() => {
             const cur = status?.phase ?? 0;
             const pct = Math.round((Math.min(cur, 6) / 6) * 100);
@@ -421,7 +420,6 @@ export function UpgradeDialog({
                   {t('upgrade.upgrading')}
                 </div>
 
-                {/* Progress bar */}
                 <div className="h-1 w-full overflow-hidden rounded-full bg-pc-surface">
                   <div
                     className="h-full rounded-full transition-all duration-500 ease-out"
@@ -429,7 +427,6 @@ export function UpgradeDialog({
                   />
                 </div>
 
-                {/* Live last-line ticker */}
                 {lastLine && (
                   <div className="font-mono text-[11px] text-pc-text-muted truncate" title={lastLine}>
                     {lastLine}
@@ -468,7 +465,6 @@ export function UpgradeDialog({
                   })}
                 </ol>
 
-                {/* Full log (collapsed) */}
                 {status?.log_tail && status.log_tail.length > 0 && (
                   <details className="text-xs">
                     <summary className="cursor-pointer text-pc-text-muted">
@@ -527,7 +523,6 @@ export function UpgradeDialog({
             );
           })()}
 
-          {/* ── Done ── */}
           {view === 'done' && (
             <div className="text-xs text-pc-text flex flex-col gap-1">
               <div>
@@ -570,7 +565,6 @@ export function UpgradeDialog({
             </div>
           )}
 
-          {/* ── Failed ── */}
           {view === 'failed' && (
             <div className="text-xs text-pc-text-muted">
               <div className="text-pc-text">✗ {t('upgrade.failed')}</div>
@@ -579,9 +573,10 @@ export function UpgradeDialog({
           )}
         </div>
 
-        {/* ── Footer ── */}
         <div className="flex items-center justify-end gap-2 px-6 py-4 border-t border-pc-border">
-          {view === 'info' && info?.release_url && (
+          {view === 'info' &&
+            info?.release_url &&
+            /^https?:\/\//i.test(info.release_url) && (
             <a
               href={info.release_url}
               target="_blank"

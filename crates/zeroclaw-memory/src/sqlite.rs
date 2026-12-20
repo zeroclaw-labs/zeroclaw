@@ -1,4 +1,4 @@
-use super::embeddings::EmbeddingProvider;
+use super::policy::PolicyEnforcer;
 use super::traits::{
     ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, StoreOptions,
     is_recent_recall_query,
@@ -17,6 +17,8 @@ use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
+use zeroclaw_api::embedding::EmbeddingProvider;
+use zeroclaw_api::memory_traits::PrincipalScope;
 use zeroclaw_api::session_keys::sanitize_session_key;
 use zeroclaw_config::schema::SearchMode;
 
@@ -39,6 +41,11 @@ pub struct SqliteMemory {
     keyword_weight: f32,
     cache_max: usize,
     search_mode: SearchMode,
+    /// Prepended to a recall query, never to stored content, before embedding.
+    query_prefix: Option<String>,
+    /// Whether session-scoped recall on the keyword-only path also returns
+    /// durable global rows, as the vector path always does.
+    keyword_global_reach: bool,
 }
 
 impl SqliteMemory {
@@ -46,7 +53,7 @@ impl SqliteMemory {
         Self::with_embedder(
             alias,
             workspace_dir,
-            Arc::new(super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             10_000,
@@ -58,34 +65,19 @@ impl SqliteMemory {
     /// Like `new`, but stores data in `{db_name}.db` instead of `brain.db`.
     pub fn new_named(alias: &str, workspace_dir: &Path, db_name: &str) -> anyhow::Result<Self> {
         let db_path = workspace_dir.join("memory").join(format!("{db_name}.db"));
-        let _startup_guard = acquire_sqlite_startup_lock();
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = Self::open_connection(&db_path, None)?;
-        conn.execute_batch(
-            // foreign_keys is OFF by default in SQLite and is a
-            // per-connection PRAGMA, so the multi-agent migration's
-            // `REFERENCES agents(id)` constraint would be unenforced
-            // without this. Set it before any writes flow through.
-            "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous  = NORMAL;
-             PRAGMA mmap_size    = 8388608;
-             PRAGMA cache_size   = -2000;
-             PRAGMA temp_store   = MEMORY;",
-        )?;
-        Self::init_schema(&conn)?;
-        zeroclaw_config::schema::v2::migrate_sqlite_memory_to_v3(&db_path, &conn)?;
-        Self::init_schema(&conn)?;
+        let conn = Self::open_and_initialize(&db_path, None)?;
         Ok(Self {
             alias: alias.to_string(),
             conn: Arc::new(Mutex::new(conn)),
-            embedder: Arc::new(RwLock::new(Arc::new(super::embeddings::NoopEmbedding))),
+            embedder: Arc::new(RwLock::new(Arc::new(
+                zeroclaw_providers::embedding::NoopEmbedding,
+            ))),
             vector_weight: 0.7,
             keyword_weight: 0.3,
             cache_max: 10_000,
             search_mode: SearchMode::default(),
+            query_prefix: None,
+            keyword_global_reach: false,
         })
     }
 
@@ -100,26 +92,7 @@ impl SqliteMemory {
         search_mode: SearchMode,
     ) -> anyhow::Result<Self> {
         let db_path = workspace_dir.join("memory").join("brain.db");
-        let _startup_guard = acquire_sqlite_startup_lock();
-
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let conn = Self::open_connection(&db_path, open_timeout_secs)?;
-
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous  = NORMAL;
-             PRAGMA mmap_size    = 8388608;
-             PRAGMA cache_size   = -2000;
-             PRAGMA temp_store   = MEMORY;",
-        )?;
-
-        Self::init_schema(&conn)?;
-        zeroclaw_config::schema::v2::migrate_sqlite_memory_to_v3(&db_path, &conn)?;
-        Self::init_schema(&conn)?;
+        let conn = Self::open_and_initialize(&db_path, open_timeout_secs)?;
 
         Ok(Self {
             alias: alias.to_string(),
@@ -129,7 +102,59 @@ impl SqliteMemory {
             keyword_weight,
             cache_max,
             search_mode,
+            query_prefix: None,
+            keyword_global_reach: false,
         })
+    }
+
+    /// Embed recall queries with `prefix` in front, for instruction-tuned
+    /// embedding models that expect the query side to carry an instruction.
+    /// Stored content is embedded unchanged.
+    #[must_use]
+    pub fn with_query_prefix(mut self, prefix: Option<String>) -> Self {
+        self.query_prefix = prefix.filter(|prefix| !prefix.is_empty());
+        self
+    }
+
+    /// Let session-scoped recall without a live vector stage return durable
+    /// global rows (`core` and `daily` rows saved without a session) alongside
+    /// the session's own rows. Off by default: keyword matching alone admits
+    /// loosely related global rows, so callers that turn this on should pair
+    /// it with a relevance gate on what they inject.
+    #[must_use]
+    pub fn with_keyword_global_reach(mut self, enabled: bool) -> Self {
+        self.keyword_global_reach = enabled;
+        self
+    }
+
+    /// Open and initialize a memory database using the canonical startup
+    /// sequence shared by all writable SQLite entry points.
+    pub(crate) fn open_and_initialize(
+        db_path: &Path,
+        open_timeout_secs: Option<u64>,
+    ) -> anyhow::Result<Connection> {
+        let _startup_guard = acquire_sqlite_startup_lock();
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let conn = Self::open_connection(db_path, open_timeout_secs)?;
+        conn.execute_batch(
+            // foreign_keys is OFF by default in SQLite and is a
+            // per-connection PRAGMA, so the multi-agent migration's
+            // `REFERENCES agents(id)` constraint would be unenforced
+            // without this. Set it before any writes flow through.
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous  = NORMAL;
+             PRAGMA mmap_size    = 8388608;
+             PRAGMA cache_size   = -2000;
+             PRAGMA temp_store   = MEMORY;",
+        )?;
+        Self::init_schema(&conn)?;
+        zeroclaw_config::schema::v2::migrate_sqlite_memory_to_v3(db_path, &conn)?;
+        Self::init_schema(&conn)?;
+        Ok(conn)
     }
 
     /// Open SQLite connection, optionally with a timeout (for locked/slow storage).
@@ -335,6 +360,20 @@ impl SqliteMemory {
             "tenant_id",
             "ALTER TABLE memories ADD COLUMN tenant_id TEXT;",
         )?;
+
+        // Private principal memory (RFC 7141): NULL marks the shared/legacy
+        // plane; an owned row is reachable only through the
+        // *_for_principal operations.
+        add_memories_column_if_missing(
+            conn,
+            "principal_id",
+            "ALTER TABLE memories ADD COLUMN principal_id TEXT;",
+        )?;
+        execute_batch_retry(
+            conn,
+            "CREATE INDEX IF NOT EXISTS idx_memories_principal ON memories(principal_id);",
+        )
+        .with_context(|| "SQLite init_schema failed: CREATE INDEX idx_memories_principal")?;
         execute_batch_retry(
             conn,
             "CREATE INDEX IF NOT EXISTS idx_memories_namespace_category ON memories(namespace, category);",
@@ -374,6 +413,64 @@ impl SqliteMemory {
             );
         }
 
+        Ok(())
+    }
+
+    fn scope_count(
+        conn: &Connection,
+        namespace: Option<&str>,
+        category: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let count = match (namespace, category) {
+            (Some(ns), Some(cat)) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND category = ?2 AND superseded_by IS NULL",
+                params![ns, cat],
+                |row| row.get::<_, u64>(0),
+            )?,
+            (Some(ns), None) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND superseded_by IS NULL",
+                params![ns],
+                |row| row.get::<_, u64>(0),
+            )?,
+            (None, Some(cat)) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE category = ?1 AND superseded_by IS NULL",
+                params![cat],
+                |row| row.get::<_, u64>(0),
+            )?,
+            (None, None) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE superseded_by IS NULL",
+                [],
+                |row| row.get::<_, u64>(0),
+            )?,
+        };
+        Ok(count)
+    }
+
+    // Count the final scope inside the same transaction as the upsert.
+    // The limit checks expect the number of *other* active entries, so an
+    // in-place update does not consume a second slot.
+    fn commit_store(
+        tx: rusqlite::Transaction<'_>,
+        policy: &PolicyEnforcer,
+        key: &str,
+        namespace: &str,
+        category: &str,
+    ) -> anyhow::Result<()> {
+        let others = |ns, cat| -> anyhow::Result<usize> {
+            let count = Self::scope_count(&tx, ns, cat)?;
+            Ok(usize::try_from(count.saturating_sub(1))?)
+        };
+        if policy.limits_namespaces() {
+            policy
+                .check_namespace_limit(others(Some(namespace), None)?)
+                .map_err(|e| e.store_error(key, namespace))?;
+        }
+        if policy.limits_categories() {
+            policy
+                .check_category_limit(others(None, Some(category))?)
+                .map_err(|e| e.store_error(key, namespace))?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -419,13 +516,28 @@ impl SqliteMemory {
         let tenant_id = options.tenant_id;
         let aid = agent_id.map(String::from);
 
+        let policy = PolicyEnforcer::current_store();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
             let now = Local::now().to_rfc3339();
             let cat = Self::category_to_str(&category);
             let id = Uuid::new_v4().to_string();
 
-            conn.execute(
+            // Shared-plane writes never touch a private row: the reserved
+            // physical-key prefix is refused outright. Keep superseded rows
+            // intact too: an update would rewrite history but remain hidden
+            // from recall. Check both conditions in the upsert itself.
+            if key.starts_with(Self::PRIVATE_KEY_PREFIX) {
+                anyhow::bail!(
+                    "memory keys beginning with {:?} are reserved for private principal memory",
+                    Self::PRIVATE_KEY_PREFIX
+                );
+            }
+            let tx = policy
+                .as_ref()
+                .map(|_| conn.unchecked_transaction())
+                .transpose()?;
+            let changed = conn.execute(
                 "INSERT INTO memories (
                     id, key, content, category, embedding, created_at, updated_at,
                     session_id, namespace, importance, agent_id, kind, pinned, tenant_id
@@ -445,7 +557,8 @@ impl SqliteMemory {
                     importance = excluded.importance,
                     kind = excluded.kind,
                     pinned = excluded.pinned,
-                    tenant_id = excluded.tenant_id",
+                    tenant_id = excluded.tenant_id
+                 WHERE memories.principal_id IS NULL AND memories.superseded_by IS NULL",
                 params![
                     id,
                     key,
@@ -463,6 +576,12 @@ impl SqliteMemory {
                     tenant_id
                 ],
             )?;
+            if changed == 0 {
+                anyhow::bail!("cannot overwrite a private or superseded memory; use a new key");
+            }
+            if let (Some(tx), Some(policy)) = (tx, policy) {
+                Self::commit_store(tx, &policy, &key, &ns, &cat)?;
+            }
             Ok(())
         })
         .await?
@@ -532,7 +651,7 @@ impl SqliteMemory {
 
     pub fn stored_embedding_identity(
         &self,
-    ) -> anyhow::Result<Option<super::embeddings::EmbeddingIdentity>> {
+    ) -> anyhow::Result<Option<zeroclaw_api::embedding::EmbeddingIdentity>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT key, value FROM memory_meta WHERE key IN \
@@ -554,7 +673,7 @@ impl SqliteMemory {
         }
         Ok(match (provider, model, dimensions) {
             (Some(provider), Some(model), Some(dimensions)) => {
-                Some(super::embeddings::EmbeddingIdentity {
+                Some(zeroclaw_api::embedding::EmbeddingIdentity {
                     provider,
                     model,
                     dimensions,
@@ -569,7 +688,7 @@ impl SqliteMemory {
     /// tracking, and after a match check confirms nothing changed.
     pub fn record_embedding_identity(
         &self,
-        identity: &super::embeddings::EmbeddingIdentity,
+        identity: &zeroclaw_api::embedding::EmbeddingIdentity,
     ) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
@@ -580,7 +699,7 @@ impl SqliteMemory {
 
     pub fn invalidate_embeddings_for_identity_change(
         &self,
-        new_identity: &super::embeddings::EmbeddingIdentity,
+        new_identity: &zeroclaw_api::embedding::EmbeddingIdentity,
     ) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
@@ -596,7 +715,7 @@ impl SqliteMemory {
 
     fn write_identity_rows(
         conn: &Connection,
-        identity: &super::embeddings::EmbeddingIdentity,
+        identity: &zeroclaw_api::embedding::EmbeddingIdentity,
     ) -> anyhow::Result<()> {
         let mut stmt =
             conn.prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES (?1, ?2)")?;
@@ -651,11 +770,16 @@ impl SqliteMemory {
         let bytes = vector::vec_to_bytes(&embedding);
 
         // Store in cache + LRU eviction (offloaded to blocking thread)
+        let current = self.embedder.clone();
         let conn = self.conn.clone();
-        #[allow(clippy::cast_possible_wrap)]
         let cache_max = self.cache_max as i64;
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
+            // Serialize with swap_embedder. A late result still belongs to its
+            // caller, but must never populate the new provider's cache.
+            if !Arc::ptr_eq(&current.read(), &embedder) {
+                return Ok(());
+            }
             conn.execute(
                 "INSERT OR REPLACE INTO embedding_cache (content_hash, embedding, created_at, accessed_at)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -766,9 +890,7 @@ impl SqliteMemory {
         }
 
         let _ = write!(sql, " ORDER BY score LIMIT ?{param_idx}");
-        #[allow(clippy::cast_possible_wrap)]
-        let limit_i64 = limit as i64;
-        param_values.push(Box::new(limit_i64));
+        param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(AsRef::as_ref).collect();
 
@@ -777,7 +899,6 @@ impl SqliteMemory {
             let id: String = row.get(0)?;
             let score: f64 = row.get(1)?;
             // BM25 returns negative scores (lower = better), negate for ranking
-            #[allow(clippy::cast_possible_truncation)]
             Ok((id, (-score) as f32))
         })?;
 
@@ -965,7 +1086,7 @@ impl SqliteMemory {
             let mut sql =
                 "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                  FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
-                 WHERE m.superseded_by IS NULL AND 1=1"
+                 WHERE m.superseded_by IS NULL AND m.principal_id IS NULL AND 1=1"
                     .to_string();
             let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
             let mut idx = 1;
@@ -986,14 +1107,14 @@ impl SqliteMemory {
                 idx += 1;
             }
             let _ = write!(sql, " ORDER BY m.updated_at DESC LIMIT ?{idx}");
-            #[allow(clippy::cast_possible_wrap)]
-            param_values.push(Box::new(limit as i64));
+            param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
 
             let mut stmt = conn.prepare(&sql)?;
             let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                 param_values.iter().map(AsRef::as_ref).collect();
             let rows = stmt.query_map(params_ref.as_slice(), |row| {
                 Ok(MemoryEntry {
+                    principal_id: None,
                     id: row.get(0)?,
                     key: row.get(1)?,
                     content: row.get(2)?,
@@ -1058,11 +1179,30 @@ impl SqliteMemory {
                 .collect());
         }
 
-        // Compute query embedding only when needed (skip for BM25-only mode)
-        let query_embedding = if self.search_mode == SearchMode::Bm25 {
-            None
-        } else {
-            self.get_or_compute_embedding(query).await?
+        // Compute query embedding only when needed (skip for BM25-only mode).
+        // In hybrid mode a failing embedder costs the vector stage, not the
+        // keyword results: recall carries on as BM25-only, the same path a
+        // deployment without an embedder takes.
+        let embedding_text =
+            super::embeddings::query_embedding_text(self.query_prefix.as_deref(), query);
+        let query_embedding = match self.search_mode {
+            SearchMode::Bm25 => None,
+            SearchMode::Embedding => self.get_or_compute_embedding(&embedding_text).await?,
+            SearchMode::Hybrid => match self.get_or_compute_embedding(&embedding_text).await {
+                Ok(embedding) => embedding,
+                Err(e) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error": format!("{e}"),
+                            })),
+                        "memory recall: query embedding failed; using keyword results only"
+                    );
+                    None
+                }
+            },
         };
 
         let conn = self.conn.clone();
@@ -1073,6 +1213,7 @@ impl SqliteMemory {
         let vector_weight = self.vector_weight;
         let keyword_weight = self.keyword_weight;
         let search_mode = self.search_mode.clone();
+        let keyword_global_reach = self.keyword_global_reach;
         let allowed = allowed_agent_ids;
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
@@ -1086,33 +1227,38 @@ impl SqliteMemory {
                 Some(allowed.as_slice())
             };
             // The vector stage is live only when an embedder produced a query
-            // vector; it selects the scoped FTS variant. The BM25-only path
-            // (stock `embedding_provider = "none"` => Noop embedder, and
-            // explicit `search_mode = "bm25"`) keeps its strict session filter.
+            // vector. Durable global rows reach a session-scoped recall when
+            // it is live, or on the BM25-only path (stock
+            // `embedding_provider = "none"` => Noop embedder, and explicit
+            // `search_mode = "bm25"`) when keyword reach is enabled; otherwise
+            // the BM25-only path keeps its strict session filter.
             let vector_live = query_embedding.is_some();
+            let global_reach = vector_live || keyword_global_reach;
+            // Runtime profiles use usize::MAX for unlimited recall.
+            let candidate_limit = limit.saturating_mul(2);
 
             // FTS5 BM25 keyword search (skip for embedding-only mode)
             let keyword_results = if search_mode == SearchMode::Embedding {
                 Vec::new()
             } else if let Some(agent_filter) = agent_filter {
-                if vector_live {
+                if global_reach {
                     Self::fts5_search_for_session_and_agents(
                         &conn,
                         &query,
-                        limit * 2,
+                        candidate_limit,
                         session_ref,
                         agent_filter,
                     )
                     .unwrap_or_default()
                 } else {
-                    Self::fts5_search_scoped(&conn, &query, limit * 2, None, Some(agent_filter))
+                    Self::fts5_search_scoped(&conn, &query, candidate_limit, None, Some(agent_filter))
                         .unwrap_or_default()
                 }
-            } else if vector_live {
-                Self::fts5_search_for_session(&conn, &query, limit * 2, session_ref)
+            } else if global_reach {
+                Self::fts5_search_for_session(&conn, &query, candidate_limit, session_ref)
                     .unwrap_or_default()
             } else {
-                Self::fts5_search(&conn, &query, limit * 2).unwrap_or_default()
+                Self::fts5_search(&conn, &query, candidate_limit).unwrap_or_default()
             };
 
             // Vector similarity search (skip for BM25-only mode)
@@ -1120,10 +1266,10 @@ impl SqliteMemory {
                 Vec::new()
             } else if let Some(ref qe) = query_embedding {
                 if let Some(agent_filter) = agent_filter {
-                    Self::vector_search_for_agents(&conn, qe, limit * 2, None, session_ref, agent_filter)
+                    Self::vector_search_for_agents(&conn, qe, candidate_limit, None, session_ref, agent_filter)
                         .unwrap_or_default()
                 } else {
-                    Self::vector_search(&conn, qe, limit * 2, None, session_ref).unwrap_or_default()
+                    Self::vector_search(&conn, qe, candidate_limit, None, session_ref).unwrap_or_default()
                 }
             } else {
                 Vec::new()
@@ -1170,23 +1316,16 @@ impl SqliteMemory {
             // instead of N round-trips (N+1 pattern).
             let mut results = Vec::new();
             if !merged.is_empty() {
-                let placeholders: String = (1..=merged.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!(
+                // Bind one JSON array so large result sets fit SQLite's parameter limit.
+                let ids: Vec<_> = merged.iter().map(|scored| scored.id.as_str()).collect();
+                let ids_json = serde_json::to_string(&ids)?;
+                let mut stmt = conn.prepare(
                     "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                      FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
-                     WHERE m.superseded_by IS NULL AND m.id IN ({placeholders})"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let id_params: Vec<Box<dyn rusqlite::types::ToSql>> = merged
-                    .iter()
-                    .map(|s| Box::new(s.id.clone()) as Box<dyn rusqlite::types::ToSql>)
-                    .collect();
-                let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                    id_params.iter().map(AsRef::as_ref).collect();
-                let rows = stmt.query_map(params_ref.as_slice(), |row| {
+                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL \
+                       AND m.id IN (SELECT value FROM json_each(?1))"
+                )?;
+                let rows = stmt.query_map([ids_json], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -1258,6 +1397,7 @@ impl SqliteMemory {
                                 continue;
                             }
                         let entry = MemoryEntry {
+                            principal_id: None,
                             id: scored.id.clone(),
                             key,
                             content,
@@ -1275,13 +1415,13 @@ impl SqliteMemory {
                             agent_id: aid,
                         };
                         // Session filter for the hybrid stage. With a live
-                        // vector stage, durable global rows are exempt so
-                        // they reach recall from any session, whichever
-                        // stage (vector or keyword) surfaced them; the
+                        // vector stage or keyword reach, durable global rows
+                        // are exempt so they reach recall from any session,
+                        // whichever stage surfaced them; otherwise the
                         // BM25-only path keeps the strict legacy filter.
                         if let Some(filter_sid) = session_ref
                             && entry.session_id.as_deref() != Some(filter_sid)
-                            && !(vector_live
+                            && !(global_reach
                                 && Self::is_durable_global_row(
                                     &entry.category,
                                     entry.session_id.as_deref(),
@@ -1349,7 +1489,7 @@ impl SqliteMemory {
                     let sql = format!(
                         "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
                          FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
-                         WHERE m.superseded_by IS NULL AND ({where_clause}){time_conditions}{agent_conditions}
+                         WHERE m.superseded_by IS NULL AND m.principal_id IS NULL AND ({where_clause}){time_conditions}{agent_conditions}
                          ORDER BY m.updated_at DESC
                          LIMIT ?{param_idx}"
                     );
@@ -1370,12 +1510,12 @@ impl SqliteMemory {
                             param_values.push(Box::new(agent_id.clone()));
                         }
                     }
-                    #[allow(clippy::cast_possible_wrap)]
-                    param_values.push(Box::new(sql_limit as i64));
+                    param_values.push(Box::new(i64::try_from(sql_limit).unwrap_or(i64::MAX)));
                     let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                         param_values.iter().map(AsRef::as_ref).collect();
                     let rows = stmt.query_map(params_ref.as_slice(), |row| {
                         Ok(MemoryEntry {
+                            principal_id: None,
                             id: row.get(0)?,
                             key: row.get(1)?,
                             content: row.get(2)?,
@@ -1427,13 +1567,16 @@ impl SqliteMemory {
     /// holders observe the new embedder on their next embed without rebuilding
     /// the handle.
     pub(crate) fn swap_embedder(&self, embedder: Arc<dyn EmbeddingProvider>) {
+        // Publish the new provider and invalidate old entries under the same
+        // connection lock used by cache reads and writes.
+        let conn = self.conn.lock();
         *self.embedder.write() = embedder;
         // `embedding_cache` is keyed by content hash only, so every cached
         // vector belongs to the *previous* provider/model/dimensions. Drop the
         // cache on swap so the next embed goes through the new embedder instead
         // of returning a stale vector. Best-effort - a cache-clear failure must
         // not block the swap.
-        if let Err(e) = self.conn.lock().execute("DELETE FROM embedding_cache", []) {
+        if let Err(e) = conn.execute("DELETE FROM embedding_cache", []) {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -1449,6 +1592,141 @@ impl SqliteMemory {
     /// took effect after a `config/set` provider-profile change.
     pub fn embedder_dimensions(&self) -> usize {
         self.embedder.read().dimensions()
+    }
+}
+
+impl SqliteMemory {
+    /// The physical-key prefix of a private-plane row: the owner, namespace
+    /// and tenant of its scope. The composite `UNIQUE (agent_id, key)` table
+    /// constraint predates the principal dimension, so private rows encode
+    /// every non-agent scope dimension in their physical key; that is what
+    /// makes a conflict mean "this scope's own row" and nothing else. The
+    /// `principal_id`, `namespace` and `tenant_id` COLUMNS remain the
+    /// authoritative predicates on every private-plane statement, and
+    /// legacy-plane statements filter `principal_id IS NULL`, so the prefix
+    /// is storage layout, not an authorization mechanism.
+    ///
+    /// The encoding is length-prefixed (`<byte-len>:<bytes>` per segment) so
+    /// the mapping from (owner, namespace, tenant, key) to physical key is
+    /// injective: no choice of colon-bearing owner/namespace/tenant/key can
+    /// produce the same string as a different tuple, and an absent tenant
+    /// (`None`, encoded as `-`) is distinct from an empty one (`Some("")`,
+    /// encoded as `0:`). Without this a colliding physical key would let one
+    /// scope's upsert silently move or overwrite another scope's row.
+    fn encode_segment(out: &mut String, seg: &str) {
+        // Length in bytes, a colon, then the raw bytes. Because the length is
+        // an unambiguous prefix, the reader knows exactly where the segment
+        // ends regardless of any colons the segment itself contains.
+        out.push_str(&seg.len().to_string());
+        out.push(':');
+        out.push_str(seg);
+    }
+
+    fn principal_physical_prefix(scope: &PrincipalScope) -> String {
+        // `p|` marks the private plane; each dimension is length-prefixed.
+        // Tenant distinguishes absent (`-`) from present (`t` + segment) so
+        // `None` and `Some("")` never collide.
+        let mut prefix = String::from("p|");
+        Self::encode_segment(&mut prefix, &scope.principal_id);
+        Self::encode_segment(&mut prefix, Self::scope_namespace(scope));
+        match scope.tenant_id.as_deref() {
+            None => prefix.push('-'),
+            Some(tenant) => {
+                prefix.push('t');
+                Self::encode_segment(&mut prefix, tenant);
+            }
+        }
+        prefix.push('|');
+        prefix
+    }
+
+    /// Physical storage key for a private-plane row.
+    fn principal_physical_key(scope: &PrincipalScope, key: &str) -> String {
+        format!("{}{key}", Self::principal_physical_prefix(scope))
+    }
+
+    /// Restore the caller-visible key from a private-plane row.
+    fn strip_principal_prefix(scope: &PrincipalScope, physical_key: &str) -> String {
+        physical_key
+            .strip_prefix(&Self::principal_physical_prefix(scope))
+            .unwrap_or(physical_key)
+            .to_string()
+    }
+
+    /// The reserved prefix of private-plane physical keys. Shared-plane
+    /// writes refuse it outright so a shared caller can never name a private
+    /// row's physical key.
+    const PRIVATE_KEY_PREFIX: &'static str = "p|";
+
+    /// The agent alias a scope resolves to (`None` = the default agent).
+    fn scope_agent_alias(scope: &PrincipalScope) -> &str {
+        scope.agent_alias.as_deref().unwrap_or("default")
+    }
+
+    /// The namespace a scope resolves to (`None` = the default namespace).
+    fn scope_namespace(scope: &PrincipalScope) -> &str {
+        scope.namespace.as_deref().unwrap_or("default")
+    }
+
+    /// SQL predicate binding every scope dimension of a private-plane row:
+    /// owner, agent, namespace and tenant, in that parameter order starting
+    /// at `first_idx`. `prefix` is the table alias (`"m."`) or `""`. Returns
+    /// the fragment (leading ` AND `) and its parameters.
+    fn scope_predicate(
+        scope: &PrincipalScope,
+        prefix: &str,
+        first_idx: usize,
+    ) -> (String, Vec<Box<dyn rusqlite::types::ToSql>>) {
+        let p = first_idx;
+        let fragment = format!(
+            " AND {prefix}principal_id = ?{p} \
+             AND {prefix}agent_id = (SELECT id FROM agents WHERE alias = ?{a} LIMIT 1) \
+             AND {prefix}namespace = ?{n} \
+             AND {prefix}tenant_id IS ?{t}",
+            a = p + 1,
+            n = p + 2,
+            t = p + 3,
+        );
+        let params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![
+            Box::new(scope.principal_id.clone()),
+            Box::new(Self::scope_agent_alias(scope).to_string()),
+            Box::new(Self::scope_namespace(scope).to_string()),
+            Box::new(scope.tenant_id.clone()),
+        ];
+        (fragment, params)
+    }
+
+    /// The private-plane SELECT column list shared by every private read.
+    const PRIVATE_COLUMNS: &'static str = "m.id, m.key, m.content, m.category, m.created_at, m.session_id, \
+         m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, \
+         a.alias, m.agent_id, m.tenant_id";
+
+    /// Map one private-plane row: owner set, key as the caller sees it.
+    fn private_row(
+        row: &rusqlite::Row<'_>,
+        scope: &PrincipalScope,
+    ) -> rusqlite::Result<MemoryEntry> {
+        let physical_key: String = row.get(1)?;
+        Ok(MemoryEntry {
+            principal_id: Some(scope.principal_id.clone()),
+            id: row.get(0)?,
+            key: Self::strip_principal_prefix(scope, &physical_key),
+            content: row.get(2)?,
+            category: Self::str_to_category(&row.get::<_, String>(3)?),
+            timestamp: row.get(4)?,
+            session_id: row.get(5)?,
+            score: None,
+            namespace: row
+                .get::<_, Option<String>>(6)?
+                .unwrap_or_else(|| "default".into()),
+            importance: row.get(7)?,
+            superseded_by: row.get(8)?,
+            kind: Self::decode_kind(row.get(9)?),
+            pinned: row.get::<_, i64>(10)? != 0,
+            tenant_id: row.get(13)?,
+            agent_alias: row.get(11)?,
+            agent_id: row.get(12)?,
+        })
     }
 }
 
@@ -1469,7 +1747,7 @@ impl Memory for SqliteMemory {
         // provider state is duplicated into a separate cache — the endpoint/key
         // come from the canonical config via the runtime resolver.
         let embedder: Arc<dyn EmbeddingProvider> =
-            Arc::from(super::embeddings::create_embedding_provider(
+            Arc::from(zeroclaw_providers::embedding::create_embedding_provider(
                 model_provider,
                 api_key,
                 model,
@@ -1514,11 +1792,12 @@ impl Memory for SqliteMemory {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                  FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
-                 WHERE m.key = ?1",
+                 WHERE m.key = ?1 AND m.principal_id IS NULL",
             )?;
 
             let mut rows = stmt.query_map(params![key], |row| {
                 Ok(MemoryEntry {
+                    principal_id: None,
                     id: row.get(0)?,
                     key: row.get(1)?,
                     content: row.get(2)?,
@@ -1559,11 +1838,12 @@ impl Memory for SqliteMemory {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                  FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
-                 WHERE m.key = ?1 AND m.agent_id = ?2",
+                 WHERE m.key = ?1 AND m.agent_id = ?2 AND m.principal_id IS NULL",
             )?;
 
             let mut rows = stmt.query_map(params![key, agent_id], |row| {
                 Ok(MemoryEntry {
+                    principal_id: None,
                     id: row.get(0)?,
                     key: row.get(1)?,
                     content: row.get(2)?,
@@ -1595,19 +1875,16 @@ impl Memory for SqliteMemory {
         category: Option<&MemoryCategory>,
         session_id: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        const DEFAULT_LIST_LIMIT: i64 = 1000;
-
         let conn = self.conn.clone();
-        let category = category.cloned();
+        let category = category.map(Self::category_to_str);
         let sid = session_id.map(String::from);
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
             let conn = conn.lock();
-            let session_ref = sid.as_deref();
-            let mut results = Vec::new();
 
             let row_mapper = |row: &rusqlite::Row| -> rusqlite::Result<MemoryEntry> {
                 Ok(MemoryEntry {
+                    principal_id: None,
                     id: row.get(0)?,
                     key: row.get(1)?,
                     content: row.get(2)?,
@@ -1626,40 +1903,26 @@ impl Memory for SqliteMemory {
                 })
             };
 
-            if let Some(ref cat) = category {
-                let cat_str = Self::category_to_str(cat);
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
-                     FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
-                     WHERE m.superseded_by IS NULL AND m.category = ?1 ORDER BY m.updated_at DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![cat_str, DEFAULT_LIST_LIMIT], row_mapper)?;
-                for row in rows {
-                    let entry = row?;
-                    if let Some(sid) = session_ref
-                        && entry.session_id.as_deref() != Some(sid) {
-                            continue;
-                        }
-                    results.push(entry);
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
-                     FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
-                     WHERE m.superseded_by IS NULL ORDER BY m.updated_at DESC LIMIT ?1",
-                )?;
-                let rows = stmt.query_map(params![DEFAULT_LIST_LIMIT], row_mapper)?;
-                for row in rows {
-                    let entry = row?;
-                    if let Some(sid) = session_ref
-                        && entry.session_id.as_deref() != Some(sid) {
-                            continue;
-                        }
-                    results.push(entry);
-                }
+            // List callers page, export or delete from the complete matching set.
+            let mut sql = String::from(
+                "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
+                 FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
+                 WHERE m.superseded_by IS NULL AND m.principal_id IS NULL",
+            );
+            let mut filters = Vec::new();
+            if let Some(cat) = category {
+                sql.push_str(" AND m.category = ?");
+                filters.push(cat);
             }
+            if let Some(sid) = sid {
+                sql.push_str(" AND m.session_id = ?");
+                filters.push(sid);
+            }
+            sql.push_str(" ORDER BY m.updated_at DESC");
 
-            Ok(results)
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(filters), row_mapper)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?
     }
@@ -1670,7 +1933,10 @@ impl Memory for SqliteMemory {
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             let conn = conn.lock();
-            let affected = conn.execute("DELETE FROM memories WHERE key = ?1", params![key])?;
+            let affected = conn.execute(
+                "DELETE FROM memories WHERE key = ?1 AND principal_id IS NULL",
+                params![key],
+            )?;
             Ok(affected > 0)
         })
         .await?
@@ -1684,13 +1950,413 @@ impl Memory for SqliteMemory {
         tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             let conn = conn.lock();
             let affected = conn.execute(
-                "DELETE FROM memories WHERE key = ?1 AND agent_id = ?2",
+                "DELETE FROM memories WHERE key = ?1 AND agent_id = ?2 AND principal_id IS NULL",
                 params![key, agent_id],
             )?;
             Ok(affected > 0)
         })
         .await?
     }
+
+    async fn store_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn.clone();
+        let physical_key = Self::principal_physical_key(scope, key);
+        let principal = scope.principal_id.clone();
+        let agent_alias = Self::scope_agent_alias(scope).to_string();
+        let namespace = Self::scope_namespace(scope).to_string();
+        let tenant_id = scope.tenant_id.clone();
+        let visible_key = key.to_string();
+        let content = content.to_string();
+        let sid = session_id.map(String::from);
+
+        let policy = PolicyEnforcer::current_store();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let conn = conn.lock();
+            let now = Local::now().to_rfc3339();
+            let cat = Self::category_to_str(&category);
+            let id = Uuid::new_v4().to_string();
+            // The scope's agent must exist as a row: a principal permitted
+            // only a non-default agent stores under that agent from the
+            // first write, the same way the shared plane ensures aliases.
+            zeroclaw_config::schema::v2::sqlite_ensure_agent_uuid(&conn, &agent_alias)?;
+            // Every scope dimension travels in the statement that stores the
+            // row (atomic predicate). The physical key is an injective encoding
+            // of (owner, namespace, tenant, key), so a conflict on the
+            // UNIQUE(agent_id, key) constraint is this exact scope's own row.
+            // The UPDATE is nonetheless guarded on the full scope — owner AND
+            // namespace AND tenant of the existing row must match the incoming
+            // one — so that even a hypothetical key collision can never
+            // silently move or overwrite a row that belongs to a different
+            // scope dimension: the guard fails the update to zero rows and the
+            // write is refused rather than reported as stored. `IS` is used
+            // throughout so a NULL tenant compares equal to a NULL tenant.
+            let tx = policy
+                .as_ref()
+                .map(|_| conn.unchecked_transaction())
+                .transpose()?;
+            let changed = conn.execute(
+                "INSERT INTO memories (
+                    id, key, content, category, created_at, updated_at,
+                    session_id, namespace, importance, agent_id, tenant_id, principal_id
+                 )
+                 VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.5,
+                    (SELECT id FROM agents WHERE alias = ?9 LIMIT 1),
+                    ?10, ?11
+                 )
+                 ON CONFLICT(agent_id, key) DO UPDATE SET
+                    content = excluded.content,
+                    category = excluded.category,
+                    updated_at = excluded.updated_at,
+                    session_id = excluded.session_id,
+                    namespace = excluded.namespace,
+                    tenant_id = excluded.tenant_id
+                 WHERE memories.principal_id IS excluded.principal_id
+                   AND memories.namespace IS excluded.namespace
+                   AND memories.tenant_id IS excluded.tenant_id",
+                params![
+                    id,
+                    physical_key,
+                    content,
+                    cat,
+                    now,
+                    now,
+                    sid,
+                    namespace,
+                    agent_alias,
+                    tenant_id,
+                    principal
+                ],
+            )?;
+            if changed == 0 {
+                anyhow::bail!(
+                    "memory key {visible_key:?} is held by another plane under agent \
+                     {agent_alias:?}; the private plane cannot overwrite it"
+                );
+            }
+            if let (Some(tx), Some(policy)) = (tx, policy) {
+                Self::commit_store(tx, &policy, &visible_key, &namespace, &cat)?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn recall_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let conn = self.conn.clone();
+        let scope = scope.clone();
+        let query = query.to_string();
+        let sid = session_id.map(String::from);
+        let since_owned = since.map(String::from);
+        let until_owned = until.map(String::from);
+
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
+            let conn = conn.lock();
+            // Keyword/time recall over the private plane only. The
+            // embedding/rerank pipeline stays on the shared plane; private
+            // rows are operator-curated notes reached over RPC.
+            let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "m.", 1);
+            let mut sql = format!(
+                "SELECT {} FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
+                 WHERE m.superseded_by IS NULL{scope_sql}",
+                Self::PRIVATE_COLUMNS
+            );
+            let mut idx = param_values.len() + 1;
+            let trimmed = query.trim();
+            if !(trimmed.is_empty() || trimmed == "*") {
+                let _ = write!(sql, " AND m.content LIKE ?{idx} ESCAPE '\\'");
+                let escaped = trimmed
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                param_values.push(Box::new(format!("%{escaped}%")));
+                idx += 1;
+            }
+            if let Some(sid) = sid.as_deref() {
+                let _ = write!(sql, " AND m.session_id = ?{idx}");
+                param_values.push(Box::new(sid.to_string()));
+                idx += 1;
+            }
+            if let Some(since) = since_owned.as_deref() {
+                let _ = write!(sql, " AND m.created_at >= ?{idx}");
+                param_values.push(Box::new(since.to_string()));
+                idx += 1;
+            }
+            if let Some(until) = until_owned.as_deref() {
+                let _ = write!(sql, " AND m.created_at <= ?{idx}");
+                param_values.push(Box::new(until.to_string()));
+                idx += 1;
+            }
+            let _ = write!(sql, " ORDER BY m.updated_at DESC LIMIT ?{idx}");
+            param_values.push(Box::new(limit as i64));
+
+            let mut stmt = conn.prepare(&sql)?;
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
+                .iter()
+                .map(std::convert::AsRef::as_ref)
+                .collect();
+            let rows =
+                stmt.query_map(params_ref.as_slice(), |row| Self::private_row(row, &scope))?;
+            let mut results = Vec::new();
+            for row in rows {
+                results.push(row?);
+            }
+            Ok(results)
+        })
+        .await?
+    }
+
+    async fn list_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        category: Option<&MemoryCategory>,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let conn = self.conn.clone();
+        let scope = scope.clone();
+        let category = category.map(Self::category_to_str);
+        let sid = session_id.map(String::from);
+
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
+            let conn = conn.lock();
+            // The category predicate is applied in SQL, before the limit,
+            // and compared on the stored string so `core` and `Core` are the
+            // same category whichever spelling the caller used.
+            let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "m.", 1);
+            let mut sql = format!(
+                "SELECT {} FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
+                 WHERE m.superseded_by IS NULL{scope_sql}",
+                Self::PRIVATE_COLUMNS
+            );
+            let mut idx = param_values.len() + 1;
+            if let Some(cat) = category {
+                let _ = write!(sql, " AND m.category = ?{idx}");
+                param_values.push(Box::new(cat));
+                idx += 1;
+            }
+            if let Some(sid) = sid {
+                let _ = write!(sql, " AND m.session_id = ?{idx}");
+                param_values.push(Box::new(sid));
+            }
+            sql.push_str(" ORDER BY m.updated_at DESC");
+            let mut stmt = conn.prepare(&sql)?;
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
+                .iter()
+                .map(std::convert::AsRef::as_ref)
+                .collect();
+            let rows =
+                stmt.query_map(params_ref.as_slice(), |row| Self::private_row(row, &scope))?;
+            let mut results = Vec::new();
+            for row in rows {
+                results.push(row?);
+            }
+            Ok(results)
+        })
+        .await?
+    }
+
+    async fn get_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        key: &str,
+    ) -> anyhow::Result<Option<MemoryEntry>> {
+        let conn = self.conn.clone();
+        let scope = scope.clone();
+        let physical_key = Self::principal_physical_key(&scope, key);
+
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<MemoryEntry>> {
+            let conn = conn.lock();
+            let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "m.", 2);
+            let sql = format!(
+                "SELECT {} FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
+                 WHERE m.key = ?1{scope_sql}",
+                Self::PRIVATE_COLUMNS
+            );
+            param_values.insert(0, Box::new(physical_key));
+            let mut stmt = conn.prepare(&sql)?;
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
+                .iter()
+                .map(std::convert::AsRef::as_ref)
+                .collect();
+            let mut rows =
+                stmt.query_map(params_ref.as_slice(), |row| Self::private_row(row, &scope))?;
+            // Absence and a decoding failure are different answers.
+            match rows.next() {
+                Some(Ok(entry)) => Ok(Some(entry)),
+                Some(Err(e)) => Err(e.into()),
+                None => Ok(None),
+            }
+        })
+        .await?
+    }
+
+    async fn forget_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        key: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn.clone();
+        let scope = scope.clone();
+        let physical_key = Self::principal_physical_key(&scope, key);
+
+        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            let conn = conn.lock();
+            // Ownership predicate and delete are one statement.
+            let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "", 2);
+            let sql = format!("DELETE FROM memories WHERE key = ?1{scope_sql}");
+            param_values.insert(0, Box::new(physical_key));
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
+                .iter()
+                .map(std::convert::AsRef::as_ref)
+                .collect();
+            let affected = conn.execute(&sql, params_ref.as_slice())?;
+            Ok(affected > 0)
+        })
+        .await?
+    }
+
+    async fn count_for_principal(&self, scope: &PrincipalScope) -> anyhow::Result<usize> {
+        let conn = self.conn.clone();
+        let scope = scope.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+            let conn = conn.lock();
+            let (scope_sql, param_values) = Self::scope_predicate(&scope, "", 1);
+            let sql =
+                format!("SELECT COUNT(*) FROM memories WHERE superseded_by IS NULL{scope_sql}");
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
+                .iter()
+                .map(std::convert::AsRef::as_ref)
+                .collect();
+            let count: i64 = conn.query_row(&sql, params_ref.as_slice(), |row| row.get(0))?;
+            Ok(count as usize)
+        })
+        .await?
+    }
+
+    async fn export_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        filter: &ExportFilter,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let conn = self.conn.clone();
+        let scope = scope.clone();
+        let filter = filter.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
+            let conn = conn.lock();
+            // The scope already fixes the namespace; the filter's namespace,
+            // if any, must agree or nothing matches.
+            let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "m.", 1);
+            let mut sql = format!(
+                "SELECT {} FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
+                 WHERE 1=1{scope_sql}",
+                Self::PRIVATE_COLUMNS
+            );
+            let mut idx = param_values.len() + 1;
+            if let Some(ref ns) = filter.namespace {
+                let _ = write!(sql, " AND m.namespace = ?{idx}");
+                param_values.push(Box::new(ns.clone()));
+                idx += 1;
+            }
+            if let Some(ref sid) = filter.session_id {
+                let _ = write!(sql, " AND m.session_id = ?{idx}");
+                param_values.push(Box::new(sid.clone()));
+                idx += 1;
+            }
+            if let Some(ref cat) = filter.category {
+                let _ = write!(sql, " AND m.category = ?{idx}");
+                param_values.push(Box::new(Self::category_to_str(cat)));
+                idx += 1;
+            }
+            if let Some(ref since) = filter.since {
+                let _ = write!(sql, " AND m.created_at >= ?{idx}");
+                param_values.push(Box::new(since.clone()));
+                idx += 1;
+            }
+            if let Some(ref until) = filter.until {
+                let _ = write!(sql, " AND m.created_at <= ?{idx}");
+                param_values.push(Box::new(until.clone()));
+            }
+            sql.push_str(" ORDER BY m.created_at ASC");
+            let mut stmt = conn.prepare(&sql)?;
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
+                .iter()
+                .map(std::convert::AsRef::as_ref)
+                .collect();
+            let rows =
+                stmt.query_map(params_ref.as_slice(), |row| Self::private_row(row, &scope))?;
+            let mut results = Vec::new();
+            for row in rows {
+                results.push(row?);
+            }
+            Ok(results)
+        })
+        .await?
+    }
+
+    async fn purge_namespace_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        namespace: &str,
+    ) -> anyhow::Result<usize> {
+        let conn = self.conn.clone();
+        // The purged namespace is the one named, within the scope's owner,
+        // agent and tenant.
+        let scope = scope.clone().with_namespace(Some(namespace.to_string()));
+        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+            let conn = conn.lock();
+            let (scope_sql, param_values) = Self::scope_predicate(&scope, "", 1);
+            let sql = format!("DELETE FROM memories WHERE 1=1{scope_sql}");
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
+                .iter()
+                .map(std::convert::AsRef::as_ref)
+                .collect();
+            Ok(conn.execute(&sql, params_ref.as_slice())?)
+        })
+        .await?
+    }
+
+    async fn purge_session_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        session_id: &str,
+    ) -> anyhow::Result<usize> {
+        let conn = self.conn.clone();
+        let scope = scope.clone();
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+            let conn = conn.lock();
+            let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "", 2);
+            let sql = format!("DELETE FROM memories WHERE session_id = ?1{scope_sql}");
+            param_values.insert(0, Box::new(session_id));
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
+                .iter()
+                .map(std::convert::AsRef::as_ref)
+                .collect();
+            Ok(conn.execute(&sql, params_ref.as_slice())?)
+        })
+        .await?
+    }
+
+    // The legacy bulk deletes act on the SHARED plane only (`principal_id
+    // IS NULL`): a handle without principal context can never reach a
+    // private row, whatever session, namespace or agent it names. Private
+    // rows are purged through the `*_for_principal` forms, whose DELETE
+    // carries the owner.
 
     async fn purge_namespace(&self, namespace: &str) -> anyhow::Result<usize> {
         let conn = self.conn.clone();
@@ -1699,10 +2365,9 @@ impl Memory for SqliteMemory {
         tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
             let conn = conn.lock();
             let affected = conn.execute(
-                "DELETE FROM memories WHERE namespace = ?1",
+                "DELETE FROM memories WHERE namespace = ?1 AND principal_id IS NULL",
                 params![namespace],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -1715,10 +2380,9 @@ impl Memory for SqliteMemory {
         tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
             let conn = conn.lock();
             let affected = conn.execute(
-                "DELETE FROM memories WHERE session_id = ?1",
+                "DELETE FROM memories WHERE session_id = ?1 AND principal_id IS NULL",
                 params![session_id],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -1736,10 +2400,10 @@ impl Memory for SqliteMemory {
         tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
             let conn = conn.lock();
             let affected = conn.execute(
-                "DELETE FROM memories WHERE session_id = ?1 AND agent_id = ?2",
+                "DELETE FROM memories WHERE session_id = ?1 AND agent_id = ?2 \
+                 AND principal_id IS NULL",
                 params![session_id, agent_id],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -1752,10 +2416,10 @@ impl Memory for SqliteMemory {
         tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
             let conn = conn.lock();
             let affected = conn.execute(
-                "DELETE FROM memories WHERE agent_id = (SELECT id FROM agents WHERE alias = ?1 LIMIT 1)",
+                "DELETE FROM memories WHERE agent_id = (SELECT id FROM agents WHERE alias = ?1 LIMIT 1) \
+                 AND principal_id IS NULL",
                 params![agent_alias],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -1797,7 +2461,6 @@ impl Memory for SqliteMemory {
                 "UPDATE agents SET alias = ?2 WHERE alias = ?1",
                 params![from, to],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -1818,7 +2481,6 @@ impl Memory for SqliteMemory {
                 params![agent_alias],
                 |row| row.get(0),
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(count as usize)
         })
         .await?
@@ -1831,7 +2493,6 @@ impl Memory for SqliteMemory {
             let conn = conn.lock();
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(count as usize)
         })
         .await?
@@ -1874,21 +2535,35 @@ impl Memory for SqliteMemory {
         .await??;
 
         let mut count = 0;
-        for (id, content) in &entries {
-            if let Ok(Some(emb)) = self.get_or_compute_embedding(content).await {
+        for (id, content) in entries {
+            let embedding = match self.get_or_compute_embedding(&content).await {
+                Ok(embedding) => embedding,
+                Err(_) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error_key": "memory.reindex_embedding_failed",
+                                "memory_id": id,
+                            })),
+                        "memory reindex: embedding failed; leaving row without a vector for retry"
+                    );
+                    continue;
+                }
+            };
+            if let Some(emb) = embedding {
                 let bytes = vector::vec_to_bytes(&emb);
                 let conn = self.conn.clone();
-                let id = id.clone();
-                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let conn = conn.lock();
-                    conn.execute(
-                        "UPDATE memories SET embedding = ?1 WHERE id = ?2",
-                        params![bytes, id],
-                    )?;
-                    Ok(())
+                // The row may have been edited or filled while inference was in flight.
+                count += tokio::task::spawn_blocking(move || {
+                    conn.lock().execute(
+                        "UPDATE memories SET embedding = ?1
+                         WHERE id = ?2 AND content = ?3 AND embedding IS NULL",
+                        params![bytes, id, content],
+                    )
                 })
                 .await??;
-                count += 1;
             }
         }
 
@@ -1901,10 +2576,12 @@ impl Memory for SqliteMemory {
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
             let conn = conn.lock();
+            // Ordinary exports are the shared plane's. Private rows leave
+            // storage only through `export_for_principal`, owner attached.
             let mut sql =
                 "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                  FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
-                 WHERE 1=1"
+                 WHERE m.principal_id IS NULL"
                     .to_string();
             let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
             let mut idx = 1;
@@ -1941,6 +2618,7 @@ impl Memory for SqliteMemory {
                 param_values.iter().map(AsRef::as_ref).collect();
             let rows = stmt.query_map(params_ref.as_slice(), |row| {
                 Ok(MemoryEntry {
+                    principal_id: None,
                     id: row.get(0)?,
                     key: row.get(1)?,
                     content: row.get(2)?,
@@ -1978,10 +2656,12 @@ impl Memory for SqliteMemory {
                 "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                  FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
                  WHERE m.agent_id = (SELECT id FROM agents WHERE alias = ?1 LIMIT 1) \
+                 AND m.principal_id IS NULL \
                  ORDER BY m.created_at ASC",
             )?;
             let rows = stmt.query_map(params![agent_alias], |row| {
                 Ok(MemoryEntry {
+                    principal_id: None,
                     id: row.get(0)?,
                     key: row.get(1)?,
                     content: row.get(2)?,
@@ -2105,6 +2785,48 @@ impl Memory for SqliteMemory {
         .await
     }
 
+    async fn supersede_for_agent(
+        &self,
+        superseded_ids: &[String],
+        replacement: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<()> {
+        if superseded_ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.clone();
+        let ids = superseded_ids.to_vec();
+        let replacement = replacement.to_owned();
+        let agent_id = agent_id.to_owned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut conn = conn.lock();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // query_one also rejects a key which is another owned row's ID.
+            let winner: String = tx
+                .query_one(
+                    "SELECT id FROM memories WHERE agent_id = ?1 AND principal_id IS NULL
+                 AND superseded_by IS NULL AND (id = ?2 OR key = ?2)",
+                    params![agent_id, replacement],
+                    |row| row.get(0),
+                )
+                .context("expected one active replacement in the agent's shared memory")?;
+            for id in ids {
+                let changed = tx.execute(
+                    "UPDATE memories SET superseded_by = ?1 WHERE id = ?2 AND id != ?1
+                     AND agent_id = ?3 AND principal_id IS NULL AND superseded_by IS NULL",
+                    params![winner, id, agent_id],
+                )?;
+                anyhow::ensure!(
+                    changed == 1,
+                    "expected a distinct active predecessor in the agent's shared memory"
+                );
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?
+    }
+
     async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
         let conn = self.conn.clone();
         let ids = superseded_ids.to_vec();
@@ -2126,29 +2848,7 @@ impl Memory for SqliteMemory {
         let category = category.map(Self::category_to_str);
         tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
             let conn = conn.lock();
-            let count = match (namespace, category) {
-                (Some(ns), Some(cat)) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND category = ?2 AND superseded_by IS NULL",
-                    params![ns, cat],
-                    |row| row.get::<_, u64>(0),
-                )?,
-                (Some(ns), None) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND superseded_by IS NULL",
-                    params![ns],
-                    |row| row.get::<_, u64>(0),
-                )?,
-                (None, Some(cat)) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE category = ?1 AND superseded_by IS NULL",
-                    params![cat],
-                    |row| row.get::<_, u64>(0),
-                )?,
-                (None, None) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE superseded_by IS NULL",
-                    [],
-                    |row| row.get::<_, u64>(0),
-                )?,
-            };
-            Ok(count)
+            Self::scope_count(&conn, namespace.as_deref(), category.as_deref())
         })
         .await?
     }
@@ -2170,8 +2870,9 @@ impl Memory for SqliteMemory {
                 [],
                 |row| row.get::<_, u64>(0),
             )?;
+            // Match byte budgeting: SQLite length(TEXT) counts characters.
             let bytes = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM memories",
+                "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) FROM memories",
                 [],
                 |row| row.get::<_, u64>(0),
             )?;
@@ -2239,6 +2940,462 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mem = SqliteMemory::new("test", tmp.path()).unwrap();
         (tmp, mem)
+    }
+
+    #[tokio::test]
+    async fn private_plane_is_isolated_per_principal_and_from_legacy() {
+        let (_tmp, mem) = temp_sqlite();
+        // Shared-plane row and two principals' private rows under one key.
+        mem.store("note", "shared", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store_for_principal(
+            &PrincipalScope::new("user:alice"),
+            "note",
+            "alice-private",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+        mem.store_for_principal(
+            &PrincipalScope::new("user:bob"),
+            "note",
+            "bob-private",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Each principal reads only their own row, under the caller key.
+        let a = mem
+            .get_for_principal(&PrincipalScope::new("user:alice"), "note")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.content, "alice-private");
+        assert_eq!(a.key, "note");
+        assert_eq!(a.principal_id.as_deref(), Some("user:alice"));
+        let b = mem
+            .get_for_principal(&PrincipalScope::new("user:bob"), "note")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.content, "bob-private");
+
+        // The legacy plane never sees private rows...
+        let shared = mem.get("note").await.unwrap().unwrap();
+        assert_eq!(shared.content, "shared");
+        let listed = mem.list(None, None).await.unwrap();
+        assert!(
+            listed.iter().all(|e| e.principal_id.is_none()),
+            "legacy list must exclude private rows: {listed:?}"
+        );
+        let recalled = mem.recall("private", 10, None, None, None).await.unwrap();
+        assert!(
+            recalled.is_empty(),
+            "legacy recall must exclude private rows: {recalled:?}"
+        );
+
+        // ...and private recall sees only the caller's plane.
+        let alices = mem
+            .recall_for_principal(
+                &PrincipalScope::new("user:alice"),
+                "private",
+                10,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(alices.len(), 1);
+        assert_eq!(alices[0].content, "alice-private");
+        let alices = mem
+            .list_for_principal(&PrincipalScope::new("user:alice"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(alices.len(), 1);
+    }
+
+    /// The `UNIQUE (agent_id, key)` constraint knows nothing about planes, so
+    /// both upsert directions are owner-guarded: a shared write can neither
+    /// name a private physical key nor update a private row, and a private
+    /// write never converts a shared row that carries its physical key.
+    #[tokio::test]
+    async fn plane_boundaries_hold_in_both_upsert_directions() {
+        let (_tmp, mem) = temp_sqlite();
+        let alice = PrincipalScope::new("user:alice");
+        mem.store_for_principal(&alice, "note", "alice-private", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+
+        // Shared plane -> private row: the reserved prefix is refused before
+        // any statement runs, so the private row and its owner are untouched.
+        // The physical key is the exact injective encoding of alice's `note`.
+        let alice_physical = SqliteMemory::principal_physical_key(&alice, "note");
+        assert!(
+            alice_physical.starts_with("p|"),
+            "private keys carry the reserved marker: {alice_physical}"
+        );
+        let err = mem
+            .store(&alice_physical, "hijack", MemoryCategory::Core, None)
+            .await
+            .expect_err("a shared write cannot name a private physical key");
+        assert!(err.to_string().contains("reserved"), "{err}");
+        let row = mem
+            .get_for_principal(&alice, "note")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.content, "alice-private");
+        assert_eq!(row.principal_id.as_deref(), Some("user:alice"));
+
+        // Private plane -> shared row: a shared row that happens to carry the
+        // physical key (planted below the prefix check, as a migration or a
+        // foreign tool could) is never converted; the write is refused. The
+        // planted key is the exact injective encoding of bob's `secret` scope.
+        let bob = PrincipalScope::new("user:bob");
+        let planted_key = SqliteMemory::principal_physical_key(&bob, "secret");
+        {
+            let conn = mem.conn.lock();
+            conn.execute(
+                "INSERT INTO memories (id, key, content, category, created_at, updated_at, \
+                 namespace, importance, agent_id) VALUES ('planted', ?1, \
+                 'shared-planted', 'core', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                 'default', 0.5, (SELECT id FROM agents WHERE alias = 'default' LIMIT 1))",
+                rusqlite::params![planted_key],
+            )
+            .unwrap();
+        }
+        let err = mem
+            .store_for_principal(&bob, "secret", "bob-private", MemoryCategory::Core, None)
+            .await
+            .expect_err("a private write cannot convert a shared row");
+        assert!(err.to_string().contains("another plane"), "{err}");
+        let planted = mem.get(&planted_key).await.unwrap().unwrap();
+        assert_eq!(planted.content, "shared-planted");
+        assert!(
+            planted.principal_id.is_none(),
+            "the shared row keeps no owner"
+        );
+        assert!(
+            mem.get_for_principal(&bob, "secret")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Ordinary exports and every legacy bulk delete act on the shared plane
+    /// only; private rows leave storage through `export_for_principal` and
+    /// are purged through the owner-carrying forms.
+    #[tokio::test]
+    async fn private_rows_never_leave_through_shared_export_or_purge() {
+        let (_tmp, mem) = temp_sqlite();
+        let alice = PrincipalScope::new("user:alice");
+        let bob = PrincipalScope::new("user:bob");
+        mem.store("shared-note", "shared", MemoryCategory::Core, Some("s1"))
+            .await
+            .unwrap();
+        mem.store_for_principal(
+            &alice,
+            "note",
+            "alice-core",
+            MemoryCategory::Core,
+            Some("s1"),
+        )
+        .await
+        .unwrap();
+        mem.store_for_principal(&bob, "note", "bob-core", MemoryCategory::Core, Some("s1"))
+            .await
+            .unwrap();
+
+        let exported = mem.export(&ExportFilter::default()).await.unwrap();
+        assert!(
+            exported.iter().all(|e| e.principal_id.is_none()),
+            "ordinary export must not carry private rows: {exported:?}"
+        );
+        assert_eq!(exported.len(), 1);
+        let by_agent = mem.export_agent("default").await.unwrap();
+        assert!(by_agent.iter().all(|e| e.principal_id.is_none()));
+        let alices = mem
+            .export_for_principal(&alice, &ExportFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(alices.len(), 1);
+        assert_eq!(alices[0].key, "note");
+        assert_eq!(alices[0].principal_id.as_deref(), Some("user:alice"));
+
+        // Legacy bulk deletes touch only the shared row.
+        assert_eq!(mem.purge_session("s1").await.unwrap(), 1);
+        assert!(mem.get("shared-note").await.unwrap().is_none());
+        assert!(
+            mem.get_for_principal(&alice, "note")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(mem.get_for_principal(&bob, "note").await.unwrap().is_some());
+        assert_eq!(mem.purge_namespace("default").await.unwrap(), 0);
+        assert_eq!(mem.purge_agent("default").await.unwrap(), 0);
+        assert_eq!(mem.count_for_principal(&alice).await.unwrap(), 1);
+
+        // The owner-carrying purge removes exactly that owner's rows.
+        assert_eq!(
+            mem.purge_session_for_principal(&alice, "s1").await.unwrap(),
+            1
+        );
+        assert!(
+            mem.get_for_principal(&alice, "note")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(mem.get_for_principal(&bob, "note").await.unwrap().is_some());
+    }
+
+    /// The scope composes agent, namespace and tenant with the owner.
+    #[tokio::test]
+    async fn private_scope_composes_agent_namespace_and_tenant() {
+        let (_tmp, mem) = temp_sqlite();
+        mem.ensure_agent_uuid("ops").await.unwrap();
+        let on_default = PrincipalScope::new("user:alice");
+        let on_ops = PrincipalScope::new("user:alice").with_agent(Some("ops".into()));
+        let in_ns = PrincipalScope::new("user:alice").with_namespace(Some("project-x".into()));
+        let for_tenant = PrincipalScope::new("user:alice").with_tenant(Some("acme".into()));
+        for (scope, content) in [
+            (&on_default, "default-agent"),
+            (&on_ops, "ops-agent"),
+            (&in_ns, "project-x"),
+            (&for_tenant, "acme"),
+        ] {
+            mem.store_for_principal(scope, "plan", content, MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        }
+        for (scope, content) in [
+            (&on_default, "default-agent"),
+            (&on_ops, "ops-agent"),
+            (&in_ns, "project-x"),
+            (&for_tenant, "acme"),
+        ] {
+            assert_eq!(
+                mem.get_for_principal(scope, "plan")
+                    .await
+                    .unwrap()
+                    .map(|e| e.content),
+                Some(content.to_string()),
+                "each scope reads its own row"
+            );
+            assert_eq!(mem.count_for_principal(scope).await.unwrap(), 1);
+        }
+        // Category filtering happens in storage and normalises spellings.
+        mem.store_for_principal(&on_default, "diary", "today", MemoryCategory::Daily, None)
+            .await
+            .unwrap();
+        let cores = mem
+            .list_for_principal(
+                &on_default,
+                Some(&MemoryCategory::Custom("core".into())),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cores.len(), 1, "`core` names the Core category: {cores:?}");
+        assert_eq!(cores[0].key, "plan");
+    }
+
+    #[tokio::test]
+    async fn private_forget_is_an_atomic_ownership_predicate() {
+        let (_tmp, mem) = temp_sqlite();
+        mem.store("note", "shared", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store_for_principal(
+            &PrincipalScope::new("user:alice"),
+            "note",
+            "alice-private",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Bob cannot delete Alice's row; the shared row is untouchable
+        // through the private path and private rows untouchable through
+        // the legacy path.
+        assert!(
+            !mem.forget_for_principal(&PrincipalScope::new("user:bob"), "note")
+                .await
+                .unwrap()
+        );
+        assert!(
+            mem.get_for_principal(&PrincipalScope::new("user:alice"), "note")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            mem.forget("note").await.unwrap(),
+            "legacy forget takes the shared row"
+        );
+        assert!(
+            mem.get_for_principal(&PrincipalScope::new("user:alice"), "note")
+                .await
+                .unwrap()
+                .is_some(),
+            "the private row survives a legacy bare-key delete"
+        );
+        assert!(
+            mem.forget_for_principal(&PrincipalScope::new("user:alice"), "note")
+                .await
+                .unwrap()
+        );
+        assert!(
+            mem.get_for_principal(&PrincipalScope::new("user:alice"), "note")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn private_store_upserts_within_one_principal() {
+        let (_tmp, mem) = temp_sqlite();
+        mem.store_for_principal(
+            &PrincipalScope::new("user:alice"),
+            "note",
+            "v1",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+        mem.store_for_principal(
+            &PrincipalScope::new("user:alice"),
+            "note",
+            "v2",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+        let a = mem
+            .get_for_principal(&PrincipalScope::new("user:alice"), "note")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.content, "v2", "same-principal same-key store upserts");
+        let listed = mem
+            .list_for_principal(&PrincipalScope::new("user:alice"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+    }
+
+    /// The physical key is an injective encoding of the full scope, so inputs
+    /// that a naive colon-join would collide are kept as independent rows:
+    /// reads, exports and deletes act on exactly one of them. Also asserts an
+    /// absent tenant (`None`) is distinct from an empty one (`Some("")`).
+    #[tokio::test]
+    async fn private_keys_are_unambiguous_across_scope_dimensions() {
+        let (_tmp, mem) = temp_sqlite();
+        let owner = "user:alice";
+
+        // A naive `p:{owner}:{ns}:{tenant}:{key}` join collides these two:
+        //   ns="a", tenant="b",  key="k"      -> p:user:alice:a:b:k
+        //   ns="a", tenant="",   key="b:k"    -> p:user:alice:a::b:k  (close)
+        //   ns="a:b", tenant="", key="k"      -> p:user:alice:a:b::k
+        // The cleanest witness: a colon in the namespace vs. a colon in the
+        // key. Under length-prefixed encoding these are provably distinct.
+        let scope_a = PrincipalScope::new(owner)
+            .with_namespace(Some("a:b".to_string()))
+            .with_tenant(None);
+        let scope_b = PrincipalScope::new(owner)
+            .with_namespace(Some("a".to_string()))
+            .with_tenant(None);
+
+        mem.store_for_principal(&scope_a, "k", "content-A", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store_for_principal(&scope_b, "b:k", "content-B", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+
+        // Distinct physical keys — no silent overwrite.
+        assert_ne!(
+            SqliteMemory::principal_physical_key(&scope_a, "k"),
+            SqliteMemory::principal_physical_key(&scope_b, "b:k"),
+            "colon-bearing namespace/key must not collapse to one physical key"
+        );
+
+        // Independent reads.
+        let a = mem.get_for_principal(&scope_a, "k").await.unwrap().unwrap();
+        let b = mem
+            .get_for_principal(&scope_b, "b:k")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.content, "content-A");
+        assert_eq!(b.content, "content-B");
+
+        // Deleting one leaves the other intact.
+        mem.forget_for_principal(&scope_a, "k").await.unwrap();
+        assert!(
+            mem.get_for_principal(&scope_a, "k")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let still_b = mem
+            .get_for_principal(&scope_b, "b:k")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_b.content, "content-B", "the sibling row survives");
+
+        // Absent tenant is distinct from an empty tenant.
+        let none_tenant = PrincipalScope::new(owner)
+            .with_namespace(Some("n".to_string()))
+            .with_tenant(None);
+        let empty_tenant = PrincipalScope::new(owner)
+            .with_namespace(Some("n".to_string()))
+            .with_tenant(Some(String::new()));
+        assert_ne!(
+            SqliteMemory::principal_physical_key(&none_tenant, "t"),
+            SqliteMemory::principal_physical_key(&empty_tenant, "t"),
+            "None tenant and Some(\"\") tenant must not collide"
+        );
+        mem.store_for_principal(&none_tenant, "t", "no-tenant", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store_for_principal(
+            &empty_tenant,
+            "t",
+            "empty-tenant",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mem.get_for_principal(&none_tenant, "t")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "no-tenant"
+        );
+        assert_eq!(
+            mem.get_for_principal(&empty_tenant, "t")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "empty-tenant"
+        );
     }
 
     #[tokio::test]
@@ -2904,7 +4061,7 @@ mod tests {
     #[test]
     fn open_with_timeout_succeeds_when_fast() {
         let tmp = TempDir::new().unwrap();
-        let embedder = Arc::new(super::super::embeddings::NoopEmbedding);
+        let embedder = Arc::new(zeroclaw_providers::embedding::NoopEmbedding);
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
@@ -2928,7 +4085,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,
@@ -2956,7 +4113,7 @@ mod tests {
     struct FailingEmbedding;
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for FailingEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for FailingEmbedding {
         fn name(&self) -> &str {
             "failing"
         }
@@ -3000,6 +4157,57 @@ mod tests {
         assert_eq!(entry.content, "this content must be retained");
     }
 
+    #[tokio::test]
+    async fn hybrid_recall_keeps_keyword_results_when_embedding_fails() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::with_embedder(
+            "test",
+            tmp.path(),
+            Arc::new(FailingEmbedding),
+            0.7,
+            0.3,
+            1000,
+            None,
+            SearchMode::Hybrid,
+        )
+        .unwrap();
+        mem.store(
+            "budget",
+            "the quarterly budget review is on Friday",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let hits = mem
+            .recall("budget review", 5, None, None, None)
+            .await
+            .expect("recall must not fail when only the embedder does");
+        assert!(
+            hits.iter().any(|entry| entry.key == "budget"),
+            "keyword match must survive an embedder failure: {hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedding_only_recall_still_reports_an_embedder_failure() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::with_embedder(
+            "test",
+            tmp.path(),
+            Arc::new(FailingEmbedding),
+            0.7,
+            0.3,
+            1000,
+            None,
+            SearchMode::Embedding,
+        )
+        .unwrap();
+
+        assert!(mem.recall("anything", 5, None, None, None).await.is_err());
+    }
+
     // ── Embedder hot-swap────────────────────────────────
 
     /// A working embedder double that returns a fixed-length vector (each
@@ -3022,7 +4230,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for StubEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for StubEmbedding {
         fn name(&self) -> &str {
             "stub"
         }
@@ -3034,6 +4242,88 @@ mod tests {
                 .fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
             Ok(texts.iter().map(|_| vec![self.fill; self.dims]).collect())
         }
+    }
+
+    /// Records every text it is asked to embed, so a test can see exactly
+    /// which strings reach the embedding model.
+    struct RecordingEmbedding {
+        texts: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_api::embedding::EmbeddingProvider for RecordingEmbedding {
+        fn name(&self) -> &str {
+            "recording"
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+        async fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            self.texts
+                .lock()
+                .extend(texts.iter().map(|text| (*text).to_string()));
+            Ok(texts.iter().map(|_| vec![0.5_f32; 4]).collect())
+        }
+    }
+
+    fn recording_sqlite(
+        dir: &Path,
+        prefix: Option<&str>,
+    ) -> (SqliteMemory, Arc<Mutex<Vec<String>>>) {
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let mem = SqliteMemory::with_embedder(
+            "test",
+            dir,
+            Arc::new(RecordingEmbedding {
+                texts: Arc::clone(&texts),
+            }),
+            0.7,
+            0.3,
+            1000,
+            None,
+            SearchMode::Hybrid,
+        )
+        .unwrap()
+        .with_query_prefix(prefix.map(str::to_string));
+        (mem, texts)
+    }
+
+    #[tokio::test]
+    async fn query_prefix_reaches_the_query_and_never_stored_content() {
+        let tmp = TempDir::new().unwrap();
+        let (mem, texts) = recording_sqlite(tmp.path(), Some("query: "));
+
+        mem.store("car", "red car", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.recall("red car", 5, None, None, None).await.unwrap();
+
+        // The stored memory is embedded as written; the query carries the
+        // prefix, and because the cache keys on the embedded text it is a
+        // fresh embedding rather than the stored memory's vector.
+        assert_eq!(
+            *texts.lock(),
+            vec!["red car".to_string(), "query: red car".to_string()]
+        );
+
+        // A repeated query is served from the cache under its prefixed text.
+        mem.recall("red car", 5, None, None, None).await.unwrap();
+        assert_eq!(texts.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_a_query_prefix_query_and_content_share_the_cache() {
+        let tmp = TempDir::new().unwrap();
+        let (mem, texts) = recording_sqlite(tmp.path(), Some(""));
+
+        mem.store("car", "red car", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.recall("red car", 5, None, None, None).await.unwrap();
+
+        // Unchanged behaviour: an empty prefix is no prefix, and the query
+        // reuses the cached vector of identical stored text.
+        assert_eq!(*texts.lock(), vec!["red car".to_string()]);
     }
 
     #[tokio::test]
@@ -3106,6 +4396,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn swap_embedder_ignores_late_cache_writes() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (_tmp, mem) = temp_sqlite();
+        let first = Arc::new(PausedKeyedEmbedding::default());
+        let next = Arc::new(StubEmbedding::new(4, 0.9));
+        mem.swap_embedder(first.clone());
+
+        let swap = async {
+            first.started.notified().await;
+            mem.swap_embedder(next.clone());
+            let fresh = mem.get_or_compute_embedding(OLD_TEXT).await;
+            first.resume.notify_one();
+            fresh
+        };
+        let (late, fresh) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(mem.get_or_compute_embedding(OLD_TEXT), swap)
+        })
+        .await?;
+        let fresh = fresh?;
+        assert_eq!(fresh, Some(vec![0.9; 4]));
+        assert_eq!(late?, Some(vec![1.0, 0.0, 0.0, 0.0]));
+
+        assert_eq!(mem.get_or_compute_embedding(OLD_TEXT).await?, fresh);
+        assert_eq!(next.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
     #[test]
     fn refresh_embedder_rebuilds_from_resolved_settings() {
         let (_tmp, mem) = temp_sqlite(); // NoopEmbedding, dims 0
@@ -3137,7 +4456,7 @@ mod tests {
     struct KeyedEmbedding;
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for KeyedEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for KeyedEmbedding {
         fn name(&self) -> &str {
             "keyed"
         }
@@ -3179,7 +4498,7 @@ mod tests {
     struct MissingModalityEmbedding;
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for MissingModalityEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for MissingModalityEmbedding {
         fn name(&self) -> &str {
             "missing-modality"
         }
@@ -3440,6 +4759,71 @@ mod tests {
         }
     }
 
+    /// With keyword reach on, a session-scoped recall on the BM25-only path
+    /// also returns durable global rows (session-less `core`/`daily`), while
+    /// another session's rows and session-less rows of other categories stay
+    /// out.
+    #[tokio::test]
+    async fn keyword_global_reach_admits_durable_global_rows_without_embeddings() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::new("test", tmp.path())
+            .unwrap()
+            .with_keyword_global_reach(true);
+        for (key, content, category, session) in [
+            (
+                "vault_fact",
+                "the orbital vault passphrase is quokka-vellum",
+                MemoryCategory::Core,
+                None,
+            ),
+            (
+                "vault_day",
+                "orbital vault inspection booked for Tuesday",
+                MemoryCategory::Daily,
+                None,
+            ),
+            (
+                "vault_chat_global",
+                "orbital vault chatter with no session",
+                MemoryCategory::Conversation,
+                None,
+            ),
+            (
+                "this_chat",
+                "current chat about the orbital vault",
+                MemoryCategory::Conversation,
+                Some("sess-1"),
+            ),
+            (
+                "other_chat",
+                "another chat about the orbital vault",
+                MemoryCategory::Conversation,
+                Some("sess-2"),
+            ),
+            (
+                "other_core",
+                "orbital vault fact bound to another session",
+                MemoryCategory::Core,
+                Some("sess-2"),
+            ),
+        ] {
+            mem.store(key, content, category, session).await.unwrap();
+        }
+
+        let hits = mem
+            .recall("orbital vault", 10, Some("sess-1"), None, None)
+            .await
+            .unwrap();
+        let mut keys: Vec<&str> = hits.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["this_chat", "vault_day", "vault_fact"]);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.score.is_some_and(|score| (0.0..=1.0).contains(&score))),
+            "keyword scores stay on the normalized [0, 1] scale"
+        );
+    }
+
     /// Threshold-scale seam: when the vector stage is live but returns
     /// nothing (query vector orthogonal to every stored row), FTS-only
     /// survivors must be scored on the [0, 1] axis the downstream
@@ -3546,7 +4930,7 @@ mod tests {
     #[test]
     fn with_embedder_noop() {
         let tmp = TempDir::new().unwrap();
-        let embedder = Arc::new(super::super::embeddings::NoopEmbedding);
+        let embedder = Arc::new(zeroclaw_providers::embedding::NoopEmbedding);
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
@@ -3582,6 +4966,294 @@ mod tests {
         assert_eq!(results.len(), 2);
     }
 
+    #[tokio::test]
+    async fn reindex_logs_empty_embedding_responses_and_preserves_rows_for_retry() {
+        struct EmptyEmbedding;
+
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for EmptyEmbedding {
+            fn name(&self) -> &str {
+                "empty"
+            }
+            fn dimensions(&self) -> usize {
+                4
+            }
+            async fn embed(&self, _texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let (_tmp, mem) = temp_sqlite();
+        mem.store("retry", "retained content", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let entry = mem.get("retry").await.unwrap().unwrap();
+        mem.swap_embedder(Arc::new(EmptyEmbedding));
+
+        assert_eq!(mem.reindex().await.unwrap(), 0);
+        let mut diagnostic = None;
+        while let Ok(event) = events.try_recv() {
+            if event["attributes"]["error_key"] == "memory.reindex_embedding_failed"
+                && event["attributes"]["memory_id"] == entry.id
+            {
+                diagnostic = Some(event);
+                break;
+            }
+        }
+        let diagnostic =
+            diagnostic.expect("reindex must report a skipped empty embedding response");
+        assert_eq!(diagnostic["severity_text"], "WARN");
+        assert_eq!(
+            mem.get("retry").await.unwrap().unwrap().content,
+            entry.content
+        );
+
+        mem.swap_embedder(Arc::new(FixedEmbedding(4)));
+        assert_eq!(mem.reindex().await.unwrap(), 1);
+        assert_eq!(mem.reindex().await.unwrap(), 0);
+    }
+
+    const OLD_TEXT: &str = "orbital draft";
+
+    #[derive(Default)]
+    struct PausedKeyedEmbedding {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for PausedKeyedEmbedding {
+        fn name(&self) -> &str {
+            KeyedEmbedding.name()
+        }
+        fn dimensions(&self) -> usize {
+            KeyedEmbedding.dimensions()
+        }
+        async fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            if texts.contains(&OLD_TEXT) {
+                self.started.notify_one();
+                self.resume.notified().await;
+            }
+            KeyedEmbedding.embed(texts).await
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_is_rechecked_after_embedding_across_sqlite_connections() {
+        for (namespace, category, expected) in
+            [(1, 0, "namespace"), (0, 1, "category"), (2, 0, "namespace")]
+        {
+            let (tmp, db) = temp_sqlite_keyed();
+            let other = SqliteMemory::new("test", tmp.path()).unwrap();
+            let paused = Arc::new(PausedKeyedEmbedding::default());
+            db.swap_embedder(paused.clone());
+            let policy = zeroclaw_config::schema::MemoryPolicyConfig {
+                max_entries_per_namespace: namespace,
+                max_entries_per_category: category,
+                ..Default::default()
+            };
+            let slow = crate::ScannedMemory::new(db, &policy);
+            let fast = crate::ScannedMemory::new(other, &policy);
+            let agent = slow.ensure_agent_uuid("default").await.unwrap();
+            let left = |key| {
+                fast.store_with_metadata(
+                    key,
+                    "entry",
+                    MemoryCategory::Core,
+                    None,
+                    Some("left"),
+                    None,
+                )
+            };
+            // With two slots the original update passes preflight. While it is
+            // embedding, move its key away and fill both slots with other keys.
+            let moving = namespace == 2;
+            if moving {
+                left("a").await.unwrap();
+            }
+            let first = slow.store_with_agent(
+                "a",
+                OLD_TEXT,
+                MemoryCategory::Core,
+                None,
+                Some("left"),
+                None,
+                Some(&agent),
+            );
+            let second = async {
+                paused.started.notified().await;
+                if moving {
+                    fast.store("a", "moved", MemoryCategory::Daily, None)
+                        .await
+                        .unwrap();
+                    left("c").await.unwrap();
+                }
+                left("b").await.unwrap();
+                paused.resume.notify_one();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(first, second)
+            })
+            .await
+            .expect("embedding must not hold the writer lock");
+            let limit = namespace.max(category);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "memory write denied by policy: {expected} quota exceeded: {limit}/{limit} entries"
+                )
+            );
+            assert_eq!(
+                slow.count_in_scope(Some("left"), Some(&MemoryCategory::Core))
+                    .await
+                    .unwrap(),
+                limit as u64
+            );
+            let original = slow.get("a").await.unwrap();
+            if moving {
+                let entry = original.unwrap();
+                assert_eq!(entry.namespace, "default");
+                assert_eq!(entry.content, "moved");
+            } else {
+                assert!(original.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn private_store_counts_the_principals_namespace() {
+        let (_tmp, db) = temp_sqlite();
+        let policy = zeroclaw_config::schema::MemoryPolicyConfig {
+            max_entries_per_namespace: 1,
+            ..Default::default()
+        };
+        let mem = crate::ScannedMemory::new(db, &policy);
+        let scope = PrincipalScope::new("test-principal").with_namespace(Some("left".into()));
+        mem.store("default-key", "shared", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store_for_principal(&scope, "one", "first", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let err = mem
+            .store_for_principal(&scope, "two", "second", MemoryCategory::Core, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("namespace quota exceeded"));
+        assert_eq!(mem.count_in_scope(Some("left"), None).await.unwrap(), 1);
+    }
+
+    async fn reindex_during_write(
+        mem: &SqliteMemory,
+        write: impl Future<Output = anyhow::Result<()>>,
+    ) -> usize {
+        let embedder = Arc::new(PausedKeyedEmbedding::default());
+        mem.swap_embedder(embedder.clone());
+        let concurrent_write = async {
+            embedder.started.notified().await;
+            write.await.unwrap();
+            embedder.resume.notify_one();
+        };
+        let (repaired, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(mem.reindex(), concurrent_write)
+        })
+        .await
+        .expect("the write must finish while repair inference is paused");
+        repaired.unwrap()
+    }
+
+    #[tokio::test]
+    async fn reindex_preserves_concurrent_edit_and_repairs_unchanged_row() {
+        let (tmp, mem) = temp_sqlite(); // Noop embedder: both rows start without vectors.
+        mem.store("note", OLD_TEXT, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store("control", "garden path", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let id = mem.get("note").await.unwrap().unwrap().id;
+
+        let repaired = reindex_during_write(
+            &mem,
+            mem.store("note", "oak grove", MemoryCategory::Core, None),
+        )
+        .await;
+        drop(mem);
+
+        let reopened = SqliteMemory::with_embedder(
+            "test",
+            tmp.path(),
+            Arc::new(KeyedEmbedding),
+            1.0,
+            0.0,
+            1000,
+            None,
+            SearchMode::Embedding,
+        )
+        .unwrap();
+        let note = reopened.get("note").await.unwrap().unwrap();
+        assert_eq!(note.id, id);
+        assert_eq!(note.content, "oak grove");
+        // Probe the two orthogonal axes without keyword matches. The untouched
+        // control must now have a vector, and neither row should hit the old axis.
+        let current = reopened
+            .recall("woodland", 10, None, None, None)
+            .await
+            .unwrap();
+        assert!(current.iter().any(|entry| entry.key == "control"));
+        assert!(current.iter().any(|entry| entry.id == id));
+        assert!(
+            reopened
+                .recall("orbital probe", 10, None, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(repaired, 1, "only the untouched control was repaired");
+    }
+
+    #[tokio::test]
+    async fn reindex_skips_changed_text_even_if_embedding_is_still_null() {
+        let (tmp, mem) = temp_sqlite();
+        mem.store("note", OLD_TEXT, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let noop_writer = SqliteMemory::new("test", tmp.path()).unwrap();
+        let repaired = reindex_during_write(
+            &mem,
+            noop_writer.store("note", "oak grove", MemoryCategory::Core, None),
+        )
+        .await;
+        assert_eq!(repaired, 0);
+        assert_eq!(
+            count_scalar(
+                &mem,
+                "SELECT COUNT(*) FROM memories WHERE embedding IS NULL"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn reindex_skips_already_filled_row_even_if_text_is_unchanged() {
+        let (tmp, mem) = temp_sqlite();
+        mem.store("note", OLD_TEXT, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let writer = SqliteMemory::new("test", tmp.path()).unwrap();
+        writer.swap_embedder(Arc::new(KeyedEmbedding));
+        let repaired = reindex_during_write(
+            &mem,
+            writer.store("note", OLD_TEXT, MemoryCategory::Core, None),
+        )
+        .await;
+        assert_eq!(repaired, 0);
+    }
+
     // ── Embedding identity primitives──────────────
 
     /// Embedder that returns a fixed vector, so store() persists real
@@ -3589,7 +5261,7 @@ mod tests {
     struct FixedEmbedding(usize);
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for FixedEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for FixedEmbedding {
         fn name(&self) -> &str {
             "fixed"
         }
@@ -3605,8 +5277,8 @@ mod tests {
         provider: &str,
         model: &str,
         dimensions: usize,
-    ) -> super::super::embeddings::EmbeddingIdentity {
-        super::super::embeddings::EmbeddingIdentity {
+    ) -> zeroclaw_api::embedding::EmbeddingIdentity {
+        zeroclaw_api::embedding::EmbeddingIdentity {
             provider: provider.into(),
             model: model.into(),
             dimensions,
@@ -3782,7 +5454,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,
@@ -3808,7 +5480,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,
@@ -4356,6 +6028,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_includes_older_sessions_beyond_the_first_thousand_rows() -> anyhow::Result<()> {
+        let (_tmp, mem) = temp_sqlite();
+        mem.store("first", "earlier note", MemoryCategory::Core, Some("early"))
+            .await?;
+        mem.conn.lock().execute(
+            "UPDATE memories SET updated_at = '2000-01-01T00:00:00Z' WHERE key = 'first'",
+            [],
+        )?;
+        for i in 0..1_000 {
+            mem.store(
+                &format!("recent-{i}"),
+                "recent note",
+                MemoryCategory::Core,
+                Some("late"),
+            )
+            .await?;
+        }
+
+        for category in [None, Some(&MemoryCategory::Core)] {
+            let early = mem.list(category, Some("early")).await?;
+            assert_eq!(early.len(), 1);
+            assert_eq!(early[0].key, "first");
+
+            let all = mem.list(category, None).await?;
+            assert_eq!(all.len(), 1_001);
+            assert_eq!(all[1_000].key, "first");
+        }
+        assert!(
+            mem.list(Some(&MemoryCategory::Daily), Some("early"))
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn list_with_session_filter() {
         let (_tmp, mem) = temp_sqlite();
         mem.store("k1", "a1", MemoryCategory::Core, Some("sess-a"))
@@ -4486,7 +6194,7 @@ mod tests {
 
         mem.store_with_options(
             "core_alpha",
-            "core alpha",
+            "core alpha 界🦀",
             MemoryCategory::Core,
             None,
             StoreOptions {
@@ -4516,7 +6224,7 @@ mod tests {
         assert_eq!(stats.pinned_rows, 1);
         assert_eq!(
             stats.bytes,
-            "core alpha".len() as u64 + "daily alpha".len() as u64 + "core beta".len() as u64
+            "core alpha 界🦀".len() as u64 + "daily alpha".len() as u64 + "core beta".len() as u64
         );
 
         let by_category: std::collections::HashMap<_, _> = stats.by_category.into_iter().collect();
@@ -4654,6 +6362,35 @@ mod tests {
         assert!(exported.iter().any(
             |entry| entry.key == "tenant_scoped" && entry.tenant_id.as_deref() == Some("acme")
         ));
+    }
+
+    #[tokio::test]
+    async fn retired_keys_reject_writes_without_losing_history() -> anyhow::Result<()> {
+        use MemoryCategory::Core;
+        let (tmp, mem) = temp_sqlite();
+        mem.store("old", "amber gate", Core, None).await?;
+        mem.store("new", "cobalt gate", Core, None).await?;
+        let old = mem.get("old").await?.unwrap();
+        let new = mem.get("new").await?.unwrap();
+        mem.supersede(std::slice::from_ref(&old.id), &new.id)
+            .await?;
+        let err = mem
+            .store("old", "violet gate", Core, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("superseded"));
+        assert_eq!(mem.get("old").await?.unwrap().content, old.content);
+        drop(mem);
+
+        let reopened = SqliteMemory::new("test", tmp.path())?;
+        let history = reopened.get("old").await?.unwrap();
+        assert_eq!(history.id, old.id);
+        assert_eq!(history.content, old.content);
+        assert_eq!(history.superseded_by.as_deref(), Some(new.id.as_str()));
+        let hits = reopened.recall("gate", 10, None, None, None).await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, new.id);
+        Ok(())
     }
 
     #[tokio::test]
@@ -5110,7 +6847,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,
@@ -5145,7 +6882,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,
