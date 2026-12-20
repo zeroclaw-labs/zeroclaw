@@ -121,6 +121,7 @@ impl Fixture {
                 risk_profile: "fixture".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::None,
+                    ..Default::default()
                 },
                 workspace: AgentWorkspaceConfig {
                     path: Some(workspace),
