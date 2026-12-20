@@ -5194,6 +5194,7 @@ impl Agent {
                 event_tx,
                 cancel_token,
                 None,
+                false,
             )
             .await
             .map_err(|err| err.error)?;
@@ -5234,6 +5235,26 @@ impl Agent {
             event_tx,
             cancel_token,
             steering_rx,
+            false,
+        )
+        .await
+    }
+
+    /// Run an RPC or gateway WebSocket turn with bridge profile controls.
+    pub async fn turn_streamed_for_bridge(
+        &mut self,
+        user_message: &str,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        self.turn_streamed_with_steering_and_ingress(
+            user_message,
+            zeroclaw_api::ingress::IngressContext::agent_direct(),
+            event_tx,
+            cancel_token,
+            steering_rx,
+            true,
         )
         .await
     }
@@ -5245,6 +5266,7 @@ impl Agent {
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+        bridge_profile_effort: bool,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
         // One link provenance store for the whole turn: steering is admitted
@@ -5267,6 +5289,7 @@ impl Agent {
             event_tx,
             cancel_token,
             steering.0.as_deref_mut(),
+            bridge_profile_effort,
         ));
         zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
             .scope(
@@ -5286,6 +5309,7 @@ impl Agent {
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+        bridge_profile_effort: bool,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         // See `Agent::turn` for the rationale. Same guard: blank input would
         // push a timestamp-only user message into history and the model would
@@ -5728,6 +5752,7 @@ impl Agent {
                         initial_ingress_subject,
                         carried_reported_usage.take(),
                         Some(&repetition_guard),
+                        bridge_profile_effort,
                     )),
                 ),
             );
@@ -17615,6 +17640,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bridge_turn_sends_profile_effort_without_changing_other_turns() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_api::model_provider::ThinkingLevel;
+        use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig, WireApi};
+
+        for anthropic in [true, false] {
+            let server = MockServer::start().await;
+            let stream = if anthropic {
+                concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":10}}}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                )
+            } else {
+                concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"output_text\":\"ok\"}}\n\n",
+                )
+            };
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+                .expect(3)
+                .mount(&server)
+                .await;
+
+            let (provider, model): (Box<dyn ModelProvider>, &str) = if anthropic {
+                (
+                    Box::new(
+                        zeroclaw_providers::anthropic::AnthropicModelProvider::builder("fixture")
+                            .credential(Some("fixture-key"))
+                            .base_url(&server.uri())
+                            .build(),
+                    ),
+                    "claude-sonnet-5-5",
+                )
+            } else {
+                let mut config = zeroclaw_config::schema::Config::default();
+                config.runtime.reasoning_effort = Some("low".into());
+                config.providers.models.openai.insert(
+                    "fixture".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            api_key: Some("fixture-key".into()),
+                            uri: Some(server.uri()),
+                            wire_api: Some(WireApi::Responses),
+                            ..Default::default()
+                        },
+                    },
+                );
+                (
+                    zeroclaw_providers::create_model_provider_from_ref(&config, "openai.fixture")
+                        .expect("OpenAI provider"),
+                    "gpt-5.4",
+                )
+            };
+
+            let mut agent = blank_input_agent(provider);
+            agent.model_name = model.into();
+            agent.config.resolved.thinking.native_thinking = true;
+            agent.config.resolved.thinking.default_level = ThinkingLevel::Medium;
+            agent.turn_datetime = Some(Arc::new(fixed_response_cache_turn_datetime));
+
+            for (bridge, native) in [(false, true), (true, true), (true, false)] {
+                agent.config.resolved.thinking.native_thinking = native;
+                let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+                let outcome = if bridge {
+                    agent
+                        .turn_streamed_for_bridge("hello", event_tx, None, None)
+                        .await
+                } else {
+                    agent
+                        .turn_streamed_with_steering_state("hello", event_tx, None, None)
+                        .await
+                };
+                assert_eq!(outcome.unwrap().response, "ok");
+            }
+
+            let requests = server.received_requests().await.unwrap();
+            let bodies: Vec<serde_json::Value> = requests
+                .iter()
+                .map(|req| serde_json::from_slice(&req.body).unwrap())
+                .collect();
+            assert_eq!(bodies.len(), 3);
+            if anthropic {
+                assert!(bodies[0].get("output_config").is_none());
+                assert_eq!(bodies[1]["output_config"]["effort"], "medium");
+                assert!(bodies[2].get("output_config").is_none());
+                assert_eq!(bodies[0]["system"], bodies[1]["system"]);
+                assert_eq!(bodies[0]["temperature"], bodies[1]["temperature"]);
+                assert_eq!(bodies[0]["thinking"], bodies[1]["thinking"]);
+            } else {
+                assert_eq!(bodies[0]["reasoning"]["effort"], "medium");
+                assert_eq!(bodies[1]["reasoning"]["effort"], "medium");
+                assert_eq!(bodies[2]["reasoning"]["effort"], "low");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn response_cache_bypasses_every_native_profile_level_and_retains_opt_out_hits() {
         use zeroclaw_api::model_provider::ThinkingLevel;
         let tmp = tempfile::tempdir().unwrap();
@@ -19508,6 +19635,156 @@ mod tests {
             }),
             "new messages should carry the visible assistant partial for gateway persistence"
         );
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_next_request_retains_only_delivered_partial() {
+        use axum::{Json, Router, response::IntoResponse, routing::post};
+        use serde_json::{Value, json};
+
+        const FIXTURE_SECRET: &str = "fixture_only_secret_1234";
+        let open = json!({
+            "type": "message_start",
+            "message": {"id": "msg_fixture", "role": "assistant", "content": [],
+                        "usage": {"input_tokens": 5, "output_tokens": 0}},
+        });
+        let sse = [
+            open,
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {
+                "type": "text_delta", "text": format!("api_key={FIXTURE_SECRET}; Answer: [42")}}),
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "]"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                   "usage": {"output_tokens": 3}}),
+            json!({"type": "message_stop"}),
+        ]
+        .into_iter()
+        .map(|frame| {
+            format!(
+                "event: {}\ndata: {frame}\n\n",
+                frame["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>();
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(request): Json<Value>| {
+                let streaming = request["stream"] == true;
+                seen.lock().push(request);
+                async move {
+                    if streaming {
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    } else {
+                        Json(json!({
+                            "content": [{"type": "text", "text": "next answer"}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 8, "output_tokens": 2},
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let workspace = tempfile::tempdir().unwrap();
+        let marker = crate::i18n::get_required_cli_string("turn-stream-interrupted");
+
+        for delivered in [true, false] {
+            let provider =
+                zeroclaw_providers::anthropic::AnthropicModelProvider::builder("limit-fixture")
+                    .credential(Some("fixture-only"))
+                    .base_url(&base_url)
+                    .build();
+            let mut agent = Agent::builder()
+                .model_provider(Box::new(provider))
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![],
+                ))
+                .memory(Arc::from(
+                    zeroclaw_memory::create_memory(
+                        &zeroclaw_config::schema::MemoryConfig {
+                            backend: "none".into(),
+                            ..Default::default()
+                        },
+                        workspace.path(),
+                        None,
+                    )
+                    .unwrap(),
+                ))
+                .observer(Arc::new(crate::observability::NoopObserver {}))
+                .tool_dispatcher(Box::new(NativeToolDispatcher))
+                .workspace_dir(workspace.path().to_path_buf())
+                .build()
+                .unwrap();
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(32);
+            let mut receiver = delivered.then_some(event_rx);
+            let error = agent
+                .turn_streamed_with_steering_state("first prompt", event_tx, None, None)
+                .await
+                .expect_err("max_tokens must remain a failure");
+            assert_eq!(requests.lock().len(), 1, "the capped turn must not replay");
+            if let Some(rx) = receiver.as_mut() {
+                assert!(
+                    std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                        event,
+                        TurnEvent::Chunk { delta } if delta.ends_with("Answer: [42]")
+                    )),
+                    "the live guard should release the complete short JSON to the receiver"
+                );
+            }
+            let marked_suffix = format!("Answer: [42]\n\n{marker}");
+            assert_eq!(
+                error.committed_response.ends_with(&marked_suffix),
+                delivered
+            );
+            assert!(!error.committed_response.contains(FIXTURE_SECRET));
+            assert_eq!(
+                error
+                    .new_messages
+                    .iter()
+                    .filter(|message| matches!(
+                        message,
+                        ConversationMessage::Chat(message) if message.role == "assistant"
+                            && message.content.ends_with(&marked_suffix)
+                            && !message.content.contains(FIXTURE_SECRET)
+                    ))
+                    .count(),
+                usize::from(delivered),
+                "retain the scrubbed immutable chunk exactly once and only on a successful send"
+            );
+
+            assert_eq!(agent.turn("second prompt").await.unwrap(), "next answer");
+            let captured = std::mem::take(&mut *requests.lock());
+            assert_eq!(captured.len(), 2);
+            let next = &captured[1]["messages"];
+            assert!(next.to_string().contains("second prompt"));
+            assert!(!next.to_string().contains(FIXTURE_SECRET));
+            let assistants: Vec<_> = next
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "assistant")
+                .collect();
+            assert_eq!(assistants.len(), usize::from(delivered));
+            if let Some(message) = assistants.first() {
+                assert!(message["content"].as_array().unwrap().iter().any(|block| {
+                    block["text"]
+                        .as_str()
+                        .is_some_and(|text| text.ends_with(&marked_suffix))
+                }));
+            }
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

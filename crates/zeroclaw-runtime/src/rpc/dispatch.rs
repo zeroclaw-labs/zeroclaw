@@ -719,6 +719,22 @@ fn memory_embeddings_use_provider(
             .any(|route| route.model_provider.trim() == model_provider_ref)
 }
 
+/// Shared by the RPC writer and CLI replay check so they agree on which
+/// secret values the daemon will accept.
+pub fn secret_write_refusal(
+    info: Option<&zeroclaw_config::traits::PropFieldInfo>,
+    prop: &str,
+    value: &str,
+) -> Option<String> {
+    if info.is_some_and(|info| info.is_secret || info.derived_from_secret)
+        || Config::prop_is_secret(prop)
+    {
+        zeroclaw_config::helpers::secret_api_write_refusal(prop, value)
+    } else {
+        None
+    }
+}
+
 fn rename_error_to_rpc(
     path: &str,
     from: &str,
@@ -10867,8 +10883,8 @@ impl RpcDispatcher {
     }
 
     /// Upper bound on entries in one `config/set-many` batch. See
-    /// [`Self::handle_config_set_many`] for why the bound exists.
-    const CONFIG_SET_MANY_MAX_ENTRIES: usize = 256;
+    /// `handle_config_set_many` for why the bound exists.
+    pub const CONFIG_SET_MANY_MAX_ENTRIES: usize = 256;
 
     /// `config/set-many`: stage an ordered batch of `config/set` entries on
     /// one working copy and commit it with a single `save_and_publish_config`,
@@ -11062,14 +11078,7 @@ impl RpcDispatcher {
         // masked display value back when no real edit happened, and
         // letting that through silently clobbers the live secret with
         // the literal masked string.
-        let is_secret_prop = info
-            .as_ref()
-            .is_some_and(|i| i.is_secret || i.derived_from_secret)
-            || Config::prop_is_secret(prop);
-        if is_secret_prop
-            && let Some(refusal) =
-                zeroclaw_config::helpers::secret_api_write_refusal(prop, &value_str)
-        {
+        if let Some(refusal) = secret_write_refusal(info.as_ref(), prop, &value_str) {
             return Err(rpc_err(INVALID_PARAMS, refusal));
         }
         config
@@ -12761,7 +12770,7 @@ impl RpcDispatcher {
     fn handle_config_sections(&self) -> RpcResult {
         use zeroclaw_config::schema::Config;
         use zeroclaw_config::sections::{
-            QUICKSTART_SECTIONS, Section, SectionShape, section_help, section_index_for_key,
+            QUICKSTART_SECTIONS, Section, section_help, section_index_for_key,
         };
 
         let config = self.ctx.config.read().clone();
@@ -12789,14 +12798,10 @@ impl RpcDispatcher {
         }
 
         // Map-keyed sections surface even when empty.
-        let all_map_paths: Vec<&'static str> =
-            Config::map_key_sections().iter().map(|s| s.path).collect();
-        for &prefix in &all_map_paths
-            .iter()
-            .filter_map(|p| p.split('.').next())
-            .collect::<std::collections::HashSet<_>>()
-        {
-            roots.insert(prefix.to_string());
+        for map in Config::map_key_sections() {
+            if let Some(root) = map.path.split('.').next() {
+                roots.insert(root.to_string());
+            }
         }
 
         // Inject synthetic onboarding sections (e.g. personality).
@@ -12842,28 +12847,10 @@ impl RpcDispatcher {
             },
         );
 
-        // Picker eligibility: map-keyed section or onboarding section
-        // with a picker shape.
-        let section_has_picker_for_key = |key: &str| -> bool {
-            let key_dot = format!("{key}.");
-            all_map_paths.iter().any(|p| {
-                *p == key
-                    || p.strip_prefix(&key_dot)
-                        .is_some_and(|rest| !rest.contains('.'))
-            })
-        };
-
         let sections: Vec<ConfigSectionEntry> = ordered
             .into_iter()
             .map(|key| {
                 let wizard = Section::from_key(&key);
-                let has_picker = match wizard {
-                    Some(w) => matches!(
-                        w.shape(),
-                        SectionShape::TypedFamilyMap | SectionShape::OneTierAliasMap
-                    ),
-                    None => section_has_picker_for_key(&key),
-                };
                 let completed = wizard
                     .map(|w| zeroclaw_config::sections::section_has_signal(&config, w))
                     .unwrap_or(false);
@@ -12871,7 +12858,7 @@ impl RpcDispatcher {
                 let group = zeroclaw_config::sections::section_group_for_key(&key);
                 ConfigSectionEntry {
                     help: section_help(&key).to_string(),
-                    has_picker,
+                    has_picker: wizard.is_some_and(Section::has_picker),
                     completed,
                     ready: false,
                     group: group.label().to_string(),
@@ -16270,6 +16257,61 @@ mod tests {
             .expect("restorable ACP session must rehydrate");
         let agent = recovered.lock().await;
         assert_local_session_channels(&agent);
+    }
+
+    /// `config/set` refuses a placeholder only for a secret: a prop whose
+    /// field info marks it secret or derived from a secret, or whose path
+    /// names a secret. A real value always goes through.
+    #[test]
+    fn refuses_secret_placeholder_only_for_a_secret() {
+        use super::secret_write_refusal;
+        use zeroclaw_config::traits::MASKED_SECRET;
+
+        let fields = zeroclaw_config::schema::Config::default().prop_fields();
+        let secret = fields
+            .iter()
+            .find(|field| field.is_secret)
+            .expect("the default config has a secret field");
+        let plain = fields
+            .iter()
+            .find(|field| field.name == "gateway.host")
+            .expect("gateway.host is a field");
+        let mut derived = plain.clone();
+        derived.derived_from_secret = true;
+        let placeholders = [MASKED_SECRET, "****", "[****, ****]", ""];
+
+        for (info, prop, what) in [
+            (Some(secret), secret.name.as_str(), "a field marked secret"),
+            (
+                Some(&derived),
+                "gateway.host",
+                "a field derived from a secret",
+            ),
+            (
+                None,
+                "providers.models.openrouter.default.api_key",
+                "a path that names a secret",
+            ),
+        ] {
+            for placeholder in placeholders {
+                assert!(
+                    secret_write_refusal(info, prop, placeholder).is_some(),
+                    "{what} refuses {placeholder:?}"
+                );
+            }
+            assert!(
+                secret_write_refusal(info, prop, "rotated").is_none(),
+                "{what} takes a real value"
+            );
+        }
+        for info in [Some(plain), None] {
+            for value in placeholders.into_iter().chain(["127.0.0.1"]) {
+                assert!(
+                    secret_write_refusal(info, "gateway.host", value).is_none(),
+                    "a plain field takes {value:?}"
+                );
+            }
+        }
     }
 
     /// A Code-pane ACP session whose live incarnation was dropped by a failed
@@ -25539,9 +25581,11 @@ mod tests {
             }
             assert_eq!(agent.tool_names().contains(&"tool_search"), helper);
             let prompt = agent.system_prompt_for_test().unwrap();
-            assert_eq!(prompt.contains("## Deferred Tools"), helper && !always);
-            if helper && !always {
+            assert_eq!(prompt.contains("## Deferred Tools"), helper);
+            if helper {
                 assert!(prompt.contains(TOOL));
+            }
+            if helper && !always {
                 assert!(!agent.dispatch_tool_for_test(TOOL, json!({})).await.success);
                 let selected = agent
                     .dispatch_tool_for_test(
