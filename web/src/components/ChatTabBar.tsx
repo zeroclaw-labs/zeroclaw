@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, X, Columns2, Square, Bot, Loader2 } from 'lucide-react';
+import { Plus, X, LayoutGrid, Columns2, Square, Bot, Loader2 } from 'lucide-react';
 import { t } from '@/lib/i18n';
 import { Button } from '@/components/ui';
 import { getAvailableAgents, getMapKeys } from '@/lib/api';
@@ -13,7 +13,7 @@ export interface TabIndicator {
   unread: boolean;
 }
 
-export type WorkspaceLayout = 'tabs' | 'split';
+export type WorkspaceLayout = 'tabs' | 'split' | 'mission';
 
 /** One tab as the bar renders it: identity, agent, and display label. */
 export interface ChatTabView {
@@ -37,6 +37,8 @@ export interface ChatTabBarProps {
   onSelect: (key: string) => void;
   onClose: (key: string) => void;
   onOpen: (alias: string) => void;
+  missionFull: boolean;
+  onMission: () => void;
   onToggleLayout: () => void;
 }
 
@@ -61,6 +63,8 @@ export function ChatTabBar({
   onSelect,
   onClose,
   onOpen,
+  missionFull,
+  onMission,
   onToggleLayout,
 }: ChatTabBarProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -196,6 +200,7 @@ export function ChatTabBar({
           <button
             type="button"
             onClick={openPicker}
+            disabled={missionFull}
             aria-haspopup="menu"
             aria-expanded={pickerOpen}
             aria-label={t('workspace.open_chat')}
@@ -237,7 +242,7 @@ export function ChatTabBar({
                     <span className="truncate">{alias}</span>
                     {/* Say what picking this will do, so choosing an agent that
                         is already open does not look like a no-op. */}
-                    {openCount > 0 && (
+                    {openCount > 0 && layout !== 'mission' && (
                       <span className="ml-auto shrink-0 text-[11px] text-pc-text-muted">
                         {t('workspace.open_another')}
                       </span>
@@ -249,6 +254,17 @@ export function ChatTabBar({
           )}
         </div>
       <div className="flex items-center px-2 border-l border-pc-border">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={onMission}
+          aria-pressed={layout === 'mission'}
+          aria-label={t('workspace.mission')}
+          title={t('workspace.mission')}
+        >
+          <LayoutGrid className="h-4 w-4" />
+          <span className="hidden lg:inline">{t('workspace.mission')}</span>
+        </Button>
         <Button
           variant="ghost"
           size="sm"

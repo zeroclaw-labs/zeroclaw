@@ -33,6 +33,7 @@ const {
   applySessionChange,
   loadPersisted,
   makeTab,
+  missionSelection,
   reservationsByKey,
   tabForOpenRequest,
   withDistinctSessions,
@@ -233,4 +234,11 @@ test('a pane move rewrites only that pane and keeps identity stable', () => {
 test('reporting the conversation a pane is already on is a no-op', () => {
   const tabs: Tab[] = [{ key: 'k1', alias: 'ops', sessionId: 'A' }];
   assert.equal(applySessionChange(tabs, 'k1', 'A')[0], tabs[0]);
+});
+
+
+test('Mission Control restores only authorized distinct agents in selection order', () => {
+  const tabs = ['a', 'b', 'b', 'c', 'd', 'e'].map((alias, i) => ({ alias, key: String(i), sessionId: String(i) }));
+  const selected = missionSelection(tabs, ['removed', '3', '2', '1', '0', '4', '5']);
+  assert.deepEqual(selected.map((tab) => tab.key), ['3', '2', '0', '4']);
 });
