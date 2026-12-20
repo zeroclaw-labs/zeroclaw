@@ -291,8 +291,8 @@ mod tests {
     use crate::api_error::ConfigApiCode;
     use crate::providers::{ChannelRef, ModelProviderRef};
     use crate::schema::{
-        AliasedAgentConfig, LucidStorageConfig, OpenAIModelProviderConfig, PluginEntryConfig,
-        RiskProfileConfig, SignalConfig,
+        AliasedAgentConfig, LarkConfig, OpenAIModelProviderConfig, PluginEntryConfig,
+        RiskProfileConfig, SignalConfig, TelegramConfig,
     };
 
     fn validate_without_mutation(
@@ -874,15 +874,11 @@ mod tests {
 
     #[test]
     fn p27_diagnostic_beyond_the_baseline_bound_fails_closed() {
-        let mut baseline = Config::default();
+        let mut baseline = config_with_valid_goal_verifier();
         for index in 0..300 {
-            baseline.storage.lucid.insert(
-                format!("{index:03}"),
-                LucidStorageConfig {
-                    binary_path: Some(String::new()),
-                    ..LucidStorageConfig::default()
-                },
-            );
+            baseline
+                .model_routes
+                .push(model_route(&format!("r{index:03}"), ""));
         }
         let mut candidate = baseline.clone();
         let _config_tempdir = isolate_config_path(&mut candidate);
@@ -893,7 +889,82 @@ mod tests {
         assert_error(
             validate_without_mutation(&candidate, &baseline),
             ConfigApiCode::RequiredFieldEmpty,
-            Some("storage.lucid.256.binary_path"),
+            Some("model_routes[256].model"),
+        );
+    }
+
+    #[test]
+    fn trusted_dm_user_baseline_error_blocks_unrelated_edit() {
+        let mut baseline = config_with_valid_goal_verifier();
+        baseline.channels.telegram.insert(
+            "home".into(),
+            TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_dm_users: vec!["@user".into()],
+                ..Default::default()
+            },
+        );
+        let mut unrelated = baseline.clone();
+        let _config_tempdir = isolate_config_path(&mut unrelated);
+        unrelated
+            .set_prop_persistent("gateway.websocket_ping_interval_secs", "45")
+            .expect("gateway ping interval is an editable property");
+        assert_error(
+            validate_without_mutation(&unrelated, &baseline),
+            ConfigApiCode::InvalidFormat,
+            Some("channels.telegram.home.trusted_dm_users[0]"),
+        );
+
+        let mut repaired = baseline.clone();
+        repaired
+            .channels
+            .telegram
+            .get_mut("home")
+            .unwrap()
+            .trusted_dm_users = vec!["111111111".into()];
+        repaired.mark_dirty("channels.telegram.home.trusted_dm_users");
+        assert!(
+            validate_without_mutation(&repaired, &baseline)
+                .expect("repairing the grant must be accepted")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn required_credential_helper_scope_retains_unrelated_and_blocks_sibling() {
+        let mut baseline = config_with_valid_goal_verifier();
+        baseline.channels.lark.insert(
+            "probe".into(),
+            LarkConfig {
+                enabled: true,
+                app_secret: "s".into(),
+                ..Default::default()
+            },
+        );
+        let mut unrelated = baseline.clone();
+        let _config_tempdir = isolate_config_path(&mut unrelated);
+        unrelated
+            .set_prop_persistent("gateway.websocket_ping_interval_secs", "45")
+            .expect("gateway ping interval is an editable property");
+        let warnings = validate_without_mutation(&unrelated, &baseline)
+            .expect("an unrelated edit can retain the missing credential warning");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, PRE_EXISTING_VALIDATION_ERROR);
+        assert_eq!(warnings[0].path, "channels.lark.probe.app_id");
+
+        let mut sibling = baseline.clone();
+        sibling
+            .channels
+            .lark
+            .get_mut("probe")
+            .unwrap()
+            .app_secret
+            .clear();
+        sibling.mark_dirty("channels.lark.probe.app_secret");
+        assert_error(
+            validate_without_mutation(&sibling, &baseline),
+            ConfigApiCode::RequiredFieldEmpty,
+            Some("channels.lark.probe.app_id"),
         );
     }
 
@@ -1277,18 +1348,19 @@ mod tests {
             ("mcp.servers", "server"),
             ("plugins.entries", "plugin"),
             ("plugins.entries.plugin.tls_profiles", "profile"),
+            ("a2a.client.peers", "peer"),
         ] {
             assert_eq!(
                 natural_keys(&config, path),
                 Some(vec![expected.to_string()])
             );
         }
-        assert_eq!(natural_keys(&config, "a2a.client.peers"), None);
+        assert_eq!(natural_keys(&config, "a2a_client.peers"), None);
         assert_eq!(
-            config.get_map_keys("a2a_client.peers"),
+            config.get_map_keys("a2a.client.peers"),
             Some(vec!["peer".to_string()])
         );
-        assert_eq!(config.get_map_keys("a2a.client.peers"), None);
+        assert_eq!(config.get_map_keys("a2a_client.peers"), None);
         let sections: BTreeSet<_> = Config::map_key_sections()
             .into_iter()
             .filter(|section| section.kind == MapKeyKind::List && section.natural_key.is_some())
@@ -1297,7 +1369,7 @@ mod tests {
         assert_eq!(
             sections,
             BTreeSet::from([
-                "a2a_client.peers",
+                "a2a.client.peers",
                 "embedding_routes",
                 "mcp.servers",
                 "model_routes",
