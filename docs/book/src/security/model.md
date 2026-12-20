@@ -20,18 +20,35 @@ Docs: [Autonomy levels](./autonomy.md).
 
 ## Workspace boundary and path rules
 
-The agent operates within a configured workspace directory. `file_read`, `file_write`, and `shell` (for commands that touch the filesystem) refuse paths outside it unless `workspace_only = false`.
+The agent operates within a configured workspace directory. `file_read`, `file_write`, `shell` (for commands that touch the filesystem), and MCP tool/resource/prompt calls (`McpToolWrapper`, `mcp_resources`, `mcp_prompts`) refuse paths outside it unless `workspace_only = false`, as well as `forbidden_paths` entries regardless of `workspace_only`. For `stdio` MCP servers, relative path arguments are resolved against the server's configured `working_dir` (or ZeroClaw's process working directory when `working_dir` is unset, typically the user's home directory under a Linux systemd service, `/` or the Homebrew var directory under macOS launchd, and `/zeroclaw-data` in Docker), not blindly assumed to be relative to `workspace_dir`. Under `[[mcp.servers]]`, set `working_dir` (absolute path) to the agent workspace for filesystem servers so relative reads land in the workspace, and set `enforce_path_policy = false` for non-filesystem servers or stdio servers whose `path` arguments are not local paths (such as REST, browser, database, remote-shell, or GitHub API integrations).
 
 **Per-session sandbox roots (ACP and gateway WebSocket):** When a session is opened via ACP (`session/new` with a `cwd` parameter) or via the gateway WebSocket (connect-time `cwd` parameter), that path becomes the `SecurityPolicy` workspace boundary for all file and shell tools for the lifetime of the session. The daemon's global `workspace_dir` remains the data directory for memory, identity, cron, and other persistent state. The model is: `session cwd` = project boundary the agent can touch; `workspace_dir` = where ZeroClaw stores its own files. Note: the agent's system prompt currently reflects the daemon's `workspace_dir` rather than the session `cwd`; enforcement is correct but the model's self-reported location may differ.
 
 **Important:** the `cwd` parameter changes which directory on the **ZeroClaw host** the agent is sandboxed to, it does not affect which machine tools run on. Tool use (shell commands, file reads/writes) always executes on the machine running ZeroClaw. If you connect to a remote ZeroClaw instance over the gateway WebSocket, tool calls operate on the remote machine's filesystem, not on your local machine. For localhost-only deployments this distinction does not matter, but remote setups should account for it.
 
-Beyond the workspace, `forbidden_paths` defaults include `/etc`, `/sys`,
-`/boot`, `~/.ssh`, and other sensitive roots. Absolute allow and forbidden
-entries use component-prefix specificity: the most specific matching entry
-wins, with forbidden winning an equal-depth tie. This lets a nested forbidden
-subtree block part of the workspace or an allowed root without making broad
-defaults such as `/home` override a narrower operator-configured allow.
+Beyond the workspace, `forbidden_paths` has platform-specific defaults:
+
+- Unix system roots: `/etc`, `/root`, `/home`, `/usr`, `/bin`, `/sbin`,
+  `/lib`, `/opt`, `/boot`, `/dev`, `/proc`, `/sys`, `/var`, and `/tmp`.
+- Unix user credential paths: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`,
+  `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.docker`, `~/.kube`,
+  `~/.cargo/credentials.toml`, `~/.cargo/credentials`, `~/.pypirc`, `~/.gem`,
+  `~/.terraform.d`, `~/.azure`, `~/.zsh_history`, and `~/.bash_history`.
+- Unix macOS user-state roots: `~/Library/Keychains`, `~/Library/Cookies`,
+  `~/Library/Application Support`, `~/Library/Group Containers`,
+  `~/Library/Containers`, `~/Library/Messages`, `~/Library/Safari`,
+  `~/Library/Mail`, and `~/Library/LaunchAgents`.
+- Windows: `C:\Windows`, `C:\Windows\System32`, `C:\Program Files`,
+  `C:\Program Files (x86)`, `C:\ProgramData`, `~/.ssh`, `~/.gnupg`, `~/.aws`,
+  and `~/.config`.
+
+Absolute allow and forbidden entries use component-prefix specificity: the
+most specific matching entry wins, with forbidden winning an equal-depth tie.
+This lets a nested forbidden subtree block part of the workspace or an allowed
+root without making broad defaults such as `/home` override a narrower
+operator-configured allow. A narrower `allowed_roots` entry remains the
+operator opt-in for a permitted subtree, while an equal-or-more-specific
+forbidden entry still denies it.
 
 ## Shell command policy
 
