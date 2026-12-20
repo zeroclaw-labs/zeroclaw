@@ -677,23 +677,19 @@ pub async fn scope_required_session_prompt_section<F: std::future::Future>(
         .await
 }
 
-fn with_scoped_tool_protocol_prompts<R>(f: impl FnOnce(&ToolProtocolPrompts) -> R) -> Option<R> {
-    TOOL_PROTOCOL_PROMPTS
-        .try_with(|prompts| prompts.as_deref().map(f))
-        .ok()
-        .flatten()
-}
-
 fn attachment_protocol_scope_active() -> bool {
     channel_session_prompt_scope_active()
-        || with_scoped_tool_protocol_prompts(|prompts| prompts.required_pair.is_some())
-            .unwrap_or(false)
+        || current_tool_protocol_prompts().is_some_and(|prompts| prompts.required_pair.is_some())
 }
 
 fn channel_session_prompt_scope_active() -> bool {
     REQUIRED_SESSION_PROMPT_SECTION
         .try_with(|section| section.is_some())
         .unwrap_or(false)
+}
+
+fn current_tool_protocol_prompts() -> Option<Arc<ToolProtocolPrompts>> {
+    TOOL_PROTOCOL_PROMPTS.try_with(Clone::clone).ok().flatten()
 }
 
 /// Scope complete prompt variants around an Agent turn. This remains transient
@@ -712,9 +708,7 @@ pub(crate) async fn without_attachment_protocol_prompts<F: std::future::Future>(
     future: F,
 ) -> F::Output {
     if attachment_protocol_scope_active() {
-        REQUIRED_SESSION_PROMPT_SECTION
-            .scope(None, TOOL_PROTOCOL_PROMPTS.scope(None, future))
-            .await
+        without_tool_protocol_prompts(future).await
     } else {
         future.await
     }
@@ -753,6 +747,15 @@ fn modifying_llm_hooks_for_request<'a>(
     }
 }
 
+/// Hide the enclosing turn's prompt variants from `future`. Task-locals follow
+/// awaits, so a child loop (a delegate, a subagent) would otherwise swap the
+/// parent's prompt, or its tool section, into its own requests.
+pub(crate) async fn without_tool_protocol_prompts<F: std::future::Future>(future: F) -> F::Output {
+    REQUIRED_SESSION_PROMPT_SECTION
+        .scope(None, TOOL_PROTOCOL_PROMPTS.scope(None, future))
+        .await
+}
+
 fn refresh_scoped_tool_protocol_prompt(
     history: &mut [ChatMessage],
     request_messages: &mut [ChatMessage],
@@ -772,7 +775,7 @@ fn refresh_scoped_tool_protocol_prompt(
         }
         return;
     }
-    let _ = with_scoped_tool_protocol_prompts(|prompts| {
+    if let Some(prompts) = current_tool_protocol_prompts() {
         // History keeps the swapped prompt without re-capping it; only the
         // provider-bound copy is capped. A capped native request is rebuilt
         // from the complete native prompt, never from a capped text history.
@@ -844,7 +847,7 @@ fn refresh_scoped_tool_protocol_prompt(
                 );
             }
         }
-    });
+    }
 }
 
 fn tool_section_bounds(prompt: &str) -> Option<std::ops::Range<usize>> {
@@ -1010,9 +1013,8 @@ fn apply_builtin_prompt_scope(
                         .strip_prefix(canonical)
                         .map(str::to_owned)
                         .or_else(|| {
-                            let refresh_cap =
-                                with_scoped_tool_protocol_prompts(|prompts| prompts.max_chars)
-                                    .unwrap_or(max_system_prompt_chars);
+                            let refresh_cap = current_tool_protocol_prompts()
+                                .map_or(max_system_prompt_chars, |prompts| prompts.max_chars);
                             let capped = crate::agent::system_prompt::finalize_system_prompt(
                                 canonical.to_owned(),
                                 refresh_cap,
@@ -2137,7 +2139,7 @@ async fn run_tool_call_loop_scoped<'a>(
     let max_system_prompt_chars = config
         .zip(agent_alias)
         .map(|(config, alias)| config.effective_max_system_prompt_chars(alias))
-        .or_else(|| with_scoped_tool_protocol_prompts(|prompts| prompts.max_chars))
+        .or_else(|| current_tool_protocol_prompts().map(|prompts| prompts.max_chars))
         .unwrap_or(0);
 
     let mut turn_state = TurnState::new(raw_history, raw_canonical, *history_has_trim_breadcrumb);
@@ -2786,7 +2788,7 @@ async fn run_tool_call_loop_scoped<'a>(
         // selects their protocol model. Private channel turns instead restore
         // canonical history through REQUIRED_SESSION_PROMPT_SECTION, without
         // borrowing those Agent variants.
-        let uses_scoped_tool_protocol = with_scoped_tool_protocol_prompts(|_| ()).is_some();
+        let uses_scoped_tool_protocol = current_tool_protocol_prompts().is_some();
         let protocol_model = if uses_scoped_tool_protocol {
             provider_dispatch_model
         } else {
@@ -5433,6 +5435,13 @@ pub async fn drive_live_sop_actions(
                             // awaited after it, so a temporary would be dropped
                             // while the future still borrows it.
                             let mut nested_memory_preamble: Option<MemoryPreamble> = None;
+                            // Same-agent steps share the turn's prompt; a
+                            // cross-agent step's transcript has its own.
+                            let step_protocol_prompts = if owned.is_some() {
+                                None
+                            } else {
+                                current_tool_protocol_prompts()
+                            };
                             // The client's breadcrumb context belongs to the
                             // parent transcript: a step on that transcript
                             // keeps it, a step on its own never sees it.
@@ -5445,6 +5454,7 @@ pub async fn drive_live_sop_actions(
                                 =>
                                 crate::ports::sop::scope_step_call_sink(
                                     step_call_sink.clone(),
+                                    TOOL_PROTOCOL_PROMPTS.scope(step_protocol_prompts,
                                     crate::agent::history_trim::scope_breadcrumb_context(
                                     step_breadcrumb_context,
                                     Box::pin(zeroclaw_api::NATIVE_THINKING_LEVEL.scope(
@@ -5577,6 +5587,7 @@ pub async fn drive_live_sop_actions(
                                     // binding, same-agent or cross-agent.
                                     capability_binding,
                                     }))),
+                                    ),
                                     ),
                                 )
                             );
