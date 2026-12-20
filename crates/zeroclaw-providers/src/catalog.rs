@@ -86,6 +86,9 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // (`PUBLIC_MODEL_LISTING`). No models.dev or OpenRouter fallback, and
         // no second live fetch in this table.
         "llmtr" => (None, None),
+        // MartLLM serves a no-auth OpenAI-compatible `/models` endpoint,
+        // handled in `list_models_for_family`.
+        "martllm" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
@@ -228,6 +231,13 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
     }
     if family == "inference_net" {
         return list_public_openai_models(INFERENCE_NET_CATALOG_URL).await;
+    }
+    if family == "martllm" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
     }
 
     if family == "lowrefusal" {
@@ -580,6 +590,13 @@ mod tests {
     #[test]
     fn obscurify_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("obscurify").expect("obscurify is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn martllm_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("martllm").expect("martllm is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
