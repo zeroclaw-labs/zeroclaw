@@ -419,6 +419,8 @@ After reconnecting, first restore the session with `session/resume`, then call `
 
 Turn notifications and successful prompt results carry `_meta.zeroclawTurn` in their `params` and `result`, respectively. Use its `sessionId`, `turnId`, and `seq` to track replay. A reattached socket receives `_zeroclaw/turn_complete` with the terminal result or error. The gateway sends `_zeroclaw/replay_gap` when a live replay reader falls behind. Reattach with the latest cursor to recover buffered events.
 
+When `[gateway] acp_webchat_cutover` and `session_titles` are enabled, a successful saved turn can generate a title for an unnamed operator WebChat. The gateway sends the redacted opening user messages to the agent's summary provider, or to the model that served the turn if no summary provider is configured. A manual rename takes precedence. The socket receives `_zeroclaw/session/title` with only the `sessionId`. Refresh `GET /api/sessions` to read the title.
+
 | WebSocket close code | Meaning |
 |---|---|
 | `4401` | Dashboard sign-in ended |

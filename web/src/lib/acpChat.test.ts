@@ -48,6 +48,14 @@ test('ACP content and tool updates feed the existing chat reducer', () => {
   });
 });
 
+test('ACP title notifications refresh the picker without carrying title text', () => {
+  assert.deepEqual(acpNotificationToWsMessage({
+    jsonrpc: '2.0',
+    method: '_zeroclaw/session/title',
+    params: { sessionId: 'new-chat' },
+  }), { type: 'session_title', session_id: 'new-chat' });
+});
+
 test('ACP custom notifications preserve trim and safeguard display fields', () => {
   assert.deepEqual(acpNotificationToWsMessage({
     jsonrpc: '2.0',

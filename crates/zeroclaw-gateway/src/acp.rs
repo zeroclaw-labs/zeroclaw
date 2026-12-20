@@ -18,7 +18,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use tokio::sync::{broadcast, mpsc};
@@ -158,6 +158,8 @@ pub(crate) struct AcpTurnHub {
     queue: Arc<SessionActorQueue>,
     turns: StdMutex<HashMap<String, ActiveAcpTurn>>,
     turn_started: tokio::sync::Notify,
+    /// Only in-flight model requests. The stored title lives in the ACP row.
+    pending_titles: StdMutex<HashSet<String>>,
 }
 
 impl AcpTurnHub {
@@ -166,6 +168,7 @@ impl AcpTurnHub {
             queue,
             turns: StdMutex::new(HashMap::new()),
             turn_started: tokio::sync::Notify::new(),
+            pending_titles: StdMutex::new(HashSet::new()),
         }
     }
 
@@ -275,6 +278,63 @@ impl AcpTurnHub {
                 {
                     turns.remove(&sid);
                 }
+            }
+        });
+    }
+
+    /// A fast follow-up or a replacement socket can finish a second turn
+    /// before the first title request completes. Share that request.
+    fn request_title(
+        self: &Arc<Self>,
+        sid: &str,
+        result: &serde_json::Value,
+        store: &Arc<AcpSessionStore>,
+        config: &zeroclaw_config::live::LiveConfigHandle,
+        events: &broadcast::Sender<serde_json::Value>,
+    ) {
+        let meta = &result["_meta"]["zeroclaw"];
+        if result["stopReason"] != "end_turn"
+            || meta["transcriptPersisted"] != true
+            || !config.read().gateway.session_titles
+        {
+            return;
+        }
+        let (Some(provider), Some(model)) = (meta["providerRef"].as_str(), meta["model"].as_str())
+        else {
+            return;
+        };
+        if !self
+            .pending_titles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid.to_owned())
+        {
+            return;
+        }
+        let hub = Arc::clone(self);
+        let store = Arc::clone(store);
+        let sid = sid.to_owned();
+        let config = config.clone();
+        let events = events.clone();
+        let provider = provider.to_owned();
+        let model = model.to_owned();
+        zeroclaw_spawn::spawn!(async move {
+            let result = crate::session_title::request_acp_title(
+                store, &sid, &config, &events, &provider, &model,
+            )
+            .await;
+            hub.pending_titles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&sid);
+            if let Err(error) = result {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Read)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(serde_json::json!({"error": error.to_string()})),
+                    "Could not read the ACP conversation for a title"
+                );
             }
         });
     }
@@ -658,7 +718,7 @@ async fn handle_socket(
     let mut shutdown_rx = state.shutdown_tx.subscribe();
 
     let config = state.config.read().clone();
-    let relay_api_messages = config.gateway.acp_webchat_cutover && principal_id.is_none();
+    let operator_cutover = config.gateway.acp_webchat_cutover && principal_id.is_none();
     let mut events = state.event_tx.subscribe();
     let acp_config = AcpServerConfig {
         max_sessions: if scoped.is_some() {
@@ -680,6 +740,9 @@ async fn handle_socket(
             );
         })
         .ok();
+    let title_store = store.clone().filter(|_| operator_cutover);
+    let title_config = state.config.clone();
+    let title_events = state.event_tx.clone();
     let canvas_store = state.canvas_store.clone();
     let server = if let Some(store) = store {
         Arc::new(
@@ -770,6 +833,15 @@ async fn handle_socket(
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(sid.clone(), generation);
                         hub_for_output.finish_turn(&sid);
+                        if let Some(store) = &title_store {
+                            hub_for_output.request_title(
+                                &sid,
+                                &parsed["result"],
+                                store,
+                                &title_config,
+                                &title_events,
+                            );
+                        }
                     }
                 }
             }
@@ -835,21 +907,27 @@ async fn handle_socket(
                     break;
                 }
             }
-            event = events.recv(), if relay_api_messages => {
+            event = events.recv(), if operator_cutover => {
                 if let Ok(event) = event
-                    && event["type"] == "message"
-                    && event["source"] == "api"
-                    && event["chat_transport"] == "acp"
                     && let Some(sid) = event["session_id"].as_str()
-                    && server.has_gateway_session(sid).await
-                    && crate::dashboard_session::session_admits_now(&mut session_watch, &state).await.is_ok()
                 {
-                    let frame = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "method": "_zeroclaw/session/message",
-                        "params": {"sessionId": sid, "content": event["content"]},
-                    });
-                    if wire_tx.send(frame.to_string()).await.is_err() {
+                    let frame = match event["type"].as_str() {
+                        Some("message") if event["source"] == "api" && event["chat_transport"] == "acp" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "_zeroclaw/session/message",
+                            "params": {"sessionId": sid, "content": event["content"]},
+                        }),
+                        Some("session_title") => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "_zeroclaw/session/title",
+                            "params": {"sessionId": sid},
+                        }),
+                        _ => continue,
+                    };
+                    if server.has_gateway_session(sid).await
+                        && crate::dashboard_session::session_admits_now(&mut session_watch, &state).await.is_ok()
+                        && wire_tx.send(frame.to_string()).await.is_err()
+                    {
                         break;
                     }
                 }
@@ -1268,11 +1346,26 @@ mod tests {
         .unwrap();
         cfg.gateway.web_dist_dir = Some(web_dist.display().to_string());
         let provider = if cutover {
-            use wiremock::matchers::method;
+            use wiremock::matchers::{body_string_contains, method};
             use wiremock::{Mock, MockServer, ResponseTemplate};
             use zeroclaw_config::schema::{CustomModelProviderConfig, ModelProviderConfig};
             let provider = MockServer::start().await;
+            cfg.gateway.session_titles = true;
+            for (pattern, answer, priority) in [
+                ("You label conversations", "Postgres migration", 1),
+                ("Plan a Postgres migration", "Start with a backup.", 2),
+            ] {
+                Mock::given(method("POST"))
+                    .and(body_string_contains(pattern))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "choices": [{"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]
+                    })))
+                    .with_priority(priority)
+                    .mount(&provider)
+                    .await;
+            }
             Mock::given(method("POST"))
+                .and(body_string_contains("Wait for cancellation"))
                 .respond_with(
                     ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(45)),
                 )
@@ -1639,6 +1732,68 @@ mod tests {
             let legacy =
                 zeroclaw_infra::make_session_backend(&install_root.join("data"), "sqlite").unwrap();
             assert!(!legacy.session_exists("gw_team_alpha"));
+
+            // A new conversation uses the same post-turn titler as legacy WebChat.
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "jsonrpc":"2.0", "id":5, "method":"session/new",
+                    "params":{"interactionSurface":"webchat", "agentAlias":"test-agent"},
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let sid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
+                        continue;
+                    };
+                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                    if frame["id"] == 5 {
+                        assert!(frame.get("error").is_none(), "{frame}");
+                        break frame["result"]["sessionId"].as_str().unwrap().to_owned();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            ws.send(Message::Text(serde_json::json!({
+                "jsonrpc":"2.0", "id":6, "method":"session/prompt",
+                "params":{"sessionId":sid, "prompt":[{"type":"text","text":"Plan a Postgres migration for billing"}]},
+            }).to_string().into())).await.unwrap();
+            let mut completed = false;
+            let mut titled = false;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                while !completed || !titled {
+                    let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
+                        continue;
+                    };
+                    let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                    if frame["id"] == 6 {
+                        assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+                        completed = true;
+                    } else if frame["method"] == "_zeroclaw/session/title" {
+                        assert_eq!(frame["params"], serde_json::json!({"sessionId":sid}));
+                        titled = true;
+                    }
+                }
+            })
+            .await;
+            assert!(completed, "new WebChat turn never completed");
+            let list = get_json(&client, &sessions_url).await;
+            let chat = list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["session_id"] == sid)
+                .unwrap();
+            assert_eq!(chat["title"], "Postgres migration", "{chat}");
+            assert!(chat["name"].is_null());
+            assert!(
+                titled,
+                "the connected picker should receive a title refresh"
+            );
         }
         shutdown_tx.send(true).ok();
         server.abort();

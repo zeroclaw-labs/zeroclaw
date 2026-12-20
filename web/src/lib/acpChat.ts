@@ -90,6 +90,10 @@ export function acpNotificationToWsMessage(notification: AcpNotification): WsMes
   }
   const params = record(notification.params);
   if (!params) return null;
+  if (notification.method === '_zeroclaw/session/title') {
+    const sessionId = stringValue(params.sessionId);
+    return sessionId ? { type: 'session_title', session_id: sessionId } : null;
+  }
   if (notification.method === '_zeroclaw/session/message') {
     const content = stringValue(params.content);
     return content === undefined ? null : { type: 'session_message', content, timestamp: stringValue(params.timestamp) };

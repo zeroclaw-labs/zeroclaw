@@ -195,7 +195,7 @@ pub struct AcpSessionSummary {
     pub session_uuid: String,
     /// Owning principal (RFC 7141). `None` = unscoped/legacy row.
     pub principal_id: Option<String>,
-    /// Generated WebChat title imported separately from the user's editable name.
+    /// Generated WebChat title, separate from the user's editable name.
     pub title: Option<String>,
     pub agent_alias: String,
     pub workspace_dir: String,
@@ -203,6 +203,13 @@ pub struct AcpSessionSummary {
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
     pub message_count: usize,
+}
+
+/// Opening text of an untitled operator chat, bound to its original database row.
+pub struct AcpWebChatTitleSource {
+    pub row_id: i64,
+    pub agent_alias: String,
+    pub user_messages: Vec<String>,
 }
 
 /// The sessions one projected-count refresh pass may score: the scope of
@@ -1800,6 +1807,62 @@ impl AcpSessionStore {
             })
         })
         .collect()
+    }
+
+    /// Read only the opening user messages of a live, unnamed operator WebChat.
+    /// A leading trim breadcrumb is synthetic and must never reach the titler.
+    pub fn operator_webchat_title_source(
+        &self,
+        id: &str,
+        limit: usize,
+    ) -> Result<Option<AcpWebChatTitleSource>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let Some((row_id, agent_alias, breadcrumb)) = tx
+            .query_row(
+                "SELECT id, agent_alias, COALESCE(trim_breadcrumb, 0) FROM acp_sessions
+             WHERE session_uuid = ?1 AND principal_id IS NULL AND killed_at IS NULL
+               AND interaction_surface = 'webchat' AND COALESCE(name, '') = ''
+               AND COALESCE(title, '') = ''",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let user_messages = tx
+            .prepare(
+                "SELECT content FROM acp_messages WHERE session_id = ?1 AND role = 'user'
+             ORDER BY id LIMIT ?2 OFFSET ?3",
+            )?
+            .query_map(params![row_id, limit, breadcrumb], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(Some(AcpWebChatTitleSource {
+            row_id,
+            agent_alias,
+            user_messages,
+        }))
+    }
+
+    /// The original row must still be live and untitled when the model answers.
+    /// A rename, delete, or earlier title always wins over a late result.
+    pub fn set_operator_webchat_title(&self, row_id: i64, title: &str) -> Result<bool> {
+        Ok(self.conn.lock().execute(
+            "UPDATE acp_sessions SET title = ?2 WHERE id = ?1 AND principal_id IS NULL
+               AND killed_at IS NULL AND interaction_surface = 'webchat'
+               AND COALESCE(name, '') = '' AND COALESCE(title, '') = '' AND ?2 <> ''",
+            params![row_id, title],
+        )? == 1)
     }
 
     /// Rename only an active operator WebChat in the same statement that checks its scope.
@@ -5324,6 +5387,12 @@ mod tests {
                 )
                 .unwrap();
             assert!(store.operator_webchat_id(id).unwrap().is_none());
+            assert!(
+                store
+                    .operator_webchat_title_source(id, 6)
+                    .unwrap()
+                    .is_none()
+            );
             assert!(store.operator_webchat_history(id).unwrap().is_empty());
             assert!(
                 !store
@@ -5332,6 +5401,56 @@ mod tests {
             );
             assert!(!store.rename_operator_webchat(id, "forbidden").unwrap());
             assert!(!store.delete_operator_webchat(id, None).unwrap());
+        }
+    }
+
+    #[test]
+    fn operator_webchat_title_skips_breadcrumbs_and_respects_concurrent_edits() {
+        let (_tmp, store) = open_store();
+        for id in ["named", "titled", "deleted"] {
+            store
+                .create_session_with_interaction_surface(
+                    id,
+                    "alpha",
+                    "/tmp/project",
+                    Some("webchat"),
+                    None,
+                )
+                .unwrap();
+            store
+                .append_turn(
+                    id,
+                    &[
+                        ConversationMessage::Chat(ChatMessage::user("synthetic context")),
+                        ConversationMessage::Chat(ChatMessage::user("opening")),
+                        ConversationMessage::Chat(ChatMessage::assistant("answer")),
+                        ConversationMessage::Chat(ChatMessage::user("later")),
+                    ],
+                )
+                .unwrap();
+            store.set_trim_breadcrumb(id, true).unwrap();
+            let source = store.operator_webchat_title_source(id, 1).unwrap().unwrap();
+            assert_eq!(source.user_messages, ["opening"]);
+            match id {
+                "named" => assert!(store.rename_operator_webchat(id, "manual").unwrap()),
+                "titled" => assert!(
+                    store
+                        .set_operator_webchat_title(source.row_id, "first")
+                        .unwrap()
+                ),
+                _ => assert!(store.delete_operator_webchat(id, None).unwrap()),
+            }
+            assert!(
+                !store
+                    .set_operator_webchat_title(source.row_id, "late")
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .operator_webchat_title_source(id, 1)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
