@@ -344,6 +344,18 @@ pub struct Config {
     #[group = "Agent"]
     pub pacing: PacingConfig,
 
+    /// Operator policy for approving mutations to persistent session prompts.
+    /// Default: `required`. A risk-profile override may replace the global
+    /// value with either `required` or `disabled`; agents cannot select this
+    /// policy for themselves.
+    /// `disabled` is unsuitable where untrusted model or user input can create
+    /// attachments without the operator accepting that risk. Ordinary
+    /// auto-approval or full autonomy may then permit persistent writes without
+    /// an operator seeing the proposed content.
+    #[serde(default)]
+    #[group = "Agent"]
+    pub session_prompt_approval: SessionPromptApproval,
+
     /// Skills loading and community repository behavior (`[skills]`).
     #[serde(default)]
     #[nested]
@@ -5075,6 +5087,20 @@ impl Config {
             return None;
         }
         self.risk_profiles.get(profile_alias)
+    }
+
+    /// Resolve the operator-selected session-prompt approval policy for an
+    /// agent. A profile override is deliberately narrower than the global
+    /// setting and cannot be chosen by the model during a turn.
+    #[must_use]
+    pub fn session_prompt_approval_for_agent(
+        &self,
+        agent_alias: Option<&str>,
+    ) -> SessionPromptApproval {
+        agent_alias
+            .and_then(|alias| self.risk_profile_for_agent(alias))
+            .and_then(|profile| profile.session_prompt_approval)
+            .unwrap_or(self.session_prompt_approval)
     }
 
     /// Resolve the delegate targets `caller_alias` may reach:
@@ -16268,6 +16294,15 @@ pub struct RiskProfileConfig {
     pub auto_approve: Vec<String>,
     /// Tools that always require approval in this profile.
     pub always_ask: Vec<String>,
+    /// Override the global persistent-session-prompt approval policy for
+    /// agents assigned to this profile. Omitted means inherit the global
+    /// `session_prompt_approval` setting.
+    /// `disabled` is unsuitable where untrusted model or user input can create
+    /// attachments without the operator accepting that risk. Ordinary
+    /// auto-approval or full autonomy may then permit persistent writes without
+    /// an operator seeing the proposed content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_prompt_approval: Option<SessionPromptApproval>,
     /// Extra directory roots the agent may access.
     #[serde(alias = "allowed_path", alias = "allowed_paths")]
     pub allowed_roots: Vec<String>,
@@ -16358,6 +16393,7 @@ impl Default for RiskProfileConfig {
             shell_env_passthrough: vec![],
             auto_approve: default_auto_approve(),
             always_ask: default_always_ask(),
+            session_prompt_approval: None,
             allowed_roots: Vec::new(),
             delegation_policy: DelegationPolicy::default(),
             approval_route: None,
@@ -16371,6 +16407,25 @@ impl Default for RiskProfileConfig {
             sandbox_image: None,
         }
     }
+}
+
+/// Whether each persistent-session-prompt mutation requires a one-time,
+/// content-bound operator approval. The default is deliberately fail-closed.
+/// `disabled` is unsuitable where untrusted model or user input can create
+/// attachments without the operator accepting that risk. Ordinary auto-approval
+/// or full autonomy may then permit persistent writes without an operator seeing
+/// the proposed content.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum SessionPromptApproval {
+    /// Require one exact operator approval for every set or delete operation.
+    #[default]
+    Required,
+    /// Disable only the special session-prompt gate; ordinary tool policy remains active.
+    Disabled,
 }
 
 /// Named runtime/LLM execution profile (`[runtime_profiles.<alias>]`).
@@ -17828,6 +17883,10 @@ pub struct ChannelsConfig {
     /// SQLite provides FTS5 search, metadata tracking, and TTL cleanup.
     #[serde(default = "default_session_backend")]
     pub session_backend: String,
+    /// Enable session-scoped persistent prompt attachments. Requires the SQLite
+    /// session backend. Default: `false`.
+    #[serde(default = "default_false")]
+    pub session_prompts_enabled: bool,
     /// Auto-archive stale sessions older than this many hours. `0` disables. Default: `0`.
     #[serde(default)]
     pub session_ttl_hours: u32,
@@ -18394,6 +18453,7 @@ impl Default for ChannelsConfig {
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
+            session_prompts_enabled: false,
             session_ttl_hours: 0,
             debounce_ms: 0,
             restricted_channels_allow_detached_work: false,
@@ -23615,6 +23675,7 @@ impl Default for Config {
             scheduler: SchedulerConfig::default(),
             eval: crate::scattered_types::EvalHarnessConfig::default(),
             pacing: PacingConfig::default(),
+            session_prompt_approval: SessionPromptApproval::default(),
             skills: SkillsConfig::default(),
             pipeline: PipelineConfig::default(),
             heartbeat: HeartbeatConfig::default(),
@@ -26977,6 +27038,17 @@ impl Config {
         validate_memory_rerank_config(&self.memory)?;
         self.cost.rates.validate()?;
 
+        if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
+            anyhow::bail!(
+                "channels.session_prompts_enabled requires channels.session_backend = \"sqlite\""
+            );
+        }
+        if self.channels.session_prompts_enabled && !self.channels.session_persistence {
+            anyhow::bail!(
+                "channels.session_prompts_enabled requires channels.session_persistence = true"
+            );
+        }
+
         for (family, alias, provider) in self.providers.transcription.compatible_endpoints() {
             if provider
                 .stream_uri
@@ -29476,7 +29548,7 @@ impl Config {
     /// a file gets exactly one create and must then reload or use
     /// `force_save()`; `force_save()` is the explicit overwrite path.
     pub async fn save(&self) -> Result<()> {
-        self.save_impl(false, &[]).await.map(|_| ())
+        self.save_impl(false, &[], |_, _| Ok(())).await.map(|_| ())
     }
 
     /// Same as `save()`, but skips the loaded-provenance guard. Only for
@@ -29488,12 +29560,15 @@ impl Config {
     /// A bare filename such as `config.toml` is refused if its runtime-resolved
     /// destination already exists.
     pub async fn force_save(&self) -> Result<()> {
-        self.save_impl(true, &[]).await.map(|_| ())
+        self.save_impl(true, &[], |_, _| Ok(())).await.map(|_| ())
     }
 
-    /// `annotations` are comments to write with the save; see
-    /// [`Self::save_dirty_with_comments`].
-    async fn save_impl(&self, force: bool, annotations: &[(String, String)]) -> Result<PathBuf> {
+    async fn save_impl(
+        &self,
+        force: bool,
+        annotations: &[(String, String)],
+        validate: impl FnOnce(Option<&str>, &str) -> Result<()>,
+    ) -> Result<PathBuf> {
         // Encrypt secrets before serialization
         let mut config_to_save = self.clone();
         // Stamp the current schema version on every write. The in-memory
@@ -29670,6 +29745,7 @@ impl Config {
         // post-processor runs.
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
+        validate(target_exists.then_some(existing.as_str()), &toml_str)?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_retirements_saved(&retired);
         // Report the path actually written so `save_dirty`'s create
@@ -29702,6 +29778,24 @@ impl Config {
         &mut self,
         annotations: &[(String, String)],
     ) -> Result<()> {
+        self.save_dirty_with_validation(annotations, |_, _| Ok(()))
+            .await
+    }
+
+    /// Incremental save with a caller's validation of the actual persisted
+    /// documents. The callback receives the original file (or `None` for a
+    /// new file) and the final TOML after env/secret masking, encryption and
+    /// dirty-path merging, including any comment annotations. It runs before the atomic writer creates a temp
+    /// file or backup. Refusal leaves the file and dirty set unchanged.
+    ///
+    /// This uses the same materialization as `save_dirty`, including its
+    /// missing-file full-save fallback; it does not preview and rebuild the
+    /// candidate. An empty dirty set does not invoke the callback.
+    pub async fn save_dirty_with_validation(
+        &mut self,
+        annotations: &[(String, String)],
+        validate: impl FnOnce(Option<&str>, &str) -> Result<()>,
+    ) -> Result<()> {
         if self.dirty_paths.is_empty() {
             return crate::comment_writer::apply_comments(&self.config_path, annotations)
                 .await
@@ -29710,7 +29804,7 @@ impl Config {
 
         let config_path = self.resolve_config_path_for_save().await?;
         if !config_path.exists() {
-            return match self.save_impl(false, annotations).await {
+            return match self.save_impl(false, annotations, validate).await {
                 Ok(written) => {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
@@ -29729,6 +29823,9 @@ impl Config {
             )
         })?;
         let mut migrated = Vec::new();
+        // The file as it stood, kept for `validate` when the structural
+        // migration below replaces `existing` with its rewrite.
+        let mut original = None;
         if prepare_on_disk_config_for_save(&config_path, &existing).await?
             == OnDiskConfig::NeedsStructuralMigration
         {
@@ -29742,7 +29839,7 @@ impl Config {
             if let Some((rewritten, notices)) =
                 crate::migration::migrate_file_with_notices(&existing)?
             {
-                existing = rewritten;
+                original = Some(std::mem::replace(&mut existing, rewritten));
                 migrated = notices;
             }
         }
@@ -29846,6 +29943,7 @@ impl Config {
 
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
+        validate(Some(original.as_deref().unwrap_or(&existing)), &toml_str)?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
@@ -39059,6 +39157,7 @@ auto_save = true
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
+            session_prompt_approval: SessionPromptApproval::Required,
             providers: {
                 let mut p = crate::providers::Providers::default();
                 p.models.openrouter.insert(
@@ -39214,6 +39313,7 @@ auto_save = true
                 provider_fallback_footer: ProviderFallbackFooter::default(),
                 session_persistence: true,
                 session_backend: default_session_backend(),
+                session_prompts_enabled: false,
                 session_ttl_hours: 0,
                 debounce_ms: 0,
                 restricted_channels_allow_detached_work: false,
@@ -39442,6 +39542,32 @@ auto_approve = ["my_custom_tool", "another_tool"]
     async fn default_auto_approve_includes_tool_search() {
         let defaults = default_auto_approve();
         assert!(defaults.contains(&"tool_search".to_string()));
+    }
+
+    #[test]
+    async fn session_prompt_approval_defaults_to_required_and_honors_profile_override() {
+        let raw = r#"
+session_prompt_approval = "required"
+
+[agents.architect]
+risk_profile = "trusted"
+
+[risk_profiles.trusted]
+session_prompt_approval = "disabled"
+"#;
+        let parsed = parse_test_config(raw);
+        assert_eq!(
+            parsed.session_prompt_approval,
+            SessionPromptApproval::Required
+        );
+        assert_eq!(
+            parsed.session_prompt_approval_for_agent(Some("architect")),
+            SessionPromptApproval::Disabled
+        );
+        assert_eq!(
+            parsed.session_prompt_approval_for_agent(Some("unknown")),
+            SessionPromptApproval::Required
+        );
     }
 
     /// Security guard: the full `browser` automation tool drives a real
@@ -40345,6 +40471,66 @@ default_temperature = 0.7
     }
 
     #[tokio::test]
+    async fn save_dirty_with_validation_checks_the_exact_masked_and_merged_document() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("config.toml");
+        let original = format!(
+            "schema_version = {}\n[users.me]\nuid = 1000\n[users.bob]\nuid = 3000\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        let mut config: Config = toml::from_str(&original).unwrap();
+        config.config_path = path.clone();
+        config.users.get_mut("me").unwrap().uid = Some(2000);
+        config
+            .pre_override_snapshots
+            .insert("users.me.uid".into(), "1000".into());
+        config.set_prop_persistent("users.me.uid", "2000").unwrap();
+        config.set_prop_persistent("gateway.port", "43112").unwrap();
+
+        // The writer merges only dirty paths into the current file. A
+        // validation of the staged Config would see the stale bob uid and
+        // the effective me uid; neither is what this save will persist.
+        let existing = original.replace("3000", "5000") + "\n# preserved disk comment\n";
+        fs::write(&path, &existing).await.unwrap();
+        let annotations = [("gateway.port".to_string(), "updated port".to_string())];
+        let mut checked = String::new();
+        let error = config
+            .save_dirty_with_validation(&annotations, |before, candidate| {
+                assert_eq!(before, Some(existing.as_str()));
+                let saved: Config = toml::from_str(candidate).unwrap();
+                assert_eq!(saved.users["me"].uid, Some(1000));
+                assert_eq!(saved.users["bob"].uid, Some(5000));
+                assert_eq!(saved.gateway.port, 43112);
+                assert!(candidate.contains("# preserved disk comment"));
+                assert!(candidate.contains("# updated port"));
+                checked = candidate.to_owned();
+                anyhow::bail!("test validation refusal")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "test validation refusal");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), existing);
+        assert!(!path.with_extension("toml.bak").exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(config.dirty_paths.len(), 2);
+
+        config
+            .save_dirty_with_validation(&annotations, |_, candidate| {
+                assert_eq!(candidate, checked);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), checked);
+        assert!(config.dirty_paths.is_empty());
+        assert_eq!(
+            config.users["me"].uid,
+            Some(2000),
+            "saving does not change the effective config"
+        );
+    }
+
+    #[tokio::test]
     async fn backup_directory_sync_failure_propagates_before_replacing_config() {
         let dir = std::env::temp_dir().join(format!(
             "zeroclaw_test_backup_dir_sync_fail_{}",
@@ -40793,6 +40979,7 @@ default_temperature = 0.7
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
+            session_prompt_approval: SessionPromptApproval::Required,
             providers,
             model_routes: Vec::new(),
             embedding_routes: Vec::new(),
@@ -41862,6 +42049,7 @@ access_token = "tok"
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
+            session_prompts_enabled: false,
             session_ttl_hours: 0,
             debounce_ms: 0,
             restricted_channels_allow_detached_work: false,
@@ -42535,6 +42723,7 @@ allowed_numbers = ["+1", "+2"]
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
+            session_prompts_enabled: false,
             session_ttl_hours: 0,
             debounce_ms: 0,
             restricted_channels_allow_detached_work: false,
@@ -42551,6 +42740,35 @@ allowed_numbers = ["+1", "+2"]
     async fn channels_default_has_no_whatsapp() {
         let c = ChannelsConfig::default();
         assert!(c.whatsapp.is_empty());
+    }
+
+    #[test]
+    async fn session_prompts_are_disabled_by_default() {
+        assert!(!ChannelsConfig::default().session_prompts_enabled);
+    }
+
+    #[test]
+    async fn validate_rejects_session_prompts_with_jsonl_backend() {
+        for backend in ["jsonl", "SQLite", "unsupported"] {
+            let mut config = Config::default();
+            config.channels.session_prompts_enabled = true;
+            config.channels.session_backend = backend.to_string();
+
+            let error = config.validate().expect_err("only SQLite must be accepted");
+            assert!(error.to_string().contains("session_prompts_enabled"));
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_session_prompts_without_session_persistence() {
+        let mut config = Config::default();
+        config.channels.session_prompts_enabled = true;
+        config.channels.session_persistence = false;
+
+        let error = config
+            .validate()
+            .expect_err("disabled session persistence must be rejected");
+        assert!(error.to_string().contains("session_persistence"));
     }
 
     #[test]
@@ -52597,6 +52815,39 @@ channel = "notion"
         );
     }
 
+    /// An incremental save hands its validation the file as it stood on
+    /// disk, not the structural migration's rewrite that the save edits.
+    #[test]
+    async fn save_dirty_with_validation_sees_a_v2_file_as_it_stood() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, V2_FILE_WITH_STRUCTURAL_INPUTS).unwrap();
+        let mut config = crate::migration::migrate_to_current(V2_FILE_WITH_STRUCTURAL_INPUTS)
+            .expect("the V2 file loads, migrated in memory");
+        config.config_path = config_path.clone();
+        config.mark_dirty("observability.backend");
+
+        let mut seen = None;
+        config
+            .save_dirty_with_validation(&[], |before, candidate| {
+                seen = Some((before.map(str::to_owned), candidate.to_owned()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (before, candidate) = seen.expect("an incremental save validates");
+        assert_eq!(before.as_deref(), Some(V2_FILE_WITH_STRUCTURAL_INPUTS));
+        assert_eq!(candidate, std::fs::read_to_string(&config_path).unwrap());
+        assert_eq!(
+            crate::migration::migrate_to_current(&candidate)
+                .expect("the candidate reloads")
+                .schema_version,
+            crate::migration::CURRENT_SCHEMA_VERSION,
+            "the candidate is the migrated rewrite; got:\n{candidate}"
+        );
+    }
+
     /// Older files with channel allowlists and no `[peer_groups]` of the
     /// current shape: the load derives the groups through the migration chain
     /// and the daemon leaves the file as it is. The V2 file also holds a group
@@ -54260,6 +54511,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
         let email = crate::scattered_types::EmailConfig::default().prop_fields();
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
+        assert_description(&email, ".html_image_domains", "reduced to its alt text");
         assert_description(&email, ".quote_original", "quotes the message it answers");
 
         let model_provider = ModelProviderConfig::default().prop_fields();
