@@ -1,4 +1,5 @@
 #![warn(clippy::all, clippy::pedantic)]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 #![allow(
     clippy::assigning_clones,
     clippy::bool_to_int_with_if,
@@ -237,6 +238,16 @@ pub enum ServiceCommands {
 /// Channel management subcommands
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ChannelCommands {
+    /// Inspect native OMEMO ingress or recover a reviewed peer session while offline.
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+    // i18n-exempt: clap derive help requires a compile-time literal.
+    #[command(
+        long_about = "Offline native OMEMO inbox administration. Stop the owning daemon first. Arguments: OP VAULT_ROOT STATE_DIR ALIAS ACCOUNT PEER ID [REVIEW_TOKEN EVIDENCE]. OP is inspect, inspect-release, release-returned, inspect-session, reset-session, inspect-outbox, or retire-outbox. For session operations ID is the peer device ID; for outbox operations it is the stanza ID. Retirement requires a fresh review token and evidence and leaves delivery unknown. A reset requires a fresh review token and evidence; settle pending/uncertain peer ingress and all outbox reservations first."
+    )]
+    XmppInbox {
+        #[arg(required = true, num_args = 1..)]
+        args: Vec<String>,
+    },
     /// List all configured channels
     List,
     /// Start all configured channels (handled in main.rs for async)
@@ -598,6 +609,11 @@ pub enum MigrateCommands {
         /// Optional path to `OpenClaw` workspace (defaults to ~/.openclaw/workspace)
         #[arg(long)]
         source: Option<std::path::PathBuf>,
+
+        /// Agent whose memory receives the imported entries (defaults to the
+        /// only configured agent)
+        #[arg(long)]
+        agent: Option<String>,
 
         /// Validate and preview migration without writing any data
         #[arg(long)]

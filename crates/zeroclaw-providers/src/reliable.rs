@@ -664,7 +664,9 @@ fn embedded_status_code(message: &str, accept: impl Fn(u16) -> bool) -> Option<u
             end += 1;
         }
         if is_status_shaped_run(bytes, start)
-            && let Ok(code) = message[start..start + 3].parse::<u16>()
+            && let Some(code) = message
+                .get(start..start + 3)
+                .and_then(|digits| digits.parse::<u16>().ok())
             && accept(code)
         {
             return Some(code);
@@ -971,9 +973,8 @@ fn is_non_retryable_rate_limit(err: &anyhow::Error) -> bool {
 fn parse_stated_reset_ms(err: &anyhow::Error) -> Option<u64> {
     let msg = err.to_string();
     let number_after = |key: &str| -> Option<u64> {
-        let start = msg.find(key)? + key.len();
-        let rest =
-            msg[start..].trim_start_matches(|c: char| c == '"' || c == ':' || c.is_whitespace());
+        let (_, rest) = msg.split_once(key)?;
+        let rest = rest.trim_start_matches(|c: char| c == '"' || c == ':' || c.is_whitespace());
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         digits.parse::<u64>().ok()
     };
@@ -996,7 +997,9 @@ fn parse_stated_reset_ms(err: &anyhow::Error) -> Option<u64> {
 /// Looks for patterns like `Retry-After: 5` or `retry_after: 2.5` in the error string.
 fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
     let msg = err.to_string();
-    let lower = msg.to_lowercase();
+    // ASCII lowercasing keeps every byte offset of `msg`, so a position found
+    // in `lower` is a valid slice position in `msg`. The prefixes are ASCII.
+    let lower = msg.to_ascii_lowercase();
 
     // Look for "retry-after: <number>" or "retry_after: <number>"
     for prefix in &[
@@ -1006,7 +1009,9 @@ fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
         "retry_after ",
     ] {
         if let Some(pos) = lower.find(prefix) {
-            let after = &msg[pos + prefix.len()..];
+            let Some(after) = msg.get(pos + prefix.len()..) else {
+                continue;
+            };
             let num_str: String = after
                 .trim()
                 .chars()
@@ -1015,15 +1020,23 @@ fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
             if let Ok(secs) = num_str.parse::<f64>()
                 && secs.is_finite()
                 && secs >= 0.0
+                && let Ok(duration) = Duration::try_from_secs_f64(secs)
+                && let Ok(value) = u64::try_from(duration.as_millis())
             {
-                let millis = Duration::from_secs_f64(secs).as_millis();
-                if let Ok(value) = u64::try_from(millis) {
-                    return Some(value);
-                }
+                return Some(value);
             }
         }
     }
     None
+}
+
+/// The last four bytes of an API key, for a log line that names a key
+/// without printing it. A key is operator text and may hold multi-byte
+/// characters, so the tail starts at the next character boundary instead of
+/// inside a character: it can come out shorter than four bytes, never longer.
+fn api_key_tail(key: &str) -> &str {
+    let start = key.ceil_char_boundary(key.len().saturating_sub(4));
+    key.get(start..).unwrap_or_default()
 }
 
 fn failure_reason(rate_limited: bool, non_retryable: bool) -> &'static str {
@@ -1237,7 +1250,8 @@ fn sanitized_url_endpoint(mut url: reqwest::Url) -> String {
 
 fn endpoint_from_error_text(text: &str) -> Option<String> {
     let start = text.find("https://").or_else(|| text.find("http://"))?;
-    let raw = text[start..]
+    let raw = text
+        .get(start..)?
         .split(|c: char| c.is_whitespace() || matches!(c, ')' | ',' | ';' | '"'))
         .next()
         .unwrap_or("");
@@ -1286,18 +1300,20 @@ fn http_status_from_error_text(text: &str) -> Option<u16> {
     for marker in ["api error (", "http "] {
         let mut scanned_to = 0;
         let mut remainder = text;
-        while let Some(start) = remainder.find(marker) {
-            let marker_at = scanned_to + start;
+        while let Some((before, after)) = remainder.split_once(marker) {
+            let marker_at = scanned_to + before.len();
             let status_at = marker_at + marker.len();
             if is_status_shaped_run(bytes, status_at)
-                && let Ok(code) = text[status_at..status_at + 3].parse::<u16>()
+                && let Some(code) = text
+                    .get(status_at..status_at + 3)
+                    .and_then(|digits| digits.parse::<u16>().ok())
                 && (400..600).contains(&code)
                 && outermost.is_none_or(|(at, _)| marker_at < at)
             {
                 outermost = Some((marker_at, code));
             }
             scanned_to = status_at;
-            remainder = &remainder[start + marker.len()..];
+            remainder = after;
         }
     }
     outermost.map(|(_, code)| code)
@@ -2757,7 +2773,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -3080,7 +3096,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -3538,7 +3554,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -3737,6 +3753,7 @@ impl ModelProvider for ReliableModelProvider {
                     let req = ChatRequest {
                         messages: &effective_messages,
                         tools: request.tools,
+                        thinking_level: request.thinking_level,
                         thinking: request.thinking,
                     };
                     match with_exact_dispatch_route(
@@ -3924,7 +3941,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -4121,6 +4138,7 @@ impl ModelProvider for ReliableModelProvider {
             let req = ChatRequest {
                 messages: request.messages,
                 tools: request.tools,
+                thinking_level: request.thinking_level,
                 thinking: request.thinking,
             };
             let stream = stream_with_exact_dispatch_route(
@@ -4485,6 +4503,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "local-model",
@@ -4498,6 +4517,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "local-model",
@@ -4813,6 +4833,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "claude-primary",
@@ -5434,6 +5455,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let err = model_provider
@@ -6131,6 +6153,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -6162,6 +6185,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -6196,6 +6220,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -6271,6 +6296,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-model",
@@ -6328,6 +6354,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-model",
@@ -6396,6 +6423,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-model",
@@ -6452,6 +6480,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "model",
@@ -6510,6 +6539,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-first",
@@ -6519,6 +6549,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-second",
@@ -6576,6 +6607,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -6610,6 +6642,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",
@@ -6655,6 +6688,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",
@@ -6711,6 +6745,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -6775,6 +6810,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -6833,6 +6869,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -6889,6 +6926,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -6953,6 +6991,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -6995,6 +7034,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -7033,6 +7073,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -7308,6 +7349,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let err = model_provider
@@ -7334,6 +7376,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -7398,6 +7441,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -7478,6 +7522,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "test",
@@ -7558,6 +7603,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -7591,6 +7637,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -7903,6 +7950,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -8021,6 +8069,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -8062,6 +8111,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -8867,6 +8917,48 @@ mod tests {
         assert!(model_provider.rotate_key().is_none());
     }
 
+    #[test]
+    fn api_key_tail_never_starts_inside_a_character() {
+        assert_eq!(api_key_tail("key-abcd"), "abcd");
+        assert_eq!(api_key_tail("key-é12"), "é12");
+        assert_eq!(api_key_tail("key-🔑"), "🔑");
+        assert_eq!(api_key_tail("abc"), "abc");
+        assert_eq!(api_key_tail(""), "");
+        // The last four bytes start inside `日`, so only `本` is shown.
+        assert_eq!(api_key_tail("key-日本"), "本");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_key_rotation_note_survives_a_multibyte_key() {
+        use tracing_subscriber::util::SubscriberInitExt;
+        // The rotation note is only formatted when a subscriber takes WARN
+        // events, as the daemon's does.
+        let _subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .set_default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "p".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::clone(&calls),
+                    fail_until_attempt: 1,
+                    response: "ok",
+                    error: "429 Too Many Requests",
+                }) as Box<dyn ModelProvider>,
+            )],
+            0,
+            1,
+        )
+        // The last four bytes of this key start inside `日`.
+        .with_api_keys(vec!["key-日本".into()]);
+
+        let result = model_provider.simple_chat("hello", "test", Some(0.0)).await;
+        assert!(result.is_err(), "the only attempt was rate limited");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     // ── New tests: Retry-After parsing ──
 
     #[test]
@@ -9311,6 +9403,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_retry_after_survives_text_whose_lowercase_changes_length() {
+        // 'İ' is two bytes; its lowercase form is three, so an offset found in
+        // a Unicode-lowercased copy runs past the end of, or into the middle
+        // of a character in, the original message.
+        let err = anyhow::Error::msg(
+            "custom API error (429 Too Many Requests): İSTEK LİMİTİ aşıldı. Retry-After: 5",
+        );
+        assert_eq!(parse_retry_after_ms(&err), Some(5000));
+
+        let err = anyhow::Error::msg("custom API error (429 Too Many Requests): İretry-after:é");
+        assert_eq!(parse_retry_after_ms(&err), None);
+    }
+
+    #[test]
+    fn parse_retry_after_ignores_a_value_too_large_for_a_duration() {
+        let err = anyhow::Error::msg(
+            "custom API error (429 Too Many Requests): retry_after: 100000000000000000000",
+        );
+        assert_eq!(parse_retry_after_ms(&err), None);
+    }
+
+    #[test]
     fn rate_limited_false_for_generic_error() {
         let err = anyhow::Error::msg("Connection refused");
         assert!(
@@ -9698,6 +9812,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",
@@ -9903,6 +10018,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -9945,6 +10061,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -10136,6 +10253,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let err = model_provider
@@ -10238,6 +10356,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -10289,6 +10408,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -10629,6 +10749,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -10848,6 +10969,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let err = all_non_stream_context_overflow_provider(Arc::clone(&chat_calls))
@@ -11861,6 +11983,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "model",
@@ -11896,6 +12019,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "model-requested",
@@ -11944,6 +12068,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "model",
@@ -11977,6 +12102,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "model-requested",
@@ -12014,6 +12140,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "model-requested",
@@ -12056,6 +12183,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "model-requested",
@@ -12120,6 +12248,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -12132,6 +12261,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -12186,6 +12316,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -12201,6 +12332,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -12257,6 +12389,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -12272,6 +12405,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -12326,6 +12460,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -12341,6 +12476,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -12397,6 +12533,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -12412,6 +12549,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -12456,6 +12594,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12469,6 +12608,7 @@ mod tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             "served-model",
@@ -12519,6 +12659,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12531,6 +12672,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12660,6 +12802,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12672,6 +12815,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12722,6 +12866,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12734,6 +12879,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12787,6 +12933,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12799,6 +12946,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12837,6 +12985,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12849,6 +12998,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12913,6 +13063,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "requested-model",
@@ -12934,6 +13085,7 @@ mod tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             "requested-model",
@@ -13006,6 +13158,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "requested-model",
@@ -13024,6 +13177,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "requested-model",
@@ -13083,6 +13237,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",
@@ -13123,6 +13278,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -13166,6 +13322,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -13330,6 +13487,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -13352,6 +13510,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -13396,6 +13555,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -13413,6 +13573,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "test",
@@ -13464,6 +13625,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -13481,6 +13643,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -13557,6 +13720,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:route",
@@ -13569,6 +13733,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "hint:route",
@@ -13630,6 +13795,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -13642,6 +13808,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: Some(&tools),
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -14627,6 +14794,7 @@ mod tests {
         let req = ChatRequest {
             messages: &[],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let _ = dispatch.chat(req, "m", None).await;

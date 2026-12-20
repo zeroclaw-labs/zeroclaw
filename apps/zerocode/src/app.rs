@@ -105,16 +105,32 @@ impl ConversationDock {
 
     fn layout(&mut self, content: Rect, mode: Mode, plan_visible: bool) -> DockLayout {
         let active_conversation = matches!(mode, Mode::Acp | Mode::Chat);
-        let show_sessions = active_conversation && self.sessions_visible;
-        let show_queue = active_conversation && self.queue_visible;
-        let show_plan = active_conversation && plan_visible && self.plan_visible;
+        // Below this width the open dock would leave the conversation under
+        // the pane's minimum and drop the whole split at the last moment. Fold
+        // it instead, and restore it when the terminal grows again: the
+        // visibility flags are preferences, not transient frame state.
+        let dock_fits = content.width
+            >= self
+                .width
+                .clamp(config::SIDEBAR_WIDTH_MIN, config::SIDEBAR_WIDTH_MAX)
+                .saturating_add(crate::agent_sidebar::CONTENT_MIN_COLS);
+        let show_sessions = active_conversation && self.sessions_visible && dock_fits;
+        let show_queue = active_conversation && self.queue_visible && dock_fits;
+        let show_plan = active_conversation && plan_visible && self.plan_visible && dock_fits;
         let mut layout = DockLayout {
             content,
             conversation: content,
             ..DockLayout::default()
         };
         let mut content = content;
-        if active_conversation && content.height > 1 {
+        // The prefix chips are only useful when a chip's label still fits;
+        // narrower terminals spend that row on conversation instead.
+        let shortest_chip = Self::section_labels()
+            .iter()
+            .map(|label| unicode_width::UnicodeWidthStr::width(label.as_str()) as u16 + 4)
+            .min()
+            .unwrap_or(0);
+        if active_conversation && content.height > 1 && content.width >= shortest_chip {
             let mut x = content.x;
             for (index, label) in Self::section_labels().iter().enumerate() {
                 let width = (unicode_width::UnicodeWidthStr::width(label.as_str()) as u16 + 4)
@@ -236,10 +252,13 @@ impl ConversationDock {
             .into_iter()
             .enumerate()
         {
-            if let Some(area) = area {
-                // Sessions keeps its existing plus control at the right edge.
-                let inset = if index == 0 { 8 } else { 4 };
-                layout.close[index] = Rect::new(area.right().saturating_sub(inset), area.y, 3, 1);
+            // The Sessions panel already carries the sidebar's `[-]`/`[+]`
+            // pair on the same border cells, so only Queue and Plan get a
+            // shell-owned close control.
+            if let Some(area) = area
+                && index > 0
+            {
+                layout.close[index] = Rect::new(area.right().saturating_sub(3), area.y, 1, 1);
             }
         }
         if self.capture.is_some_and(|capture| match capture {
@@ -283,118 +302,82 @@ impl ConversationDock {
 
     fn draw_shell(&self, frame: &mut ratatui::Frame) {
         for (index, label) in Self::section_labels().into_iter().enumerate() {
-            let visible = [self.sessions_visible, self.queue_visible, self.plan_visible][index];
-            let marker = if visible { "−" } else { "+" };
+            let toggle = self.layout.toggles[index];
+            if toggle.is_empty() {
+                continue;
+            }
+            let open = [self.sessions_visible, self.queue_visible, self.plan_visible][index];
+            let marker = if open { "▾" } else { "▸" };
+            let style = if open {
+                theme::surface_style()
+            } else {
+                theme::dim_style()
+            };
+            let chip = format!("{marker} {label} ");
             frame.render_widget(
-                Paragraph::new(format!("[{marker} {label}]")).style(if visible {
-                    theme::accent_style()
-                } else {
-                    theme::dim_style()
-                }),
-                self.layout.toggles[index],
+                Paragraph::new(Span::styled(
+                    crate::widgets::truncate_to_width(&chip, toggle.width as usize),
+                    style,
+                )),
+                toggle,
             );
         }
         let Some(dock) = self.layout.dock else {
             return;
         };
-        frame.render_widget(
-            ratatui::widgets::Block::default().style(theme::fill_style()),
-            dock,
-        );
+        frame.render_widget(Block::default().style(theme::panel_surface_style()), dock);
+        if self.layout.header.height == 0 {
+            return;
+        }
         let side = match self.side {
             config::SidebarSide::Left => crate::i18n::t("zc-dock-side-left"),
             config::SidebarSide::Right => crate::i18n::t("zc-dock-side-right"),
         };
         let label = crate::i18n::t_args("zc-dock-header", &[("side", &side)]);
-        let label_inset = u16::from(self.side == config::SidebarSide::Right);
+        let header = self.layout.header;
+        let label_x = header.x.saturating_add(1);
         let label_area = Rect::new(
-            self.layout.header.x.saturating_add(label_inset),
-            self.layout.header.y,
-            self.layout
-                .side_switch
-                .x
-                .saturating_sub(self.layout.header.x.saturating_add(label_inset)),
-            self.layout.header.height,
-        );
-        frame.render_widget(
-            Paragraph::new(Span::styled(label, theme::title_style())),
-            label_area,
+            label_x,
+            header.y,
+            self.layout.side_switch.x.saturating_sub(label_x),
+            header.height,
         );
         frame.render_widget(
             Paragraph::new(Span::styled(
-                crate::i18n::t("zc-dock-switch-side"),
-                theme::accent_style(),
+                crate::widgets::truncate_to_width(&label, label_area.width as usize),
+                theme::dim_style(),
             )),
+            label_area,
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled("↔", theme::title_style())),
             self.layout.side_switch,
         );
     }
 
     fn draw_resize_handles(&self, frame: &mut ratatui::Frame) {
+        if self.layout.dock.is_none() {
+            return;
+        }
         for close in self.layout.close {
-            frame.render_widget(Paragraph::new("[×]").style(theme::accent_style()), close);
+            if !close.is_empty() {
+                frame.render_widget(Paragraph::new(Span::styled("×", theme::dim_style())), close);
+            }
         }
-        if self.layout.width_edge.width > 0 {
-            frame.render_widget(
-                Paragraph::new(Span::styled("│", theme::dim_style())),
-                self.layout.width_edge,
-            );
-            let handle = Rect::new(
-                self.layout.width_edge.x,
-                self.layout
-                    .width_edge
-                    .y
-                    .saturating_add(self.layout.width_edge.height / 2),
-                1,
-                1,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled("↔", theme::accent_style())),
-                handle,
-            );
-        }
-        if self.layout.divider.height > 0 {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "─".repeat(self.layout.divider.width as usize),
-                    theme::dim_style(),
-                )),
-                self.layout.divider,
-            );
-            let handle = Rect::new(
-                self.layout
-                    .divider
-                    .x
-                    .saturating_add(self.layout.divider.width / 2),
-                self.layout.divider.y,
-                1,
-                1,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled("↕", theme::accent_style())),
-                handle,
-            );
-        }
-        if self.layout.plan_divider.height > 0 {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "─".repeat(self.layout.plan_divider.width as usize),
-                    theme::dim_style(),
-                )),
-                self.layout.plan_divider,
-            );
-            let handle = Rect::new(
-                self.layout
-                    .plan_divider
-                    .x
-                    .saturating_add(self.layout.plan_divider.width / 2),
-                self.layout.plan_divider.y,
-                1,
-                1,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled("↕", theme::accent_style())),
-                handle,
-            );
+        // Keep the full drag targets, marking only their centers. The shell
+        // already filled the spaces between sections with the drawer surface.
+        for (area, grip) in [
+            (self.layout.width_edge, "↔"),
+            (self.layout.divider, "⠿"),
+            (self.layout.plan_divider, "⠿"),
+        ] {
+            if !area.is_empty() {
+                let center = Rect::new(area.x + area.width / 2, area.y + area.height / 2, 1, 1);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(grip, theme::dim_style())),
+                    center,
+                );
+            }
         }
     }
 
@@ -1550,7 +1533,7 @@ impl ChromeStatus {
     fn summary_line(&self) -> Option<Line<'static>> {
         let status = self.status.as_ref()?;
         let mut text = format!(
-            " v{} {}:{}",
+            " v{}  {}:{}",
             status.server_version,
             crate::i18n::t("zc-chrome-summary-sessions"),
             status.active_sessions
@@ -1743,6 +1726,8 @@ pub async fn run(
     open_sessions: OpenSessionsLaunch,
 ) -> Result<()> {
     let mut mode = Mode::Dashboard;
+    let max_tracked_sessions_per_pane =
+        crate::config::resolve_max_tracked_sessions_per_pane_checked(config_dir)?;
     theme::set_agent_overrides(resolve_agent_overrides(config_dir));
     let mut help_overlay: Option<HelpOverlayState> = None;
     let mut reload_confirm = false;
@@ -1758,6 +1743,7 @@ pub async fn run(
     let mut reconnect_attempt: Option<ReconnectAttempt<(RpcClient, crate::ActiveLeg)>> = None;
     let mut ephemeral_respawn_done = false;
     let mut needs_intervention = false;
+    let mut auth_reconnect_halted = false;
     let mut disconnected_at: Option<Instant> = None;
     let mut pending_respawn: Option<crate::SpawnedDaemon> = None;
 
@@ -1781,14 +1767,21 @@ pub async fn run(
                 let mut config_app = config_manager::App::new(rpc.clone(), config_dir);
                 config_app.init().await?;
                 let doctor_pane = doctor::Doctor::new(rpc.clone());
-                let mut acp_pane = acp::Acp::new(rpc.clone());
+                let mut acp_pane = acp::Acp::new_with_max_tracked_sessions(
+                    rpc.clone(),
+                    max_tracked_sessions_per_pane,
+                );
                 // Carry the pre-disconnect sessions across a reconnect rebuild
                 // so the rebuilt pane reattaches every daemon-retained session
                 // (focused + sidebar backgrounds) instead of minting a fresh
                 // one. Empty on first build.
                 acp_pane.set_resume_sessions($resume_acp);
                 acp_pane.init().await?;
-                let mut chat_pane = chat::Chat::new(rpc.clone(), chat::PaneKind::Chat);
+                let mut chat_pane = chat::Chat::new_with_max_tracked_sessions(
+                    rpc.clone(),
+                    chat::PaneKind::Chat,
+                    max_tracked_sessions_per_pane,
+                );
                 chat_pane.set_resume_sessions($resume_chat);
                 chat_pane.init().await?;
                 let pending_start_chat = take_pending_quickstart_chat(
@@ -1848,7 +1841,7 @@ pub async fn run(
     }
     let (resume_chat, resume_acp) = restored
         .as_ref()
-        .map(|snapshot| snapshot.resume_entries(chat::MAX_TRACKED_SESSIONS_PER_PANE))
+        .map(|snapshot| snapshot.resume_entries(max_tracked_sessions_per_pane))
         .unwrap_or_default();
     if let Some(snapshot) = &restored {
         sidebar.restore_order(snapshot.sidebar_order());
@@ -2353,17 +2346,18 @@ pub async fn run(
                 }
             }
 
-            {
+            if !auth_reconnect_halted {
                 let now = std::time::Instant::now();
-                let due = reconnect_last_attempt
-                    .map(|t| now.duration_since(t) >= Duration::from_secs(1))
-                    .unwrap_or(true);
+                let due = target.transient_refresh_backoff().is_none()
+                    && reconnect_last_attempt
+                        .map(|t| now.duration_since(t) >= Duration::from_secs(1))
+                        .unwrap_or(true);
                 if reconnect_attempt.is_none() && due {
                     reconnect_last_attempt = Some(now);
                     // Reclaim the same TUI identity so the daemon restores
                     // our UID via HMAC signature verification.
                     let prev_id = rpc.tui_id().map(String::from);
-                    let prev_sig = rpc.tui_sig().map(String::from);
+                    let prev_sig = rpc.tui_sig();
                     reconnect_attempt =
                         Some(ReconnectAttempt::start(target.clone(), prev_id, prev_sig));
                 }
@@ -2376,47 +2370,63 @@ pub async fn run(
                     reconnect_attempt = None;
                     // The connect prefers the direct path and falls back to the
                     // relay, so a reconnect lands on whichever leg is reachable.
-                    if let Ok((new_client, leg)) = result {
-                        let pending_respawn_pid =
-                            pending_respawn.as_ref().map(crate::SpawnedDaemon::id);
-                        if !reconnect_matches_owned_daemon(
-                            owned_daemon_pid,
-                            pending_respawn_pid,
-                            new_client.server_pid,
-                        ) {
-                            new_client.shutdown();
-                            if pending_respawn_pid.is_none() {
-                                needs_intervention = true;
+                    match result {
+                        Ok((new_client, leg)) => {
+                            let pending_respawn_pid =
+                                pending_respawn.as_ref().map(crate::SpawnedDaemon::id);
+                            if !reconnect_matches_owned_daemon(
+                                owned_daemon_pid,
+                                pending_respawn_pid,
+                                new_client.server_pid,
+                            ) {
+                                new_client.shutdown();
+                                if pending_respawn_pid.is_none() {
+                                    needs_intervention = true;
+                                }
+                                continue;
                             }
+                            // A reconnect may land on a DIFFERENT leg than the one
+                            // that dropped: direct can fall back to the relay, and a
+                            // relay session can come back direct. The leg is
+                            // committed only once the panes run on that client.
+                            let adopted = adopt_client!(new_client);
+                            active_leg = leg_after_adoption(adopted, active_leg, leg);
+                            if adopted {
+                                chrome_status.clear();
+                                chrome_status.tick(&rpc);
+                                reconnect_last_attempt = None;
+                                ephemeral_respawn_done = false;
+                                needs_intervention = false;
+                                auth_reconnect_halted = false;
+                                disconnected_at = None;
+                                if let Some(daemon) = pending_respawn.take() {
+                                    owned_daemon_pid = Some(daemon.id());
+                                    daemon.detach();
+                                }
+                            }
+                            // Adopted or not, go round again: a failed rebuild means
+                            // the daemon flapped mid-init, and the previous client is
+                            // back in place for the next throttle window.
                             continue;
                         }
-                        // A reconnect may land on a DIFFERENT leg than the one
-                        // that dropped: direct can fall back to the relay, and a
-                        // relay session can come back direct. The leg is
-                        // committed only once the panes run on that client.
-                        let adopted = adopt_client!(new_client);
-                        active_leg = leg_after_adoption(adopted, active_leg, leg);
-                        if adopted {
-                            chrome_status.clear();
-                            chrome_status.tick(&rpc);
-                            reconnect_last_attempt = None;
-                            ephemeral_respawn_done = false;
-                            needs_intervention = false;
-                            disconnected_at = None;
-                            if let Some(daemon) = pending_respawn.take() {
-                                owned_daemon_pid = Some(daemon.id());
-                                daemon.detach();
-                            }
+                        Err(err)
+                            if err
+                                .downcast_ref::<crate::client::AuthenticationRequired>()
+                                .is_some() =>
+                        {
+                            // Terminal authentication refusal: stop polling the
+                            // daemon with rejected credentials and flag the user.
+                            needs_intervention = true;
+                            auth_reconnect_halted = true;
+                            rpc.set_disconnected_reason(err.to_string());
                         }
-                        // Adopted or not, go round again: a failed rebuild means
-                        // the daemon flapped mid-init, and the previous client is
-                        // back in place for the next throttle window.
-                        continue;
-                    } else if owned_daemon_pid.is_some() && ephemeral_respawn_done {
-                        // The one permitted respawn did not come back — flag
-                        // for the user. We keep polling above, so a manual
-                        // daemon restart still recovers.
-                        needs_intervention = true;
+                        Err(_) if owned_daemon_pid.is_some() && ephemeral_respawn_done => {
+                            // The one permitted respawn did not come back — flag
+                            // for the user. We keep polling above, so a manual
+                            // daemon restart still recovers.
+                            needs_intervention = true;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -2445,7 +2455,7 @@ pub async fn run(
             if direct_reprobe_attempt.is_none() && due {
                 reprobe_last_attempt = Some(now);
                 let prev_id = rpc.tui_id().map(String::from);
-                let prev_sig = rpc.tui_sig().map(String::from);
+                let prev_sig = rpc.tui_sig();
                 direct_reprobe_attempt = Some(ReconnectAttempt::start_direct(
                     route.as_ref().clone(),
                     prev_id,
@@ -3372,9 +3382,11 @@ fn draw_mode_bar(
 
     let tabs = Tabs::new(titles)
         .select(selected)
-        .style(theme::bar_style())
-        .highlight_style(theme::selected_style().add_modifier(Modifier::BOLD))
-        .divider("│")
+        // No divider glyph: the padding alone separates modes, and gaining a
+        // second border stops the active pill from reading as a button.
+        .style(theme::dim_style())
+        .highlight_style(theme::active_tab_style())
+        .divider(" ")
         .padding("", "");
 
     frame.render_widget(tabs, tab_area);
@@ -3463,14 +3475,17 @@ fn draw_status_bar(
     // Show TUI ID prefix when connected and assigned.
     let id_span = match (state, tui_id) {
         (ConnectionState::Connected, Some(id)) => Some(Span::styled(
-            format!("{id} "),
+            format!("{id} · "),
             Style::default().fg(HEALTHY_GREEN),
         )),
         _ => None,
     };
 
+    // The right column needs to fit the connection state. When it does not,
+    // keep the dot and let the paragraph clip the explanatory tail instead of
+    // painting the context meter on top of it.
     let id_len = id_span.as_ref().map(|s| s.width()).unwrap_or(0);
-    let conn_text_len = (id_len + 1 + label.len()) as u16; // id + dot + label
+    let conn_text_len = (id_len + 1 + crate::display_width::display_width(&label)) as u16;
 
     // Split the row: ctx bar on the left, connection status on the right.
     // Right column is sized to exactly fit the conn text; left gets the rest.
@@ -3489,7 +3504,10 @@ fn draw_status_bar(
     }
     spans.push(Span::styled(dot, style));
     spans.push(Span::styled(label, style));
-    frame.render_widget(Paragraph::new(Line::from(spans)), right_area);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(theme::fill_style()),
+        right_area,
+    );
 
     // Left: ctx bar, possibly preceded by a browse-mode badge.
     // The ctx bar is held back until the context-accounting feature is
@@ -3580,9 +3598,9 @@ fn help_node_for_pane(mode: Mode, mut pane: HelpNode) -> HelpNode {
 
 /// Flatten a `HelpNode` tree into renderable lines, depth-first.
 /// Returns `(key_string, action)` pairs; both empty = spacer; action empty +
-/// key non-empty = section header; key == "\x01" = dim rule separator.
+/// key non-empty = section header; key == "\x01" = section heading or spacer.
 fn flatten_help_node(node: &HelpNode, out: &mut Vec<(String, String)>, inner_width: usize) {
-    // Section title → dim header line.
+    // Section title → heading line.
     if let Some(title) = &node.title {
         out.push(("\x01".into(), title.to_string())); // sentinel = separator/header
     }
@@ -3602,9 +3620,9 @@ fn flatten_help_node(node: &HelpNode, out: &mut Vec<(String, String)>, inner_wid
         out.push((k, entry.action.to_string()));
     }
 
-    // Children with a dim rule before each.
+    // Separate child groups with a blank row.
     for child in &node.children {
-        out.push(("\x01".into(), "".into())); // dim rule
+        out.push(("\x01".into(), "".into())); // spacer
         flatten_help_node(child, out, inner_width);
     }
 }
@@ -3731,8 +3749,42 @@ fn draw_help_modal(
     .unwrap_or(0);
     let inner_w = (key_width + 2 + val_width).max(chrome_width);
     let box_w = (inner_w + 4).min(area.width as usize) as u16;
-    // +4: 2 border + 1 filter row + 1 footer row.
-    let box_h = (all_flat.len() + 4).min(area.height as usize) as u16;
+    // On compact terminals a long chord list must not squeeze the action
+    // down to a few characters. Wrap both columns independently.
+    let body_width = box_w.saturating_sub(2) as usize;
+    let key_width = key_width.min(body_width / 2);
+    let action_width = body_width.saturating_sub(key_width + 2).max(1);
+    let mut text_lines = Vec::new();
+    if flat.is_empty() {
+        text_lines.push(Line::from(Span::styled(
+            crate::i18n::t("zc-app-help-no-matches"),
+            theme::dim_style(),
+        )));
+    }
+    for (key, val) in flat {
+        if key == "\x01" {
+            text_lines.push(Line::from(Span::styled(val, theme::heading_style())));
+        } else if key.is_empty() {
+            text_lines.push(Line::from(Span::styled(val, theme::body_style())));
+        } else {
+            let keys = soft_wrap(&key, key_width.max(1));
+            let actions = soft_wrap(&val, action_width);
+            for row in 0..keys.len().max(actions.len()) {
+                let key = keys.get(row).map_or("", String::as_str);
+                let pad = key_width.saturating_sub(crate::display_width::display_width(key));
+                text_lines.push(Line::from(vec![
+                    Span::styled(format!("{}{key}", " ".repeat(pad)), theme::accent_style()),
+                    Span::raw("  "),
+                    Span::styled(
+                        actions.get(row).cloned().unwrap_or_default(),
+                        theme::body_style(),
+                    ),
+                ]));
+            }
+        }
+    }
+    // Reserve the title, filter, footer and bottom inset in addition to results.
+    let box_h = (all_flat.len().max(text_lines.len()) + 4).min(area.height as usize) as u16;
 
     let x = area.x + area.width.saturating_sub(box_w) / 2;
     let y = area.y + area.height.saturating_sub(box_h) / 2;
@@ -3740,11 +3792,7 @@ fn draw_help_modal(
 
     frame.render_widget(Clear, modal_rect);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style())
-        .style(theme::fill_style())
-        .title(Span::styled(title, theme::heading_style()));
+    let block = theme::drawer_block(&title);
 
     let inner = block.inner(modal_rect);
     frame.render_widget(block, modal_rect);
@@ -3767,65 +3815,18 @@ fn draw_help_modal(
         Paragraph::new(Line::from(vec![
             Span::styled(format!("{filter_label}: "), theme::body_style()),
             filter_value,
-        ]))
-        .style(theme::fill_style()),
+        ])),
         chunks[0],
     );
 
-    let rule_width = chunks[1].width as usize;
-    let mut text_lines: Vec<Line> = Vec::new();
-
-    if flat.is_empty() {
-        text_lines.push(Line::from(Span::styled(
-            crate::i18n::t("zc-app-help-no-matches"),
-            theme::dim_style(),
-        )));
-    }
-    for (key, val) in &flat {
-        if key == "\x01" {
-            // Dim horizontal rule, optionally with a label.
-            if val.is_empty() {
-                let rule = "─".repeat(rule_width);
-                text_lines.push(Line::from(Span::styled(rule, theme::dim_style())));
-            } else {
-                // "── Label ──"
-                let label = format!(" {} ", val);
-                let sides = rule_width.saturating_sub(crate::display_width::display_width(&label));
-                let left = "─".repeat(sides / 2);
-                let right = "─".repeat(sides - sides / 2);
-                text_lines.push(Line::from(vec![
-                    Span::styled(left, theme::dim_style()),
-                    Span::styled(label, theme::dim_style()),
-                    Span::styled(right, theme::dim_style()),
-                ]));
-            }
-        } else if key.is_empty() && val.is_empty() {
-            text_lines.push(Line::from(""));
-        } else if key.is_empty() {
-            // Prose line — no key column, full width.
-            text_lines.push(Line::from(Span::styled(val.clone(), theme::body_style())));
-        } else {
-            let padding =
-                " ".repeat(key_width.saturating_sub(crate::display_width::display_width(key)));
-            text_lines.push(Line::from(vec![
-                Span::styled(format!("{padding}{key}"), theme::accent_style()),
-                Span::styled("  ", theme::dim_style()),
-                Span::styled(val.clone(), theme::body_style()),
-            ]));
-        }
-    }
-
-    let max_scroll = text_lines.len().saturating_sub(chunks[1].height as usize);
+    let total = text_lines.len();
+    let max_scroll = total.saturating_sub(chunks[1].height as usize);
     state.scroll = state.scroll.min(max_scroll);
     let scroll = state.scroll.min(u16::MAX as usize) as u16;
+    frame.render_widget(Paragraph::new(text_lines).scroll((scroll, 0)), chunks[1]);
+    crate::widgets::render_scroll_track(frame, chunks[1], total, state.scroll);
     frame.render_widget(
-        Paragraph::new(text_lines)
-            .style(theme::fill_style())
-            .scroll((scroll, 0)),
-        chunks[1],
-    );
-    frame.render_widget(
-        Paragraph::new(Span::styled(control_hint, theme::dim_style())).style(theme::fill_style()),
+        Paragraph::new(Span::styled(control_hint, theme::dim_style())),
         chunks[2],
     );
 }
@@ -4003,7 +4004,7 @@ fn draw_reload_status_toast(frame: &mut ratatui::Frame, area: Rect, msg: &str) {
         .unwrap_or(0);
     let box_w = text_width.saturating_add(2).min(usize::from(area.width)) as u16;
     let paragraph = Paragraph::new(text.as_str())
-        .style(theme::fill_style())
+        .style(theme::warn_style())
         .wrap(Wrap { trim: false });
     let box_h = paragraph
         .line_count(box_w.saturating_sub(2))
@@ -4014,10 +4015,7 @@ fn draw_reload_status_toast(frame: &mut ratatui::Frame, area: Rect, msg: &str) {
     let rect = Rect::new(x, y, box_w, box_h);
 
     frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::warn_style())
-        .style(theme::fill_style());
+    let block = theme::drawer_block("");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(paragraph, inner);
@@ -4508,6 +4506,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn drawer_background_and_border_recede_without_changing_geometry() {
+        use ratatui::style::Color;
+
+        let _guard = crate::theme::set_active_for_test(crate::theme::default_theme());
+        let mut dock = test_dock();
+        let area = Rect::new(0, 0, 120, 40);
+        let layout = dock.layout(area, Mode::Chat, true);
+        let dock_area = layout.dock.expect("the wide conversation keeps its dock");
+        let sections = [layout.sessions, layout.queue, layout.plan];
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .expect("test terminal");
+        terminal
+            .draw(|frame| {
+                dock.draw_shell(frame);
+                dock.draw_resize_handles(frame);
+            })
+            .expect("draw dock");
+        let expected_bg = crate::theme::panel_surface_style().bg;
+        assert_ne!(expected_bg, Some(Color::Reset));
+        assert_eq!(
+            terminal.backend().buffer()[(dock_area.x + 2, dock_area.y + 2)].bg,
+            expected_bg.unwrap()
+        );
+        let cells = terminal.backend().buffer();
+        assert!(
+            cells
+                .content()
+                .iter()
+                .all(|cell| !cell.symbol().contains(['│', '─']))
+        );
+        for divider in [layout.divider, layout.plan_divider] {
+            assert_eq!(
+                cells[(divider.x + divider.width / 2, divider.y)].symbol(),
+                "⠿"
+            );
+        }
+        assert!(sections.iter().all(Option::is_some));
+        assert_eq!(dock_area.width, 24);
+    }
+
+    #[test]
+    fn dock_folds_below_its_minimum_and_returns_when_the_terminal_grows() {
+        let mut dock = test_dock();
+        // 64 columns is exactly the min sidebar width plus the pane minimum.
+        let folded = dock.layout(Rect::new(0, 0, 63, 30), Mode::Chat, true);
+        assert!(
+            folded.dock.is_none(),
+            "a dock that would leave the conversation under its minimum must fold: {folded:?}"
+        );
+        assert_eq!(folded.conversation.width, 63);
+        assert!(folded.sessions.is_none() && folded.queue.is_none());
+
+        let grown = dock.layout(Rect::new(0, 0, 64, 30), Mode::Chat, true);
+        assert!(
+            grown.dock.is_some(),
+            "the same preference must come back once there is room: {grown:?}"
+        );
+        assert_eq!(grown.dock.unwrap().width, 24);
+        assert!(dock.sessions_visible && dock.queue_visible);
+    }
+
+    #[test]
+    fn dock_section_chips_collapse_entirely_in_narrow_terminal() {
+        let mut dock = test_dock();
+        // 7 columns: below the shortest chip (`▸ Plan ` is 8 cells including
+        // its marker), so the row belongs to the conversation instead of
+        // clipped fragments.
+        let layout = dock.layout(Rect::new(0, 0, 7, 30), Mode::Chat, true);
+        assert!(layout.toggles.iter().all(|rect| rect.is_empty()));
+        assert_eq!(layout.conversation, Rect::new(0, 0, 7, 30));
+    }
+
+    #[test]
     fn dock_collapses_as_a_unit_and_drops_stale_hit_targets() {
         for area in [Rect::new(0, 0, 24, 40), Rect::new(0, 0, 120, 7)] {
             let mut dock = test_dock();
@@ -4558,13 +4630,14 @@ pub(crate) mod tests {
                 dock.draw_resize_handles(frame);
             })
             .unwrap();
-        let close = layout.close[0];
+        // The Sessions panel's border belongs to the sidebar: `[-]` and `[+]`
+        // are its own controls, and the shell must not lay a duplicate close
+        // target over the `+` cell.
+        let minus = Rect::new(sessions.right() - 8, sessions.y, 3, 1);
         let plus = Rect::new(sessions.right() - 4, sessions.y, 3, 1);
-        assert!(close.intersection(plus).is_empty());
-        assert_eq!(
-            terminal.backend().buffer()[(close.x + 1, close.y)].symbol(),
-            "×"
-        );
+        assert!(layout.close[0].is_empty());
+        let glyph = terminal.backend().buffer()[(minus.x + 1, minus.y)].symbol();
+        assert!(glyph == "−" || glyph == "-", "minus control: {glyph:?}");
         assert_eq!(
             terminal.backend().buffer()[(plus.x + 1, plus.y)].symbol(),
             "+"
@@ -4575,14 +4648,22 @@ pub(crate) mod tests {
             sidebar.handle_mouse(&add),
             Some(crate::agent_sidebar::SidebarEvent::OpenPicker)
         );
+        // Queue and Plan keep a shell-owned close control on their borders.
+        let queue = layout.queue.expect("queue section");
+        let queue_close = layout.close[1];
+        assert_eq!(queue_close.y, queue.y);
+        assert_eq!(
+            terminal.backend().buffer()[(queue_close.x, queue_close.y)].symbol(),
+            "×"
+        );
         let hide = dock_mouse(
             MouseEventKind::Down(MouseButton::Left),
-            close.x + 1,
-            close.y,
+            queue_close.x,
+            queue_close.y,
         );
         assert_eq!(
             dock.handle_mouse(&hide),
-            (true, Some(DockAction::ToggleSessions))
+            (true, Some(DockAction::ToggleQueue))
         );
     }
 
@@ -6882,6 +6963,28 @@ pub(crate) mod tests {
         assert!(rendered.contains("Reload daemon"));
         assert!(!rendered.contains("Quit"));
         assert!(rendered.contains(&help_control_hint()));
+    }
+
+    #[test]
+    fn compact_help_keeps_actions_readable_beside_long_chord_lists() {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(64, 14)).unwrap();
+        let node = HelpNode::entries(vec![HelpEntry::key(
+            "Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 / Ctrl+5 / Ctrl+6 / Ctrl+7 / Ctrl+8",
+            "Switch modes",
+        )]);
+        term.draw(|frame| {
+            draw_help_modal(frame, frame.area(), &node, &mut HelpOverlayState::default())
+        })
+        .unwrap();
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Switch modes"));
+        assert!(rendered.contains("Ctrl+8"));
     }
 
     #[test]
