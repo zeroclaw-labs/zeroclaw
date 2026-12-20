@@ -439,6 +439,7 @@ pub(crate) async fn execute_one_tool(
         cancellation_token,
         receipt_generator,
         event_tx,
+        0,
     )
     .await
     .map(|completed| completed.outcome)
@@ -454,6 +455,7 @@ async fn execute_one_tool_with_provenance(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
+    max_tool_result_chars: usize,
 ) -> Result<CompletedToolExecution> {
     let full_args = call_arguments.to_string();
     let sensitive_session_prompt = is_sensitive_session_prompt_tool(call_name);
@@ -599,7 +601,21 @@ async fn execute_one_tool_with_provenance(
     let outcome = {
         let _result_guard = tool_span.entered();
         match tool_result {
-            Ok(r) => {
+            Ok(mut r) => {
+                // The list is a single JSON document and cannot be truncated into a success.
+                let list_exceeds_limit = r.success
+                    && tool.name() == "session_prompt_list"
+                    && max_tool_result_chars != 0
+                    && r.output.as_str().len() > max_tool_result_chars;
+                if list_exceeds_limit {
+                    r = crate::tools::ToolResult {
+                        success: false,
+                        output: Default::default(),
+                        error: Some(crate::i18n::get_required_cli_string(
+                            "turn-session-prompt-list-result-too-large",
+                        )),
+                    };
+                }
                 let duration = start.elapsed();
                 if r.success && !sensitive_session_prompt {
                     ::zeroclaw_log::record!(
@@ -747,8 +763,12 @@ async fn execute_one_tool_with_provenance(
                         parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
                         turn_id: Some(meta.turn_id.to_string()),
                     });
+                    let mut output = format!("Error: {model_visible}");
+                    if list_exceeds_limit {
+                        output.truncate(output.floor_char_boundary(max_tool_result_chars));
+                    }
                     Ok(ToolExecutionOutcome {
-                        output: format!("Error: {model_visible}"),
+                        output,
                         success: false,
                         error_reason: Some(reason),
                         duration,
@@ -940,6 +960,7 @@ pub(crate) async fn execute_tools_parallel(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
+    max_tool_result_chars: usize,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     let futures: Vec<_> = tool_calls
         .iter()
@@ -954,6 +975,7 @@ pub(crate) async fn execute_tools_parallel(
                 cancellation_token,
                 receipt_generator,
                 event_tx,
+                max_tool_result_chars,
             )
         })
         .collect();
@@ -987,6 +1009,7 @@ pub(crate) async fn execute_tools_sequential(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
+    max_tool_result_chars: usize,
     mut loop_guard: Option<&mut SequentialLoopGuard>,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     let mut slots: Vec<Option<CompletedToolExecution>> = Vec::with_capacity(tool_calls.len());
@@ -1050,6 +1073,7 @@ pub(crate) async fn execute_tools_sequential(
             cancellation_token,
             receipt_generator,
             event_tx,
+            max_tool_result_chars,
         )
         .await
         {
@@ -1663,6 +1687,7 @@ mod tests {
             None,
             None,
             None,
+            0,
             Some(&mut guard),
         )
         .await
@@ -1727,6 +1752,7 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
                 None,
             )
             .await

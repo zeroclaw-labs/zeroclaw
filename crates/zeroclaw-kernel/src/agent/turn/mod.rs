@@ -4080,6 +4080,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     cancellation_token.as_ref(),
                     receipt_generator,
                     ctx.event_tx,
+                    max_tool_result_chars,
                 )
                 .await
             } else {
@@ -4099,6 +4100,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     cancellation_token.as_ref(),
                     receipt_generator,
                     ctx.event_tx,
+                    max_tool_result_chars,
                     Some(&mut sequential_loop_guard),
                 )
                 .await

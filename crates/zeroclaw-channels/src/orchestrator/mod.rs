@@ -27771,7 +27771,11 @@ api_key = "anthropic-key"
         }
     }
 
-    async fn run_session_prompt_retention_turn(fail_after_set: bool, trim_prior_turn: bool) {
+    async fn run_session_prompt_retention_turn(
+        fail_after_set: bool,
+        trim_prior_turn: bool,
+        max_tool_result_chars: usize,
+    ) {
         use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
         use zeroclaw_tools::sessions::{SessionPromptListTool, SessionPromptSetTool};
 
@@ -27820,6 +27824,7 @@ api_key = "anthropic-key"
             security: security.clone(),
             autonomy_level: AutonomyLevel::Full,
             agent_cfg: Arc::new(agent),
+            max_tool_result_chars,
             tools_registry: Arc::new(
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
                     Box::new(SessionPromptSetTool::new(security.clone())),
@@ -27864,10 +27869,26 @@ api_key = "anthropic-key"
         );
         if !fail_after_set {
             assert_eq!(requests.len(), 3);
-            assert!(requests[2].iter().any(|m| m.role == "user"
-                && m.content.starts_with("[Tool results]")
-                && m.content.contains("[Session-prompt tool result]")
-                && m.content.contains(RETENTION_PRIVATE_MARKER)));
+            let result = requests[2]
+                .iter()
+                .rev()
+                .find(|message| {
+                    message.role == "user"
+                        && message.content.starts_with("[Tool results]")
+                        && message.content.contains("[Session-prompt tool result]")
+                })
+                .expect("the provider should receive the list result");
+            let (_, result) = result
+                .content
+                .rsplit_once("[Session-prompt tool result]")
+                .unwrap();
+            if max_tool_result_chars == 0 {
+                assert!(result.contains(RETENTION_PRIVATE_MARKER));
+            } else {
+                assert!(result.contains("Error: Session prompt list exceeds the result limit."));
+                assert!(!result.contains(RETENTION_PRIVATE_MARKER));
+                assert!(!result.contains(r#""content":"#));
+            }
         }
         drop(requests);
 
@@ -28009,17 +28030,22 @@ api_key = "anthropic-key"
 
     #[tokio::test]
     async fn channel_session_prompt_retention_text_set_list_keeps_provider_context_private() {
-        run_session_prompt_retention_turn(false, false).await;
+        run_session_prompt_retention_turn(false, false, 0).await;
     }
 
     #[tokio::test]
     async fn channel_session_prompt_retention_error_does_not_resync_raw_tool_context() {
-        run_session_prompt_retention_turn(true, false).await;
+        run_session_prompt_retention_turn(true, false, 0).await;
     }
 
     #[tokio::test]
     async fn channel_session_prompt_retention_trimmed_text_set_list_preserves_breadcrumb() {
-        run_session_prompt_retention_turn(false, true).await;
+        run_session_prompt_retention_turn(false, true, 0).await;
+    }
+
+    #[tokio::test]
+    async fn channel_session_prompt_retention_oversized_list_returns_error() {
+        run_session_prompt_retention_turn(false, false, 56).await;
     }
 
     #[test]

@@ -193,6 +193,9 @@ selection requires their names as described above.
 | `session_prompt_set` | Create or replace an attachment by symbolic ID. |
 | `session_prompt_delete` | Remove one attachment by symbolic ID. |
 
+`session_prompt_list` returns an error if its full JSON result exceeds the
+configured `max_tool_result_chars` limit. It does not return a partial list.
+
 These tools are direct-only: builtin/MCP skill aliases cannot target them,
 and pipelines cannot execute them as child steps, even when their names are
 explicitly included in the pipeline allowlist. Ordinary skill aliases and
