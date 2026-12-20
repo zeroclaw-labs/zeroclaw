@@ -27835,6 +27835,7 @@ api_key = "anthropic-key"
             ..(*base).clone()
         });
         let mut msg = channel_message("webhook", None);
+        msg.explicitly_addressed = true;
         msg.id = "retention-volatile-message-id".into();
         msg.content = "Save the current task context.".into();
         let key = runtime_conversation_history_key(&ctx, &msg);
@@ -37396,7 +37397,7 @@ BTC is currently around $65,000 based on latest tool output."#
     }
 
     #[tokio::test]
-    async fn a_no_reply_after_prompt_tool_calls_records_the_marker_and_sends_receipts() {
+    async fn a_no_reply_after_tool_calls_still_stores_them_and_sends_the_receipts() {
         let channel_impl = Arc::new(RecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
 
@@ -37546,8 +37547,8 @@ BTC is currently around $65,000 based on latest tool output."#
         );
         drop(sent_messages);
 
-        // The quiet turn follows the same retention policy as a delivered
-        // reply: prompt-mode tool carriers stay out of stored history.
+        // The tool call is stored as for a delivered reply, so the next turn
+        // does not repeat its side effects; the turn closes on the marker.
         let histories = runtime_ctx
             .conversation_histories
             .lock()
@@ -37557,8 +37558,12 @@ BTC is currently around $65,000 based on latest tool output."#
             turns.last().map(|t| t.content.as_str()),
             Some("[No reply sent]")
         );
-        assert_eq!(turns.len(), 2, "only the user turn and marker are kept");
-        assert_eq!(turns[0].role, "user");
+        assert!(
+            turns
+                .iter()
+                .any(|t| t.role == "assistant" && t.content.contains("mock_price")),
+            "the tool call is kept, got {turns:?}"
+        );
     }
 
     #[tokio::test]
