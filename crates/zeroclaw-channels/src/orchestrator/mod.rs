@@ -30124,8 +30124,8 @@ runtime_profile = "hinted"
         (record, leads_with_marker, head_text)
     }
 
-    /// Runs one channel turn whose one-token context budget makes the tool
-    /// loop drop whole turns before dispatch. `seed` is written to `backend`
+    /// Runs a turn with room for the system prompt but not the last old
+    /// reply, forcing a whole-turn trim. `seed` is written to `backend`
     /// with `record` as its durable breadcrumb record and, when `cached`, also
     /// installed in the cache with the same record. A nonzero
     /// `max_history_messages` sets the cache's row cap.
@@ -30138,7 +30138,12 @@ runtime_profile = "hinted"
     ) -> (Arc<ChannelRuntimeContext>, String) {
         let msg = message_sent_hook_test_message();
         let history_key = conversation_history_key(&msg);
-        for turn in seed {
+        let mut seed = seed.to_vec();
+        seed.last_mut()
+            .expect("seed ends with the previous assistant reply")
+            .content
+            .push_str(&"x".repeat(50_000));
+        for turn in &seed {
             backend
                 .append(&history_key, turn)
                 .expect("seed durable turn");
@@ -30152,7 +30157,7 @@ runtime_profile = "hinted"
             backend,
             channel,
             Arc::new(DummyModelProvider),
-            1,
+            1_000,
         );
         if max_history_messages > 0 {
             Arc::get_mut(&mut runtime_ctx)
@@ -30168,7 +30173,7 @@ runtime_profile = "hinted"
                 .conversation_histories
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(history_key.clone(), seed.to_vec());
+                .push(history_key.clone(), seed);
             runtime_ctx
                 .history_crumb_flags
                 .lock()
