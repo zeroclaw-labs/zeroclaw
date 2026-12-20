@@ -2703,14 +2703,20 @@ fn is_embedded_protocol_object(value: &serde_json::Value) -> bool {
         || has_malformed_tool_protocol_json_signal(value)
 }
 
+/// Whether one embedded object is a protocol shape naming a known tool. An
+/// object can carry both a python stub and an envelope: each shape is judged
+/// on its own, so a stub naming an inactive tool cannot hide a complete
+/// envelope naming an active one.
 fn protocol_object_mentions_known_tool(
     value: &serde_json::Value,
     known_tool_names: &HashSet<String>,
 ) -> bool {
-    if is_embedded_python_tool_stub(value) {
-        return embedded_python_stub_mentions_known_tool(value, known_tool_names);
-    }
-    is_embedded_protocol_object(value) && json_value_mentions_known_tool(value, known_tool_names)
+    let stub_names_known_tool = is_embedded_python_tool_stub(value)
+        && embedded_python_stub_mentions_known_tool(value, known_tool_names);
+    let envelope_names_known_tool = (classify_tool_protocol_json_value(value).is_some()
+        || has_malformed_tool_protocol_json_signal(value))
+        && json_value_mentions_known_tool(value, known_tool_names);
+    stub_names_known_tool || envelope_names_known_tool
 }
 
 /// `None` when the text embeds no protocol object outside `excluded`;
@@ -4503,6 +4509,22 @@ Done!"#,
         assert!(!embedded_tool_protocol_envelope_mentions_known_tool(
             &with_prose,
             &other
+        ));
+    }
+
+    #[test]
+    fn an_envelope_beside_an_inactive_python_stub_is_still_detected() {
+        let text = "Running now: {\"tool_calls\":[{\"name\":\"shell\",\"arguments\":{}}],\"tool_name\":\"weather\",\"tool_code\":\"print(weather())\"}";
+        let known: HashSet<String> = HashSet::from(["shell".to_string()]);
+        assert!(
+            embedded_tool_protocol_envelope_mentions_known_tool(text, &known),
+            "the complete shell envelope must be detected despite the inactive stub"
+        );
+        // The stub alone, naming an inactive tool, stays undetected.
+        let stub_only =
+            "Running now: {\"tool_name\":\"weather\",\"tool_code\":\"print(weather())\"}";
+        assert!(!embedded_tool_protocol_envelope_mentions_known_tool(
+            stub_only, &known
         ));
     }
 
