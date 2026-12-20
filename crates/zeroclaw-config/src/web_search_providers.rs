@@ -19,13 +19,15 @@ pub enum WebSearchProvider {
     Keenable,
     Parallel,
     Firecrawl,
+    SpecStream,
     Autom,
     Sofya,
+    Perplexity,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -37,8 +39,10 @@ impl WebSearchProvider {
         Self::Parallel,
         Self::Keenable,
         Self::Firecrawl,
+        Self::SpecStream,
         Self::Autom,
         Self::Sofya,
+        Self::Perplexity,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -58,8 +62,10 @@ impl WebSearchProvider {
             Self::Keenable => "keenable",
             Self::Parallel => "parallel",
             Self::Firecrawl => "firecrawl",
+            Self::SpecStream => "specstream",
             Self::Autom => "autom",
             Self::Sofya => "sofya",
+            Self::Perplexity => "perplexity",
         }
     }
 
@@ -86,8 +92,10 @@ impl WebSearchProvider {
             "keenable" | "keenable-search" | "keenable_search" => Self::Keenable,
             "parallel" => Self::Parallel,
             "firecrawl" | "firecrawl-search" | "firecrawl_search" => Self::Firecrawl,
+            "specstream" | "specstream-search" | "specstream_search" => Self::SpecStream,
             "autom" | "autom-dev" | "autom_dev" => Self::Autom,
             "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
+            "perplexity" | "perplexity-search" | "perplexity_search" => Self::Perplexity,
             _ => return None,
         };
         Some(provider)

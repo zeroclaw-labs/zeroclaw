@@ -406,12 +406,12 @@ fn claude_model_version(model: &str) -> Option<(u32, u32)> {
 fn claude_model_family_version(model: &str) -> Option<(&'static str, (u32, u32))> {
     const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
     model.match_indices("claude-").find_map(|(at, token)| {
-        let rest = &model[at + token.len()..];
-        let family = FAMILIES
+        let rest = model.get(at + token.len()..)?;
+        let (family, rest) = FAMILIES
             .iter()
             .copied()
-            .find(|family| rest.starts_with(family))?;
-        let rest = rest[family.len()..].strip_prefix('-')?;
+            .find_map(|family| Some((family, rest.strip_prefix(family)?)))?;
+        let rest = rest.strip_prefix('-')?;
         let (major, rest) = leading_version_number(rest)?;
         // A minor is one or two digits after `-` or `.`. An eight-digit
         // snapshot date is not a minor, and neither is a later component
@@ -432,7 +432,8 @@ fn leading_version_number(s: &str) -> Option<(u32, &str)> {
     if !(1..=2).contains(&digits) {
         return None;
     }
-    Some((s[..digits].parse().ok()?, &s[digits..]))
+    let (number, rest) = s.split_at_checked(digits)?;
+    Some((number.parse().ok()?, rest))
 }
 
 /// Characters legal between `data:` and `;base64,` in a data URI header: the
@@ -1320,31 +1321,42 @@ impl AnthropicModelProvider {
         const SCHEME: &str = "data:";
 
         let mut out: Option<String> = None;
-        // Everything before `copied` is already in `out`; `scan` is where the
-        // next search for `data:` starts. They differ whenever a `data:` was
-        // examined and left alone.
+        // Everything before `copied` is already in `out`, and `uncopied` is the
+        // text from `copied` on; `scan` is where the next search for `data:`
+        // starts. They differ whenever a `data:` was examined and left alone.
+        //
+        // Every position the sweep slices at sits just past an ASCII byte (or
+        // at either end of `text`), so the `get` and `split_at_checked` calls
+        // below always succeed. Were one ever to fail, that `data:` is left
+        // alone like one with an implausible header.
         let mut copied = 0usize;
+        let mut uncopied = text;
         let mut scan = 0usize;
 
-        while let Some(relative) = text[scan..].find(SCHEME) {
-            let start = scan + relative;
+        while let Some((skipped, after_scheme)) =
+            text.get(scan..).and_then(|rest| rest.split_once(SCHEME))
+        {
+            let start = scan + skipped.len();
             let header_start = start + SCHEME.len();
             // Walk the header forward rather than searching ahead for
             // `;base64,`: a real header holds only media-type and parameter
             // characters, so it either ends at `;base64,` or this `data:` is
             // prose. Walking keeps the pass linear.
-            let header_end =
-                header_start + Self::run_len(&text[header_start..], is_data_uri_header_char);
+            let header_len = Self::run_len(after_scheme, is_data_uri_header_char);
+            let header_end = header_start + header_len;
+            let (header, after_header) = after_scheme
+                .split_at_checked(header_len)
+                .unwrap_or_default();
             // `base64` may sit anywhere in the parameter list, which is what
             // `crate::multimodal::split_base64_image_data_uri` accepts. Requiring
             // it last would leave `data:image/png;base64;charset=x,<payload>`
             // unswept while the same header is delivered as an image elsewhere.
-            let mut header_parts = text[header_start..header_end].split(';');
+            let mut header_parts = header.split(';');
             let plausible_header = header_parts
                 .next()
                 .is_some_and(|media_type| !media_type.is_empty())
                 && header_parts.any(|parameter| parameter == "base64")
-                && text[header_end..].starts_with(',');
+                && after_header.starts_with(',');
             if !plausible_header {
                 // Resume at the character after `data:`, not at `header_end`: the
                 // four letters of `data` are header-legal, so a second `data:`
@@ -1363,17 +1375,23 @@ impl AnthropicModelProvider {
 
             let payload_start = header_end + 1;
             let end = Self::residual_payload_end(text, payload_start);
+            let (Some(kept), Some(after_payload)) = (text.get(copied..start), text.get(end..))
+            else {
+                scan = header_start;
+                continue;
+            };
 
             let buffer = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buffer.push_str(&text[copied..start]);
+            buffer.push_str(kept);
             buffer.push_str(TRUNCATED_DATA_NOTE);
             copied = end;
+            uncopied = after_payload;
             scan = end;
         }
 
         match out {
             Some(mut buffer) => {
-                buffer.push_str(&text[copied..]);
+                buffer.push_str(uncopied);
                 Cow::Owned(buffer)
             }
             None => Cow::Borrowed(text),
@@ -1438,14 +1456,14 @@ impl AnthropicModelProvider {
     fn without_trailing_scheme_prefix(text: &str, payload_start: usize, end: usize) -> usize {
         const SCHEME_NAME: &str = "data";
 
-        if !text[end..].starts_with(':') {
+        if text.as_bytes().get(end) != Some(&b':') {
             return end;
         }
         let Some(candidate) = end.checked_sub(SCHEME_NAME.len()) else {
             return end;
         };
         // Never reach back into the header: only payload bytes may be given up.
-        if candidate < payload_start || &text[candidate..end] != SCHEME_NAME {
+        if candidate < payload_start || text.get(candidate..end) != Some(SCHEME_NAME) {
             return end;
         }
         candidate
@@ -1454,20 +1472,29 @@ impl AnthropicModelProvider {
     /// End of the base64 run itself, before the overlap adjustment in
     /// [`Self::residual_payload_end`].
     fn residual_payload_run_end(text: &str, payload_start: usize) -> usize {
-        let first_end =
-            payload_start + Self::run_len(&text[payload_start..], is_base64_payload_char);
-        let first_len = first_end - payload_start;
+        // `payload_start` follows the header's `,` and every later `end`
+        // follows a base64 character or a line terminator, all ASCII, so each
+        // `get` below succeeds. Were one to fail, the run would end there.
+        let first_len = text
+            .get(payload_start..)
+            .map_or(0, |payload| Self::run_len(payload, is_base64_payload_char));
+        let first_end = payload_start + first_len;
         let mut end = first_end;
         let mut wrap_width: Option<usize> = None;
 
         loop {
-            let rest = &text[end..];
+            let Some(rest) = text.get(end..) else {
+                return end;
+            };
             let Some(gap) = Self::line_terminator_len(rest) else {
                 // The run ended at punctuation, at a space, or at the end of the
                 // string — not at a line break.
                 return end;
             };
-            let segment = Self::run_len(&rest[gap..], is_base64_payload_char);
+            let Some(next_line) = rest.get(gap..) else {
+                return end;
+            };
+            let segment = Self::run_len(next_line, is_base64_payload_char);
             match wrap_width {
                 Some(width) if segment == width => {}
                 Some(_) => return end,
@@ -2742,10 +2769,9 @@ impl AnthropicModelProvider {
                 }
             };
             let line = line.trim().to_string();
-            if !line.starts_with("data: ") {
+            let Some(json_str) = line.strip_prefix("data: ") else {
                 continue;
-            }
-            let json_str = &line["data: ".len()..];
+            };
 
             let event: serde_json::Value = match serde_json::from_str(json_str) {
                 Ok(v) => v,
@@ -3421,6 +3447,7 @@ impl ModelProvider for AnthropicModelProvider {
             } else {
                 Some(&tool_specs)
             },
+            thinking_level: None,
             thinking: None,
         };
         self.chat(request, model, temperature).await
@@ -4390,6 +4417,7 @@ data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\"
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "claude-haiku-4-5",
@@ -4571,6 +4599,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = p.chat(request, "claude-sonnet-4-5", Some(0.7)).await;
@@ -4588,6 +4617,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream = p.stream_chat(
@@ -9837,6 +9867,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -9867,6 +9898,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -9903,6 +9935,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let provider = AnthropicModelProvider::builder("test")
@@ -10165,6 +10198,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: messages.as_slice(),
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             };
             let stream =
@@ -10200,6 +10234,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: messages.as_slice(),
                 tools: None,
+                thinking_level: None,
                 thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                     budget_tokens: 1024,
                     display: None,
@@ -10243,6 +10278,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                 budget_tokens: 1024,
                 display: None,
@@ -10285,6 +10321,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let _ = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -10320,6 +10357,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", Some(0.7)).await;
@@ -10346,6 +10384,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -10377,6 +10416,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -10540,6 +10580,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                 budget_tokens: 10_000,
                 display: None,
@@ -10831,6 +10872,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -10870,6 +10912,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -10928,6 +10971,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -10972,6 +11016,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     ProviderChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "claude-sonnet-4-6",
@@ -10998,6 +11043,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                         ProviderChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "claude-sonnet-4-6",
@@ -11439,6 +11485,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: Some(NativeThinkingParams {
                     budget_tokens: 2_048,
                     display: Some(ThinkingDisplay::Updates),
@@ -11672,6 +11719,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "claude-test",
@@ -12039,6 +12087,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
         };
         let result = provider.chat(request, "claude-opus-5-5", None).await;
         server.abort();
@@ -12060,6 +12109,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: Some(adaptive_thinking_params(display)),
+                thinking_level: None,
             };
             let events: Vec<_> = provider
                 .stream_chat(
@@ -12092,6 +12142,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-5-5", None)
@@ -12196,6 +12247,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-5-5", None)
@@ -12215,6 +12267,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let events: Vec<_> = provider
             .stream_chat(
@@ -12251,6 +12304,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             };
             provider
                 .chat(request, model, None)
@@ -12277,6 +12331,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-4-8", None)
@@ -12304,6 +12359,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         provider
             .chat(request, "claude-opus-5-5", None)
@@ -12343,6 +12399,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = provider.chat(request, "claude-opus-5-5", None).await;
         server.abort();

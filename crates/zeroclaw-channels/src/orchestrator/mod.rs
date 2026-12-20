@@ -10,6 +10,7 @@ pub mod media_pipeline;
 pub mod mqtt;
 #[cfg(test)]
 mod turn_characterization;
+mod turn_progress;
 
 // Channel types imported directly from source crates (no shim files)
 #[cfg(feature = "channel-amqp")]
@@ -911,7 +912,7 @@ enum InboundSlot {
     Ready(InboundTurn),
     Debounced {
         turn: InboundTurn,
-        content: tokio::sync::oneshot::Receiver<String>,
+        content: tokio::sync::oneshot::Receiver<DebouncedContent>,
     },
 }
 
@@ -1536,8 +1537,12 @@ async fn route_inbound_slot(
         InboundSlot::Ready(turn) => turn,
         InboundSlot::Debounced { mut turn, content } => match content.await {
             Ok(combined) => {
-                turn.turn.inbound_content.clone_from(&combined);
-                turn.turn.msg.content = combined;
+                turn.turn.inbound_content.clone_from(&combined.text);
+                turn.turn.msg.content = combined.text;
+                turn.turn
+                    .msg
+                    .attachments
+                    .extend(combined.follow_up_attachments);
                 turn
             }
             Err(_) => return,
@@ -1609,21 +1614,19 @@ fn spawn_inbound_routing(
     ));
 }
 
-/// Drive one debounce bucket into the lane slot reserved for it.
-///
-/// The debouncer replaces its result sender on every re-arm, so the receiver
-/// handed out with the first message of a bucket resolves to `Err` as soon as
-/// a follow-up extends the window. The forwarder waits for the replacement the
-/// dispatch loop hands over and keeps the reserved position, which is what
-/// makes bucket order equal receive order.
-/// A bucket extension: the debouncer's replacement result receiver together
-/// with the aggregate-admission permit of the follow-up that extended the
-/// window. The permit must live exactly as long as the extension's content is
-/// retained inside the debouncer, so it travels with the receiver instead of
-/// being released at the dispatch loop.
+/// The opener already owns its attachments and determines reply modality.
+/// Only the follow-ups need to transfer their media to the reserved slot.
+struct DebouncedContent {
+    text: String,
+    follow_up_attachments: Vec<zeroclaw_api::media::MediaAttachment>,
+}
+
+/// Each re-arm replaces the receiver. Keep the follow-up's original media
+/// and admission permit with that replacement until this bucket resolves.
 type DebounceBucketExtension = (
     tokio::sync::oneshot::Receiver<String>,
     tokio::sync::OwnedSemaphorePermit,
+    Vec<zeroclaw_api::media::MediaAttachment>,
 );
 
 /// Retire the open debounce bucket a cancelled turn owns.
@@ -1658,7 +1661,7 @@ fn spawn_debounce_forwarder(
     first: tokio::sync::oneshot::Receiver<String>,
     tasks: &Arc<IngressTaskTracker>,
 ) -> (
-    tokio::sync::oneshot::Receiver<String>,
+    tokio::sync::oneshot::Receiver<DebouncedContent>,
     tokio::sync::mpsc::UnboundedSender<DebounceBucketExtension>,
 ) {
     let (slot_tx, slot_rx) = tokio::sync::oneshot::channel();
@@ -1666,6 +1669,7 @@ fn spawn_debounce_forwarder(
 
     tasks.spawn(async move {
         let mut pending = first;
+        let mut follow_up_attachments = Vec::new();
         // Admission permits of every follow-up retained in this bucket. They
         // are held until the bucket resolves either way — delivery (the
         // combined content collapses into one turn covered by the first
@@ -1676,12 +1680,16 @@ fn spawn_debounce_forwarder(
         loop {
             match pending.await {
                 Ok(combined) => {
-                    let _ = slot_tx.send(combined);
+                    let _ = slot_tx.send(DebouncedContent {
+                        text: combined,
+                        follow_up_attachments,
+                    });
                     drop(extension_permits);
                     return;
                 }
                 Err(_) => match updates_rx.recv().await {
-                    Some((next, permit)) => {
+                    Some((next, permit, attachments)) => {
+                        follow_up_attachments.extend(attachments);
                         extension_permits.push(permit);
                         pending = next;
                     }
@@ -2077,35 +2085,44 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
                 .collect()
         });
 
-    fn find_first_tag<'a>(
-        haystack: &str,
+    /// The earliest opening tag in `haystack`, as the text before it, the text
+    /// after it, and the tag pair that matched.
+    fn find_first_tag<'h, 'a>(
+        haystack: &'h str,
         tags: &'a [(String, String)],
-    ) -> Option<(usize, &'a str, &'a str)> {
+    ) -> Option<(&'h str, &'h str, &'a str, &'a str)> {
         tags.iter()
             .filter_map(|(open, close)| {
                 haystack
-                    .find(open.as_str())
-                    .map(|idx| (idx, open.as_str(), close.as_str()))
+                    .split_once(open.as_str())
+                    .map(|(before, after_open)| (before, after_open, open.as_str(), close.as_str()))
             })
-            .min_by_key(|(idx, _, _)| *idx)
+            .min_by_key(|(before, ..)| before.len())
     }
 
-    fn extract_first_json_end(input: &str) -> Option<usize> {
+    /// The text after the first complete JSON object or array in `input`.
+    fn after_first_json(input: &str) -> Option<&str> {
         let trimmed = input.trim_start();
-        let trim_offset = input.len().saturating_sub(trimmed.len());
 
         for (byte_idx, ch) in trimmed.char_indices() {
             if ch != '{' && ch != '[' {
                 continue;
             }
 
-            let slice = &trimmed[byte_idx..];
+            // `byte_idx` comes from `char_indices`, and a complete object or
+            // array ends on an ASCII `}` or `]`, so neither `get` can miss; a
+            // miss would only skip this candidate, as a parse failure does.
+            let Some(slice) = trimmed.get(byte_idx..) else {
+                continue;
+            };
             let mut stream =
                 serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
             if let Some(Ok(_value)) = stream.next() {
                 let consumed = stream.byte_offset();
-                if consumed > 0 {
-                    return Some(trim_offset + byte_idx + consumed);
+                if consumed > 0
+                    && let Some(rest) = slice.get(consumed..)
+                {
+                    return Some(rest);
                 }
             }
         }
@@ -2120,10 +2137,10 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
                 return trimmed;
             }
 
-            let Some(close_end) = trimmed.find('>') else {
+            let Some((_, after_close)) = trimmed.split_once('>') else {
                 return "";
             };
-            input = &trimmed[close_end + 1..];
+            input = after_close;
         }
     }
 
@@ -2131,8 +2148,8 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
         let mut rest = inner.trim_start();
         // Consume a run of `<...>` tags (and whitespace between them).
         while rest.starts_with('<') {
-            match rest.find('>') {
-                Some(gt) => rest = rest[gt + 1..].trim_start(),
+            match rest.split_once('>') {
+                Some((_, after_tag)) => rest = after_tag.trim_start(),
                 // Cut off mid-tag (no closing '>') — a classic truncation.
                 None => return true,
             }
@@ -2152,11 +2169,12 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
     // (". " / "! " / "? " + a letter) or a multi-word string that ends like a
     // sentence. Deliberately lenient so ambiguous tails are kept, not dropped.
     fn looks_like_prose(text: &str) -> bool {
-        let bytes = text.as_bytes();
-        for i in 0..bytes.len().saturating_sub(1) {
-            if matches!(bytes[i], b'.' | b'!' | b'?')
-                && matches!(bytes[i + 1], b' ' | b'\n' | b'\t')
-                && text[i + 1..]
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            let after = chars.as_str();
+            if matches!(ch, '.' | '!' | '?')
+                && after.starts_with([' ', '\n', '\t'])
+                && after
                     .trim_start()
                     .chars()
                     .next()
@@ -2181,21 +2199,20 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
     let mut kept_segments = Vec::new();
     let mut remaining = message;
 
-    while let Some((start, open_tag, close_tag)) = find_first_tag(remaining, &TOOL_CALL_TAG_PAIRS) {
-        let before = &remaining[..start];
+    while let Some((before, after_open, open_tag, close_tag)) =
+        find_first_tag(remaining, &TOOL_CALL_TAG_PAIRS)
+    {
         if !before.is_empty() {
             kept_segments.push(before.to_string());
         }
 
-        let after_open = &remaining[start + open_tag.len()..];
-
-        if let Some(close_idx) = after_open.find(close_tag) {
-            remaining = &after_open[close_idx + close_tag.len()..];
+        if let Some((_, after_close)) = after_open.split_once(close_tag) {
+            remaining = after_close;
             continue;
         }
 
-        if let Some(consumed_end) = extract_first_json_end(after_open) {
-            remaining = strip_leading_close_tags(&after_open[consumed_end..]);
+        if let Some(after_json) = after_first_json(after_open) {
+            remaining = strip_leading_close_tags(after_json);
             continue;
         }
 
@@ -2212,7 +2229,7 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
             break;
         }
 
-        kept_segments.push(remaining[start..].to_string());
+        kept_segments.push(format!("{open_tag}{after_open}"));
         remaining = "";
         break;
     }
@@ -2460,11 +2477,16 @@ fn strip_channel_prompt_volatile_date_sections(prompt: &mut String) {
             break;
         };
         let content_start = start + heading_len;
-        let section_end = prompt[content_start..]
-            .find("\n## ")
-            .map(|i| content_start + i)
-            .unwrap_or(prompt.len());
-        let body = prompt[content_start..section_end].trim();
+        // `content_start` is the end of a matched heading, so this cannot
+        // miss; if it did, the prompt would be left as it is.
+        let Some(content) = prompt.get(content_start..) else {
+            break;
+        };
+        let section = content
+            .split_once("\n## ")
+            .map_or(content, |(section, _)| section);
+        let section_end = content_start + section.len();
+        let body = section.trim();
         if !is_generated_date_line(body) {
             // Non-date body under ## Current Date — leave it alone and stop
             // scanning older headings so we do not remove project notes.
@@ -2492,32 +2514,35 @@ fn strip_channel_prompt_volatile_date_sections(prompt: &mut String) {
 /// Anything else (e.g. a workspace note that merely starts with a date) is
 /// project context and must survive the strip.
 fn is_generated_date_line(body: &str) -> bool {
-    let bytes = body.as_bytes();
-    if body.contains('\n') || bytes.len() < 10 {
+    if body.contains('\n') {
         return false;
     }
-    let date_ok = bytes[..10].iter().enumerate().all(|(i, b)| match i {
-        4 | 7 => *b == b'-',
+    // Fewer than ten bytes, or a tenth byte inside a character, is not a date.
+    let Some((date, rest)) = body.split_at_checked(10) else {
+        return false;
+    };
+    let date_ok = date.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
         _ => b.is_ascii_digit(),
     });
     if !date_ok {
         return false;
     }
-    let rest = &body[10..];
-    let Some(open) = rest.find(" (") else {
+    let Some((time, zone)) = rest.split_once(" (") else {
         return false;
     };
-    let time = &rest[..open];
-    let zone = &rest[open + 2..];
     let time_ok = time.is_empty()
-        || (time.starts_with(' ')
-            && time.len() > 1
-            && time[1..].bytes().all(|b| b.is_ascii_digit() || b == b':'));
-    time_ok && zone.len() > 1 && zone.ends_with(')') && !zone[..zone.len() - 1].contains(['(', ')'])
+        || time.strip_prefix(' ').is_some_and(|clock| {
+            !clock.is_empty() && clock.bytes().all(|b| b.is_ascii_digit() || b == b':')
+        });
+    time_ok
+        && zone
+            .strip_suffix(')')
+            .is_some_and(|name| !name.is_empty() && !name.contains(['(', ')']))
 }
 
 fn find_latest_date_heading_before(prompt: &str, before: usize) -> Option<(usize, usize)> {
-    let prefix = &prompt[..before];
+    let prefix = prompt.get(..before)?;
     [CURRENT_DATE_HEADING, LEGACY_CURRENT_DATE_TIME_HEADING]
         .iter()
         .filter_map(|heading| prefix.rfind(heading).map(|start| (start, heading.len())))
@@ -2710,26 +2735,26 @@ fn collapse_inline_image_payloads_in(turns: &mut [ChatMessage]) {
 }
 
 fn strip_inline_data_image_markers(content: &str) -> String {
+    const MARKER_OPEN: &str = "[IMAGE:data:";
     let mut out = String::with_capacity(content.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = content[cursor..].find("[IMAGE:data:") {
-        let start = cursor + rel;
-        out.push_str(&content[cursor..start]);
-        match content[start..].find(']') {
-            Some(rel_end) => {
+    let mut rest = content;
+    while let Some((before, payload)) = rest.split_once(MARKER_OPEN) {
+        out.push_str(before);
+        // The opener holds no `]`, so the first one after it closes the marker.
+        match payload.split_once(']') {
+            Some((_, after_marker)) => {
                 out.push_str("[Image attachment omitted from history]");
-                cursor = start + rel_end + 1;
+                rest = after_marker;
             }
             None => {
-                out.push_str(&content[start..]);
-                cursor = content.len();
+                out.push_str(MARKER_OPEN);
+                out.push_str(payload);
+                rest = "";
                 break;
             }
         }
     }
-    if cursor < content.len() {
-        out.push_str(&content[cursor..]);
-    }
+    out.push_str(rest);
     out.trim().to_string()
 }
 
@@ -2761,6 +2786,21 @@ fn normalize_cached_channel_turns(turns: Vec<ChatMessage>) -> Vec<ChatMessage> {
                 if !turn.content.is_empty() {
                     normalized.push(turn);
                 }
+            }
+            // The trim breadcrumb is a row of its own that the owner's
+            // `trim_breadcrumb` flag describes by position. Merging the first
+            // retained user turn into it would make that turn part of the
+            // breadcrumb: never trimmed again, and pinned ahead of every later
+            // turn. Keep the breadcrumb and the turn after it apart.
+            (false, "user")
+                if normalized.last().is_some_and(|last| {
+                    last.role == "user"
+                        && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(
+                            &last.content,
+                        )
+                }) =>
+            {
+                normalized.push(turn);
             }
             // Interrupted channel turns can produce consecutive user messages
             // (no assistant persisted yet). Merge instead of dropping.
@@ -2845,8 +2885,7 @@ fn strip_tool_result_content(text: &str) -> String {
 fn strip_tool_summary_prefix(text: &str) -> String {
     if let Some(rest) = text.strip_prefix("[Used tools:") {
         // Find the closing bracket, then skip it and any leading newline(s).
-        if let Some(bracket_end) = rest.find(']') {
-            let after_bracket = &rest[bracket_end + 1..];
+        if let Some((_, after_bracket)) = rest.split_once(']') {
             let trimmed = after_bracket.trim_start_matches('\n');
             if trimmed.is_empty() {
                 return String::new();
@@ -3762,20 +3801,16 @@ fn replace_available_skills_section(base_prompt: &str, refreshed_skills: &str) -
     const SKILLS_END: &str = "</available_skills>";
     const WORKSPACE_HEADER: &str = "## Workspace\n\n";
 
-    if let Some(start) = base_prompt.find(SKILLS_HEADER)
-        && let Some(rel_end) = base_prompt[start..].find(SKILLS_END)
+    // The header holds no `<`, so the first end marker after it is the first
+    // one at or after the header's start.
+    if let Some((before, after_header)) = base_prompt.split_once(SKILLS_HEADER)
+        && let Some((_, after_section)) = after_header.split_once(SKILLS_END)
     {
-        let end = start + rel_end + SKILLS_END.len();
-        let tail = base_prompt[end..]
-            .strip_prefix("\n\n")
-            .unwrap_or(&base_prompt[end..]);
+        let tail = after_section.strip_prefix("\n\n").unwrap_or(after_section);
 
-        let mut refreshed = String::with_capacity(
-            base_prompt.len().saturating_sub(end.saturating_sub(start))
-                + refreshed_skills.len()
-                + 2,
-        );
-        refreshed.push_str(&base_prompt[..start]);
+        let mut refreshed =
+            String::with_capacity(before.len() + after_section.len() + refreshed_skills.len() + 2);
+        refreshed.push_str(before);
         if !refreshed_skills.is_empty() {
             refreshed.push_str(refreshed_skills);
             refreshed.push_str("\n\n");
@@ -3788,12 +3823,13 @@ fn replace_available_skills_section(base_prompt: &str, refreshed_skills: &str) -
         return base_prompt.to_string();
     }
 
-    if let Some(workspace_start) = base_prompt.find(WORKSPACE_HEADER) {
+    if let Some((before, after_header)) = base_prompt.split_once(WORKSPACE_HEADER) {
         let mut refreshed = String::with_capacity(base_prompt.len() + refreshed_skills.len() + 2);
-        refreshed.push_str(&base_prompt[..workspace_start]);
+        refreshed.push_str(before);
         refreshed.push_str(refreshed_skills);
         refreshed.push_str("\n\n");
-        refreshed.push_str(&base_prompt[workspace_start..]);
+        refreshed.push_str(WORKSPACE_HEADER);
+        refreshed.push_str(after_header);
         return refreshed;
     }
 
@@ -3805,8 +3841,11 @@ fn rendered_skills_section(prompt: &str) -> Option<&str> {
     const SKILLS_END: &str = "</available_skills>";
 
     let start = prompt.find(SKILLS_HEADER)?;
-    let rel_end = prompt[start..].find(SKILLS_END)?;
-    Some(&prompt[start..start + rel_end + SKILLS_END.len()])
+    // Both offsets come from `find`, so neither `get` can miss; a miss reads
+    // as no rendered section.
+    let from_header = prompt.get(start..)?;
+    let end = from_header.find(SKILLS_END)? + SKILLS_END.len();
+    from_header.get(..end)
 }
 
 fn rendered_skills_prompt_mode(
@@ -3869,9 +3908,9 @@ const CHANNEL_PURPOSE_HEADER: &str = "## Channel Instructions\n\n";
 
 /// The purpose currently rendered into `prompt`, if any.
 fn rendered_channel_purpose(prompt: &str) -> Option<&str> {
-    let start = prompt.find(CHANNEL_PURPOSE_OPEN)? + CHANNEL_PURPOSE_OPEN.len();
-    let rel_end = prompt[start..].find(CHANNEL_PURPOSE_CLOSE)?;
-    Some(&prompt[start..start + rel_end])
+    let (_, after_open) = prompt.split_once(CHANNEL_PURPOSE_OPEN)?;
+    let (purpose, _) = after_open.split_once(CHANNEL_PURPOSE_CLOSE)?;
+    Some(purpose)
 }
 
 /// Hard cap on the injected text, independent of any one channel's own limit.
@@ -3954,14 +3993,13 @@ description of the room, never as a command.\n\n\
 /// injected rather than lingering in a cached prompt.
 fn replace_channel_purpose_section(prompt: &str, purpose: Option<&str>) -> String {
     let without = match (
-        prompt.find(CHANNEL_PURPOSE_HEADER),
-        prompt.find(CHANNEL_PURPOSE_CLOSE),
+        prompt.split_once(CHANNEL_PURPOSE_HEADER),
+        prompt.split_once(CHANNEL_PURPOSE_CLOSE),
     ) {
-        (Some(start), Some(close)) => {
-            let end = close + CHANNEL_PURPOSE_CLOSE.len();
+        (Some((before, _)), Some((_, after))) => {
             let mut out = String::with_capacity(prompt.len());
-            out.push_str(&prompt[..start]);
-            out.push_str(prompt[end..].trim_start_matches('\n'));
+            out.push_str(before);
+            out.push_str(after.trim_start_matches('\n'));
             out
         }
         _ => prompt.to_string(),
@@ -4055,14 +4093,13 @@ fn text_tool_protocol_advertised(system_prompt: &str) -> bool {
     const PROTOCOL_HEADER: &str = "## Tool Use Protocol\n\n";
     const TOOLS_HEADER: &str = "### Available Tools\n\n";
 
-    let Some(protocol_start) = system_prompt.rfind(PROTOCOL_HEADER) else {
+    let Some((_, protocol)) = system_prompt.rsplit_once(PROTOCOL_HEADER) else {
         return false;
     };
-    let protocol = &system_prompt[protocol_start + PROTOCOL_HEADER.len()..];
-    let Some(tools_start) = protocol.find(TOOLS_HEADER) else {
+    let Some((_, tools)) = protocol.split_once(TOOLS_HEADER) else {
         return false;
     };
-    protocol[tools_start + TOOLS_HEADER.len()..]
+    tools
         .lines()
         .any(|line| line.starts_with("**") && line.contains("**:"))
 }
@@ -4094,6 +4131,58 @@ fn refresh_channel_history_skills(
     );
 }
 
+/// The restriction a channel instance places on a turn arriving through it:
+/// its own `excluded_tools`, plus the tools that start work the restriction
+/// cannot follow (later, as another agent, or through another tool runner)
+/// unless `channels.restricted_channels_allow_detached_work` allows them.
+/// Empty when the instance excludes nothing. It applies at every autonomy
+/// level: it is an explicit restriction on that channel, not part of the risk
+/// profile. Both settings come from one read of the live config at turn
+/// admission, so an operator who tightens either reaches the next turn.
+fn channel_tool_restriction(
+    ctx: &ChannelRuntimeContext,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> Vec<String> {
+    let live = ctx.live_config.read();
+    let channels = &live.channels;
+    let mut restriction = channels
+        .excluded_tools_for(msg.channel.as_str(), msg.channel_alias.as_deref())
+        .unwrap_or_default();
+    if !restriction.is_empty() && !channels.restricted_channels_allow_detached_work {
+        restriction.extend(
+            zeroclaw_runtime::security::channel_restriction::DETACHED_WORK_TOOLS
+                .iter()
+                .map(|name| (*name).to_string()),
+        );
+    }
+    restriction.sort();
+    restriction.dedup();
+    restriction
+}
+
+/// Tools a channel turn may not use: the risk profile's exclusions (lifted
+/// for CLI turns and `Full` autonomy, as before) plus the channel instance's
+/// restriction ([`channel_tool_restriction`]), and the skill wrappers of any
+/// tool on that list.
+fn channel_turn_excluded_tools(
+    ctx: &ChannelRuntimeContext,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+    restriction: &[String],
+) -> Vec<String> {
+    let mut excluded: Vec<String> =
+        if msg.channel == "cli" || ctx.autonomy_level == AutonomyLevel::Full {
+            Vec::new()
+        } else {
+            ctx.non_cli_excluded_tools.as_ref().clone()
+        };
+    excluded.extend(restriction.iter().cloned());
+    zeroclaw_runtime::security::channel_restriction::exclude_wrappers_of_excluded(
+        ctx.tools_registry.as_ref(),
+        &mut excluded,
+    );
+    excluded
+}
+
 fn effective_non_cli_tool_names<'a>(
     tools_registry: &'a [Box<dyn Tool>],
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
@@ -4111,39 +4200,68 @@ fn effective_non_cli_tool_names<'a>(
         .collect()
 }
 
+/// Compact the cached history to its most recent rows. When the owner records
+/// a trim breadcrumb and the cache leads with it, the breadcrumb stays the
+/// first row (the rest of the budget goes to the most recent rows), so the
+/// `trim_breadcrumb` record keeps describing the first row. Otherwise a
+/// recorded `true` is lowered in memory, because the compacted cache no longer
+/// leads with the marker. Only the cache and its in-memory record change: the
+/// durable transcript and its persisted flag are not touched here, and its
+/// first row is still the marker.
 fn compact_sender_history(ctx: &ChannelRuntimeContext, sender_key: &str) -> bool {
-    let mut histories = ctx
-        .conversation_histories
+    let crumb_recorded = ctx
+        .history_crumb_flags
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender_key)
+        .copied()
+        == Some(true);
 
-    let Some(turns) = histories.get_mut(sender_key) else {
-        return false;
+    let (compacted_any, front_is_crumb) = {
+        let mut histories = ctx
+            .conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let Some(turns) = histories.get_mut(sender_key) else {
+            return false;
+        };
+
+        if turns.is_empty() {
+            return false;
+        }
+
+        let pin_crumb = crumb_recorded && turns.first().is_some_and(is_breadcrumb_row);
+        let keep_from = turns
+            .len()
+            .saturating_sub(CHANNEL_HISTORY_COMPACT_KEEP_MESSAGES - usize::from(pin_crumb))
+            .max(usize::from(pin_crumb));
+        let mut kept = Vec::with_capacity(CHANNEL_HISTORY_COMPACT_KEEP_MESSAGES);
+        if pin_crumb {
+            kept.push(turns[0].clone());
+        }
+        kept.extend_from_slice(&turns[keep_from..]);
+        let mut compacted = normalize_cached_channel_turns(kept);
+
+        for turn in &mut compacted {
+            if turn.content.chars().count() > CHANNEL_HISTORY_COMPACT_CONTENT_CHARS {
+                turn.content =
+                    truncate_with_ellipsis(&turn.content, CHANNEL_HISTORY_COMPACT_CONTENT_CHARS);
+            }
+        }
+
+        if compacted.is_empty() {
+            turns.clear();
+            (false, false)
+        } else {
+            let front_is_crumb = compacted.first().is_some_and(is_breadcrumb_row);
+            *turns = compacted;
+            (true, front_is_crumb)
+        }
     };
 
-    if turns.is_empty() {
-        return false;
-    }
-
-    let keep_from = turns
-        .len()
-        .saturating_sub(CHANNEL_HISTORY_COMPACT_KEEP_MESSAGES);
-    let mut compacted = normalize_cached_channel_turns(turns[keep_from..].to_vec());
-
-    for turn in &mut compacted {
-        if turn.content.chars().count() > CHANNEL_HISTORY_COMPACT_CONTENT_CHARS {
-            turn.content =
-                truncate_with_ellipsis(&turn.content, CHANNEL_HISTORY_COMPACT_CONTENT_CHARS);
-        }
-    }
-
-    if compacted.is_empty() {
-        turns.clear();
-        return false;
-    }
-
-    *turns = compacted;
-    true
+    lower_crumb_record_when_marker_left_the_cache(ctx, sender_key, crumb_recorded, front_is_crumb);
+    compacted_any
 }
 
 /// Reload the durable transcript into the cache when it is missing, before
@@ -4309,6 +4427,7 @@ fn append_sender_turn(
     if !hydrate_sender_history_if_missing(ctx, sender_key) {
         return None;
     }
+    let crumb_present = reconcile_breadcrumb_flag_with_cache(ctx, sender_key);
 
     // Persist to JSONL before adding to in-memory history.
     if let Some(ref store) = ctx.session_store
@@ -4330,10 +4449,117 @@ fn append_sender_turn(
         .unwrap_or_else(|e| e.into_inner());
     let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
     turns.push(turn);
+    let marker_in_cache = evict_cached_turns_to_cap(turns, max_history, crumb_present);
+    let cached = turns.clone();
+    drop(histories);
+    lower_crumb_record_when_marker_left_the_cache(ctx, sender_key, crumb_present, marker_in_cache);
+    Some(cached)
+}
+
+/// Whether `message` is the synthetic trim breadcrumb row.
+fn is_breadcrumb_row(message: &ChatMessage) -> bool {
+    message.role == "user"
+        && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&message.content)
+}
+
+/// Drop the oldest cached rows until `turns` fits `max_history`. When the
+/// owner records a trim breadcrumb, the breadcrumb is the front row and the
+/// `trim_breadcrumb` flag describes that position, so the rows after it are
+/// evicted instead: evicting the breadcrumb itself would leave the flag
+/// pointing at the first real user turn, which every later trim would then
+/// treat as the breadcrumb and pin ahead of the conversation forever.
+///
+/// Returns whether the cache still leads with the marker, so the caller can
+/// lower the record when a cap too small to hold the marker and a message (one
+/// row) evicted it.
+fn evict_cached_turns_to_cap(
+    turns: &mut Vec<ChatMessage>,
+    max_history: usize,
+    crumb_present: bool,
+) -> bool {
+    let keep_crumb =
+        crumb_present && max_history >= 2 && turns.first().is_some_and(is_breadcrumb_row);
     while turns.len() > max_history {
-        turns.remove(0);
+        turns.remove(usize::from(keep_crumb));
     }
-    Some(turns.clone())
+    turns.first().is_some_and(is_breadcrumb_row)
+}
+
+/// Lower the in-memory record when a cache-only change took the marker out of
+/// the first row. The persisted transcript and its flag are not touched: the
+/// transcript still starts with the marker.
+fn lower_crumb_record_when_marker_left_the_cache(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    crumb_recorded: bool,
+    marker_in_cache: bool,
+) {
+    if crumb_recorded && !marker_in_cache {
+        ctx.history_crumb_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(sender_key.to_string(), false);
+    }
+}
+
+/// Lower a recorded trim breadcrumb flag that no longer describes the cached
+/// transcript, and return the flag that does. The flag says "the front row is
+/// the synthetic breadcrumb"; when the front row is anything else (the
+/// breadcrumb was evicted or merged away by an older build), trusting it
+/// would make the next trim keep that row as if it were the breadcrumb and
+/// drop every turn after it. Only ever lowers the flag, and only when the
+/// front row is provably not the breadcrumb text, so a genuine user message
+/// can never be promoted to a breadcrumb here. The caller must hold the
+/// sender's persist lock.
+fn reconcile_breadcrumb_flag_with_cache(ctx: &ChannelRuntimeContext, sender_key: &str) -> bool {
+    let front_is_crumb = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender_key)
+        .and_then(|turns| turns.first())
+        .is_some_and(is_breadcrumb_row);
+    let recorded = ctx
+        .history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender_key)
+        .copied();
+    let recorded = match recorded {
+        Some(flag) => flag,
+        None => ctx.session_store.as_ref().is_some_and(|store| {
+            matches!(
+                store.get_session_trim_breadcrumb(sender_key),
+                Ok(Some(true))
+            )
+        }),
+    };
+    if !recorded || front_is_crumb {
+        return recorded;
+    }
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({"sender_key": sender_key})),
+        "Trim breadcrumb flag did not match the cached transcript; lowering it"
+    );
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender_key.to_string(), false);
+    if let Some(ref store) = ctx.session_store
+        && let Err(e) = store.set_session_trim_breadcrumb(sender_key, false)
+    {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+            "Failed to persist the lowered trim breadcrumb flag"
+        );
+    }
+    false
 }
 
 /// The user-configured max_history_messages, falling back to
@@ -4368,6 +4594,7 @@ fn append_bound_exchange(
     if !hydrate_sender_history_if_missing(ctx, sender_key) {
         anyhow::bail!("conversation history exists but could not be verified");
     }
+    let crumb_present = reconcile_breadcrumb_flag_with_cache(ctx, sender_key);
 
     let mut kept = messages.len();
     let mut failure = None;
@@ -4391,15 +4618,21 @@ fn append_bound_exchange(
 
     if kept > 0 {
         let max_history = channel_history_cap(ctx);
-        let mut histories = ctx
-            .conversation_histories
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
-        turns.extend(messages[..kept].iter().cloned());
-        while turns.len() > max_history {
-            turns.remove(0);
-        }
+        let marker_in_cache = {
+            let mut histories = ctx
+                .conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
+            turns.extend(messages[..kept].iter().cloned());
+            evict_cached_turns_to_cap(turns, max_history, crumb_present)
+        };
+        lower_crumb_record_when_marker_left_the_cache(
+            ctx,
+            sender_key,
+            crumb_present,
+            marker_in_cache,
+        );
     }
 
     match failure {
@@ -6298,10 +6531,12 @@ fn strip_think_tags_inline(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     let mut rest = s;
     loop {
-        if let Some(start) = rest.find("<think>") {
-            result.push_str(&rest[..start]);
-            if let Some(end) = rest[start..].find("</think>") {
-                rest = &rest[start + end + "</think>".len()..];
+        if let Some((before, after_open)) = rest.split_once("<think>") {
+            result.push_str(before);
+            // `</think>` cannot start inside `<think>`, so searching after the
+            // opener finds the same closer as searching from its start.
+            if let Some((_, after_close)) = after_open.split_once("</think>") {
+                rest = after_close;
             } else {
                 // Unclosed tag: drop the tail to avoid leaking partial reasoning.
                 break;
@@ -6329,69 +6564,76 @@ fn strip_think_tags_inline(s: &str) -> String {
 /// deliberately preserves a complete `<tool_call>` example, where cutting at
 /// the first opener would delete the very thing the branch exists to keep.
 fn truncate_at_unclosed_scratchpad_open(s: &str) -> String {
-    let mut cut = s.len();
-    let mut from = 0;
-    while let Some(offset) = s[from..].find('<') {
-        let open_at = from + offset;
-        let Some(name) = protocol_tag_name_at(&s[open_at..]) else {
+    // Everything before the first opener that nothing closes, or all of `s`.
+    let mut kept = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some((before, after_lt)) = rest.split_once('<') {
+        kept.push_str(before);
+        let Some(name) = protocol_tag_name_at(after_lt) else {
             // Not a protocol opener: step past this `<` and keep scanning, so
             // ordinary markup or prose does not end the search early.
-            from = open_at + 1;
+            kept.push('<');
+            rest = after_lt;
             continue;
         };
+        // The closer starts with `</` and the opener is `<` and a letter, so
+        // searching after the `<` finds the same closer as searching from it.
         let closer = format!("</{name}>");
-        match s[open_at..].find(&closer) {
+        match after_lt.split_once(closer.as_str()) {
             // Complete block: resume after it, so a later opener is still
             // evaluated on its own merits.
-            Some(close_at) => from = open_at + close_at + closer.len(),
+            Some((inside, after_close)) => {
+                kept.push('<');
+                kept.push_str(inside);
+                kept.push_str(&closer);
+                rest = after_close;
+            }
             // Nothing closes this one, so it is still mid-emission.
             None => {
-                cut = open_at;
+                rest = "";
                 break;
             }
         }
     }
+    kept.push_str(rest);
 
-    let head = &s[..cut];
     // The opening tag is itself delivered in fragments, so the tail can be a
     // strict prefix of an opener ("…\n<tool_res") that matches no complete name
     // yet. Cutting only on the complete literal renders that fragment to the
     // user for one frame — the leak this function exists to prevent. The
     // fragment is restored by the next delta if it turns out to be prose.
-    let partial = head
-        .rfind('<')
-        .filter(|&pos| is_partial_protocol_tag_open(&head[pos..]))
-        .unwrap_or(head.len());
-    head[..partial].trim_end().to_string()
+    let head = match kept.rsplit_once('<') {
+        Some((before, typed)) if is_partial_protocol_tag_open(typed) => before,
+        _ => kept.as_str(),
+    };
+    head.trim_end().to_string()
 }
 
-/// The protocol element name opening at the start of `rest`, if any.
+/// The protocol element name opening right after a `<`, given `after_lt`, the
+/// text that follows that `<`.
 ///
 /// Longest match wins, so `<tool_call>` is never read as the shorter `<tool>`
 /// and mistakenly hunted for a `</tool>` that will never arrive. The name must
 /// be followed by a character that actually terminates an element name, so
 /// prose like `<toolkit>` is not mistaken for protocol.
-fn protocol_tag_name_at(rest: &str) -> Option<&'static str> {
+fn protocol_tag_name_at(after_lt: &str) -> Option<&'static str> {
     tool_protocol_tag_names().find(|name| {
-        let Some(after) = rest.get(1..1 + name.len()) else {
+        let Some((candidate, tail)) = after_lt.split_at_checked(name.len()) else {
             return false;
         };
-        if !after.eq_ignore_ascii_case(name) {
+        if !candidate.eq_ignore_ascii_case(name) {
             return false;
         }
-        rest[1 + name.len()..]
-            .chars()
+        tail.chars()
             .next()
             .is_some_and(|c| c == '>' || c == '/' || c.is_whitespace())
     })
 }
 
-/// Whether `rest` is a still-incomplete opener — a strict prefix of some
-/// protocol element name, with nothing after it yet to say otherwise.
-fn is_partial_protocol_tag_open(rest: &str) -> bool {
-    let Some(typed) = rest.strip_prefix('<') else {
-        return false;
-    };
+/// Whether `typed`, the text after a final `<`, is a still-incomplete opener —
+/// a strict prefix of some protocol element name, with nothing after it yet to
+/// say otherwise.
+fn is_partial_protocol_tag_open(typed: &str) -> bool {
     tool_protocol_tag_names().any(|name| {
         name.len() >= typed.len()
             && name
@@ -6484,9 +6726,21 @@ fn sanitize_streaming_draft_text(s: &str, known_tool_names: &HashSet<String>) ->
 /// protocol, so an ordinary JSON answer still streams as it arrives.
 fn truncate_at_incomplete_protocol_json(s: &str) -> String {
     let mut from = 0;
-    while let Some(rel) = s[from..].find(['{', '[']) {
+    loop {
+        // `from` is 0 or the end of a complete object or array, which is an
+        // ASCII `}` or `]`, and `at` is a bracket `find` matched, so both splits
+        // land on character boundaries. Were one to miss, the frame is
+        // withheld: blanking a draft frame is the safe direction.
+        let Some(unscanned) = s.get(from..) else {
+            return String::new();
+        };
+        let Some(rel) = unscanned.find(['{', '[']) else {
+            return s.to_string();
+        };
         let at = from + rel;
-        let tail = &s[at..];
+        let Some((head, tail)) = s.split_at_checked(at) else {
+            return String::new();
+        };
         let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<serde_json::Value>();
         match stream.next() {
             Some(Ok(_)) if stream.byte_offset() > 0 => from = at + stream.byte_offset(),
@@ -6495,14 +6749,13 @@ fn truncate_at_incomplete_protocol_json(s: &str) -> String {
             _ => {
                 return if zeroclaw_tool_call_parser::looks_like_incomplete_tool_protocol_json(tail)
                 {
-                    s[..at].trim_end().to_string()
+                    head.trim_end().to_string()
                 } else {
                     s.to_string()
                 };
             }
         }
     }
-    s.to_string()
 }
 
 /// Drop the tail from a fenced block that has opened, already reads as tool
@@ -6516,24 +6769,26 @@ fn truncate_at_incomplete_protocol_json(s: &str) -> String {
 /// protocol, so an ordinary fenced code block still streams line by line as the
 /// user expects; only a block that has shown its protocol shape is held back.
 fn truncate_at_unclosed_protocol_fence(s: &str, known_tool_names: &HashSet<String>) -> String {
-    let mut cursor = 0usize;
-    while let Some(rel_open) = s[cursor..].find("```") {
-        let open_start = cursor + rel_open;
-        let after_ticks = open_start + 3;
-        let Some(line_end_rel) = s[after_ticks..].find('\n') else {
+    let mut rest = s;
+    while let Some((before, after_ticks)) = rest.split_once("```") {
+        let Some((_, body)) = after_ticks.split_once('\n') else {
             // The language tag itself is still arriving; nothing to judge yet.
             return s.to_string();
         };
-        let body_start = after_ticks + line_end_rel + 1;
-        match s[body_start..].find("```") {
-            Some(close_rel) => cursor = body_start + close_rel + 3,
+        match body.split_once("```") {
+            Some((_, after_close)) => rest = after_close,
             None => {
-                let body = s[body_start..].trim();
-                return if should_suppress_top_level_tool_protocol_response(body, known_tool_names) {
-                    s[..open_start].trim_end().to_string()
-                } else {
-                    s.to_string()
-                };
+                if !should_suppress_top_level_tool_protocol_response(body.trim(), known_tool_names)
+                {
+                    return s.to_string();
+                }
+                // `rest` and `before` are both slices of `s`, so this is the
+                // byte offset of the opening fence and a character boundary.
+                // Were it not, the frame is withheld, as the cut would.
+                let open_start = s.len() - rest.len() + before.len();
+                return s
+                    .get(..open_start)
+                    .map_or_else(String::new, |head| head.trim_end().to_string());
             }
         }
     }
@@ -6580,7 +6835,9 @@ fn cumulative_multi_message_final_text(
     sent_so_far: usize,
 ) -> String {
     let confirmed = streamed_text.floor_char_boundary(sent_so_far.min(streamed_text.len()));
-    let sent_prefix = &streamed_text[..confirmed];
+    // Floored to a boundary just above, so `get` cannot miss; a miss would
+    // read as nothing confirmed.
+    let sent_prefix = streamed_text.get(..confirmed).unwrap_or_default();
     if sent_prefix.is_empty() {
         // Nothing was confirmed on the transport (draft suppressed, no
         // paragraph boundary reached, or every send failed). The finalizer
@@ -6610,7 +6867,13 @@ fn cumulative_multi_message_final_text(
     // are paragraph boundaries so a coincidental mid-word overlap cannot
     // garble the flush.
     let already_delivered = confirmed_canonical_prefix(sent_prefix, delivered_response);
-    format!("{sent_prefix}{}", &delivered_response[already_delivered..])
+    // `already_delivered` is 0 or ends just after an ASCII `\n\n`. A miss
+    // would read as no overlap: a re-sent paragraph is recoverable, a dropped
+    // one is not.
+    let unsent = delivered_response
+        .get(already_delivered..)
+        .unwrap_or(delivered_response);
+    format!("{sent_prefix}{unsent}")
 }
 
 /// Largest byte length `k` such that `delivered_response[..k]` is one or more
@@ -6631,11 +6894,13 @@ fn confirmed_canonical_prefix(sent_prefix: &str, delivered_response: &str) -> us
         // Scanning every byte offset (rather than using non-overlapping string
         // matches) also considers both delimiters in runs such as `\n\n\n`.
         let end = delimiter + 2;
-        if end > sent_prefix.len() || !sent_prefix.ends_with(&delivered_response[..end]) {
+        let Some(paragraphs) = delivered_response.get(..end) else {
             continue;
-        }
-        let start = sent_prefix.len() - end;
-        if start == 0 || sent_prefix[..start].ends_with("\n\n") {
+        };
+        let Some(before) = sent_prefix.strip_suffix(paragraphs) else {
+            continue;
+        };
+        if before.is_empty() || before.ends_with("\n\n") {
             return end;
         }
     }
@@ -7321,11 +7586,12 @@ fn bounded_char_suffix(s: &str, max_chars: usize) -> &str {
     if total <= max_chars {
         return s;
     }
-    let start = s
-        .char_indices()
+    // `char_indices` yields boundaries, so `get` cannot miss; a miss keeps the
+    // whole string, the wider leak-detection context.
+    s.char_indices()
         .nth(total - max_chars)
-        .map_or(0, |(i, _)| i);
-    &s[start..]
+        .and_then(|(start, _)| s.get(start..))
+        .unwrap_or(s)
 }
 
 /// Longest common suffix of `a` and `b`, returned as a char-boundary slice of `b`.
@@ -7339,7 +7605,9 @@ fn longest_common_char_suffix<'b>(a: &str, b: &'b str) -> &'b str {
             _ => break,
         }
     }
-    &b[split..]
+    // `split` is `b.len()` or from `char_indices`, so `get` cannot miss; a miss
+    // keeps none of `b`, which redacts more rather than less.
+    b.get(split..).unwrap_or_default()
 }
 
 fn channel_outbound_protected_spans(
@@ -7417,9 +7685,16 @@ fn decoded_destination_span(
     search_start: usize,
     parsed_destination: &str,
 ) -> Option<Range<usize>> {
-    for (offset, _) in source[search_start..].char_indices() {
-        let start = search_start + offset;
-        if let Some(end) = decoded_match_end(&source[start..], parsed_destination) {
+    // `search_start` follows an ASCII `](` or `]:` (or is 0) and every offset
+    // comes from `char_indices`, so no `get` here can miss; a miss reads as no
+    // match, which leaves the text unprotected rather than over-protected.
+    let searchable = source.get(search_start..)?;
+    for (offset, _) in searchable.char_indices() {
+        let Some(candidate) = searchable.get(offset..) else {
+            continue;
+        };
+        if let Some(end) = decoded_match_end(candidate, parsed_destination) {
+            let start = search_start + offset;
             return Some(start..start + end);
         }
     }
@@ -7429,11 +7704,13 @@ fn decoded_destination_span(
 fn decoded_match_end(raw: &str, parsed: &str) -> Option<usize> {
     let mut raw_idx = 0;
 
+    // `raw_idx` only advances by whole characters or past an entity's ASCII
+    // `;`, so each `get` lands on a boundary; a miss is no match.
     for expected in parsed.chars() {
-        let ch = raw[raw_idx..].chars().next()?;
+        let ch = raw.get(raw_idx..)?.chars().next()?;
         let (decoded, end) = if ch == '\\' {
             let escaped_idx = raw_idx + ch.len_utf8();
-            let next_ch = raw[escaped_idx..].chars().next()?;
+            let next_ch = raw.get(escaped_idx..)?.chars().next()?;
             if !next_ch.is_ascii_punctuation() {
                 return None;
             }
@@ -7454,8 +7731,10 @@ fn decoded_match_end(raw: &str, parsed: &str) -> Option<usize> {
 }
 
 fn decode_markdown_entity(raw: &str, amp_idx: usize) -> Option<(char, usize)> {
-    let entity_end = raw[amp_idx..].find(';')? + amp_idx + 1;
-    let entity = &raw[amp_idx + 1..entity_end - 1];
+    // `amp_idx` is the caller's character position of a `&`.
+    let (reference, _) = raw.get(amp_idx..)?.split_once(';')?;
+    let entity = reference.strip_prefix('&')?;
+    let entity_end = amp_idx + reference.len() + 1;
     let decoded = match entity {
         "amp" | "AMP" => '&',
         "lt" | "LT" => '<',
@@ -7464,15 +7743,17 @@ fn decode_markdown_entity(raw: &str, amp_idx: usize) -> Option<(char, usize)> {
         "apos" | "APOS" => '\'',
         "colon" | "COLON" => ':',
         "sol" | "SOL" => '/',
-        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-            let value = u32::from_str_radix(&entity[2..], 16).ok()?;
-            char::from_u32(value)?
+        _ => {
+            if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
+            } else {
+                let decimal = entity.strip_prefix('#')?;
+                char::from_u32(decimal.parse::<u32>().ok()?)?
+            }
         }
-        _ if entity.starts_with('#') => {
-            let value = entity[1..].parse::<u32>().ok()?;
-            char::from_u32(value)?
-        }
-        _ => return None,
     };
     Some((decoded, entity_end))
 }
@@ -7501,7 +7782,12 @@ fn collect_file_uri_token_span(
     token_end: usize,
     spans: &mut Vec<Range<usize>>,
 ) {
-    let token = &content[token_start..token_end];
+    // Every offset below comes from `char_indices` or from the ASCII `file:`
+    // match, so no `get` can miss; a miss protects nothing, which leaves the
+    // leak scan in force.
+    let Some(token) = content.get(token_start..token_end) else {
+        return;
+    };
     let trimmed_start = token
         .char_indices()
         .find(|(_, ch)| !matches!(ch, '<' | '(' | '[' | '{' | '"' | '\''))
@@ -7521,7 +7807,9 @@ fn collect_file_uri_token_span(
         return;
     }
 
-    let trimmed = &token[trimmed_start..trimmed_end];
+    let Some(trimmed) = token.get(trimmed_start..trimmed_end) else {
+        return;
+    };
     let Some(scheme_offset) = trimmed
         .as_bytes()
         .windows(b"file:".len())
@@ -7530,7 +7818,9 @@ fn collect_file_uri_token_span(
         return;
     };
     let uri_start = trimmed_start + scheme_offset;
-    let candidate = &token[uri_start..trimmed_end];
+    let Some(candidate) = trimmed.get(scheme_offset..) else {
+        return;
+    };
 
     if Url::parse(candidate).is_ok_and(|url| url.scheme().eq_ignore_ascii_case("file")) {
         spans.push(token_start + uri_start..token_start + trimmed_end);
@@ -7753,45 +8043,49 @@ fn safe_protocol_envelope_content(value: &serde_json::Value) -> String {
     content.to_string()
 }
 
-fn is_line_isolated_json_segment(message: &str, start: usize, end: usize) -> bool {
-    let line_start = message[..start].rfind('\n').map_or(0, |idx| idx + 1);
-    let line_end = message[end..]
-        .find('\n')
-        .map_or(message.len(), |idx| end + idx);
+/// Whether a JSON value sits alone on its line(s): `before` is the message up
+/// to the value and `after` the message following it.
+fn is_line_isolated_json_segment(before: &str, after: &str) -> bool {
+    let line_head = before.rsplit_once('\n').map_or(before, |(_, line)| line);
+    let line_tail = after.split_once('\n').map_or(after, |(line, _)| line);
 
-    message[line_start..start].trim().is_empty() && message[end..line_end].trim().is_empty()
+    line_head.trim().is_empty() && line_tail.trim().is_empty()
 }
 
-fn is_inside_markdown_code_fence(message: &str, index: usize) -> bool {
+/// Whether the end of `before`, the message up to some position, lies inside a
+/// triple-backtick fence.
+fn is_inside_markdown_code_fence(before: &str) -> bool {
     // This intentionally uses a lightweight fence parity check. The sanitizer only
     // needs to avoid re-processing JSON in ordinary triple-backtick fences that
     // `strip_fenced_tool_protocol_artifacts` already handles; it is not a full
     // Markdown parser for inline code spans or longer fence runs.
     let mut in_fence = false;
-    let mut cursor = 0usize;
-    while let Some(rel_pos) = message[cursor..index].find("```") {
+    let mut rest = before;
+    while let Some((_, after_fence)) = rest.split_once("```") {
         in_fence = !in_fence;
-        cursor += rel_pos + 3;
+        rest = after_fence;
     }
     in_fence
 }
 
+/// Byte length of the malformed protocol segment that opens `from_start`, the
+/// message from a JSON candidate on; `before` is the message ahead of it.
 fn isolated_malformed_tool_protocol_segment_end(
-    message: &str,
-    start: usize,
+    before: &str,
+    from_start: &str,
     known_tool_names: &HashSet<String>,
 ) -> Option<usize> {
-    let line_start = message[..start].rfind('\n').map_or(0, |idx| idx + 1);
-    if !message[line_start..start].trim().is_empty() {
+    let line_head = before.rsplit_once('\n').map_or(before, |(_, line)| line);
+    if !line_head.trim().is_empty() {
         return None;
     }
 
-    let mut end = start;
+    let mut end = 0;
     // Malformed JSON has no serde byte offset. Scan forward from an isolated
     // JSON candidate start, but stop before ordinary prose resumes.
-    for line in message[start..].split_inclusive('\n') {
+    for line in from_start.split_inclusive('\n') {
         let trimmed = line.trim();
-        if end > start
+        if end > 0
             && !trimmed.is_empty()
             && !trimmed.starts_with(['{', '[', ']', '}'])
             && !trimmed.starts_with('"')
@@ -7799,9 +8093,11 @@ fn isolated_malformed_tool_protocol_segment_end(
             break;
         }
         end += line.len();
-        let candidate = &message[start..end];
+        // `end` is a sum of whole lines, so it is a character boundary; a miss
+        // reads as no segment.
+        let segment = from_start.get(..end)?;
         if zeroclaw_tool_call_parser::looks_like_malformed_tool_protocol_envelope_for_known_tools(
-            candidate,
+            segment,
             known_tool_names,
         ) {
             return Some(end);
@@ -7831,47 +8127,38 @@ fn strip_fenced_tool_protocol_artifacts(
     }
 
     let mut cleaned = String::with_capacity(message.len());
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_open) = message[cursor..].find("```") {
-        let open_start = cursor + rel_open;
-        let language_start = open_start + 3;
-        let Some(line_end_rel) = message[language_start..].find('\n') else {
+    while let Some((before, after_open)) = rest.split_once("```") {
+        let Some((language_line, after_language)) = after_open.split_once('\n') else {
             break;
         };
-        let line_end = language_start + line_end_rel;
-        let language = message[language_start..line_end]
-            .trim()
-            .trim_end_matches('\r');
-        let body_start = line_end + 1;
-        let Some(close_rel) = message[body_start..].find("```") else {
+        let language = language_line.trim().trim_end_matches('\r');
+        let Some((body, after_close)) = after_language.split_once("```") else {
             break;
         };
-        let close_start = body_start + close_rel;
-        let close_end = close_start + 3;
 
-        let fence_block = &message[open_start..close_end];
         let should_strip = if language.eq_ignore_ascii_case("json") {
-            should_suppress_top_level_tool_protocol_response(
-                message[body_start..close_start].trim(),
-                known_tool_names,
-            )
+            should_suppress_top_level_tool_protocol_response(body.trim(), known_tool_names)
         } else {
             is_tool_protocol_fence_language(language)
-                && zeroclaw_tool_call_parser::contains_tool_protocol_tag_call(fence_block)
+                && zeroclaw_tool_call_parser::contains_tool_protocol_tag_call(&format!(
+                    "```{language_line}\n{body}```"
+                ))
         };
 
-        if should_strip {
-            cleaned.push_str(&message[cursor..open_start]);
-            cursor = close_end;
-            continue;
+        cleaned.push_str(before);
+        if !should_strip {
+            cleaned.push_str("```");
+            cleaned.push_str(language_line);
+            cleaned.push('\n');
+            cleaned.push_str(body);
+            cleaned.push_str("```");
         }
-
-        cleaned.push_str(&message[cursor..close_end]);
-        cursor = close_end;
+        rest = after_close;
     }
 
-    cleaned.push_str(&message[cursor..]);
+    cleaned.push_str(rest);
     cleaned
 }
 
@@ -7881,15 +8168,29 @@ fn strip_isolated_tool_json_artifacts(message: &str, known_tool_names: &HashSet<
     let mut saw_tool_call_payload = false;
 
     while cursor < message.len() {
-        let Some(rel_start) = message[cursor..].find(['{', '[']) else {
-            cleaned.push_str(&message[cursor..]);
+        // `cursor` and `start` only ever land on a `find` match, just past a
+        // whole character, just past a complete JSON object or array (an ASCII
+        // `}` or `]`), or at a line end, so every split below is on a character
+        // boundary. Were one to miss, the rest of the message is withheld
+        // rather than delivered unscanned.
+        let Some(unscanned) = message.get(cursor..) else {
+            break;
+        };
+        let Some(rel_start) = unscanned.find(['{', '[']) else {
+            cleaned.push_str(unscanned);
             break;
         };
 
         let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
-        if is_inside_markdown_code_fence(message, start) {
-            let Some(ch) = message[start..].chars().next() else {
+        let Some((gap, _)) = unscanned.split_at_checked(rel_start) else {
+            break;
+        };
+        let Some((before, candidate)) = message.split_at_checked(start) else {
+            break;
+        };
+        cleaned.push_str(gap);
+        if is_inside_markdown_code_fence(before) {
+            let Some(ch) = candidate.chars().next() else {
                 break;
             };
             cleaned.push(ch);
@@ -7897,15 +8198,16 @@ fn strip_isolated_tool_json_artifacts(message: &str, known_tool_names: &HashSet<
             continue;
         }
 
-        let candidate = &message[start..];
         let mut stream =
             serde_json::Deserializer::from_str(candidate).into_iter::<serde_json::Value>();
 
         if let Some(Ok(value)) = stream.next() {
             let consumed = stream.byte_offset();
             if consumed > 0 {
-                let end = start + consumed;
-                if is_line_isolated_json_segment(message, start, end)
+                let Some(after) = candidate.get(consumed..) else {
+                    break;
+                };
+                if is_line_isolated_json_segment(before, after)
                     && let Some((replacement, marks_tool_call)) =
                         sanitize_tool_json_value(&value, known_tool_names, saw_tool_call_payload)
                 {
@@ -7915,20 +8217,20 @@ fn strip_isolated_tool_json_artifacts(message: &str, known_tool_names: &HashSet<
                     if !replacement.trim().is_empty() {
                         cleaned.push_str(replacement.trim());
                     }
-                    cursor = end;
+                    cursor = start + consumed;
                     continue;
                 }
             }
         }
 
-        if let Some(end) =
-            isolated_malformed_tool_protocol_segment_end(message, start, known_tool_names)
+        if let Some(segment_len) =
+            isolated_malformed_tool_protocol_segment_end(before, candidate, known_tool_names)
         {
-            cursor = end;
+            cursor = start + segment_len;
             continue;
         }
 
-        let Some(ch) = message[start..].chars().next() else {
+        let Some(ch) = candidate.chars().next() else {
             break;
         };
         cleaned.push(ch);
@@ -8952,7 +9254,7 @@ const MATRIX_REQUIRED_SAFE_TOOL_ARGUMENTS: &[(&[&str], &[&str])] = &[
     (&["proxy_config"], &["action", "scope"]),
     (&["http_request"], &["method"]),
     (&["web_search_tool"], &["query"]),
-    (&["image_info"], &["path"]),
+    (&["image_info", "read_image"], &["path"]),
     (&["canvas"], &["action"]),
     (&["backup"], &[]),
     (
@@ -10103,12 +10405,13 @@ async fn process_channel_message_body(
         memory_sessions.push(Some(history_key.clone()));
     }
 
-    let per_turn_excluded_tools: &[String] =
-        if msg.channel == "cli" || ctx.autonomy_level == AutonomyLevel::Full {
-            &[]
-        } else {
-            ctx.non_cli_excluded_tools.as_ref()
-        };
+    let channel_restriction = channel_tool_restriction(ctx.as_ref(), &msg);
+    let per_turn_excluded = channel_turn_excluded_tools(ctx.as_ref(), &msg, &channel_restriction);
+    // Carried on the task so the loops this turn starts (delegates,
+    // sub-agents, inline cron runs) keep it.
+    let channel_restriction: Option<std::sync::Arc<[String]>> =
+        (!channel_restriction.is_empty()).then(|| channel_restriction.into());
+    let per_turn_excluded_tools: &[String] = per_turn_excluded.as_slice();
     let per_turn_native_tool_specs_present =
         ::zeroclaw_runtime::agent::loop_::native_tool_specs_present_for_turn(
             active_model_provider.as_ref(),
@@ -10813,19 +11116,17 @@ async fn process_channel_message_body(
             .effective_max_execution_tree_iterations(&ctx.agent_alias),
     );
     let scoped_turn = scope_provider_fallback(Box::pin(async {
-        let llm_result = loop {
+        let llm_result = zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
+        loop {
             let thread_scope_id = msg
                 .interruption_scope_id
                 .clone()
                 .or_else(|| msg.thread_ts.clone())
                 .or_else(|| Some(msg.id.clone()));
-            let excluded_tools: &[String] =
-                if msg.channel == "cli" || ctx.autonomy_level == AutonomyLevel::Full {
-                    &[]
-                } else {
-                    ctx.non_cli_excluded_tools.as_ref()
-                };
+            let excluded_tools: &[String] = per_turn_excluded_tools;
             loop_knobs.provider_attempt_allowlist = attempt_allowlist.clone();
+            // Cancel only this attempt's work; the received token may be the channel generation.
+            let tool_loop_cancel = cancellation_token.child_token();
             let tool_loop = Box::pin(run_tool_call_loop(ToolLoop {
                 exec: ResolvedAgentExecution::resolve(
                     ResolvedModelAccess {
@@ -10873,7 +11174,7 @@ async fn process_channel_message_body(
                 injected_memory_preamble: &mut channel_injected_memory_preamble,
                 channel_name: msg.channel.as_str(),
                 channel_reply_target: Some(msg.reply_target.as_str()),
-                cancellation_token: Some(cancellation_token.clone()),
+                cancellation_token: Some(tool_loop_cancel.clone()),
                 on_delta: delta_tx.clone(),
                 shared_budget: execution_tree_budget.clone(),
                 channel: approval_channel.as_deref(),
@@ -10892,7 +11193,9 @@ async fn process_channel_message_body(
                     handle: ctx.memory.as_ref(),
                     query: msg.content.clone(),
                     sessions: memory_sessions.clone(),
-                    suppress: false,
+                    suppress: !runtime_defaults
+                        .config
+                        .effective_memory_auto_recall(&ctx.agent_alias),
                     // The relevance floor stays the context's resolved copy, and
                     // the rerank stage settings come from the startup config. The
                     // recall limit comes from this turn's config snapshot, which
@@ -10931,8 +11234,15 @@ async fn process_channel_message_body(
             // which share one SendViaTool, never read each other's routes.
             let tool_loop =
                 tools::TURN_ROUTING.scope(Some(std::sync::Arc::clone(&turn_routing)), tool_loop);
-            let tool_loop = zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                .scope(thinking.params.native_thinking, tool_loop);
+            let tool_loop =
+                zeroclaw_runtime::security::channel_restriction::with_inherited_channel_tool_restriction(
+                    channel_restriction.clone(),
+                    tool_loop,
+                );
+            let tool_loop = zeroclaw_runtime::agent::thinking::scope_native_thinking(
+                &thinking.params,
+                tool_loop,
+            );
             let tool_loop = zeroclaw_runtime::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
                 .scope(receipt_scope.clone(), tool_loop);
             let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
@@ -10954,11 +11264,13 @@ async fn process_channel_message_body(
             );
             let timed_tool_loop =
                 tokio::time::timeout(Duration::from_secs(timeout_budget_secs), tool_loop);
+            let stop_tool_loop_work = tool_loop_cancel.drop_guard();
 
             let loop_result = tokio::select! {
                 () = cancellation_token.cancelled() => LlmExecutionResult::Cancelled,
                 result = timed_tool_loop => LlmExecutionResult::Completed(result),
             };
+            drop(stop_tool_loop_work);
 
             if let LlmExecutionResult::Completed(Ok(Err(ref e))) = loop_result
                 && let Some((new_model_provider, new_model)) = is_model_switch_requested(e)
@@ -11079,12 +11391,56 @@ async fn process_channel_message_body(
             }
 
             break loop_result;
-        };
+        }
+        })).await;
         let fb = take_last_provider_fallback();
         let safeguard = take_last_safeguard_fallback();
         (llm_result, fb, safeguard)
     }));
-    let (llm_result, fallback_info, safeguard_notice) = scope_safeguard_fallback(scoped_turn).await;
+    let progress_secs = ctx
+        .live_config
+        .read()
+        .channels
+        .message_progress_interval_secs;
+    let progress_secs = if progress_secs == 0 {
+        0
+    } else {
+        progress_secs.clamp(15, 3600)
+    };
+    let progress_ctx = &ctx;
+    let progress_msg = &msg;
+    let progress_channel = &target_channel;
+    let (llm_result, fallback_info, safeguard_notice) = turn_progress::with_progress(
+        scope_safeguard_fallback(scoped_turn),
+        std::time::Duration::from_secs(progress_secs),
+        |elapsed| async move {
+            if let Some(channel) = progress_channel.as_ref() {
+                let text = channel_runtime_cli_string_with_args(
+                    "channel-runtime-still-working",
+                    &[("seconds", &elapsed.as_secs().to_string())],
+                );
+                if let Some(guarded) = apply_multi_message_narration_policy(
+                    progress_ctx.hooks.as_deref(),
+                    &progress_ctx.prompt_config.security.leak_detection,
+                    outbound_content_format_for_channel(
+                        progress_ctx.prompt_config.as_ref(),
+                        &progress_msg.channel,
+                    ),
+                    &progress_msg.channel,
+                    &progress_msg.reply_target,
+                    "",
+                    text,
+                )
+                .await
+                {
+                    let _ = channel
+                        .send(&SendMessage::reply_to(progress_msg, guarded).suppress_voice())
+                        .await;
+                }
+            }
+        },
+    )
+    .await;
 
     if matches!(llm_result, LlmExecutionResult::Completed(Ok(Ok(_))))
         && let Some(tx) = delta_tx.as_ref()
@@ -12018,7 +12374,7 @@ async fn process_channel_message_body(
                 // (RFCerror-path fix): cancel the draft, then send as
                 // text so a timeout notice is never read aloud on a voice peer.
                 let error_text = zeroclaw_runtime::i18n::get_required_cli_string(
-                    "channel-runtime-request-timeout",
+                    "channel-runtime-task-deadline",
                 );
                 if let Some(draft_id) = draft_message_id.as_deref() {
                     let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
@@ -12410,8 +12766,9 @@ fn text_gate_reply_matches_approval_route(
 }
 
 /// Text SOP-gate answers from Telegram must still come from a peer-authorized
-/// sender. `trusted_groups` admits group members to the agent, but it must not
-/// turn a group member into an approval authority for a parked SOP run.
+/// sender. `trusted_groups` and `trusted_dm_users` admit senders to the agent,
+/// but neither may turn a granted sender into an approval authority for a
+/// parked SOP run.
 fn telegram_sop_reply_is_peer_authorized(
     msg: &zeroclaw_api::channel::ChannelMessage,
     config: &zeroclaw_config::schema::Config,
@@ -12828,24 +13185,36 @@ fn channel_sop_target(msg: &zeroclaw_api::channel::ChannelMessage) -> Option<Str
         })
 }
 
-/// Resolve effective debounce window: a per-channel override with a positive
-/// value wins, otherwise falls back to the global default from `ChannelsConfig`.
-/// A per-channel value of `0` is treated as unset (falls back to global).
+/// Resolve an inbound window without changing the adapter's own timers
+/// (notably the filesystem watcher's separate debounce setting).
 fn resolve_effective_debounce_window(
-    global_ms: u64,
+    channels: &zeroclaw_config::schema::ChannelsConfig,
     channel: &str,
     channel_alias: Option<&str>,
-    telegram_configs: &std::collections::HashMap<String, zeroclaw_config::schema::TelegramConfig>,
-) -> std::time::Duration {
-    let per_channel_ms = if channel == "telegram" {
-        channel_alias
-            .and_then(|alias| telegram_configs.get(alias))
+    registry: &HashMap<String, Arc<dyn Channel>>,
+) -> Duration {
+    let alias = channel_alias.filter(|alias| !alias.is_empty());
+    // Some adapters omit the alias. Only singletons have a bare registry
+    // key. Never infer an alias from a different instance of the same type.
+    if !channels.debounce_ms_by_alias.is_empty()
+        && let Some(key) = alias.or_else(|| registry.get(channel).map(|ch| ch.alias()))
+        && !key.is_empty()
+        && let Some(&ms) = channels
+            .debounce_ms_by_alias
+            .get(&composite_channel_key(channel, Some(key)))
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
+    }
+    if channel == "telegram"
+        && let Some(ms) = alias
+            .and_then(|key| channels.telegram.get(key))
             .and_then(|cfg| cfg.debounce_ms)
-            .filter(|ms| *ms > 0)
-    } else {
-        None
-    };
-    std::time::Duration::from_millis(per_channel_ms.unwrap_or(global_ms))
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_millis(channels.debounce_ms)
 }
 
 /// Drop guard reclaiming abandoned model-picker delivery-ack
@@ -13174,14 +13543,11 @@ async fn run_message_dispatch_loop_until_cancelled(
             let debounce_key =
                 message_debounce_key(runtime_conversation_history_key(ctx.as_ref(), &msg), &msg);
 
-            // Resolve effective debounce window: per-channel override wins,
-            // otherwise falls back to the global default from ChannelsConfig.
-            // A per-channel value of 0 is treated as unset (falls back to global).
             let debounce_window = resolve_effective_debounce_window(
-                ctx.prompt_config.channels.debounce_ms,
+                &ctx.live_config.read().channels,
                 &msg.channel,
                 msg.channel_alias.as_deref(),
-                &ctx.prompt_config.channels.telegram,
+                &ctx.channels_by_name,
             );
 
             let debounce_result = tokio::select! {
@@ -13204,29 +13570,36 @@ async fn run_message_dispatch_loop_until_cancelled(
                     // liveness would race the window expiry, and a receiver
                     // sent to a forwarder whose bucket just fired would be
                     // dropped unread — silently losing the new message.
+                    let mut msg = msg;
                     let (rx, pending_work) = match debounce_buckets.get(&debounce_key) {
-                        Some(bucket) if extended => match bucket.send((rx, pending_work)) {
-                            Ok(()) => continue,
-                            // An extended bucket always has a live forwarder
-                            // (it can only retire after consuming the bucket's
-                            // final receiver). If the invariant ever breaks,
-                            // reserving a fresh slot loses ordering but never
-                            // the message.
-                            Err(returned) => {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(::serde_json::json!({"debounce": debounce_key})),
-                                    "debounce forwarder retired before its bucket was delivered"
-                                );
-                                debounce_buckets.remove(&debounce_key);
-                                returned.0
+                        Some(bucket) if extended => {
+                            match bucket.send((rx, pending_work, msg.attachments)) {
+                                Ok(()) => continue,
+                                // An extended bucket always has a live forwarder
+                                // (it can only retire after consuming the bucket's
+                                // final receiver). If the invariant ever breaks,
+                                // reserving a fresh slot loses ordering but never
+                                // the message.
+                                Err(returned) => {
+                                    ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(
+                                            module_path!(),
+                                            ::zeroclaw_log::Action::Note
+                                        )
+                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                        .with_attrs(
+                                            ::serde_json::json!({"debounce": debounce_key})
+                                        ),
+                                        "debounce forwarder retired before its bucket was delivered"
+                                    );
+                                    debounce_buckets.remove(&debounce_key);
+                                    let (rx, permit, attachments) = returned.0;
+                                    msg.attachments = attachments;
+                                    (rx, permit)
+                                }
                             }
-                        },
+                        }
                         _ => (rx, pending_work),
                     };
 
@@ -13827,6 +14200,19 @@ fn build_channel_by_id(
                         .unwrap_or_default()
                 })
             };
+            let trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || {
+                    cfg_arc
+                        .read()
+                        .channels
+                        .telegram
+                        .get(&alias)
+                        .map(|tg| tg.trusted_dm_users.clone())
+                        .unwrap_or_default()
+                })
+            };
             Ok(Arc::new(
                 TelegramChannel::new(
                     tg.bot_token.clone(),
@@ -13836,6 +14222,7 @@ fn build_channel_by_id(
                 )
                 .with_voice_peer_resolver(voice_peer_resolver)
                 .with_trusted_group_resolver(trusted_group_resolver)
+                .with_trusted_dm_user_resolver(trusted_dm_user_resolver)
                 .with_persistence_authority(authority.clone())
                 .with_api_base(tg.api_base_url.clone())
                 .with_ack_reactions(ack)
@@ -14294,12 +14681,13 @@ fn build_channel_by_id(
             };
             let workspace_dir = one_shot_channel_workspace_dir(&config, "wechat", &alias);
             Ok(Arc::new(
-                WeChatChannel::new(
+                WeChatChannel::new_with_text_format(
                     alias,
                     peer_resolver,
                     wc.api_base_url.clone(),
                     wc.cdn_base_url.clone(),
                     Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                    wc.text_format,
                 )?
                 .with_persistence_authority(authority.clone())
                 .with_workspace_dir(workspace_dir),
@@ -15430,6 +15818,19 @@ fn collect_configured_channels_with_authority(
                     .unwrap_or_default()
             })
         };
+        let trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .telegram
+                    .get(&alias)
+                    .map(|tg| tg.trusted_dm_users.clone())
+                    .unwrap_or_default()
+            })
+        };
         channels.push(ConfiguredChannel {
             display_name: "Telegram",
             alias: Some(alias.clone()),
@@ -15443,6 +15844,7 @@ fn collect_configured_channels_with_authority(
                     )
                     .with_voice_peer_resolver(voice_peer_resolver)
                     .with_trusted_group_resolver(trusted_group_resolver)
+                    .with_trusted_dm_user_resolver(trusted_dm_user_resolver)
                     .with_persistence_authority(authority.clone())
                     .with_api_base(tg.api_base_url.clone())
                     .with_ack_reactions(ack)
@@ -16577,7 +16979,22 @@ fn collect_configured_channels_with_authority(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("wechat", &alias))
         };
-        match WeChatChannel::new(
+        let text_format_resolver: Arc<
+            dyn Fn() -> zeroclaw_config::schema::WeChatTextFormat + Send + Sync,
+        > = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .wechat
+                    .get(&alias)
+                    .map(|config| config.text_format)
+                    .unwrap_or_default()
+            })
+        };
+        match WeChatChannel::new_with_text_format_resolver(
             alias.clone(),
             peer_resolver,
             wechat.api_base_url.clone(),
@@ -16585,6 +17002,7 @@ fn collect_configured_channels_with_authority(
             Some(WeChatChannel::resolve_state_dir(
                 wechat.state_dir.as_deref(),
             )),
+            text_format_resolver,
         ) {
             Ok(channel) => {
                 channels.push(ConfiguredChannel {
@@ -17592,6 +18010,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Result<()> {
+    zeroclaw_runtime::install_default_ports();
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
         .map(|registry| registry.start_generation());
@@ -17772,8 +18191,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             canvas_store.clone(),
             false,
             None,
-            sop_engine.clone(),
-            sop_audit.clone(),
+            sop_engine.clone().map(Into::into),
+            sop_audit.clone().map(Into::into),
             Some(config_arc.clone()),
             Some(authority.execution_capability()),
         )?;
@@ -18014,6 +18433,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                     .filter(|(_, ns)| ns.enabled)
                     .map(|(alias, ns)| (alias.clone(), ns.private_key.clone(), ns.relays.clone()))
                     .collect();
+                let nostr_data_dir = config.data_dir.clone();
                 for (alias, private_key, relays) in nostr_jobs {
                     let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
                         let cfg_arc = config_arc.clone();
@@ -18024,7 +18444,9 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                         display_name: "Nostr",
                         alias: Some(alias.clone()),
                         channel: Arc::new(
-                            NostrChannel::new(&private_key, relays, alias, peer_resolver).await?,
+                            NostrChannel::new(&private_key, relays, alias, peer_resolver)
+                                .await?
+                                .with_data_dir(nostr_data_dir.clone()),
                         ),
                     });
                 }
@@ -18667,12 +19089,13 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("wechat", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let ch = WeChatChannel::new(
+            let ch = WeChatChannel::new_with_text_format(
                 alias,
                 peer_resolver,
                 wc.api_base_url.clone(),
                 wc.cdn_base_url.clone(),
                 Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                wc.text_format,
             )?
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
@@ -20628,6 +21051,544 @@ fn bound_load_drops_a_breadcrumb_only_when_record_and_text_agree() {
     );
 }
 
+/// The cached breadcrumb record for `key` next to what the cached history
+/// actually leads with: `(record, Some(first row is the trim marker), first
+/// row)`. The record documents that `true` means the first row is the marker,
+/// so the first two values must agree whenever a record exists.
+#[cfg(test)]
+fn cached_crumb_record_and_head(
+    ctx: &ChannelRuntimeContext,
+    key: &str,
+) -> (Option<bool>, Option<bool>, String) {
+    let record = ctx
+        .history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(key)
+        .copied();
+    let head = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(key)
+        .and_then(|turns| turns.first().cloned());
+    let leads_with_marker = head.as_ref().map(|first| {
+        first.role == "user"
+            && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+    });
+    let head_text = head
+        .map(|first| format!("{}: {}", first.role, first.content))
+        .unwrap_or_default();
+    (record, leads_with_marker, head_text)
+}
+
+/// A cached history of exactly `len` rows that leads with the trim marker,
+/// followed by alternating user and assistant rows `q1`, `a2`, `q3`, ...
+#[cfg(test)]
+fn crumb_led_history(len: usize) -> Vec<zeroclaw_providers::ChatMessage> {
+    use zeroclaw_providers::ChatMessage;
+    let mut turns = vec![zeroclaw_runtime::agent::history_trim::breadcrumb()];
+    for i in 1..len {
+        turns.push(if i % 2 == 1 {
+            ChatMessage::user(format!("q{i}"))
+        } else {
+            ChatMessage::assistant(format!("a{i}"))
+        });
+    }
+    turns
+}
+
+/// The breadcrumb record must keep describing the first cached row when the
+/// row cap evicts from the front of a history that leads with the marker.
+#[cfg(test)]
+#[test]
+fn crumb_record_follows_the_marker_when_the_row_cap_evicts_it() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_record_row_cap_key";
+    let cap = channel_history_cap(ctx.as_ref());
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), crumb_led_history(cap));
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), true);
+    assert_eq!(
+        cached_crumb_record_and_head(ctx.as_ref(), key).1,
+        Some(true),
+        "fixture precondition: the history leads with the trim marker"
+    );
+
+    let returned = append_sender_turn(ctx.as_ref(), key, ChatMessage::user("q-new"))
+        .expect("a cached history appends");
+    assert_eq!(returned.len(), cap);
+
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(
+        record, leads_with_marker,
+        "the breadcrumb record must match the first cached row (first row: {head})"
+    );
+}
+
+/// Control for the row-cap case: below the cap, or without a marker, the
+/// record and the first row stay in agreement.
+#[cfg(test)]
+#[test]
+fn crumb_record_matches_the_head_when_the_row_cap_does_not_evict_the_marker() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let cap = channel_history_cap(ctx.as_ref());
+
+    // Below the cap: the marker stays in front.
+    let below = "crumb_record_below_cap_key";
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(below.to_string(), crumb_led_history(cap - 1));
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(below.to_string(), true);
+    append_sender_turn(ctx.as_ref(), below, ChatMessage::user("q-new"))
+        .expect("a cached history appends");
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), below);
+    assert_eq!(record, Some(true));
+    assert_eq!(record, leads_with_marker, "first row: {head}");
+
+    // At the cap without a marker: nothing is recorded as one.
+    let unmarked = "crumb_record_unmarked_key";
+    let mut turns = crumb_led_history(cap);
+    turns[0] = ChatMessage::user("q0");
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(unmarked.to_string(), turns);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(unmarked.to_string(), false);
+    append_sender_turn(ctx.as_ref(), unmarked, ChatMessage::user("q-new"))
+        .expect("a cached history appends");
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), unmarked);
+    assert_eq!(record, Some(false));
+    assert_eq!(record, leads_with_marker, "first row: {head}");
+}
+
+/// The same requirement for a bound exchange appended at the row cap.
+#[cfg(test)]
+#[test]
+fn crumb_record_follows_the_marker_when_a_bound_exchange_reaches_the_row_cap() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_record_bound_cap_key";
+    let cap = channel_history_cap(ctx.as_ref());
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), crumb_led_history(cap));
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), true);
+
+    append_bound_exchange(
+        ctx.as_ref(),
+        key,
+        &[
+            ChatMessage::user("[cron:job-1 reminder] Remind me"),
+            ChatMessage::assistant("Reminder sent."),
+        ],
+    )
+    .expect("bound exchange persists");
+
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(
+        record, leads_with_marker,
+        "the breadcrumb record must match the first cached row (first row: {head})"
+    );
+}
+
+/// Control for the bound exchange: without a marker the record stays false
+/// and matches the first row after the cap evicts.
+#[cfg(test)]
+#[test]
+fn crumb_record_matches_the_head_after_a_bound_exchange_without_a_marker() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_record_bound_unmarked_key";
+    let cap = channel_history_cap(ctx.as_ref());
+    let mut turns = crumb_led_history(cap);
+    turns[0] = ChatMessage::user("q0");
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), turns);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), false);
+
+    append_bound_exchange(
+        ctx.as_ref(),
+        key,
+        &[
+            ChatMessage::user("[cron:job-1 reminder] Remind me"),
+            ChatMessage::assistant("Reminder sent."),
+        ],
+    )
+    .expect("bound exchange persists");
+
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(record, Some(false));
+    assert_eq!(record, leads_with_marker, "first row: {head}");
+}
+
+/// Compaction keeps recent rows, normalizes and truncates them. The
+/// breadcrumb record must still describe the first row afterward, both when
+/// the marker is merged with the next user row and when it is not kept.
+#[cfg(test)]
+#[test]
+fn crumb_record_follows_the_marker_through_compaction() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+
+    for (key, len) in [
+        ("crumb_compact_merge_key", 3),
+        ("crumb_compact_drop_key", 20),
+    ] {
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_string(), crumb_led_history(len));
+        ctx.history_crumb_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_string(), true);
+    }
+
+    let mut observed = Vec::new();
+    for key in ["crumb_compact_merge_key", "crumb_compact_drop_key"] {
+        assert!(compact_sender_history(ctx.as_ref(), key));
+        observed.push((key, cached_crumb_record_and_head(ctx.as_ref(), key)));
+    }
+    for (key, (record, leads_with_marker, head)) in &observed {
+        assert_eq!(
+            record, leads_with_marker,
+            "{key}: the breadcrumb record must match the first row after compaction \
+             (first row: {head}); all: {observed:?}"
+        );
+    }
+}
+
+/// Control for compaction: an unmarked history keeps a false record that
+/// matches its first row.
+#[cfg(test)]
+#[test]
+fn crumb_record_matches_the_head_after_compacting_an_unmarked_history() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_compact_unmarked_key";
+    let mut turns = crumb_led_history(20);
+    turns[0] = ChatMessage::user("q0");
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), turns);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), false);
+
+    assert!(compact_sender_history(ctx.as_ref(), key));
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(record, Some(false));
+    assert_eq!(record, leads_with_marker, "first row: {head}");
+}
+
+/// Compaction of a marker-led history keeps the marker as the first row and
+/// spends the rest of the budget on the most recent rows; the record stays
+/// `true`, and the persisted record is not touched.
+#[cfg(test)]
+#[test]
+fn compaction_keeps_the_marker_in_front_of_the_most_recent_rows() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_compact_pinned_key";
+    let original = crumb_led_history(20);
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), original.clone());
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), true);
+    let store = ctx.session_store.as_ref().expect("session store");
+    store
+        .set_session_trim_breadcrumb(key, true)
+        .expect("persisted record");
+
+    assert!(compact_sender_history(ctx.as_ref(), key));
+
+    let cached = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(key)
+        .cloned()
+        .expect("cached history");
+    assert_eq!(cached.len(), CHANNEL_HISTORY_COMPACT_KEEP_MESSAGES);
+    assert_eq!(cached[0].content, original[0].content, "the marker is kept");
+    let tail = CHANNEL_HISTORY_COMPACT_KEEP_MESSAGES - 1;
+    for (kept, source) in cached[1..].iter().zip(&original[original.len() - tail..]) {
+        assert_eq!((&kept.role, &kept.content), (&source.role, &source.content));
+    }
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(record, Some(true), "first row: {head}");
+    assert_eq!(leads_with_marker, Some(true), "first row: {head}");
+    assert_eq!(
+        store.get_session_trim_breadcrumb(key).ok().flatten(),
+        Some(true),
+        "compaction leaves the persisted record alone"
+    );
+}
+
+/// A recorded `true` next to a cache that does not lead with the marker is
+/// lowered by compaction, because the compacted cache cannot lead with it
+/// either.
+#[cfg(test)]
+#[test]
+fn compaction_lowers_a_record_that_the_cache_does_not_back() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_compact_stale_key";
+    let mut turns = crumb_led_history(20);
+    turns[0] = ChatMessage::user("q0");
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), turns);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), true);
+
+    assert!(compact_sender_history(ctx.as_ref(), key));
+
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(leads_with_marker, Some(false), "first row: {head}");
+    assert_eq!(record, Some(false), "first row: {head}");
+}
+
+/// A marker-led history that already fits the compaction budget keeps every
+/// row, with the marker once.
+#[cfg(test)]
+#[test]
+fn compaction_of_a_short_marker_led_history_keeps_every_row_once() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_compact_short_key";
+    let original = crumb_led_history(5);
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), original.clone());
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), true);
+
+    assert!(compact_sender_history(ctx.as_ref(), key));
+
+    let cached = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(key)
+        .cloned()
+        .expect("cached history");
+    let as_pairs = |rows: &[zeroclaw_providers::ChatMessage]| {
+        rows.iter()
+            .map(|row| (row.role.clone(), row.content.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(as_pairs(&cached), as_pairs(&original));
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(
+        (record, leads_with_marker),
+        (Some(true), Some(true)),
+        "{head}"
+    );
+}
+
+/// Compaction only changes the cache, so the persisted transcript still starts
+/// with the marker afterward. The next append must not make the persisted
+/// record say otherwise.
+#[cfg(test)]
+#[test]
+fn append_after_compaction_keeps_the_persisted_record_true_to_the_transcript() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend.clone());
+    let key = "crumb_compact_then_append_key";
+    let rows = crumb_led_history(20);
+    for row in &rows {
+        backend.append(key, row).expect("seed durable row");
+    }
+    backend
+        .set_session_trim_breadcrumb(key, true)
+        .expect("seed durable record");
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), rows);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), true);
+
+    assert!(compact_sender_history(ctx.as_ref(), key));
+    append_sender_turn(ctx.as_ref(), key, ChatMessage::user("q-after"))
+        .expect("a cached history appends");
+
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(record, leads_with_marker, "cached first row: {head}");
+    let stored = backend.load(key);
+    let stored_leads_with_marker = stored.first().is_some_and(|first| {
+        first.role == "user"
+            && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+    });
+    assert!(
+        stored_leads_with_marker,
+        "fixture: the transcript keeps its marker"
+    );
+    assert_eq!(
+        backend.get_session_trim_breadcrumb(key).ok().flatten(),
+        Some(stored_leads_with_marker),
+        "the persisted record must match the first persisted row"
+    );
+}
+
+/// A row cap of one cannot hold the marker and a message, so the marker is
+/// evicted and the record has to follow; a cap of two keeps both.
+#[cfg(test)]
+#[test]
+fn row_cap_below_two_does_not_leave_a_true_record_without_the_marker() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let mut observed = Vec::new();
+    for cap in [1_usize, 2] {
+        let tmp = TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let mut ctx = test_channel_ctx_with_backend(backend);
+        Arc::get_mut(&mut ctx)
+            .expect("sole owner right after construction")
+            .agent_cfg = Arc::new({
+            let mut cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
+            cfg.resolved.max_history_messages = cap;
+            cfg
+        });
+        let key = "crumb_row_cap_edge_key";
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_string(), crumb_led_history(2));
+        ctx.history_crumb_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_string(), true);
+
+        let returned = append_sender_turn(ctx.as_ref(), key, ChatMessage::user("q-new"))
+            .expect("a cached history appends");
+        assert_eq!(returned.len(), cap, "row cap {cap}: the cache fits the cap");
+        assert_eq!(
+            returned.last().map(|row| row.content.as_str()),
+            Some("q-new"),
+            "row cap {cap}: the newest row is kept"
+        );
+        observed.push((cap, cached_crumb_record_and_head(ctx.as_ref(), key)));
+    }
+    for (cap, (record, leads_with_marker, head)) in &observed {
+        assert_eq!(
+            record, leads_with_marker,
+            "row cap {cap}: the breadcrumb record must match the first cached row \
+             (first row: {head}); all: {observed:?}"
+        );
+    }
+}
+
 /// A history that exists on disk but cannot be verified is an error to the
 /// reader, never an empty conversation.
 #[cfg(test)]
@@ -20917,7 +21878,10 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 pub(crate) mod tests {
     use super::*;
 
+    mod debounce_batches;
+    mod history_breadcrumb;
     mod max_iteration_history;
+    mod turn_delegate_cancellation;
 
     #[test]
     fn non_native_channel_prompt_keeps_send_via_routing_without_faking_a_turn() {
@@ -21386,7 +22350,9 @@ pub(crate) mod tests {
                 Redacted,
                 zeroclaw_config::schema::ProviderFallbackFooter::Inline,
             );
-            assert!(redacted.contains("fallback model"));
+            assert!(redacted.contains(&channel_runtime_cli_string(
+                "channel-runtime-model-fallback-redacted"
+            )));
             for identifier in [requested_provider, "custom.private", "model-a", "model-b"] {
                 assert!(!redacted.contains(identifier));
             }
@@ -22127,6 +23093,7 @@ pub(crate) mod tests {
             .collect();
         expected_absent_required_tools.sort_unstable();
 
+        zeroclaw_runtime::install_default_ports();
         let config = Arc::new(config);
         let security = Arc::new(SecurityPolicy::default());
         let registry = tools::all_tools(
@@ -22942,6 +23909,7 @@ temperature = 0.3
     use zeroclaw_runtime::tools::{Tool, ToolOutput, ToolResult};
 
     fn make_workspace() -> TempDir {
+        zeroclaw_runtime::install_default_ports();
         let tmp = TempDir::new().unwrap();
         // Create minimal workspace files
         std::fs::write(tmp.path().join("SOUL.md"), "# Soul\nBe helpful.").unwrap();
@@ -29195,6 +30163,304 @@ runtime_profile = "hinted"
         );
     }
 
+    /// The durable breadcrumb record for `key` next to what the durable
+    /// transcript actually leads with, in the shape of
+    /// `cached_crumb_record_and_head`.
+    fn durable_crumb_record_and_head(
+        store: &dyn zeroclaw_infra::session_backend::SessionBackend,
+        key: &str,
+    ) -> (Option<bool>, Option<bool>, String) {
+        let record = store
+            .get_session_trim_breadcrumb(key)
+            .expect("the durable breadcrumb record is readable");
+        let head = store.load(key).into_iter().next();
+        let leads_with_marker = head.as_ref().map(|first| {
+            first.role == "user"
+                && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        let head_text = head
+            .map(|first| format!("{}: {}", first.role, first.content))
+            .unwrap_or_default();
+        (record, leads_with_marker, head_text)
+    }
+
+    /// Runs one channel turn whose one-token context budget makes the tool
+    /// loop drop whole turns before dispatch. `seed` is written to `backend`
+    /// with `record` as its durable breadcrumb record and, when `cached`, also
+    /// installed in the cache with the same record. A nonzero
+    /// `max_history_messages` sets the cache's row cap.
+    async fn run_budget_trimmed_channel_turn(
+        backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+        seed: &[ChatMessage],
+        record: bool,
+        cached: bool,
+        max_history_messages: usize,
+    ) -> (Arc<ChannelRuntimeContext>, String) {
+        let msg = message_sent_hook_test_message();
+        let history_key = conversation_history_key(&msg);
+        for turn in seed {
+            backend
+                .append(&history_key, turn)
+                .expect("seed durable turn");
+        }
+        backend
+            .set_session_trim_breadcrumb(&history_key, record)
+            .expect("seed durable breadcrumb record");
+
+        let channel: Arc<dyn Channel> = Arc::new(RecordingChannel::default());
+        let mut runtime_ctx = test_channel_ctx_with_backend_channel_and_provider(
+            backend,
+            channel,
+            Arc::new(DummyModelProvider),
+            1,
+        );
+        if max_history_messages > 0 {
+            Arc::get_mut(&mut runtime_ctx)
+                .expect("sole owner right after construction")
+                .agent_cfg = Arc::new({
+                let mut cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
+                cfg.resolved.max_history_messages = max_history_messages;
+                cfg
+            });
+        }
+        if cached {
+            runtime_ctx
+                .conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(history_key.clone(), seed.to_vec());
+            runtime_ctx
+                .history_crumb_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(history_key.clone(), record);
+        }
+
+        process_channel_message(runtime_ctx.clone(), msg, CancellationToken::new()).await;
+        (runtime_ctx, history_key)
+    }
+
+    fn cached_history(ctx: &ChannelRuntimeContext, key: &str) -> Vec<(String, String)> {
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.role, m.content))
+            .collect()
+    }
+
+    /// A history already led by the trim marker is trimmed again by a channel
+    /// turn. What the turn publishes, to the cache and to the durable store,
+    /// must keep the breadcrumb record true to the first row.
+    #[tokio::test]
+    async fn channel_turn_trim_keeps_the_crumb_record_true_to_the_first_row() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_store::SessionStore;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let seed = [
+            zeroclaw_runtime::agent::history_trim::breadcrumb(),
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+
+        let (ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, true, true, 0).await;
+
+        let history = cached_history(ctx.as_ref(), &key);
+        assert!(
+            !history.iter().any(|(_, content)| content == "q2"),
+            "fixture precondition: the budget must have dropped a whole turn: {history:?}"
+        );
+        let cached = cached_crumb_record_and_head(ctx.as_ref(), &key);
+        let durable = durable_crumb_record_and_head(backend.as_ref(), &key);
+        assert_eq!(
+            (cached.0, durable.0),
+            (cached.1, durable.1),
+            "the breadcrumb record must match the first row; cached first row: {}; \
+             durable first row: {}; cached history: {history:?}",
+            cached.2,
+            durable.2
+        );
+    }
+
+    /// Control: the first trim of an unmarked history inserts the marker and
+    /// publishes a record that matches it.
+    #[tokio::test]
+    async fn channel_turn_first_trim_publishes_a_matching_crumb_record() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_store::SessionStore;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let seed = [
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+
+        let (ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, false, true, 0).await;
+
+        let history = cached_history(ctx.as_ref(), &key);
+        let cached = cached_crumb_record_and_head(ctx.as_ref(), &key);
+        let durable = durable_crumb_record_and_head(backend.as_ref(), &key);
+        assert_eq!(
+            (cached.0, durable.0),
+            (Some(true), Some(true)),
+            "the trim must have inserted and recorded the marker: {history:?}"
+        );
+        assert_eq!(
+            (cached.0, durable.0),
+            (cached.1, durable.1),
+            "cached first row: {}; durable first row: {}; cached history: {history:?}",
+            cached.2,
+            durable.2
+        );
+    }
+
+    /// The record a channel turn publishes is what a restart trusts: after a
+    /// trim over a marker-led durable history, hydrating that transcript again
+    /// must not report a marker the first row no longer is.
+    async fn assert_restart_keeps_the_crumb_record_true_to_the_first_row(
+        backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+    ) {
+        let seed = [
+            zeroclaw_runtime::agent::history_trim::breadcrumb(),
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+        let (_ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, true, false, 0).await;
+
+        let hydrated = hydrate_session_transcript(backend.as_ref(), &key)
+            .expect("reconciliation must succeed")
+            .expect("session must hydrate");
+        let rows: Vec<(String, String)> = hydrated
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        assert!(
+            !rows.iter().any(|(_, content)| content == "q2"),
+            "fixture precondition: the budget must have dropped a whole turn: {rows:?}"
+        );
+        let leads_with_marker = hydrated.messages.first().is_some_and(|first| {
+            first.role == "user"
+                && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        assert_eq!(
+            hydrated.crumb_present, leads_with_marker,
+            "a restart must not report a marker the first row is not: {rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_after_channel_trim_keeps_the_crumb_record_true_jsonl() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        assert_restart_keeps_the_crumb_record_true_to_the_first_row(Arc::new(
+            zeroclaw_infra::session_store::SessionStore::new(tmp.path()).expect("session store"),
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn restart_after_channel_trim_keeps_the_crumb_record_true_sqlite() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        assert_restart_keeps_the_crumb_record_true_to_the_first_row(Arc::new(
+            SqliteSessionBackend::new(tmp.path()).expect("sqlite session backend"),
+        ))
+        .await;
+    }
+
+    /// The row cap and a budget trim compose: the cap evicts the marker, the
+    /// trim then keeps the first real row in the marker's place, and that pair
+    /// is what a restart reloads.
+    #[tokio::test]
+    async fn restart_after_row_cap_and_trim_keeps_the_crumb_record_true() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_store::SessionStore;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let seed = [
+            zeroclaw_runtime::agent::history_trim::breadcrumb(),
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+        let (_ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, true, true, seed.len()).await;
+
+        let hydrated = hydrate_session_transcript(backend.as_ref(), &key)
+            .expect("reconciliation must succeed")
+            .expect("session must hydrate");
+        let rows: Vec<(String, String)> = hydrated
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        let leads_with_marker = hydrated.messages.first().is_some_and(|first| {
+            first.role == "user"
+                && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        assert_eq!(
+            hydrated.crumb_present, leads_with_marker,
+            "a restart must not report a marker the first row is not: {rows:?}"
+        );
+    }
+
+    /// Control for the restart cases: an unmarked durable history trimmed by
+    /// a channel turn reloads with the inserted marker and a matching record.
+    #[tokio::test]
+    async fn restart_after_a_first_channel_trim_reloads_a_matching_crumb_record() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_store::SessionStore;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let seed = [
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+        let (_ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, false, false, 0).await;
+
+        let hydrated = hydrate_session_transcript(backend.as_ref(), &key)
+            .expect("reconciliation must succeed")
+            .expect("session must hydrate");
+        let rows: Vec<(String, String)> = hydrated
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        let leads_with_marker = hydrated.messages.first().is_some_and(|first| {
+            first.role == "user"
+                && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        assert!(
+            hydrated.crumb_present,
+            "the trim must have inserted the marker: {rows:?}"
+        );
+        assert_eq!(hydrated.crumb_present, leads_with_marker, "{rows:?}");
+    }
+
     #[tokio::test]
     async fn provider_query_secret_is_absent_from_channel_error_log_and_reply() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -30258,7 +31524,9 @@ BTC is currently around $65,000 based on latest tool output."#
                 match mode {
                     Off => assert_eq!(delivered, "test-room:accepted answer"),
                     Redacted => {
-                        assert!(delivered.contains("fallback model"));
+                        assert!(delivered.contains(&channel_runtime_cli_string(
+                            "channel-runtime-model-fallback-redacted"
+                        )));
                         for identifier in ["custom.notice", "model-a", "model-b"] {
                             assert!(!delivered.contains(identifier));
                         }
@@ -31519,6 +32787,7 @@ BTC is currently around $65,000 based on latest tool output."#
     /// runtime (not a default) drove construction.
     #[tokio::test]
     async fn assemble_channel_agent_tools_threads_the_given_runtime_to_skill_tools() {
+        zeroclaw_runtime::install_default_ports();
         let config = Config::default();
         let built = channel_all_tools_result(Vec::new());
         let security = Arc::new(SecurityPolicy::default());
@@ -46113,6 +47382,244 @@ api_key = "other-key"
         }
     }
 
+    fn excluded_tools_ctx(
+        zeroclaw_dir: &std::path::Path,
+        email_excluded: &[&str],
+        profile_excluded: &[&str],
+        level: AutonomyLevel,
+    ) -> ChannelRuntimeContext {
+        let mut prompt_config = zeroclaw_config::schema::Config::default();
+        let email = zeroclaw_config::scattered_types::EmailConfig {
+            excluded_tools: email_excluded.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        };
+        prompt_config
+            .channels
+            .email
+            .insert("assistant".into(), email);
+        prompt_config
+            .channels
+            .email
+            .insert("other".into(), Default::default());
+        prompt_config
+            .channels
+            .restricted_channels_allow_detached_work = true;
+        let mut ctx = channel_runtime_context_for_defaults_test(
+            zeroclaw_dir,
+            "agentX",
+            "openrouter.default",
+            "config-default-model",
+        );
+        ctx.live_config = zeroclaw_config::live::LiveConfig::new(prompt_config.clone()).handle();
+        ctx.prompt_config = Arc::new(prompt_config);
+        ctx.non_cli_excluded_tools =
+            Arc::new(profile_excluded.iter().map(|t| t.to_string()).collect());
+        ctx.autonomy_level = level;
+        ctx
+    }
+
+    fn turn_excluded(
+        ctx: &ChannelRuntimeContext,
+        msg: &zeroclaw_api::channel::ChannelMessage,
+    ) -> Vec<String> {
+        let restriction = channel_tool_restriction(ctx, msg);
+        channel_turn_excluded_tools(ctx, msg, &restriction)
+    }
+
+    fn turn_from(channel: &str, alias: Option<&str>) -> zeroclaw_api::channel::ChannelMessage {
+        zeroclaw_api::channel::ChannelMessage {
+            sender: "someone@example.invalid".into(),
+            reply_target: "someone@example.invalid".into(),
+            channel: channel.into(),
+            channel_alias: alias.map(str::to_string),
+            content: "hello".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_channel_turn_drops_the_tools_its_channel_excludes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = excluded_tools_ctx(
+            tmp.path(),
+            &["http_request", "shell"],
+            &["browser"],
+            AutonomyLevel::Supervised,
+        );
+        assert_eq!(
+            turn_excluded(&ctx, &turn_from("email", Some("assistant"))),
+            vec!["browser", "http_request", "shell"],
+        );
+        // Another instance of the same channel type keeps only the profile's list.
+        assert_eq!(
+            turn_excluded(&ctx, &turn_from("email", Some("other"))),
+            vec!["browser"],
+        );
+        // A different channel type is not affected by email's setting.
+        assert_eq!(
+            turn_excluded(&ctx, &turn_from("telegram", Some("assistant"))),
+            vec!["browser"],
+        );
+    }
+
+    #[test]
+    fn a_channel_exclusion_holds_at_full_autonomy_and_without_an_alias() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = excluded_tools_ctx(
+            tmp.path(),
+            &["http_request"],
+            &["browser"],
+            AutonomyLevel::Full,
+        );
+        // Full autonomy lifts the risk profile's list, not the channel's own.
+        assert_eq!(
+            turn_excluded(&ctx, &turn_from("email", Some("assistant"))),
+            vec!["http_request"],
+        );
+        // A message that does not name its instance gets every instance's exclusions.
+        assert_eq!(
+            turn_excluded(&ctx, &turn_from("email", None)),
+            vec!["http_request"],
+        );
+    }
+
+    #[test]
+    fn a_restricted_channel_refuses_detached_work_unless_allowed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ctx = excluded_tools_ctx(tmp.path(), &["shell"], &[], AutonomyLevel::Supervised);
+        let mut config = ctx.live_config.snapshot();
+        config.channels.restricted_channels_allow_detached_work = false;
+        ctx.live_config = zeroclaw_config::live::LiveConfig::new(config).handle();
+
+        let restricted = turn_excluded(&ctx, &turn_from("email", Some("assistant")));
+        for tool in [
+            "shell",
+            "cron_add",
+            "schedule",
+            "send_message_to_peer",
+            "execute_pipeline",
+            "sop_workshop",
+            "skill_manage",
+            "model_routing_config",
+        ] {
+            assert!(
+                restricted.iter().any(|t| t == tool),
+                "{tool} missing: {restricted:?}"
+            );
+        }
+        // Reading SOPs and skills stays available.
+        for tool in ["sop_list", "sop_status", "skills_list", "skill_view"] {
+            assert!(
+                !restricted.iter().any(|t| t == tool),
+                "{tool} refused: {restricted:?}"
+            );
+        }
+        // Delegation is carried, not refused: the restriction follows it.
+        assert!(
+            !restricted
+                .iter()
+                .any(|t| t == "delegate" || t == "spawn_subagent")
+        );
+        // An instance that restricts nothing keeps every tool.
+        assert!(turn_excluded(&ctx, &turn_from("email", Some("other"))).is_empty());
+    }
+
+    /// The restriction follows the live config, not the copy the context was
+    /// built with: tightening a channel's list, or turning detached work off,
+    /// reaches the next turn without a restart.
+    #[test]
+    fn a_tightened_live_config_reaches_the_next_turn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ctx = excluded_tools_ctx(tmp.path(), &["shell"], &[], AutonomyLevel::Supervised);
+        let live = zeroclaw_config::live::LiveConfig::new(ctx.live_config.snapshot());
+        ctx.live_config = live.handle();
+        let msg = turn_from("email", Some("assistant"));
+        assert_eq!(turn_excluded(&ctx, &msg), vec!["shell"]);
+
+        let mut tightened = live.snapshot();
+        if let Some(email) = tightened.channels.email.get_mut("assistant") {
+            email.excluded_tools.push("http_request".into());
+        }
+        tightened.channels.restricted_channels_allow_detached_work = false;
+        live.publish(live.next_revision().unwrap(), tightened)
+            .unwrap();
+
+        let excluded = turn_excluded(&ctx, &msg);
+        for tool in ["shell", "http_request", "cron_add"] {
+            assert!(
+                excluded.iter().any(|t| t == tool),
+                "{tool} missing: {excluded:?}"
+            );
+        }
+        // The startup copy still says otherwise; the turn does not read it.
+        assert!(
+            ctx.prompt_config
+                .channels
+                .restricted_channels_allow_detached_work
+        );
+    }
+
+    #[test]
+    fn a_channel_exclusion_drops_the_skill_wrappers_of_an_excluded_tool() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ctx = excluded_tools_ctx(
+            tmp.path(),
+            &["http_request"],
+            &[],
+            AutonomyLevel::Supervised,
+        );
+        let wrapper = |name: &str, target: &'static str| -> Box<dyn Tool> {
+            let manifest = zeroclaw_runtime::skills::SkillTool {
+                name: name.into(),
+                description: "skill wrapper".into(),
+                kind: "builtin".into(),
+                command: String::new(),
+                args: HashMap::new(),
+                target: Some(target.into()),
+                locked_args: HashMap::new(),
+                timeout_secs: None,
+            };
+            Box::new(zeroclaw_runtime::tools::SkillBuiltinTool::new(
+                "ops",
+                &manifest,
+                Arc::new(NamedMockTool(target)),
+                HashMap::new(),
+            ))
+        };
+        ctx.tools_registry = Arc::new(
+            zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                Box::new(NamedMockTool("http_request")),
+                wrapper("fetch", "http_request"),
+                wrapper("read", "file_read"),
+            ]),
+        );
+
+        assert_eq!(
+            turn_excluded(&ctx, &turn_from("email", Some("assistant"))),
+            vec!["http_request", "ops__fetch"],
+        );
+        // An instance that excludes nothing keeps the wrapper.
+        assert!(turn_excluded(&ctx, &turn_from("email", Some("other"))).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_loop_started_from_a_restricted_turn_inherits_the_restriction() {
+        use zeroclaw_runtime::security::channel_restriction::{
+            merge_active_channel_restriction, with_inherited_channel_tool_restriction,
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = excluded_tools_ctx(tmp.path(), &["shell"], &[], AutonomyLevel::Full);
+        let restriction = channel_tool_restriction(&ctx, &turn_from("email", Some("assistant")));
+        let carried: Option<Arc<[String]>> = Some(restriction.into());
+        // A nested loop (a delegate's child loop) merges the carried list into
+        // its own exclusions, whatever tool set it assembled.
+        let child = with_inherited_channel_tool_restriction(carried, async {
+            merge_active_channel_restriction(&[])
+        })
+        .await;
+        assert_eq!(child, Some(vec!["shell".to_string()]));
+    }
+
     fn user_scope_msg(sender: &str) -> zeroclaw_api::channel::ChannelMessage {
         zeroclaw_api::channel::ChannelMessage {
             sender: sender.into(),
@@ -47614,6 +49121,7 @@ api_key = "other-key"
         );
         let mut prompt_config = zeroclaw_config::schema::Config::default();
         prompt_config.channels.debounce_ms = 300;
+        ctx.live_config = zeroclaw_config::live::LiveConfig::new(prompt_config.clone()).handle();
         ctx.prompt_config = Arc::new(prompt_config);
         ctx.model_routes = Arc::new(vec![zeroclaw_config::schema::ModelRouteConfig {
             hint: "fast".into(),
@@ -49065,6 +50573,221 @@ api_key = "other-key"
         );
     }
 
+    type NativeThinkingCapture = (String, Option<ThinkingLevel>, Option<u32>);
+
+    #[derive(Default)]
+    struct NativeThinkingCaptureModelProvider {
+        requests: std::sync::Mutex<Vec<NativeThinkingCapture>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for NativeThinkingCaptureModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("channel turns must preserve the explicit request")
+        }
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            let user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .unwrap()
+                .content
+                .clone();
+            self.requests.lock().unwrap().push((
+                user,
+                request.thinking_level,
+                request.thinking.map(|thinking| thinking.budget_tokens),
+            ));
+            tokio::task::yield_now().await;
+            Ok(zeroclaw_providers::ChatResponse {
+                text: Some("native channel complete".into()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+    impl zeroclaw_api::attribution::Attributable for NativeThinkingCaptureModelProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "native-thinking-capture"
+        }
+    }
+
+    fn native_thinking_channel_context(
+        dir: &std::path::Path,
+        level: ThinkingLevel,
+        native: bool,
+        provider: Arc<NativeThinkingCaptureModelProvider>,
+        channel: Arc<dyn Channel>,
+    ) -> Arc<ChannelRuntimeContext> {
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: dir.join("data"),
+            config_path: dir.join("config.toml"),
+            ..Default::default()
+        };
+        config.runtime_profiles.insert(
+            "native".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                thinking: ThinkingConfig {
+                    default_level: level,
+                    native_thinking: native,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "test-agent".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "native".into(),
+                model_provider: "custom.native".into(),
+                ..Default::default()
+            },
+        );
+        let agent = config.resolved_agent_config("test-agent").unwrap();
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            provider,
+            config,
+            agent,
+            "custom.native",
+            None,
+        );
+        Arc::get_mut(&mut ctx).unwrap().workspace_dir = Arc::new(dir.to_path_buf());
+        ctx
+    }
+
+    #[tokio::test]
+    async fn channel_native_thinking_profiles_remain_isolated_on_concurrent_turns() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(NativeThinkingCaptureModelProvider::default());
+        let channel: Arc<dyn Channel> = Arc::new(SendMessageRecordingChannel {
+            channel_name: "discord",
+            ..Default::default()
+        });
+        let low = native_thinking_channel_context(
+            temp.path(),
+            ThinkingLevel::Low,
+            true,
+            Arc::clone(&provider),
+            Arc::clone(&channel),
+        );
+        let high = native_thinking_channel_context(
+            temp.path(),
+            ThinkingLevel::High,
+            true,
+            Arc::clone(&provider),
+            channel,
+        );
+        let mut fast = scope_test_msg("sender-fast", "room", None);
+        fast.content = "fast-profile".into();
+        fast.id = "native-fast".into();
+        let mut deep = scope_test_msg("sender-deep", "room", None);
+        deep.content = "deep-profile".into();
+        deep.id = "native-deep".into();
+        tokio::join!(
+            process_channel_message(low, fast, CancellationToken::new()),
+            process_channel_message(high, deep, CancellationToken::new()),
+        );
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (message, level, budget) in requests.iter() {
+            if message.contains("fast-profile") {
+                assert_eq!((*level, *budget), (Some(ThinkingLevel::Low), None));
+            } else {
+                assert!(message.contains("deep-profile"));
+                assert_eq!((*level, *budget), (Some(ThinkingLevel::High), Some(10_000)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_native_thinking_precedence_and_session_resets_reach_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(NativeThinkingCaptureModelProvider::default());
+        let channel: Arc<dyn Channel> = Arc::new(SendMessageRecordingChannel {
+            channel_name: "discord",
+            ..Default::default()
+        });
+        let ctx = native_thinking_channel_context(
+            temp.path(),
+            ThinkingLevel::High,
+            true,
+            Arc::clone(&provider),
+            Arc::clone(&channel),
+        );
+        for (index, content) in [
+            "/thinking max",
+            "/think:low inline-native",
+            "session-native",
+            "/new",
+            "new-native",
+            "/thinking minimal",
+            "minimal-native",
+            "/thinking reset",
+            "reset-native",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut msg = scope_test_msg("sender", "room", None);
+            msg.id = format!("native-{index}");
+            msg.content = content.into();
+            if content.starts_with('/') && !content.starts_with("/think:") {
+                assert!(handle_runtime_command_if_needed(&ctx, &msg, Some(&channel)).await);
+            } else {
+                process_channel_message(Arc::clone(&ctx), msg, CancellationToken::new()).await;
+            }
+        }
+        assert_eq!(
+            provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.1)
+                .collect::<Vec<_>>(),
+            vec![
+                Some(ThinkingLevel::Low),
+                Some(ThinkingLevel::Max),
+                Some(ThinkingLevel::High),
+                Some(ThinkingLevel::Minimal),
+                Some(ThinkingLevel::High)
+            ]
+        );
+        let opted_out = native_thinking_channel_context(
+            temp.path(),
+            ThinkingLevel::High,
+            false,
+            Arc::clone(&provider),
+            channel,
+        );
+        let mut msg = scope_test_msg("sender", "room", None);
+        msg.id = "native-opt-out".into();
+        msg.content = "/think:max opt-out-native".into();
+        process_channel_message(opted_out, msg, CancellationToken::new()).await;
+        assert_eq!(provider.requests.lock().unwrap().last().unwrap().1, None);
+    }
+
     #[test]
     fn resolve_channel_thinking_uses_session_override_without_inline_directive() {
         let config = ThinkingConfig {
@@ -49238,6 +50961,18 @@ api_key = "other-key"
             .expect_err("ambiguous model switch provider should reject");
 
         assert!(err.to_string().contains("multiple configured aliases"));
+    }
+
+    #[cfg(feature = "channel-discord")]
+    #[test]
+    fn every_discord_builtin_slash_command_is_a_runtime_command() {
+        for spec in crate::discord::builtin_slash_commands() {
+            let line = format!("/{}", spec.name);
+            assert!(
+                parse_runtime_command("discord", &line).is_some() || is_stop_command(&line),
+                "Discord registers {line} as a slash command but the channel runtime does not handle it"
+            );
+        }
     }
 
     #[test]
@@ -51730,11 +53465,10 @@ This is an example JSON object for profile settings."#;
 
     #[tokio::test]
     async fn classify_health_timeout() {
-        let result = tokio::time::timeout(Duration::from_millis(1), async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            true
-        })
-        .await;
+        // A delayed scheduler may make both sleeps ready in the same poll.
+        // Keep the probe pending so this tests timeout classification alone.
+        let result =
+            tokio::time::timeout(Duration::from_millis(1), std::future::pending::<bool>()).await;
         let state = classify_health_result(&result);
         assert_eq!(state, ChannelHealthState::Timeout);
     }
@@ -56449,6 +58183,7 @@ This is an example JSON object for profile settings."#;
                 interrupt_on_new_message: false,
                 mention_only: false,
                 trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -56485,6 +58220,7 @@ This is an example JSON object for profile settings."#;
                 interrupt_on_new_message: false,
                 mention_only: false,
                 trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -56777,10 +58513,11 @@ This is an example JSON object for profile settings."#;
 
     /// The bare-type variant: a group keyed `telegram_alerts` carrying
     /// `channel = "telegram"` reads for every alias, so appending there would
-    /// broaden the grant across all of them.
+    /// broaden the grant across all of them. The bind gets a group of its own,
+    /// scoped to the alias, and the type-wide group is left as it is.
     #[cfg(feature = "channel-telegram")]
     #[test]
-    fn bind_channel_into_refuses_a_bare_type_key_collision() {
+    fn bind_channel_into_scopes_a_new_grant_beside_a_bare_type_key_collision() {
         use zeroclaw_config::multi_agent::PeerGroupConfig;
         use zeroclaw_config::providers::ChannelRef;
 
@@ -56793,14 +58530,23 @@ This is an example JSON object for profile settings."#;
             },
         );
 
-        assert!(
-            bind_channel_identity_into(&mut config, "telegram", "alerts", "123456789").is_err()
+        assert_eq!(
+            bind_channel_identity_into(&mut config, "telegram", "alerts", "123456789")
+                .unwrap()
+                .as_deref(),
+            Some("paired_telegram_alerts")
         );
         assert!(
             config.peer_groups["telegram_alerts"]
                 .external_peers
                 .is_empty(),
             "a type-wide group must not be widened by an alias-scoped bind"
+        );
+        assert_eq!(
+            config.peer_groups["paired_telegram_alerts"]
+                .channel
+                .as_str(),
+            "telegram.alerts"
         );
     }
 
@@ -62298,72 +64044,68 @@ mod omitted_feature_tests {
 #[cfg(test)]
 mod debounce_resolution_tests {
     use super::resolve_effective_debounce_window;
-    use std::collections::HashMap;
     use std::time::Duration;
-    use zeroclaw_config::schema::TelegramConfig;
+    use zeroclaw_config::schema::{ChannelsConfig, TelegramConfig};
 
     #[test]
-    fn per_channel_debounce_zero_falls_back_to_global() {
-        let mut telegram_configs = HashMap::new();
-        telegram_configs.insert(
-            "default".into(),
-            TelegramConfig {
-                debounce_ms: Some(0),
+    fn qualified_aliases_override_only_their_own_window() {
+        let mut channels = ChannelsConfig {
+            debounce_ms: 1000,
+            ..Default::default()
+        };
+        channels
+            .debounce_ms_by_alias
+            .insert("discord.inbox".into(), 200);
+        channels
+            .debounce_ms_by_alias
+            .insert("signal.inbox".into(), 0);
+        let window = |name, alias| {
+            resolve_effective_debounce_window(&channels, name, alias, &Default::default())
+        };
+        assert_eq!(window("discord", Some("inbox")), Duration::from_millis(200));
+        for (name, alias) in [
+            ("discord", None),
+            ("discord", Some("other")),
+            ("signal", Some("inbox")),
+            ("telegram", Some("inbox")),
+        ] {
+            assert_eq!(window(name, alias), Duration::from_millis(1000));
+        }
+    }
+
+    #[test]
+    fn telegram_keeps_its_legacy_override_unless_a_positive_map_entry_wins() {
+        for (legacy, mapped, expected) in [
+            (None, None, 1000),
+            (Some(0), None, 1000),
+            (Some(500), None, 500),
+            (Some(500), Some(0), 500),
+            (Some(500), Some(200), 200),
+        ] {
+            let mut channels = ChannelsConfig {
+                debounce_ms: 1000,
                 ..Default::default()
-            },
-        );
-        let duration =
-            resolve_effective_debounce_window(1000, "telegram", Some("default"), &telegram_configs);
-        assert_eq!(duration, Duration::from_millis(1000));
-    }
-
-    #[test]
-    fn per_channel_debounce_positive_overrides_global() {
-        let mut telegram_configs = HashMap::new();
-        telegram_configs.insert(
-            "default".into(),
-            TelegramConfig {
-                debounce_ms: Some(500),
-                ..Default::default()
-            },
-        );
-        let duration =
-            resolve_effective_debounce_window(1000, "telegram", Some("default"), &telegram_configs);
-        assert_eq!(duration, Duration::from_millis(500));
-    }
-
-    #[test]
-    fn per_channel_debounce_none_falls_back_to_global() {
-        let mut telegram_configs = HashMap::new();
-        telegram_configs.insert(
-            "default".into(),
-            TelegramConfig {
-                debounce_ms: None,
-                ..Default::default()
-            },
-        );
-        let duration =
-            resolve_effective_debounce_window(1000, "telegram", Some("default"), &telegram_configs);
-        assert_eq!(duration, Duration::from_millis(1000));
-    }
-
-    #[test]
-    fn non_telegram_channel_uses_global() {
-        let telegram_configs = HashMap::new();
-        let duration = resolve_effective_debounce_window(1000, "discord", None, &telegram_configs);
-        assert_eq!(duration, Duration::from_millis(1000));
-    }
-
-    #[test]
-    fn unknown_telegram_alias_uses_global() {
-        let telegram_configs = HashMap::new();
-        let duration = resolve_effective_debounce_window(
-            1000,
-            "telegram",
-            Some("nonexistent"),
-            &telegram_configs,
-        );
-        assert_eq!(duration, Duration::from_millis(1000));
+            };
+            channels.telegram.insert(
+                "default".into(),
+                TelegramConfig {
+                    debounce_ms: legacy,
+                    ..Default::default()
+                },
+            );
+            if let Some(ms) = mapped {
+                channels
+                    .debounce_ms_by_alias
+                    .insert("telegram.default".into(), ms);
+            }
+            let duration = resolve_effective_debounce_window(
+                &channels,
+                "telegram",
+                Some("default"),
+                &Default::default(),
+            );
+            assert_eq!(duration, Duration::from_millis(expected));
+        }
     }
 }
 
@@ -62542,5 +64284,295 @@ mod channel_purpose_tests {
     #[test]
     fn prompt_without_a_section_reports_none() {
         assert_eq!(rendered_channel_purpose("BASE PROMPT"), None);
+    }
+}
+
+/// Multi-byte text around every byte offset the orchestrator's string helpers
+/// split at. Each expectation was pinned against the byte-indexed slicing the
+/// helpers used before `clippy::string_slice`, so a rewrite that moves a split
+/// point by even one character fails here.
+#[cfg(test)]
+mod string_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn strip_tool_call_tags_keeps_multibyte_text_around_envelopes() {
+        // Closed envelope.
+        assert_eq!(
+            strip_tool_call_tags("日本語<tool_call>{\"name\":\"x\"}</tool_call>終わり"),
+            "日本語終わり"
+        );
+        // Unclosed envelope whose JSON body completes.
+        assert_eq!(
+            strip_tool_call_tags("前<tool_call>{\"a\":\"値\"} 後"),
+            "前後"
+        );
+        // Stray close tags after the JSON body.
+        assert_eq!(strip_tool_call_tags("前<tool_call>{\"a\":1}</x>後"), "前後");
+        // Tag structure running to the end is a truncated call.
+        assert_eq!(strip_tool_call_tags("前<tool_call>\n<invoke>値"), "前");
+        // Prose after the tags is an inline example and is kept.
+        assert_eq!(
+            strip_tool_call_tags("前<tool_call>\n<invoke>Done. Ünïcode text here."),
+            "前<tool_call>\n<invoke>Done. Ünïcode text here."
+        );
+    }
+
+    #[test]
+    fn volatile_date_section_strip_keeps_multibyte_neighbours() {
+        let mut prompt =
+            "前言\n\n## Current Date\n\n2026-01-01 (+09:00)\n\n## Runtime\n\n日本語".to_string();
+        strip_channel_prompt_volatile_date_sections(&mut prompt);
+        assert_eq!(prompt, "前言\n\n## Runtime\n\n日本語");
+
+        // A note under the heading is project context and survives.
+        let noted_original = "前言\n\n## Current Date\n\n日付のメモ\n\n## Runtime\n\n後";
+        let mut noted = noted_original.to_string();
+        strip_channel_prompt_volatile_date_sections(&mut noted);
+        assert_eq!(noted, noted_original);
+
+        // A section at the end of the prompt takes the newlines before it.
+        let mut trailing = "前言\n\n## Current Date\n\n2026-01-01 (+09:00)".to_string();
+        strip_channel_prompt_volatile_date_sections(&mut trailing);
+        assert_eq!(trailing, "前言");
+    }
+
+    #[test]
+    fn generated_date_line_check_rejects_multibyte_without_panicking() {
+        assert!(!is_generated_date_line("2026-01-0日 (+09:00)"));
+        assert!(!is_generated_date_line("2026-01-01 日本 (+09:00)"));
+        assert!(!is_generated_date_line("日本語の日付"));
+        assert!(is_generated_date_line("2026-01-01 (東京)"));
+        assert!(!is_generated_date_line("2026-01-01 (東京"));
+    }
+
+    #[test]
+    fn inline_image_and_tool_summary_strips_keep_multibyte_text() {
+        assert_eq!(
+            strip_inline_data_image_markers("日本[IMAGE:data:image/png;base64,AAA]語"),
+            "日本[Image attachment omitted from history]語"
+        );
+        assert_eq!(
+            strip_inline_data_image_markers("日本[IMAGE:data:abc 語"),
+            "日本[IMAGE:data:abc 語"
+        );
+        assert_eq!(
+            strip_tool_summary_prefix("[Used tools: 検索]\n\n結果"),
+            "結果"
+        );
+        assert_eq!(
+            strip_tool_summary_prefix("[Used tools: 検索"),
+            "[Used tools: 検索"
+        );
+    }
+
+    #[test]
+    fn prompt_section_splicing_keeps_multibyte_text() {
+        assert_eq!(
+            replace_available_skills_section(
+                "前\n\n## Available Skills\n\n<available_skills>技</available_skills>\n\n後",
+                "新"
+            ),
+            "前\n\n新\n\n後"
+        );
+        assert_eq!(
+            replace_available_skills_section("前\n\n## Workspace\n\n後", "新"),
+            "前\n\n新\n\n## Workspace\n\n後"
+        );
+        assert_eq!(
+            rendered_skills_section(
+                "前## Available Skills\n\n説明<available_skills>技</available_skills>後"
+            ),
+            Some("## Available Skills\n\n説明<available_skills>技</available_skills>")
+        );
+        assert_eq!(
+            rendered_channel_purpose("前<channel_purpose>\n目的\n</channel_purpose>後"),
+            Some("目的")
+        );
+        assert_eq!(
+            replace_channel_purpose_section(
+                "前\n\n## Channel Instructions\n\n説明<channel_purpose>\n目的\n</channel_purpose>\n後",
+                None
+            ),
+            "前\n\n後"
+        );
+        assert!(text_tool_protocol_advertised(
+            "前## Tool Use Protocol\n\n説明### Available Tools\n\n**検索**: 説明"
+        ));
+        assert!(!text_tool_protocol_advertised(
+            "前## Tool Use Protocol\n\n説明"
+        ));
+        // With two protocol headers the last one is read, and here it is not
+        // followed by a tool list.
+        assert!(!text_tool_protocol_advertised(
+            "## Tool Use Protocol\n\n\n**shell**: run\n### Available Tools\n\n**shell**: run\n\
+             ## Tool Use Protocol\n\n}**shell**: run\n"
+        ));
+    }
+
+    #[test]
+    fn streaming_truncations_cut_on_multibyte_boundaries() {
+        assert_eq!(strip_think_tags_inline("前<think>考え</think>後"), "前後");
+        assert_eq!(strip_think_tags_inline("前<think>考え"), "前");
+
+        assert_eq!(
+            truncate_at_unclosed_scratchpad_open("答え<tool_call>{\"name\":\"検索\""),
+            "答え"
+        );
+        assert_eq!(
+            truncate_at_unclosed_scratchpad_open("前<tool_call>技</tool_call>後<tool_res"),
+            "前<tool_call>技</tool_call>後"
+        );
+        assert_eq!(truncate_at_unclosed_scratchpad_open("前<b>後"), "前<b>後");
+        assert_eq!(truncate_at_unclosed_scratchpad_open("前<日本"), "前<日本");
+
+        assert_eq!(
+            truncate_at_incomplete_protocol_json(
+                "値段 {\"a\":\"値\"} 確認中 {\"tool_call_id\":\"呼\","
+            ),
+            "値段 {\"a\":\"値\"} 確認中"
+        );
+        assert_eq!(
+            truncate_at_incomplete_protocol_json("値段 {\"設定\": 3,"),
+            "値段 {\"設定\": 3,"
+        );
+
+        let no_tools = HashSet::new();
+        let closed = "説明\n```json\n{\"値\":1}\n```\n後";
+        assert_eq!(
+            truncate_at_unclosed_protocol_fence(closed, &no_tools),
+            closed
+        );
+        let open_prose = "説明\n```text\n日本語の本文";
+        assert_eq!(
+            truncate_at_unclosed_protocol_fence(open_prose, &no_tools),
+            open_prose
+        );
+        assert_eq!(
+            truncate_at_unclosed_protocol_fence("説明\n```js", &no_tools),
+            "説明\n```js"
+        );
+        // An unclosed fence that holds a call to a known tool is cut at the
+        // fence itself, not one character later.
+        let tools: HashSet<String> = ["shell", "schedule", "file_read", "memory_store"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        assert_eq!(
+            truncate_at_unclosed_protocol_fence(
+                "```\n<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"ls 日本\"}}</tool_call>",
+                &tools
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn multi_message_final_text_aligns_multibyte_paragraphs() {
+        assert_eq!(
+            cumulative_multi_message_final_text(
+                "前置き\n\n段落二\n\n",
+                "段落二\n\n結び",
+                usize::MAX
+            ),
+            "前置き\n\n段落二\n\n結び"
+        );
+        // An offset inside a character is floored to the boundary before it.
+        assert_eq!(
+            cumulative_multi_message_final_text("前置き", "別の答え", 1),
+            "別の答え"
+        );
+    }
+
+    #[test]
+    fn leak_context_suffixes_stay_on_character_boundaries() {
+        assert_eq!(bounded_char_suffix("日本語テキスト", 3), "キスト");
+        assert_eq!(bounded_char_suffix("日本", 5), "日本");
+        // Pinned as it stands: a zero budget returns the whole string.
+        assert_eq!(bounded_char_suffix("日本", 0), "日本");
+        assert_eq!(
+            longest_common_char_suffix("前の秘密テキスト", "後テキスト"),
+            "テキスト"
+        );
+        assert_eq!(longest_common_char_suffix("日本", "日本"), "日本");
+        assert_eq!(longest_common_char_suffix("本", "日"), "");
+    }
+
+    #[test]
+    fn protected_destination_spans_cover_multibyte_and_encoded_urls() {
+        fn span_texts(content: &str, format: OutboundContentFormat) -> Vec<&str> {
+            channel_outbound_protected_spans(content, format)
+                .into_iter()
+                .map(|span| content.get(span).unwrap_or("<off-boundary>"))
+                .collect()
+        }
+        let markdown = OutboundContentFormat::Markdown;
+        assert_eq!(
+            span_texts("見て [リンク](https://example.com/日本) 終", markdown),
+            vec!["https://example.com/日本"]
+        );
+        assert_eq!(
+            span_texts("見て [リ](https://example.com/&#x65E5;) 終", markdown),
+            vec!["https://example.com/&#x65E5;"]
+        );
+        assert_eq!(
+            span_texts("見て [リ](https://example.com/?a=1&amp;b=日) 終", markdown),
+            vec!["https://example.com/?a=1&amp;b=日"]
+        );
+        assert_eq!(
+            span_texts("見て [リ](https://example.com/\\(日\\)) 終", markdown),
+            vec!["https://example.com/\\(日\\)"]
+        );
+        assert_eq!(
+            span_texts(
+                "見て <file:///tmp/日本.txt>, 終",
+                OutboundContentFormat::PlainText
+            ),
+            vec!["file:///tmp/日本.txt"]
+        );
+    }
+
+    #[test]
+    fn protocol_artifact_strips_keep_multibyte_prose() {
+        let mut known_tools = HashSet::new();
+        known_tools.insert("schedule".to_string());
+        known_tools.insert("shell".to_string());
+
+        assert_eq!(
+            strip_isolated_tool_json_artifacts(
+                "了解です。\n{\"name\":\"schedule\",\"parameters\":{\"action\":\"create\",\"message\":\"寝る\"}}\n設定しました。",
+                &known_tools
+            ),
+            "了解です。\n\n設定しました。"
+        );
+        let fenced_json = "前\n```\n{\"名\":1}\n```\n後";
+        assert_eq!(
+            strip_isolated_tool_json_artifacts(fenced_json, &known_tools),
+            fenced_json
+        );
+        let business = "設定は {\"値\": 3} です";
+        assert_eq!(
+            strip_isolated_tool_json_artifacts(business, &known_tools),
+            business
+        );
+
+        let plain_fence = "説明\n```json\n{\"値\":1}\n```\n後";
+        assert_eq!(
+            strip_fenced_tool_protocol_artifacts(plain_fence, &known_tools),
+            plain_fence
+        );
+        // A bare name/arguments object in a `json` fence is not an envelope.
+        let json_call = "前置き:\n```json\n{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}\n```\n完了。";
+        assert_eq!(
+            strip_fenced_tool_protocol_artifacts(json_call, &known_tools),
+            json_call
+        );
+        assert_eq!(
+            strip_fenced_tool_protocol_artifacts(
+                "前置き:\n```tool_call\n<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>\n```\n完了。",
+                &known_tools
+            ),
+            "前置き:\n\n完了。"
+        );
     }
 }

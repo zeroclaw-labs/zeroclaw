@@ -23,7 +23,6 @@ zc-sidebar-title = Agents
 zc-dock-header = Dock { $side }
 zc-dock-side-left = left
 zc-dock-side-right = right
-zc-dock-switch-side = [↔]
 zc-dock-setting-sessions = Sessions visibility
 zc-dock-setting-side = Dock side
 zc-dock-setting-width = Dock width
@@ -147,6 +146,10 @@ zc-zerocode-agent-theme-cleared = Override cleared for { $agent }
 zc-input-no-pending-attachments = No pending attachments.
 zc-input-no-clipboard-image = Clipboard is empty.
 zc-input-placeholder-chat = Type to chat
+
+# ── Empty conversation ────────────────────────────────────────────
+zc-chat-transcript-empty = Nothing here yet
+zc-chat-transcript-empty-hint = Your first message starts the transcript.
 
 zc-input-help-completions-navigate = Navigate completions
 zc-input-help-completions-accept = Accept
@@ -525,6 +528,9 @@ zc-chat-elicitation-expired = The agent stopped waiting for an answer to its que
 zc-chat-elicitation-outcome-note = { $outcome } (Question: { $question })
 zc-chat-session-restarted = New session started.
 zc-chat-session-cap = Session limit for this pane reached ({ $max }). Close a session from the sidebar first.
+zc-config-sessions-limit-range = max_tracked_per_pane must be between { $min } and { $max }
+zc-config-sessions-malformed = [sessions] in { $path } is malformed
+zc-config-sessions-invalid = [sessions] is invalid
 zc-chat-load-session-not-found = No saved session matches "{ $query }".
 zc-chat-load-session-list-error = Failed to list saved sessions: { $error }
 zc-chat-load-session-already-active = That session is already open in this pane.
@@ -580,6 +586,12 @@ zc-model-provider-catalog-failed = Could not load model_providers: { $error }
 
 zc-chat-label-you = You:
 zc-chat-label-agent = Agent:
+zc-chat-time-today = Today { $time }
+zc-chat-time-yesterday = Yesterday { $time }
+zc-chat-turn-span = { $start } → { $end } · { $duration }
+zc-chat-duration-seconds = { $seconds }s
+zc-chat-duration-minutes-seconds = { $minutes }m { $seconds }s
+zc-chat-duration-hours-minutes = { $hours }h { $minutes }m
 
 zc-chat-loading-agents = Loading agents…
 zc-chat-loading-agents-msg = Loading agents...
@@ -657,6 +669,10 @@ zc-chat-tool-show-all = [Show all · { $count } more lines]
 zc-chat-tool-show-less = [Show less]
 zc-chat-tool-display-limited = [Display limited; copy for full content]
 zc-chat-tool-encoded-size = { $count } encoded characters
+zc-chat-tool-encoding = Encoding
+zc-chat-tool-write-preview = Content preview · not a diff
+zc-chat-tool-write-result-absent = Wrote { $bytes } bytes · file previously absent.
+zc-chat-tool-write-result-existing = Wrote { $bytes } bytes · file previously { $previous_bytes } bytes.
 zc-chat-tool-subagent = Subagent
 zc-chat-tool-delegation = Delegation
 zc-chat-tool-task = Task
@@ -877,7 +893,7 @@ zc-config-section-model-routes-help = Named model routing hints (for example, re
 zc-config-section-embedding-routes-help = Named embedding routing hints. Each route maps a hint to an embedding-capable provider and model.
 zc-config-section-risk-profiles-help = Named risk profiles that bind allowlists, denylists, and approval thresholds.
 zc-config-section-runtime-profiles-help = Named runtime tuning profiles for token limits, retry policy, and timeouts.
-zc-config-section-storage-help = Configure storage backends such as SQLite, Postgres, Qdrant, Markdown, or Lucid.
+zc-config-section-storage-help = Configure storage backends such as SQLite, Postgres, Qdrant, or Markdown.
 zc-config-section-memory-help = Persistent memory backend. SQLite is the default; choose `none` to disable long-term recall.
 zc-config-section-skills-help = Configure where skill files live and how the skills loader handles community repositories.
 zc-config-section-skill-bundles-help = Named bundles of skill files that agents can load at startup.
@@ -894,6 +910,11 @@ zc-config-section-peer-groups-help = Named groups that bind a channel, member ag
 zc-config-section-cron-help = Scheduled tasks that bind a schedule to a prompt, channel, and target.
 zc-config-section-tunnel-help = Optionally expose the gateway through Cloudflare or ngrok, or keep it local only.
 zc-config-section-onboard-state-help = Quickstart lifecycle state and its legacy per-section completion ledger.
+
+zc-chat-tool-write-overwrite = Overwrote existing file
+zc-chat-tool-write-diff = Changes · temporary local view
+zc-chat-tool-write-preview-unavailable = Content preview · diff unavailable
+zc-chat-tool-write-unchanged = Content unchanged
 
 zc-config-application-title = Config change log
 zc-config-application-view = change log
@@ -927,6 +948,10 @@ zc-config-application-awaiting = Awaiting acknowledgement
 zc-config-application-scope-unavailable = Change scope unavailable
 zc-config-application-retired = Target retired
 zc-config-application-whole-config = Whole configuration; individual changed paths are unavailable
+zc-config-array-not-configured = not configured
+zc-config-array-empty-selection = No entries selected; saving clears this list
+zc-config-action-toggle-selection = Toggle selection
+zc-config-help-mouse-toggle = Click, scroll, double-click to toggle selection
 
 zc-zerocode-bindings-title = Keybindings
 zc-zerocode-locale-title = Locale
