@@ -90,7 +90,7 @@ A SubAgent inherits the parent's permissions verbatim unless the spawn site supp
 
 Inheritance axis by axis:
 
-1. **`SecurityPolicy`**: inherited by `Arc<SecurityPolicy>` cloning. Override path (`SubAgentOverrides::policy = Some(policy)`) runs `SecurityPolicy::ensure_no_escalation_beyond` (`crates/zeroclaw-config/src/policy.rs`) and rejects any field that adds privilege the parent doesn't have. Validated axes include autonomy level, allowed_roots (rw + ro + write-only), allowed_commands, workspace_only, forbidden_paths in the parent ⊆ child direction, shell_env_passthrough, `max_actions_per_hour`, `max_cost_per_day_cents`, `shell_timeout_secs`, `block_high_risk_commands`, and `require_approval_for_medium_risk`. Rejections chain a precise `EscalationViolation` so diagnostics name the offending field.
+1. **`SecurityPolicy`**: inherited by `Arc<SecurityPolicy>` cloning. Override path (`SubAgentOverrides::policy = Some(policy)`) runs `SecurityPolicy::ensure_no_escalation_beyond` (`crates/zeroclaw-config/src/policy.rs`) and rejects any field that adds privilege the parent doesn't have. Validated axes include autonomy level, allowed_roots (rw + ro + write-only), allowed_commands, workspace_only, forbidden_paths in the parent ⊆ child direction, shell_env_passthrough, `max_actions_per_hour`, `max_cost_per_day_cents`, `shell_timeout_secs`, `shell_max_memory_mb`, `block_high_risk_commands`, and `require_approval_for_medium_risk`. A child cannot raise or disable a finite parent memory threshold. Rejections chain a precise `EscalationViolation` so diagnostics name the offending field.
 2. **Action / cost budgets**: `PerSenderTracker` is shared between parent and child by `Arc` clone. Inherit-verbatim path: the child holds the same `Arc<SecurityPolicy>` so writes to `record_action()` / `record_cost()` hit the same bucket. Override path: `SubAgentSpawn::build` copies the parent's `tracker` field into the narrowed child policy explicitly. **A SubAgent cannot bypass `max_actions_per_hour` or `max_cost_per_day_cents` by spawning**, the limit is shared.
 3. **Tool registry**: the child's registry is built fresh by `tools::all_tools_with_runtime` under the inherited policy. The registry then passes through `apply_policy_tool_filter` (`crates/zeroclaw-runtime/src/agent/loop_.rs`), which drops any tool whose name fails either gate:
    - The policy's `allowed_tools` / `excluded_tools` (sourced from the parent's `risk_profile`).
@@ -231,7 +231,7 @@ Without a complete target route, independent targets with non-empty `always_ask`
 ### `delegate`: output strings the model sees
 
 User-visible failure strings are localized Fluent messages. Their English source
-of truth is `crates/zeroclaw-runtime/locales/en/cli.ftl`; examples below show
+of truth is `crates/zeroclaw-i18n/locales/en/cli.ftl`; examples below show
 the current English catalog values, not a wire-level string contract. The
 remaining listed strings are protocol/tool outputs unless this section labels
 them as Fluent keys.
@@ -260,6 +260,7 @@ them as Fluent keys.
 12. Target whose risk profile has `always_ask` entries: an independent target without a complete explicit approval route returns `delegate target "<target>" cannot run in independent mode from "<caller>": risk profile "<profile>" has always_ask entries (<list>). See ZeroClaw docs, "Delegation & SubAgents" > "What's not supported".` A bounded agentic target returns the same error with `cannot run in bounded agentic mode`.
 13. Agentic target with a missing target risk profile: error is `Agent '<target>' is agentic but risk_profile '<target_profile>' is not configured`.
 14. Agentic target with zero executable child tools: no error is emitted for the empty tool set itself; the target receives a normal model turn without tools.
+15. An undeclared argument uses the Fluent key `tool-error-undeclared-arguments`. In English, one undeclared key returns `Unknown argument '<key>'. Use <comma-separated declared arguments>.` Multiple keys are listed in sorted order. The check runs before action dispatch or admission of the requested target.
 
 ### `delegate`: how to verify it actually fired
 

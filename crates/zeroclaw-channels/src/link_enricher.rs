@@ -98,11 +98,11 @@ fn http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
 pub fn extract_title(html: &str) -> Option<String> {
     // Case-insensitive search for <title>...</title>
     let lower = html.to_lowercase();
-    let start = lower.find("<title")? + "<title".len();
+    let (_, after_tag_name) = lower.split_once("<title")?;
     // Skip attributes if any (e.g. <title lang="en">)
-    let start = lower[start..].find('>')? + start + 1;
-    let end = lower[start..].find("</title")? + start;
-    let title = lower[start..end].trim().to_string();
+    let (_, after_open_tag) = after_tag_name.split_once('>')?;
+    let (title, _) = after_open_tag.split_once("</title")?;
+    let title = title.trim().to_string();
     if title.is_empty() {
         None
     } else {
@@ -158,14 +158,13 @@ async fn fetch_link_summary(client: &reqwest::Client, url: &str) -> Option<LinkS
         return None;
     }
 
-    // Read up to 256KB to extract title and snippet
-    let max_bytes: usize = 256 * 1024;
-    let bytes = response.bytes().await.ok()?;
-    let body = if bytes.len() > max_bytes {
-        String::from_utf8_lossy(&bytes[..max_bytes]).into_owned()
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
+    // Read up to 256KB to extract title and snippet, without pulling the rest
+    // of a body that the linked server controls.
+    const MAX_BODY_BYTES: u64 = 256 * 1024;
+    let bytes = crate::util::read_response_body_truncated(response, MAX_BODY_BYTES)
+        .await
+        .ok()?;
+    let body = String::from_utf8_lossy(&bytes).into_owned();
 
     let title = extract_title(&body).unwrap_or_else(|| "Untitled".to_string());
     let snippet = extract_body_text(&body, 200);
@@ -540,6 +539,14 @@ mod tests {
     }
 
     #[test]
+    fn extract_title_reads_multibyte_title_after_attributes() {
+        let html = "<TITLE lang=\"日\">日本語のタイトル</TITLE><p>本文</p>";
+        assert_eq!(extract_title(html), Some("日本語のタイトル".to_string()));
+        assert_eq!(extract_title("<title>日本語</p>"), None);
+        assert_eq!(extract_title("<title 日本語"), None);
+    }
+
+    #[test]
     fn extract_title_missing() {
         let html = "<html><body>No title here</body></html>";
         assert_eq!(extract_title(html), None);
@@ -612,6 +619,45 @@ mod tests {
         let msg = "Try http://127.0.0.1/admin and http://192.168.1.1/router";
         let result = enrich_message(msg, &config).await;
         assert_eq!(result, msg);
+    }
+
+    #[tokio::test]
+    async fn fetch_link_summary_returns_at_the_cap_for_an_unterminated_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = sock.read(&mut request).await;
+            let chunk = vec![b'a'; 512 * 1024];
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await
+                .unwrap();
+            sock.write_all(&chunk).await.unwrap();
+            sock.write_all(b"\r\n").await.unwrap();
+            // No terminal chunk: the linked server keeps the body open.
+            std::future::pending::<()>().await;
+        });
+
+        let client = http_client_builder(10).build().unwrap();
+        let summary = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fetch_link_summary(&client, &format!("http://{addr}/")),
+        )
+        .await;
+        server.abort();
+
+        assert!(
+            summary.is_ok(),
+            "a body without an end must be cut at the cap instead of blocking the fetch"
+        );
     }
 
     #[test]

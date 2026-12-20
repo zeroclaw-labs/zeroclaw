@@ -258,6 +258,116 @@ allowed_users = ["@u:matrix.org"]
 }
 
 #[test]
+fn empty_unversioned_channel_table_produces_no_default_alias() {
+    let raw = "[channels.matrix]\n";
+
+    let (migrated, _) = migrate_file_with_notices(raw)
+        .expect("empty channel table migrates")
+        .expect("unversioned input is migrated");
+    assert!(
+        !migrated.contains("[channels.matrix.default]"),
+        "migration must not write an empty default alias:\n{migrated}"
+    );
+
+    let cfg = migrate_to_current(raw).expect("migrated config loads strictly");
+    assert!(
+        !cfg.channels.matrix.contains_key("default"),
+        "empty matrix table must not synthesize a default alias"
+    );
+
+    let load = migrate_to_current_salvaged(raw);
+    assert!(
+        !load
+            .dropped
+            .iter()
+            .any(|path| path == "channels.matrix.default"),
+        "the migrated config must not need malformed-alias salvage: {:?}",
+        load.dropped
+    );
+}
+
+#[test]
+fn v2_channels_config_migrates_in_place() {
+    let raw = r#"
+schema_version = 2
+
+[channels_config.telegram]
+enabled = true
+bot_token = "keep-telegram"
+
+[channels_config.feishu]
+enabled = true
+app_id = "keep-feishu-app"
+app_secret = "keep-feishu-secret"
+
+[channels_config.discord_history]
+enabled = true
+bot_token = "keep-discord-history"
+"#;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, raw).expect("write V2 config");
+    migrate_file_in_place(&path)
+        .expect("in-place migration succeeds")
+        .expect("the V2 file was migrated");
+
+    let migrated = std::fs::read_to_string(&path).expect("read migrated config");
+    let cfg = migrate_to_current(&migrated).expect("migrated config loads strictly");
+    let table: toml::Table = toml::from_str(&migrated).expect("migrated TOML parses");
+    assert_eq!(
+        table["schema_version"].as_integer(),
+        Some(i64::from(CURRENT_SCHEMA_VERSION))
+    );
+    assert!(table.contains_key("channels"));
+    assert!(!table.contains_key("channels_config"));
+
+    let telegram = &cfg.channels.telegram["default"];
+    assert!(telegram.enabled);
+    assert_eq!(telegram.bot_token, "keep-telegram");
+
+    let feishu = &cfg.channels.lark["feishu"];
+    assert!(feishu.use_feishu);
+    assert_eq!(feishu.app_id, "keep-feishu-app");
+    assert_eq!(feishu.app_secret, "keep-feishu-secret");
+
+    let discord = &cfg.channels.discord["default"];
+    assert!(discord.archive);
+    assert_eq!(discord.bot_token, "keep-discord-history");
+}
+
+/// When a V2 file holds both channel roots, the chain leaves both spellings
+/// for the conflict check. The file migration refuses it, names both roots,
+/// and leaves the file as it was.
+#[test]
+fn v2_config_with_both_channel_roots_is_refused() {
+    let raw = "schema_version = 2\n\n\
+               [channels.telegram]\nenabled = true\nbot_token = \"keep-telegram\"\n\n\
+               [channels_config.discord]\nenabled = true\nbot_token = \"keep-discord\"\n";
+
+    let err = migrate_file_with_notices(raw)
+        .expect_err("a V2 file holding both spellings of the channel root is refused");
+    let err = format!("{err:#}");
+    assert!(err.contains("`channels`"), "{err}");
+    assert!(err.contains("`channels_config`"), "{err}");
+    assert!(err.contains("the file is V2"), "{err}");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, raw).unwrap();
+    assert!(migrate_file_in_place(&path).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        raw,
+        "the refused file is left exactly as it was"
+    );
+    assert!(
+        !dir.path().join("config.toml.backup").exists()
+            && !dir.path().join("config.toml.v2.backup").exists(),
+        "a refused migration writes no backup"
+    );
+}
+
+#[test]
 fn t2_slack_channel_id_folds_into_channel_ids() {
     let raw = r#"
 default_provider = "openai"
@@ -1856,22 +1966,6 @@ allowed_rooms = ["!ops:matrix.org"]
 }
 
 #[test]
-fn v2_channels_voice_duplex_block_alias_wraps() {
-    let raw = r#"
-default_provider = "openai"
-default_model = "gpt-4o-mini"
-
-[channels_config.voice_duplex]
-enabled = false
-"#;
-    let cfg = migrate_to_current(raw)
-        .expect("voice_duplex flat V2 block must alias-wrap, not deserialize as flat struct");
-    // enabled = false drops the block entirely (T7 enabled-keep filter),
-    // so we just assert the migration succeeded.
-    assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
-}
-
-#[test]
 fn v2_channels_voice_wake_block_alias_wraps() {
     let raw = r#"
 default_provider = "openai"
@@ -2472,7 +2566,6 @@ fn generate_v3_channel_breadth_lower_bound() {
         + cfg.channels.linq.len()
         + cfg.channels.nextcloud_talk.len()
         + cfg.channels.mqtt.len()
-        + cfg.channels.irc.len()
         + cfg.channels.lark.len()
         + cfg.channels.line.len()
         + cfg.channels.dingtalk.len()
@@ -3212,5 +3305,45 @@ fn missing_schema_version_warns_and_migrates_instead_of_erroring() {
         "dropped={:?} dropped_security={:?}",
         load.dropped,
         load.dropped_security
+    );
+}
+
+/// A V3 file that spells the channel section both ways cannot be migrated
+/// into something loadable: the strict load refuses two spellings of one
+/// root. The migration says so instead of stamping the duplicate roots and
+/// writing back a config the daemon cannot read, and nothing is written.
+#[test]
+fn unversioned_config_with_both_channel_roots_is_refused() {
+    let raw = "\
+[channels_config]
+cli = false
+
+[channels_config.discord.work]
+enabled = true
+bot_token = \"keep-token\"
+
+[channels]
+cli = true
+";
+    assert_eq!(detect_version(&toml::from_str(raw).unwrap()).unwrap(), 3);
+
+    let err = migrate_file_with_notices(raw)
+        .expect_err("a file holding both spellings of the channel root is refused");
+    let err = format!("{err:#}");
+    assert!(err.contains("`channels`"), "{err}");
+    assert!(err.contains("`channels_config`"), "{err}");
+    assert!(err.contains("cannot read together"), "{err}");
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    std::fs::write(&config_path, raw).unwrap();
+    assert!(
+        migrate_file_in_place(&config_path).is_err(),
+        "the in-place migration must not stamp the duplicate roots"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        raw,
+        "the refused file is left exactly as it was"
     );
 }

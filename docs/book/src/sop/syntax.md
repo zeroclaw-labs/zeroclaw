@@ -52,6 +52,20 @@ while this SOP's execution slots are full:
 | `admission_policy` | `parallel` | How a trigger that cannot admit right now is handled (see below). |
 | `max_pending_approvals` | `0` (unlimited) | Upper bound on runs of this SOP parked at a HITL approval simultaneously. Past the bound, further triggers are deferred (backpressure), never silently dropped (except under `drop`). |
 
+A global ceiling applies on top of `max_concurrent`: `max_concurrent_total` in the
+`[sop]` config section (default `4`) caps executing runs across **all** SOPs. A run
+starts only when both its SOP's `max_concurrent` and the global cap have a free
+slot, so raising a SOP's `max_concurrent` above `max_concurrent_total` admits no
+more runs. Parked runs release their slot under both limits, unless their parked
+state could not be saved, and need a free slot under both again to resume. An approval that finds them full is refused and leaves
+the run parked, so approve it again once a slot frees. Under the default
+`approval_timeout_action`, nothing retries it for you.
+The refusal a trigger gets at capacity (`execution slots full`) names the SOP but not
+the limit, and `zeroclaw sop show` reports only the SOP's own `max_concurrent`. If
+fewer runs of that SOP hold a slot than its `max_concurrent`, the global cap is
+the one in effect. See the [config reference](../reference/config.md) for the
+`[sop]` settings.
+
 An optional `[decision]` table lets a decision model gate each matched event
 and choose the run's execution mode. See [Decision models](./decision-models.md).
 
@@ -398,7 +412,13 @@ context.
 Procedural memory is opt-in. When enabled, `sop_workshop` can create and inspect
 stored SOP proposals, capture completed run context into a candidate procedure,
 and apply an approved proposal to `SOP.toml`/`SOP.md`. Write-back only happens
-through the explicit `apply` action.
+through the explicit `apply` action. To update an existing SOP, use the name
+from its manifest, including names written entirely in non-Latin scripts.
+The update goes to the directory from which the SOP was loaded.
+
+For `propose`, supply `sop_name` and `procedure_markdown`. A complete
+`manifest_toml` provides its own description. If the manifest is missing or
+blank, supply `description` to generate a manifest with a manual trigger.
 
 ### Run Durability
 
@@ -413,6 +433,11 @@ The `[sop]` config also controls whether run state survives a daemon restart:
 restart (`build_sop_engine` falls back to an in-memory store with a loud log if
 the durable backend cannot open, so this is default-safe); `persist_runs = false`
 is the documented opt-out for an ephemeral engine.
+
+**Mixed-version upgrades.** Opening an existing `runs.db` with the updated
+SQLite store installs a trigger and preserves the run history. From then on,
+an older daemon or CLI sharing the file receives a SQLite constraint error if
+it tries to mark a finished run active again. The run stays terminal.
 
 ## 4. Trigger Types
 

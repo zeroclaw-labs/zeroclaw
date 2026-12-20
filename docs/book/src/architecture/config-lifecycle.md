@@ -84,6 +84,13 @@ Do not add ad-hoc `std::env::var("PROVIDER_API_KEY")` reads inside provider, cha
 
 If ZeroClaw intentionally supports a native environment bridge for an integration family, document that bridge at the integration boundary and map it into the same typed config value before construction. Otherwise, ecosystem-default shell names such as `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, or `QDRANT_URL` should be bridged by operators into the corresponding `ZEROCLAW_*` schema-mirror variable; see [Environment variables](../reference/env-vars.md#bridging-ecosystem-default-env-vars).
 
+The configured legacy OpenAI STT section `[transcription.openai]` is a narrow
+documented exception: `TRANSCRIPTION_API_KEY` and `OPENAI_API_KEY` can fill its
+typed `api_key` field during config loading, before manager construction. These
+aliases do not create the section or enable the provider on their own. The
+bridge follows the same secret visibility and save-masking rules as other
+environment overrides. See [Environment variables](../reference/env-vars.md#native-openai-stt-credential-bridge).
+
 ## Dirty paths and incremental writes
 
 Most editing surfaces use `Config::mark_dirty()` plus `save_dirty()`, not a
@@ -121,7 +128,15 @@ The daemon owns the long-lived subsystem graph: gateway, channel listeners,
 scheduler, MQTT listener, session wiring, memory backend, provider factories,
 and cost wiring. `POST /admin/reload` signals the daemon loop, which re-reads
 `config.toml` and re-instantiates those subsystems in the same process. The PID
-stays the same, but listeners briefly rebind.
+stays the same, but listeners briefly rebind. Before signalling, the HTTP
+endpoint strictly prepares and validates the on-disk config, including
+per-agent settings. A rejected request returns HTTP 400 without stopping the
+listeners, clearing the pending-reload flag, or rewriting the file. Fix the
+reported setting and retry. If preflight outlasts `gateway.request_timeout_secs`
+(for example, waiting for a secret resolver), the gateway returns HTTP 408
+without scheduling a reload. Once the resolver is responsive, retry. The supervisor still reads the file again after
+drain: do not edit it between an accepted request and the new gateway becoming
+ready. This preflight does not change cold-start recovery or other reload triggers.
 
 Gateway config writes call `persist_and_swap()`: validate the staged authorization
 policy, save to disk inside an admitted, serialized config commit, publish that

@@ -43,7 +43,6 @@ fn exact_request_replay_active() -> bool {
 /// A model_provider that speaks the OpenAI-compatible chat completions API.
 /// Used by: Venice, Vercel AI Gateway, Cloudflare AI Gateway, Moonshot,
 /// Synthetic, `OpenCode` Zen, `OpenCode` Go, `Z.AI`, `GLM`, `MiniMax`, Bedrock, Qianfan, Groq, Mistral, `xAI`, etc.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 pub struct OpenAiCompatibleModelProvider {
     /// `[providers.models.<alias>]` key this provider was constructed
@@ -63,6 +62,7 @@ pub struct OpenAiCompatibleModelProvider {
     /// Operator `[multimodal]` policy for this provider's image-marker
     /// expansion pass. Resolved once at build time.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// When true, collect all `system` messages and prepend their content
     /// to the first `user` message, then drop the system messages.
@@ -107,6 +107,12 @@ pub struct OpenAiCompatibleModelProvider {
     api_path: Option<String>,
     /// Maximum output tokens to include in API requests.
     max_tokens: Option<u32>,
+    /// Nucleus sampling probability threshold (`0.0..=1.0`).
+    top_p: Option<f64>,
+    /// Top-K sampling token limit (`>= 0`).
+    top_k: Option<u32>,
+    /// Minimum probability threshold relative to the most likely token (`0.0..=1.0`).
+    min_p: Option<f64>,
     /// models.dev catalog key for this model_provider (e.g. "xai").
     /// When set, `list_models` fetches from the models.dev catalog.
     models_dev_key: Option<String>,
@@ -220,7 +226,7 @@ fn zhipu_jwt_bearer(credential: &str) -> Result<String, String> {
         return Err("Zhipu API key must contain non-empty id and secret components".to_string());
     }
 
-    #[allow(clippy::cast_possible_truncation)] // millis won't exceed u64 until year 584 million
+    // millis won't exceed u64 until year 584 million
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -524,6 +530,7 @@ pub struct OpenAiCompatibleBuilder {
     supports_vision: bool,
     tool_result_image_policy: ToolResultImagePolicy,
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// Set via [`OpenAiCompatibleBuilder::merge_system_into_user`] — the
     /// combined "merge + drop native tool calling" preset. Distinct from
@@ -559,6 +566,9 @@ pub struct OpenAiCompatibleBuilder {
     thinking_passthrough: bool,
     api_path: Option<String>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     models_dev_key: Option<String>,
     openrouter_vendor_prefix: Option<String>,
     local_model_tool_sanitize: bool,
@@ -579,6 +589,10 @@ impl OpenAiCompatibleBuilder {
     /// runtime already applied.
     pub fn multimodal(mut self, config: zeroclaw_config::schema::MultimodalConfig) -> Self {
         self.multimodal = config;
+        self
+    }
+    pub(crate) fn nat64_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.nat64_prefixes = prefixes;
         self
     }
 
@@ -760,6 +774,24 @@ impl OpenAiCompatibleBuilder {
         self
     }
 
+    /// Set the nucleus sampling `top_p` threshold for API requests.
+    pub fn top_p(mut self, top_p: Option<f64>) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    /// Set the top-K sampling `top_k` token limit for API requests.
+    pub fn top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    /// Set the minimum probability `min_p` threshold for API requests.
+    pub fn min_p(mut self, min_p: Option<f64>) -> Self {
+        self.min_p = min_p;
+        self
+    }
+
     /// Set the models.dev catalog key for this model_provider.
     pub fn models_dev_key(mut self, key: &str) -> Self {
         self.models_dev_key = Some(key.to_string());
@@ -876,6 +908,7 @@ impl OpenAiCompatibleBuilder {
             supports_vision: self.supports_vision,
             tool_result_image_policy: self.tool_result_image_policy,
             multimodal: self.multimodal,
+            nat64_prefixes: self.nat64_prefixes,
             user_agent: self.user_agent,
             native_tool_calling,
             merge_system_into_user,
@@ -889,6 +922,9 @@ impl OpenAiCompatibleBuilder {
             thinking_passthrough: self.thinking_passthrough,
             api_path: self.api_path,
             max_tokens: self.max_tokens,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             models_dev_key: self.models_dev_key,
             openrouter_vendor_prefix: self.openrouter_vendor_prefix,
             local_model_tool_sanitize: self.local_model_tool_sanitize,
@@ -919,6 +955,7 @@ impl OpenAiCompatibleModelProvider {
             supports_vision: false,
             tool_result_image_policy: ToolResultImagePolicy::default(),
             multimodal: zeroclaw_config::schema::MultimodalConfig::default(),
+            nat64_prefixes: Vec::new(),
             user_agent: None,
             merge_system_into_user: false,
             merge_system_into_user_preserve_native: false,
@@ -933,6 +970,9 @@ impl OpenAiCompatibleModelProvider {
             thinking_passthrough: false,
             api_path: None,
             max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             models_dev_key: None,
             openrouter_vendor_prefix: None,
             local_model_tool_sanitize: false,
@@ -1097,8 +1137,12 @@ impl OpenAiCompatibleModelProvider {
         let has_user_agent = self.user_agent.is_some();
         let has_extra_headers = !self.extra_headers.is_empty();
         let has_tls_cert = self.tls_ca_cert_pem.is_some();
+        let targets_opencode = crate::opencode_session::is_opencode_target(&endpoint);
+        let read_timeout_secs = super::stream_idle_timeout(self.timeout_secs)
+            .duration()
+            .as_secs();
 
-        if has_user_agent || has_extra_headers || has_tls_cert {
+        if has_user_agent || has_extra_headers || has_tls_cert || targets_opencode {
             let mut headers = HeaderMap::new();
             if let Some(ua) = self.user_agent.as_deref()
                 && let Ok(value) = HeaderValue::from_str(ua)
@@ -1128,15 +1172,17 @@ impl OpenAiCompatibleModelProvider {
                 }
             }
 
-            let builder = Client::builder()
+            let mut builder = Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration())
-                .default_headers(headers);
+                .read_timeout(std::time::Duration::from_secs(read_timeout_secs));
+            if !headers.is_empty() {
+                builder = builder.default_headers(headers);
+            }
             let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
             let builder = self.add_tls_cert_to_builder(builder);
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
                 builder,
-                "provider.compatible",
+                "model_provider.compatible",
             );
             return builder.build().unwrap_or_else(|error| {
                 ::zeroclaw_log::record!(
@@ -1152,22 +1198,11 @@ impl OpenAiCompatibleModelProvider {
             });
         }
 
-        let builder = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration());
-        let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
-        let builder =
-            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "provider.compatible");
-        builder.build().unwrap_or_else(|error| {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"error": super::format_error_chain(&error)})),
-                "Failed to build proxied streaming client: "
-            );
-            Client::new()
-        })
+        zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
+            "model_provider.compatible",
+            read_timeout_secs,
+            10,
+        )
     }
 
     fn models_url(&self) -> String {
@@ -1314,6 +1349,11 @@ impl OpenAiCompatibleModelProvider {
     /// Whether system messages should be flattened into the first user message,
     /// either because the model_provider was configured that way or the model requires it.
     fn effective_merge_system(&self, model: &str) -> bool {
+        if matches!(self.name.as_str(), "Qwen" | "Qwen Code")
+            && crate::qwen_video::supports_model(model)
+        {
+            return false;
+        }
         self.merge_system_into_user || Self::model_requires_system_merge(model)
     }
 
@@ -1327,6 +1367,10 @@ impl OpenAiCompatibleModelProvider {
         // gateways commonly do — can bypass the filter per provider.
         if self.reasoning_effort_passthrough {
             return Some(effort.clone());
+        }
+        if self.name == "MiniMax" && model.eq_ignore_ascii_case("MiniMax-M4") {
+            return matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
+                .then(|| effort.clone());
         }
         let id = model
             .rsplit('/')
@@ -1533,11 +1577,15 @@ impl OpenAiCompatibleModelProvider {
             Self::flatten_system_messages(&normalized, merge);
         // Strip native tool constructs for non-native-tool model_providers.
         let effective_messages = self.strip_native_tool_messages(&effective_messages);
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
         let api_messages: Vec<Message> = effective_messages
             .iter()
-            .map(|m| Message {
+            .zip(prepared_contents)
+            .map(|(m, content)| Message {
                 role: m.role.clone(),
-                content: self.message_content_for_role(&m.role, &m.content, !merge),
+                content,
                 thinking_blocks: self.fallback_thinking_replay(m),
             })
             .collect();
@@ -1547,6 +1595,9 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages: api_messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
             reasoning_effort: self.reasoning_effort_for_model(model),
@@ -1604,6 +1655,22 @@ impl OpenAiCompatibleModelProvider {
                 );
                 anyhow::Error::msg(format!("No response from {}", self.name))
             })
+    }
+
+    /// Yield `configured` unless `self.extra_body` explicitly supplies `key`,
+    /// so `provider_extra` overrides win without emitting duplicate JSON keys
+    /// via `#[serde(flatten)]`.
+    fn effective_sampling_param<T: Copy>(&self, configured: Option<T>, key: &str) -> Option<T> {
+        if self
+            .extra_body
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|obj| obj.contains_key(key))
+        {
+            None
+        } else {
+            configured
+        }
     }
 
     fn thinking_request_object(
@@ -1781,6 +1848,12 @@ struct ApiChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptionsBody>,
@@ -1845,6 +1918,12 @@ impl MessageContent {
     /// turn's rolling breakpoint. Empty text is never marked, because the
     /// wire format rejects empty text blocks that carry `cache_control`.
     fn apply_cache_control(&mut self, cache_ttl: CacheTtl) -> bool {
+        // Caching disabled: place nothing and leave the wire shape untouched.
+        // The block conversion below exists only to host a breakpoint, so
+        // converting here would perturb the request for no gain.
+        let Some(control) = crate::anthropic::CacheControl::ephemeral_with_ttl(cache_ttl) else {
+            return false;
+        };
         match self {
             MessageContent::Text(text) => {
                 if text.is_empty() {
@@ -1852,9 +1931,7 @@ impl MessageContent {
                 }
                 *self = MessageContent::Parts(vec![MessagePart::Text {
                     text: std::mem::take(text),
-                    cache_control: Some(crate::anthropic::CacheControl::ephemeral_with_ttl(
-                        cache_ttl,
-                    )),
+                    cache_control: Some(control),
                 }]);
                 true
             }
@@ -1866,9 +1943,7 @@ impl MessageContent {
                     } = part
                         && !text.is_empty()
                     {
-                        *cache_control = Some(crate::anthropic::CacheControl::ephemeral_with_ttl(
-                            cache_ttl,
-                        ));
+                        *cache_control = Some(control.clone());
                         return true;
                     }
                 }
@@ -1918,6 +1993,9 @@ enum MessagePart {
     },
     ImageUrl {
         image_url: ImageUrlPart,
+    },
+    VideoUrl {
+        video_url: ImageUrlPart,
     },
 }
 
@@ -2297,6 +2375,12 @@ struct NativeChatRequest<T = Vec<NativeToolSpec>> {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptionsBody>,
@@ -2486,6 +2570,94 @@ struct StreamToolCallAccumulator {
     extra_content: Option<serde_json::Value>,
 }
 
+/// Resolve the tool-call slot for a streaming delta.
+///
+/// When `index` is present it is authoritative (OpenAI chat-completions).
+/// When it is missing, continue the last open call for argument-only
+/// fragments. Some OpenAI-compatible local servers omit `index` on later
+/// argument pieces of the same call. A delta that introduces a different
+/// non-empty `id` (or a different function name while the prior call already
+/// has one) opens a new slot so two distinct calls without `index` do not
+/// merge.
+fn stream_tool_call_delta_slot(
+    delta: &StreamToolCallDelta,
+    tool_calls: &[StreamToolCallAccumulator],
+) -> usize {
+    if let Some(index) = delta.index {
+        return index;
+    }
+    if tool_calls.is_empty() {
+        return 0;
+    }
+
+    let delta_id = delta.id.as_ref().filter(|value| !value.is_empty());
+    let delta_name = delta
+        .function
+        .as_ref()
+        .and_then(|function| function.name.as_ref())
+        .or(delta.name.as_ref())
+        .filter(|value| !value.is_empty());
+
+    // Argument-only fragment: keep appending to the open call.
+    if delta_id.is_none() && delta_name.is_none() {
+        return tool_calls.len() - 1;
+    }
+
+    let last = &tool_calls[tool_calls.len() - 1];
+    if let Some(id) = delta_id {
+        match last.id.as_ref() {
+            Some(last_id) if last_id != id => return tool_calls.len(),
+            _ => return tool_calls.len() - 1,
+        }
+    }
+
+    if let Some(name) = delta_name {
+        match last.name.as_ref() {
+            Some(last_name) if last_name != name => return tool_calls.len(),
+            _ => return tool_calls.len() - 1,
+        }
+    }
+
+    tool_calls.len() - 1
+}
+
+/// Most tool-call slots one streamed response may open.
+const MAX_STREAM_TOOL_CALL_SLOTS: usize = 128;
+
+/// How far past the open tool-call slots a streamed `index` may jump.
+const MAX_STREAM_TOOL_CALL_INDEX_STEP: usize = 8;
+
+/// Apply one streamed tool-call delta to the slot it names, opening slots up
+/// to that one.
+///
+/// The provider's `index` sizes the slot list, so an index at or past
+/// [`MAX_STREAM_TOOL_CALL_SLOTS`], or more than
+/// [`MAX_STREAM_TOOL_CALL_INDEX_STEP`] past the open slots, is a malformed
+/// chunk and fails like one that does not parse.
+fn apply_stream_tool_call_delta(
+    tool_calls: &mut Vec<StreamToolCallAccumulator>,
+    delta: &StreamToolCallDelta,
+) -> StreamResult<()> {
+    let index = stream_tool_call_delta_slot(delta, tool_calls);
+    // `tool_calls.len()` stays at or below the slot cap, so this sum cannot overflow.
+    if index >= MAX_STREAM_TOOL_CALL_SLOTS
+        || index > tool_calls.len() + MAX_STREAM_TOOL_CALL_INDEX_STEP
+    {
+        return Err(StreamError::Json(serde::de::Error::custom(format_args!(
+            "tool call index {index} is out of range ({} open, at most \
+             {MAX_STREAM_TOOL_CALL_SLOTS})",
+            tool_calls.len()
+        ))));
+    }
+    if index >= tool_calls.len() {
+        tool_calls.resize_with(index + 1, Default::default);
+    }
+    if let Some(acc) = tool_calls.get_mut(index) {
+        acc.apply_delta(delta);
+    }
+    Ok(())
+}
+
 impl StreamToolCallAccumulator {
     fn apply_delta(&mut self, delta: &StreamToolCallDelta) {
         if let Some(id) = delta.id.as_ref().filter(|value| !value.is_empty()) {
@@ -2628,6 +2800,37 @@ fn is_valid_mistral_tool_call_id(id: &str) -> bool {
     id.len() == 9 && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// Read the `tool_call_id` out of the leading JSON envelope of a tool-result
+/// content string, tolerating trailing bytes.
+///
+/// Some replay paths concatenate a follow-up turn onto the result text, which
+/// leaves the envelope itself intact but makes the whole string invalid JSON.
+/// Parsing just the first value recovers the id the result belongs to, so the
+/// request keeps a `role=tool` message that carries its `tool_call_id` (strict
+/// providers reject the entire request otherwise).
+fn recover_leading_tool_call_id(content: &str) -> Option<String> {
+    let mut values = serde_json::Deserializer::from_str(content).into_iter::<serde_json::Value>();
+    let value = values.next()?.ok()?;
+    value.get("tool_call_id")?.as_str().map(ToString::to_string)
+}
+
+/// Consume an explicit result ID, or infer it when exactly one current call is still pending.
+fn take_tool_result_id(pending: &mut Vec<String>, explicit: Option<String>) -> Option<String> {
+    if let Some(id) = explicit {
+        if let Some(index) = pending.iter().position(|call| call == &id) {
+            pending.swap_remove(index);
+        }
+        return Some(id);
+    }
+    if pending.len() == 1 {
+        return pending.pop();
+    }
+    // This result could belong to any pending call. Later explicit IDs remain usable,
+    // but another anonymous result can no longer be paired reliably in this batch.
+    pending.clear();
+    None
+}
+
 fn reserve_tool_call_id_for_contract(
     targets_mistral_tool_call_contract: bool,
     raw_id: Option<String>,
@@ -2711,6 +2914,27 @@ fn parse_sse_line(line: &str) -> StreamResult<Option<StreamChunk>> {
     Ok(None)
 }
 
+/// Decode a complete SSE line from raw bytes. An HTTP read may split a UTF-8
+/// code point across reads, but the ASCII newline delimiter (`0x0A`) cannot
+/// occur inside any multi-byte UTF-8 sequence. Buffering raw bytes until `\n`
+/// avoids quadratic buffer shifting and decodes every complete line in one pass.
+fn decode_sse_line<'a>(
+    partial: &mut Vec<u8>,
+    segment: &'a [u8],
+) -> Option<std::borrow::Cow<'a, str>> {
+    let Some(line) = segment.strip_suffix(b"\n") else {
+        partial.extend_from_slice(segment);
+        return None;
+    };
+    if partial.is_empty() {
+        return Some(String::from_utf8_lossy(line));
+    }
+    partial.extend_from_slice(line);
+    let text = String::from_utf8_lossy(partial).into_owned();
+    partial.clear();
+    Some(std::borrow::Cow::Owned(text))
+}
+
 /// Convert SSE byte stream to text chunks.
 /// Convert an SSE byte stream into structured chunks. `idle_timeout` is the
 /// streaming client's read-idle bound; it names the bound that fired in
@@ -2723,7 +2947,7 @@ fn sse_bytes_to_chunks(
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
     let handle = ::zeroclaw_spawn::spawn!(async move {
-        let mut buffer = String::new();
+        let mut partial_line = Vec::new();
 
         match response.error_for_status_ref() {
             Ok(_) => {}
@@ -2736,41 +2960,14 @@ fn sse_bytes_to_chunks(
         }
 
         let mut bytes_stream = response.bytes_stream();
-        // Accumulate partial UTF-8 sequences that may be split across
-        // HTTP/1.1 chunked transfer boundaries (e.g. 3-byte CJK chars).
-        let mut utf8_buf: Vec<u8> = Vec::new();
 
         'stream: while let Some(item) = bytes_stream.next().await {
             match item {
                 Ok(bytes) => {
-                    utf8_buf.extend_from_slice(&bytes);
-                    let text = match std::str::from_utf8(&utf8_buf) {
-                        Ok(s) => {
-                            let owned = s.to_string();
-                            utf8_buf.clear();
-                            owned
-                        }
-                        Err(e) => {
-                            let valid_up_to = e.valid_up_to();
-                            if valid_up_to == 0 && utf8_buf.len() < 4 {
-                                // Could still be an incomplete multi-byte char; wait for more data
-                                continue;
-                            }
-                            let valid =
-                                String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
-                            utf8_buf.drain(..valid_up_to);
-                            valid
-                        }
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    buffer.push_str(&text);
-
-                    while let Some(pos) = buffer.find('\n') {
-                        let line = buffer[..pos].to_string();
-                        buffer.drain(..=pos);
+                    for segment in bytes.split_inclusive(|&byte| byte == b'\n') {
+                        let Some(line) = decode_sse_line(&mut partial_line, segment) else {
+                            continue;
+                        };
 
                         if line.trim().strip_prefix("data:").map(str::trim) == Some("[DONE]") {
                             break 'stream;
@@ -2839,7 +3036,7 @@ fn sse_bytes_to_events_for_contract(
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
     let handle = ::zeroclaw_spawn::spawn!(async move {
-        let mut buffer = String::new();
+        let mut partial_line = Vec::new();
         let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
         let mut used_tool_call_ids = std::collections::HashSet::new();
         let mut emitted_tool_calls = false;
@@ -2856,38 +3053,13 @@ fn sse_bytes_to_events_for_contract(
         }
 
         let mut bytes_stream = response.bytes_stream();
-        // Accumulate partial UTF-8 sequences split across chunk boundaries.
-        let mut utf8_buf: Vec<u8> = Vec::new();
         'stream: while let Some(item) = bytes_stream.next().await {
             match item {
                 Ok(bytes) => {
-                    utf8_buf.extend_from_slice(&bytes);
-                    let text = match std::str::from_utf8(&utf8_buf) {
-                        Ok(s) => {
-                            let owned = s.to_string();
-                            utf8_buf.clear();
-                            owned
-                        }
-                        Err(e) => {
-                            let valid_up_to = e.valid_up_to();
-                            if valid_up_to == 0 && utf8_buf.len() < 4 {
-                                continue;
-                            }
-                            let valid =
-                                String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
-                            utf8_buf.drain(..valid_up_to);
-                            valid
-                        }
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    buffer.push_str(&text);
-
-                    while let Some(pos) = buffer.find('\n') {
-                        let line = buffer[..pos].to_string();
-                        buffer.drain(..=pos);
+                    for segment in bytes.split_inclusive(|&byte| byte == b'\n') {
+                        let Some(line) = decode_sse_line(&mut partial_line, segment) else {
+                            continue;
+                        };
 
                         // Custom proxy events for pre-executed tool calls
                         // (e.g. claude-max-api-proxy streaming x_tool_start/x_tool_result)
@@ -2946,12 +3118,11 @@ fn sse_bytes_to_events_for_contract(
 
                             if let Some(deltas) = choice.delta.tool_calls.as_ref() {
                                 for delta in deltas {
-                                    let index = delta.index.unwrap_or(tool_calls.len());
-                                    if index >= tool_calls.len() {
-                                        tool_calls.resize_with(index + 1, Default::default);
-                                    }
-                                    if let Some(acc) = tool_calls.get_mut(index) {
-                                        acc.apply_delta(delta);
+                                    if let Err(e) =
+                                        apply_stream_tool_call_delta(&mut tool_calls, delta)
+                                    {
+                                        let _ = tx.send(Err(e)).await;
+                                        return;
                                     }
                                 }
                             }
@@ -2993,6 +3164,18 @@ fn sse_bytes_to_events_for_contract(
                     return;
                 }
             }
+        }
+
+        // Some compatible endpoints close after a complete terminal sentinel
+        // without a final newline. Do not infer completion from an unfinished
+        // JSON response, partial sentinel, or trailing incomplete UTF-8 bytes.
+        if std::str::from_utf8(&partial_line)
+            .ok()
+            .and_then(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            == Some("[DONE]")
+        {
+            saw_completion = true;
         }
 
         if !emitted_tool_calls {
@@ -3154,11 +3337,15 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
+        contents: Option<Vec<MessageContent>>,
     ) -> NativeChatRequest {
         let has_tool_entries = tools.as_ref().is_some_and(|tools| !tools.is_empty());
         let tool_choice = has_tool_entries.then(|| "auto".to_string());
-        let mut messages =
-            self.convert_messages_for_native(effective_messages, allow_user_image_parts);
+        let mut messages = self.convert_messages_with_contents(
+            effective_messages,
+            allow_user_image_parts,
+            contents,
+        );
         let carrier = Self::merged_system_carrier_index(&messages, system_merged);
         self.apply_cache_breakpoints(&mut messages, carrier);
 
@@ -3167,6 +3354,9 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             // Non-streaming path; `usage` is on the final response body, not
             // gated on `stream_options.include_usage`.
@@ -3189,10 +3379,14 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
+        contents: Option<Vec<MessageContent>>,
     ) -> NativeChatRequest<&'a [serde_json::Value]> {
         let has_tool_entries = tools.is_some_and(|tools| !tools.is_empty());
-        let mut messages =
-            self.convert_messages_for_native(effective_messages, allow_user_image_parts);
+        let mut messages = self.convert_messages_with_contents(
+            effective_messages,
+            allow_user_image_parts,
+            contents,
+        );
         let carrier = Self::merged_system_carrier_index(&messages, system_merged);
         self.apply_cache_breakpoints(&mut messages, carrier);
         let shape = self.resolve_request_shape(model, thinking, temperature, self.max_tokens);
@@ -3200,6 +3394,9 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
             reasoning_effort: self.reasoning_effort_for_model(model),
@@ -3242,6 +3439,7 @@ impl OpenAiCompatibleModelProvider {
         merge: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
+        contents: Option<Vec<MessageContent>>,
     ) -> NativeChatRequest {
         // Guard on the converted tools being non-empty (not just the raw
         // input being non-empty): convert_tool_specs_for_model can sanitize
@@ -3251,7 +3449,8 @@ impl OpenAiCompatibleModelProvider {
         let tool_choice = tools
             .as_ref()
             .and_then(|t| (!t.is_empty()).then(|| "auto".to_string()));
-        let mut messages = self.convert_messages_for_native(effective_messages, !merge);
+        let mut messages =
+            self.convert_messages_with_contents(effective_messages, !merge, contents);
         let carrier = Self::merged_system_carrier_index(&messages, system_merged);
         self.apply_cache_breakpoints(&mut messages, carrier);
         // Streamed requests are thinking-off under passthrough (see
@@ -3276,6 +3475,9 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             reasoning_effort: self.reasoning_effort_for_model(model),
             tool_stream: if options_enabled {
                 self.tool_stream_for_tools(true)
@@ -3294,6 +3496,49 @@ impl OpenAiCompatibleModelProvider {
             max_tokens: shape.max_tokens,
             extra_body: shape.extra_body,
         }
+    }
+
+    async fn prepare_message_contents(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        allow: bool,
+    ) -> Vec<MessageContent> {
+        if !allow || !matches!(self.name.as_str(), "Qwen" | "Qwen Code") {
+            return messages
+                .iter()
+                .map(|message| {
+                    self.message_content_for_role(&message.role, &message.content, allow)
+                })
+                .collect();
+        }
+        let prepared = crate::qwen_video::prepare_messages(messages, model).await;
+        messages
+            .iter()
+            .zip(prepared)
+            .map(|(message, prepared)| {
+                let content = self.message_content_for_role(&message.role, &prepared.text, allow);
+                if prepared.videos.is_empty() {
+                    return content;
+                }
+                let mut parts = match content {
+                    MessageContent::Text(text) => vec![MessagePart::Text {
+                        text,
+                        cache_control: None,
+                    }],
+                    MessageContent::Parts(parts) => parts,
+                };
+                parts.extend(
+                    prepared
+                        .videos
+                        .into_iter()
+                        .map(|url| MessagePart::VideoUrl {
+                            video_url: ImageUrlPart { url },
+                        }),
+                );
+                MessageContent::Parts(parts)
+            })
+            .collect()
     }
 
     /// Normalize image markers into inline data URIs for the upstream request.
@@ -3328,8 +3573,11 @@ impl OpenAiCompatibleModelProvider {
         } else {
             messages
         };
-        let prepared =
-            multimodal::prepare_messages_for_provider(messages, &self.multimodal).await?;
+        let prepared = multimodal::prepare_messages_for_provider(
+            messages,
+            multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
         Ok(prepared.messages)
     }
 
@@ -3486,21 +3734,36 @@ impl OpenAiCompatibleModelProvider {
         Self::to_message_content(role, content, allow_user_image_parts)
     }
 
+    #[cfg(test)]
     fn convert_messages_for_native(
         &self,
         messages: &[ChatMessage],
-        allow_user_image_parts: bool,
+        allow: bool,
     ) -> Vec<NativeMessage> {
+        self.convert_messages_with_contents(messages, allow, None)
+    }
+
+    fn convert_messages_with_contents(
+        &self,
+        messages: &[ChatMessage],
+        allow_user_image_parts: bool,
+        contents: Option<Vec<MessageContent>>,
+    ) -> Vec<NativeMessage> {
+        let mut contents = contents.map(Vec::into_iter);
         let targets_mistral_tool_call_contract = self.targets_mistral_tool_call_contract();
         let requires_string_tool_call_content = self.requires_string_tool_call_content();
         let mut used_tool_call_ids = std::collections::HashSet::new();
         let mut tool_call_id_map = std::collections::HashMap::new();
-        let mut last_assistant_tool_call_ids: Vec<String> = Vec::new();
+        let mut pending_tool_call_ids = Vec::new();
         let mut tool_name_map = std::collections::HashMap::new();
 
         let native: Vec<NativeMessage> = messages
             .iter()
             .map(|message| {
+                let prepared = contents.as_mut().and_then(Iterator::next);
+                if message.role != "tool" {
+                    pending_tool_call_ids.clear();
+                }
                 if message.role == "assistant"
                     && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
                     && let Some(tool_calls_value) = value.get("tool_calls")
@@ -3510,6 +3773,7 @@ impl OpenAiCompatibleModelProvider {
                     let tool_calls = parsed_calls
                         .into_iter()
                         .map(|tc| {
+                            pending_tool_call_ids.push(tc.id.clone());
                             let tc_id = tc.id.clone();
                             let tc_name = tc.name.clone();
                             tool_name_map.insert(tc_id, tc_name);
@@ -3537,9 +3801,6 @@ impl OpenAiCompatibleModelProvider {
                             }
                         })
                         .collect::<Vec<_>>();
-
-                    last_assistant_tool_call_ids =
-                        tool_calls.iter().filter_map(|tc| tc.id.clone()).collect();
 
                     let content = crate::request_payload::non_empty_string_field(&value, "content")
                         .map(MessageContent::Text)
@@ -3590,93 +3851,66 @@ impl OpenAiCompatibleModelProvider {
                     };
                 }
 
-                if message.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
-                {
-                    let mut tool_call_id = value
-                        .get("tool_call_id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|raw_id| {
-                            tool_call_id_map.get(raw_id).cloned().unwrap_or_else(|| {
-                                let normalized_id = reserve_tool_call_id_for_contract(
-                                    targets_mistral_tool_call_contract,
-                                    Some(raw_id.to_string()),
-                                    &mut used_tool_call_ids,
-                                );
-                                tool_call_id_map.insert(raw_id.to_string(), normalized_id.clone());
-                                normalized_id
-                            })
-                        });
-                    // Fallback: if the tool result JSON dropped the tool_call_id,
-                    // borrow the first id from the most recent assistant message.
-                    // Some multi-turn reconstruction paths strip this field, and
-                    // strict backends (Groq, Mistral) reject null/missing ids.
-                    if tool_call_id.is_none() && !last_assistant_tool_call_ids.is_empty() {
-                        tool_call_id = last_assistant_tool_call_ids.first().cloned();
-                    }
-                    // The envelope's attachments are the only image source:
-                    // the content string is never scanned for markers.
-                    // Declaredness comes from the one classifier, so this
-                    // seam cannot drift from the adapters on what counts as
-                    // a declaration.
-                    let attachments = classify("tool", &message.content)
-                        .filter(|parts| parts.declared)
-                        .map(|parts| parts.attachments)
-                        .unwrap_or_default();
-                    let content = value
-                        .get("content")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|body| {
-                            self.tool_carrier_content(body, &attachments, allow_user_image_parts)
-                        })
-                        .or_else(|| {
-                            Some(self.message_content_for_role(
-                                "tool",
-                                &message.content,
-                                allow_user_image_parts,
-                            ))
-                        });
-
-                    // Groq native tool calling requires the tool `name` on
-                    // every role-tool message; look it up from the paired
-                    // assistant tool-call, falling back to any name carried
-                    // in the tool message content itself./
-                    let tool_name = value
-                        .get("tool_call_id")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|raw_id| tool_name_map.get(raw_id).cloned())
-                        .or_else(|| {
-                            value
-                                .get("name")
-                                .and_then(serde_json::Value::as_str)
-                                .map(ToString::to_string)
-                        });
-
-                    return NativeMessage {
-                        role: "tool".to_string(),
-                        content,
-                        tool_call_id,
-                        tool_calls: None,
-                        reasoning_content: None,
-                        reasoning: None,
-                        thinking_blocks: None,
-                        name: tool_name,
+                let (tool_call_id, name) = if message.role == "tool" {
+                    let envelope = serde_json::from_str::<serde_json::Value>(&message.content).ok();
+                    let explicit_id = match &envelope {
+                        Some(value) => value
+                            .get("tool_call_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        None => recover_leading_tool_call_id(&message.content),
                     };
-                }
+                    let raw_id = take_tool_result_id(&mut pending_tool_call_ids, explicit_id);
+                    let name = raw_id
+                        .as_ref()
+                        .and_then(|id| tool_name_map.get(id).cloned())
+                        .or_else(|| envelope.as_ref()?.get("name")?.as_str().map(str::to_owned));
+                    let tool_call_id = raw_id.map(|id| {
+                        tool_call_id_map
+                            .entry(id.clone())
+                            .or_insert_with(|| {
+                                reserve_tool_call_id_for_contract(
+                                    targets_mistral_tool_call_contract,
+                                    Some(id),
+                                    &mut used_tool_call_ids,
+                                )
+                            })
+                            .clone()
+                    });
+                    if tool_call_id.is_none() {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "content_chars": message.content.chars().count(),
+                            })),
+                            "tool-result message has no explicit or unambiguous pending call ID"
+                        );
+                    }
+                    (tool_call_id, name)
+                } else {
+                    (None, None)
+                };
 
                 NativeMessage {
                     role: message.role.clone(),
-                    content: Some(self.message_content_for_role(
-                        &message.role,
-                        &message.content,
-                        allow_user_image_parts,
-                    )),
-                    tool_call_id: None,
+                    content: Some(prepared.unwrap_or_else(|| {
+                        self.message_content_for_role(
+                            &message.role,
+                            &message.content,
+                            allow_user_image_parts,
+                        )
+                    })),
+                    tool_call_id,
                     tool_calls: None,
                     reasoning_content: None,
                     reasoning: None,
                     thinking_blocks: None,
-                    name: None,
+                    name,
                 }
             })
             .collect();
@@ -3735,7 +3969,9 @@ impl OpenAiCompatibleModelProvider {
                     let mut images: Vec<MessagePart> = Vec::new();
                     for part in parts {
                         match part {
-                            MessagePart::ImageUrl { .. } => images.push(part),
+                            MessagePart::ImageUrl { .. } | MessagePart::VideoUrl { .. } => {
+                                images.push(part)
+                            }
                             MessagePart::Text { text, .. } => texts.push(text),
                         }
                     }
@@ -3882,7 +4118,16 @@ impl OpenAiCompatibleModelProvider {
         let mut coalesced: Vec<ChatMessage> = Vec::with_capacity(messages.len());
         for msg in intermediate {
             match coalesced.last_mut() {
-                Some(last) if last.role == msg.role && msg.role != "system" => {
+                Some(last)
+                    if last.role == msg.role
+                        && msg.role != "system"
+                        && !(matches!(self.name.as_str(), "Qwen" | "Qwen Code")
+                            && (is_tool_result_carrier(&last.role, &last.content)
+                                || is_tool_result_carrier(&msg.role, &msg.content)
+                                || (msg.role == "user"
+                                    && (last.content.contains("[VIDEO:")
+                                        || msg.content.contains("[VIDEO:"))))) =>
+                {
                     if !last.content.is_empty() && !msg.content.is_empty() {
                         last.content.push_str("\n\n");
                     }
@@ -4367,9 +4612,12 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             .await?
             .pop()
             .unwrap_or(user_msg);
-        let normalized_message = normalized_user.content;
+        let normalized_message = normalized_user.content.clone();
 
         let merge = self.effective_merge_system(model);
+        let mut prepared_contents = self
+            .prepare_message_contents(std::slice::from_ref(&normalized_user), model, !merge)
+            .await;
         let mut messages = Vec::new();
 
         if merge {
@@ -4379,7 +4627,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             };
             messages.push(Message {
                 role: "user".to_string(),
-                content: Self::to_message_content("user", &content, !merge),
+                content: self.message_content_for_role("user", &content, !merge),
                 thinking_blocks: None,
             });
         } else {
@@ -4392,7 +4640,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             }
             messages.push(Message {
                 role: "user".to_string(),
-                content: Self::to_message_content("user", &normalized_message, true),
+                content: prepared_contents.remove(0),
                 thinking_blocks: None,
             });
         }
@@ -4401,6 +4649,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
             reasoning_effort: self.reasoning_effort_for_model(model),
@@ -4502,6 +4753,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         } else {
             self.strip_native_tool_messages(&effective_messages)
         };
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
         let request = self.build_raw_native_tool_chat_request(
             &effective_messages,
             (!tools.is_empty()).then_some(tools),
@@ -4512,6 +4766,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             // Legacy entry point: carries no `ChatRequest`, so no runtime
             // thinking params are available to forward.
             None,
+            Some(prepared_contents),
         );
         let mut payload = serde_json::to_value(request)?;
         let tools_count = payload
@@ -4625,6 +4880,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         };
 
         let tools = self.convert_tool_specs_for_model(request.tools, model);
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
         let native_request = self.build_native_tool_chat_request(
             &effective_messages,
             tools,
@@ -4633,6 +4891,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             !merge,
             system_merged,
             request.thinking,
+            Some(prepared_contents),
         );
         let mut payload = serde_json::to_value(native_request)?;
         let tools_count = payload
@@ -4805,10 +5064,13 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
+        let video_policy = crate::qwen_video::current_read_policy();
         let handle = ::zeroclaw_spawn::spawn!(async move {
-            let normalized = match provider
-                .normalize_messages_for_upstream(&messages_owned)
-                .await
+            let normalized = match crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.normalize_messages_for_upstream(&messages_owned),
+            )
+            .await
             {
                 Ok(n) => n,
                 Err(err) => {
@@ -4823,6 +5085,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let (effective_messages, system_merged) =
                 Self::flatten_system_messages(&normalized, merge);
             let effective_messages = provider.strip_native_tool_messages(&effective_messages);
+            let prepared_contents = crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.prepare_message_contents(&effective_messages, &model, !merge),
+            )
+            .await;
             let tools = provider.convert_tool_specs_for_model(tools_owned.as_deref(), &model);
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = tools_count > 0;
@@ -4842,22 +5109,15 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     merge,
                     system_merged,
                     thinking_owned,
+                    Some(prepared_contents),
                 ))
             } else {
                 let mut messages: Vec<Message> = effective_messages
                     .iter()
-                    .map(|message| Message {
+                    .zip(prepared_contents)
+                    .map(|(message, content)| Message {
                         role: message.role.clone(),
-                        content: provider.message_content_for_role(
-                            &message.role,
-                            &message.content,
-                            !merge,
-                            // Streamed requests are thinking-off under
-                            // passthrough (see streaming_thinking_params):
-                            // history replay blocks require the request
-                            // thinking object, so they never ride the
-                            // streamed wire.
-                        ),
+                        content,
                         thinking_blocks: None,
                     })
                     .collect();
@@ -4874,6 +5134,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     model: model.clone(),
                     messages,
                     temperature: shape.temperature,
+                    top_p: provider.effective_sampling_param(provider.top_p, "top_p"),
+                    top_k: provider.effective_sampling_param(provider.top_k, "top_k"),
+                    min_p: provider.effective_sampling_param(provider.min_p, "min_p"),
                     reasoning_effort: reasoning_effort.clone(),
                     tool_stream: if options_enabled {
                         provider.tool_stream_for_tools(false)
@@ -5054,6 +5317,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Use a channel to bridge the async HTTP response to the stream
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
+        let video_policy = crate::qwen_video::current_read_policy();
         let handle = ::zeroclaw_spawn::spawn!(async move {
             // Normalize image markers in the user-supplied message before
             // forwarding upstream — seefor the OpenAI-compatible
@@ -5062,9 +5326,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 role: "user".to_string(),
                 content: message_owned,
             };
-            let normalized_user = match provider
-                .normalize_messages_for_upstream(std::slice::from_ref(&user_msg))
-                .await
+            let normalized_user = match crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.normalize_messages_for_upstream(std::slice::from_ref(&user_msg)),
+            )
+            .await
             {
                 Ok(mut msgs) => msgs.pop().unwrap_or(user_msg),
                 Err(err) => {
@@ -5074,9 +5340,18 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     return;
                 }
             };
-            let normalized_message_content = normalized_user.content;
+            let normalized_message_content = normalized_user.content.clone();
 
             let merge = provider.effective_merge_system(&model);
+            let mut prepared_contents = crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.prepare_message_contents(
+                    std::slice::from_ref(&normalized_user),
+                    &model,
+                    !merge,
+                ),
+            )
+            .await;
             let mut messages = Vec::new();
             if merge {
                 let content = match system_prompt_owned.as_deref() {
@@ -5085,7 +5360,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 };
                 messages.push(Message {
                     role: "user".to_string(),
-                    content: Self::to_message_content("user", &content, !merge),
+                    content: provider.message_content_for_role("user", &content, !merge),
                     thinking_blocks: None,
                 });
             } else {
@@ -5098,7 +5373,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 }
                 messages.push(Message {
                     role: "user".to_string(),
-                    content: Self::to_message_content("user", &normalized_message_content, !merge),
+                    content: prepared_contents.remove(0),
                     thinking_blocks: None,
                 });
             }
@@ -5107,6 +5382,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 model: model.clone(),
                 messages,
                 temperature,
+                top_p: provider.effective_sampling_param(provider.top_p, "top_p"),
+                top_k: provider.effective_sampling_param(provider.top_k, "top_k"),
+                min_p: provider.effective_sampling_param(provider.min_p, "min_p"),
                 stream: Some(options_enabled),
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
@@ -5230,10 +5508,13 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
+        let video_policy = crate::qwen_video::current_read_policy();
         let handle = ::zeroclaw_spawn::spawn!(async move {
-            let normalized = match provider
-                .normalize_messages_for_upstream(&messages_owned)
-                .await
+            let normalized = match crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.normalize_messages_for_upstream(&messages_owned),
+            )
+            .await
             {
                 Ok(n) => n,
                 Err(err) => {
@@ -5248,11 +5529,17 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let (effective_messages, _system_merged) =
                 Self::flatten_system_messages(&normalized, merge);
             let effective_messages = provider.strip_native_tool_messages(&effective_messages);
+            let prepared_contents = crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.prepare_message_contents(&effective_messages, &model, !merge),
+            )
+            .await;
             let api_messages: Vec<Message> = effective_messages
                 .iter()
-                .map(|m| Message {
+                .zip(prepared_contents)
+                .map(|(m, content)| Message {
                     role: m.role.clone(),
-                    content: provider.message_content_for_role(&m.role, &m.content, !merge),
+                    content,
                     thinking_blocks: None,
                 })
                 .collect();
@@ -5261,6 +5548,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 model: model.clone(),
                 messages: api_messages,
                 temperature,
+                top_p: provider.effective_sampling_param(provider.top_p, "top_p"),
+                top_k: provider.effective_sampling_param(provider.top_k, "top_k"),
+                min_p: provider.effective_sampling_param(provider.min_p, "min_p"),
                 stream: Some(options_enabled),
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
@@ -5393,6 +5683,25 @@ mod tests {
     fn sanitize_tool_arguments_empty_or_whitespace_becomes_empty_object() {
         assert_eq!(sanitize_tool_arguments("f", ""), "{}");
         assert_eq!(sanitize_tool_arguments("f", "   \n\t  "), "{}");
+    }
+
+    /// A tool-result envelope that some replay path extended with trailing
+    /// prose is still readable: take the leading JSON value and keep the id so
+    /// `role=tool` never reaches the wire without `tool_call_id`.
+    #[test]
+    fn recover_leading_tool_call_id_tolerates_trailing_turn() {
+        assert_eq!(
+            recover_leading_tool_call_id(
+                "{\"content\":\"out\",\"tool_call_id\":\"call_1\"}\n\ngrade the host"
+            ),
+            Some("call_1".to_string())
+        );
+        assert_eq!(recover_leading_tool_call_id("plain tool output"), None);
+        assert_eq!(
+            recover_leading_tool_call_id("{\"content\":\"out\"}"),
+            None,
+            "an envelope without an id yields nothing"
+        );
     }
 
     /// The `/models` success path buffers the whole body before parsing, so a
@@ -5764,6 +6073,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -5815,6 +6125,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -5832,6 +6143,66 @@ mod tests {
         let msgs = body["messages"].as_array().expect("messages array");
         assert_eq!(msgs[0]["content"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(msgs[3]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    /// `off` behind the flag: no breakpoint anywhere, and the wire shape is
+    /// untouched — a message that would have carried a breakpoint does not
+    /// convert to block form, so the body is byte-identical to the same
+    /// request with `cache_passthrough` off.
+    #[tokio::test]
+    async fn cache_ttl_off_leaves_the_compat_wire_unmarked() {
+        let messages = vec![
+            ChatMessage::system("be brief"),
+            ChatMessage::user("first question"),
+            ChatMessage::assistant("first answer"),
+            ChatMessage::user("second question"),
+        ];
+
+        let (provider, captured, server) =
+            mock_cache_capture_with_ttl(true, Some(CacheTtl::Off)).await;
+        let result = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "test-model",
+                None,
+            )
+            .await;
+        server.abort();
+        result.unwrap_or_else(|error| panic!("off request failed: {error}"));
+        let off_body = captured.lock().unwrap()[0].clone();
+        assert!(
+            !off_body.to_string().contains("cache_control"),
+            "off must emit no cache_control key anywhere: {off_body}"
+        );
+
+        // Control run: same request, flag off. `off` must be indistinguishable
+        // from not asking for caching at all.
+        let (provider, captured, server) =
+            mock_cache_capture_with_ttl(false, Some(CacheTtl::Off)).await;
+        let result = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "test-model",
+                None,
+            )
+            .await;
+        server.abort();
+        result.unwrap_or_else(|error| panic!("control request failed: {error}"));
+        let control_body = captured.lock().unwrap()[0].clone();
+        assert_eq!(
+            off_body, control_body,
+            "off must leave the compat wire byte-identical to the flag-off wire"
+        );
     }
 
     /// D3: `cache_ttl` without `cache_passthrough` is inert — the structured
@@ -5855,6 +6226,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -5953,6 +6325,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6002,6 +6375,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6082,6 +6456,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6139,6 +6514,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6201,6 +6577,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6327,6 +6704,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6370,6 +6748,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6404,6 +6783,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &[ChatMessage::system("be brief"), ChatMessage::user("hello")],
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6452,6 +6832,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &[ChatMessage::system("be brief"), ChatMessage::user("hello")],
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -6629,6 +7010,125 @@ mod tests {
         );
     }
 
+    fn composition_sibling_schemas() -> (serde_json::Value, serde_json::Value) {
+        let input = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["direct", "keyed", "named"],
+                    "description": "Connection mode"
+                },
+                "target": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": null
+                },
+                "target_alias": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": null
+                },
+                "key_path": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": null
+                },
+                "port": {
+                    "anyOf": [
+                        {"type": "integer", "minimum": 1, "maximum": 65535},
+                        {"type": "null"}
+                    ],
+                    "default": null
+                }
+            },
+            "required": ["mode"],
+            "allOf": [
+                {
+                    "if": {"properties": {"mode": {"const": "named"}}, "required": ["mode"]},
+                    "then": {"required": ["target_alias"]}
+                },
+                {
+                    "if": {"properties": {"mode": {"const": "keyed"}}, "required": ["mode"]},
+                    "then": {"required": ["key_path"]}
+                }
+            ],
+            "anyOf": [
+                {
+                    "properties": {"target_alias": {"type": "string", "minLength": 1}},
+                    "required": ["target_alias"]
+                },
+                {
+                    "properties": {"target": {"type": "string", "minLength": 1}},
+                    "required": ["target"]
+                }
+            ]
+        });
+        let expected = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["direct", "keyed", "named"],
+                    "description": "Connection mode"
+                },
+                "target": {"type": "string", "default": null},
+                "target_alias": {"type": "string", "default": null},
+                "key_path": {"type": "string", "default": null},
+                "port": {
+                    "type": "integer", "minimum": 1, "maximum": 65535, "default": null
+                }
+            },
+            "required": ["mode"],
+            "allOf": [
+                {
+                    "if": {"properties": {"mode": {"enum": ["named"]}}, "required": ["mode"]},
+                    "then": {"required": ["target_alias"]}
+                },
+                {
+                    "if": {"properties": {"mode": {"enum": ["keyed"]}}, "required": ["mode"]},
+                    "then": {"required": ["key_path"]}
+                }
+            ],
+            "anyOf": [
+                {
+                    "properties": {"target_alias": {"type": "string", "minLength": 1}},
+                    "required": ["target_alias"]
+                },
+                {
+                    "properties": {"target": {"type": "string", "minLength": 1}},
+                    "required": ["target"]
+                }
+            ]
+        });
+        (input, expected)
+    }
+
+    #[test]
+    fn convert_tool_specs_preserves_composition_sibling_schema_in_memo() {
+        let provider = make_model_provider("custom", "http://localhost:8000/v1", None);
+        let (schema, expected) = composition_sibling_schemas();
+        let tools = vec![zeroclaw_api::tool::ToolSpec::new(
+            "select_target",
+            "Select a target",
+            schema,
+        )];
+
+        let first = provider.convert_tool_specs(Some(&tools)).unwrap();
+        let second = provider.convert_tool_specs(Some(&tools)).unwrap();
+
+        assert_eq!(*first[0].function.parameters, expected);
+        assert_eq!(*second[0].function.parameters, expected);
+        assert!(
+            std::sync::Arc::ptr_eq(
+                &first[0].function.parameters,
+                &second[0].function.parameters
+            ),
+            "repeated conversion must reuse the corrected schema"
+        );
+        assert!(
+            !std::sync::Arc::ptr_eq(&first[0].function.parameters, &tools[0].parameters),
+            "nullable properties and const constraints must be cleaned"
+        );
+    }
+
     #[test]
     fn convert_tool_specs_shares_clean_schema_and_memoizes_dirty_schema() {
         let p = make_model_provider("vllm", "http://localhost:8000/v1", None);
@@ -6684,6 +7184,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         ))
         .unwrap();
 
@@ -6716,6 +7217,7 @@ mod tests {
             true,
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -6795,6 +7297,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         let without_params = serde_json::to_value(p.build_native_tool_chat_request(
@@ -6804,6 +7307,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -6854,6 +7358,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -6875,6 +7380,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert!(
@@ -6909,6 +7415,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert!(with_tools.get("thinking").is_none());
@@ -6923,6 +7430,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert!(
@@ -7089,6 +7597,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -7131,6 +7640,7 @@ mod tests {
                 false,
                 false,
                 Some(params),
+                None,
             );
             let value = serde_json::to_value(&req).unwrap();
             assert_eq!(
@@ -7154,6 +7664,7 @@ mod tests {
                 false,
                 false,
                 Some(params),
+                None,
             );
             let value = serde_json::to_value(&req).unwrap();
             assert_eq!(
@@ -7184,6 +7695,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -7408,6 +7920,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -7454,6 +7967,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -7539,6 +8053,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: Some(params),
                 },
                 "test-model",
@@ -7571,6 +8086,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: Some(params),
                 },
                 "test-model",
@@ -7701,6 +8217,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -7723,6 +8240,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -7742,6 +8260,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -7776,6 +8295,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -7794,6 +8314,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -7810,6 +8331,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -7846,6 +8368,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -7891,6 +8414,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -7913,6 +8437,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8041,6 +8566,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8069,6 +8595,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8088,6 +8615,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8123,6 +8651,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8147,6 +8676,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8163,6 +8693,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8200,6 +8731,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8224,6 +8756,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8260,6 +8793,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8306,6 +8840,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8334,6 +8869,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8452,6 +8988,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert!(
@@ -8467,6 +9004,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value_empty = serde_json::to_value(&req_empty).unwrap();
@@ -8497,6 +9035,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -8539,6 +9078,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8564,8 +9104,9 @@ mod tests {
             .build();
         let messages = vec![ChatMessage::user("hello")];
 
-        let req =
-            p.build_native_tool_chat_request(&messages, None, "gpt-5", None, false, false, None);
+        let req = p.build_native_tool_chat_request(
+            &messages, None, "gpt-5", None, false, false, None, None,
+        );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
             value
@@ -8576,9 +9117,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn minimax_m4_sends_supported_effort_in_chat_requests() {
+        let (mut provider, captured, server) = mock_non_streaming_response(serde_json::json!({
+            "choices": [{"message": {"content": "ok"}}]
+        }))
+        .await;
+        provider.name = "MiniMax".into();
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            provider.reasoning_effort = Some(effort.into());
+            provider
+                .chat_with_system(None, "hello", "MiniMax-M4", None)
+                .await
+                .unwrap();
+            let body = captured.lock().unwrap().pop().unwrap();
+            assert_eq!(body["model"], "MiniMax-M4");
+            assert_eq!(body["reasoning_effort"], effort);
+        }
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M3"), None);
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M40"), None);
+        provider.reasoning_effort = Some("minimal".into());
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        provider.reasoning_effort = None;
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        provider.name = "custom gateway".into();
+        provider.reasoning_effort = Some("high".into());
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        server.abort();
+    }
+
     // Opt-in reasoning-effort passthrough: the name filter is fail-closed
     // because some backends reject unknown request params, so only an
-    // explicit per-provider flag forwards effort to non-OpenAI model names.
+    // explicit per-provider flag forwards effort to unknown model names.
     #[test]
     fn reasoning_effort_passthrough_default_keeps_name_filter_for_glm_style_models() {
         let p = OpenAiCompatibleModelProvider::builder("test")
@@ -8597,6 +9167,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -8626,6 +9197,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8645,6 +9217,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -8675,6 +9248,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -8811,6 +9385,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -9063,6 +9638,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &turn_one,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: Some(thinking),
                 },
                 "test-model",
@@ -9093,6 +9669,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &turn_two,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: Some(thinking),
                 },
                 "test-model",
@@ -9167,6 +9744,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -9217,6 +9795,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: Some(thinking),
                 },
                 "test-model",
@@ -9320,6 +9899,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: Some(thinking),
                 },
                 "test-model",
@@ -9439,6 +10019,7 @@ mod tests {
         let request = crate::traits::ChatRequest {
             messages: &messages,
             tools: Some(&tools),
+            thinking_level: Some(zeroclaw_api::model_provider::ThinkingLevel::Max),
             thinking: None,
         };
         assert!(!provider.supports_exact_request_replay(request, "gpt-5"));
@@ -9491,6 +10072,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: Some(zeroclaw_api::model_provider::ThinkingLevel::Max),
                     thinking: None,
                 },
                 "gpt-5",
@@ -9553,6 +10135,7 @@ mod tests {
                     crate::traits::ChatRequest {
                         messages: &messages,
                         tools: Some(&tools),
+                        thinking_level: None,
                         thinking: None,
                     },
                     "gpt-5",
@@ -9649,6 +10232,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -9701,6 +10285,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -9826,6 +10411,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -9903,6 +10489,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -9960,16 +10547,16 @@ mod tests {
         // The path-read step stores raw bytes; PEM parsing happens in http_client().
         // Writing invalid PEM to a temp file: read succeeds (bytes stored), then
         // http_client() logs a WARN and falls back to system roots — no panic, no error.
-        let path = format!("/tmp/zeroclaw-test-invalid-pem-{}.pem", std::process::id());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("invalid.pem");
         std::fs::write(&path, b"not-a-valid-pem").unwrap();
         let p = OpenAiCompatibleModelProvider::builder("test")
             .display_name("test")
             .base_url("https://example.com")
             .credential(None)
             .auth_style(AuthStyle::Bearer)
-            .tls_ca_cert_path(&path)
+            .tls_ca_cert_path(path.to_str().expect("UTF-8 test path"))
             .build();
-        std::fs::remove_file(&path).ok();
         assert!(
             p.tls_ca_cert_pem.is_some(),
             "readable file (even with bad PEM) must populate tls_ca_cert_pem bytes"
@@ -9984,19 +10571,16 @@ mod tests {
     fn with_tls_ca_cert_path_invalid_pem_streaming_http_client_still_builds() {
         // Streaming requests use a separate client builder, so the TLS override
         // must degrade the same way there: warn, use system roots, and keep going.
-        let path = format!(
-            "/tmp/zeroclaw-test-invalid-pem-streaming-{}.pem",
-            std::process::id()
-        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("invalid.pem");
         std::fs::write(&path, b"not-a-valid-pem").unwrap();
         let p = OpenAiCompatibleModelProvider::builder("test")
             .display_name("test")
             .base_url("https://example.com")
             .credential(None)
             .auth_style(AuthStyle::Bearer)
-            .tls_ca_cert_path(&path)
+            .tls_ca_cert_path(path.to_str().expect("UTF-8 test path"))
             .build();
-        std::fs::remove_file(&path).ok();
         assert!(
             p.tls_ca_cert_pem.is_some(),
             "readable file (even with bad PEM) must populate tls_ca_cert_pem bytes"
@@ -10136,6 +10720,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eof_after_done_without_newline_preserves_content_and_usage() {
+        let events = collect_stream_events(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}\n\ndata: [DONE]",
+        ).await;
+        assert!(
+            events.iter().all(Result::is_ok),
+            "complete sentinel must terminate: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ok(StreamEvent::TextDelta(c)) if c.delta == "hi"))
+        );
+        assert!(events.iter().any(|e| matches!(e, Ok(StreamEvent::Usage(u)) if u.input_tokens == Some(7) && u.output_tokens == Some(2))));
+        assert!(matches!(events.last(), Some(Ok(StreamEvent::Final))));
+    }
+
+    #[tokio::test]
+    async fn eof_after_done_with_incomplete_utf8_is_still_truncated() {
+        let body: &'static [u8] = b"data: [DONE]\xe2\x82";
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(reqwest::StatusCode::OK)
+                .body(reqwest::Body::from(body))
+                .expect("test response should build"),
+        );
+        let events: Vec<_> = sse_bytes_to_events(response, false).collect().await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::Final))),
+            "incomplete UTF-8 must not emit Final: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(Err(StreamError::Http(message))) if message.contains("truncated")),
+            "expected truncation error: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_with_partial_terminal_data_is_still_truncated() {
+        for body in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DON",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}",
+        ] {
+            let events = collect_stream_events(body).await;
+            assert!(!events.iter().any(|e| matches!(e, Ok(StreamEvent::Final))));
+            assert!(matches!(events.last(), Some(Err(_))));
+        }
+    }
+
+    #[tokio::test]
     async fn eof_after_finish_reason_without_done_emits_final() {
         let events = collect_stream_events(
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -10184,6 +10820,9 @@ mod tests {
                 name: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(true),
             stream_options: Some(StreamOptionsBody {
                 include_usage: true,
@@ -10225,6 +10864,9 @@ mod tests {
             model: "gpt-4o".to_string(),
             messages: vec![],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -10247,6 +10889,9 @@ mod tests {
             model: "qwen".to_string(),
             messages: vec![],
             temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: None,
             stream_options: None,
             reasoning_effort: None,
@@ -10277,6 +10922,9 @@ mod tests {
             model: "qwen".to_string(),
             messages: vec![],
             temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: None,
             stream_options: None,
             reasoning_effort: None,
@@ -10337,6 +10985,9 @@ mod tests {
                 },
             ],
             temperature: Some(0.4),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -10461,6 +11112,7 @@ mod tests {
                     ProviderChatRequest {
                         messages: &messages,
                         tools: Some(&tools),
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test-model",
@@ -10735,6 +11387,74 @@ mod tests {
         assert!(!has_policy(other.streaming_http_client()));
     }
 
+    #[tokio::test]
+    async fn compatible_streaming_http_client_reuses_pooled_keepalive_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = std::sync::Arc::clone(&accepted);
+
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                zeroclaw_spawn::spawn!(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = OpenAiCompatibleModelProvider::builder("compat.pool")
+            .display_name("CompatPool")
+            .base_url(&format!("http://{addr}/v1"))
+            .credential(Some("sk-test"))
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let url = format!("http://{addr}/v1/chat/completions");
+
+        // Retry across a few short trials so parallel `#[tokio::test]` runtimes
+        // evicting the process-global cache entry cannot cause flakiness under
+        // plain `cargo test`; a per-call client can never complete 3 requests
+        // on <= 1 accepted TCP connection.
+        let mut reused_single_conn = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .streaming_http_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                reused_single_conn = true;
+                break;
+            }
+        }
+        server.abort();
+        assert!(
+            reused_single_conn,
+            "consecutive compatible streaming_http_client() calls must reuse a pooled TCP connection"
+        );
+    }
+
     #[test]
     fn zhipu_jwt_auth_style_applies_correctly() {
         let p = OpenAiCompatibleModelProvider::builder("test")
@@ -10860,6 +11580,7 @@ mod tests {
                     ProviderChatRequest {
                         messages: &history,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "m",
@@ -10879,6 +11600,7 @@ mod tests {
             ProviderChatRequest {
                 messages: &history,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "m",
@@ -11314,6 +12036,7 @@ mod tests {
             ProviderChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -11492,6 +12215,144 @@ mod tests {
             converted[0].content.as_ref(),
             Some(MessageContent::Text(value)) if value == "done"
         ));
+    }
+
+    /// A contract that rewrites ids (Mistral allows nine alphanumeric
+    /// characters) must see the assistant call and its tool result carry the
+    /// same id, including when the result envelope only parses as a leading
+    /// JSON value because a replayed turn was appended to it.
+    #[test]
+    fn convert_messages_for_native_maps_recovered_tool_id_through_contract() {
+        let input = vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(
+                r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(
+                "{\"tool_call_id\":\"call_1\",\"content\":\"out\",\"attachments\":[]}\n\ngo again",
+            ),
+        ];
+        let provider = make_model_provider("mistral", "https://api.mistral.ai", None);
+        let converted = provider.convert_messages_for_native(&input, true);
+
+        let call_id = converted[1]
+            .tool_calls
+            .as_ref()
+            .expect("the assistant turn keeps its tool call")[0]
+            .id
+            .clone()
+            .expect("the assistant call carries an id");
+        assert_eq!(call_id.len(), 9, "the Mistral contract rewrites ids");
+        assert_eq!(
+            converted[2].tool_call_id.as_deref(),
+            Some(call_id.as_str()),
+            "a recovered result id must be resolved through the same map as the call"
+        );
+    }
+
+    #[test]
+    fn explicit_and_inferred_results_consume_each_pending_call_once() {
+        let mut pending = vec!["a".into(), "b".into()];
+        assert_eq!(
+            take_tool_result_id(&mut pending, Some("b".into())).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            take_tool_result_id(&mut pending, None).as_deref(),
+            Some("a")
+        );
+        assert_eq!(take_tool_result_id(&mut pending, None), None);
+    }
+
+    #[test]
+    fn ambiguous_result_disables_later_guessing_but_keeps_explicit_ids() {
+        let mut pending = vec!["a".into(), "b".into()];
+        assert_eq!(take_tool_result_id(&mut pending, None), None);
+        assert_eq!(
+            take_tool_result_id(&mut pending, Some("a".into())).as_deref(),
+            Some("a")
+        );
+        assert_eq!(take_tool_result_id(&mut pending, None), None);
+    }
+
+    #[test]
+    fn replay_pairs_parallel_result_ids_and_names_after_damage() {
+        let provider = make_model_provider("mistral", "https://api.mistral.ai", None);
+        let calls = r#"{"tool_calls":[{"id":"call_alpha","name":"read","arguments":"{}"},{"id":"call_beta","name":"list","arguments":"{}"}]}"#;
+        let completed = r#"{"tool_call_id":"call_beta","content":"listed"}"#;
+        for (first, second) in [
+            (completed.to_owned(), "partial result".to_owned()),
+            (
+                format!("{completed}\nfollow up"),
+                r#"{"content":"read result"}"#.to_owned(),
+            ),
+        ] {
+            let input = [
+                ChatMessage::assistant(calls),
+                ChatMessage::tool(first),
+                ChatMessage::tool(second),
+            ];
+            let native = provider.convert_messages_for_native(&input, true);
+            let assistant = native[0].tool_calls.as_ref().unwrap();
+            for (result, call, name) in [(1, 1, "list"), (2, 0, "read")] {
+                let normalized = assistant[call].id.as_deref().unwrap();
+                assert_eq!(normalized.len(), 9);
+                assert_eq!(native[result].tool_call_id.as_deref(), Some(normalized));
+                assert_eq!(native[result].name.as_deref(), Some(name));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_turn_ends_id_recovery_for_the_previous_batch() {
+        let provider = make_model_provider("test", "https://example.com", None);
+        let input = [
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"id":"old","name":"read","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::user("next turn"),
+            ChatMessage::tool("partial result"),
+        ];
+        let native = provider.convert_messages_for_native(&input, true);
+        assert!(native[2].tool_call_id.is_none());
+        assert!(native[2].name.is_none());
+    }
+
+    /// A recovered tool result must also carry the paired assistant
+    /// tool-call's `name`: Groq requires it on every role-tool message, so
+    /// leaving it unset would keep replaying damaged envelopes failing there
+    /// even after the id is restored.
+    #[test]
+    fn convert_messages_for_native_recovers_tool_result_name_from_tool_name_map() {
+        let input = vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(
+                r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(
+                "{\"tool_call_id\":\"call_1\",\"content\":\"out\",\"attachments\":[]}\n\ngo again",
+            ),
+        ];
+        let provider = make_model_provider("test", "https://example.com", None);
+        let converted = provider.convert_messages_for_native(&input, true);
+
+        let carrier_call_id = converted[1]
+            .tool_calls
+            .as_ref()
+            .expect("the assistant turn keeps its tool call")[0]
+            .id
+            .clone()
+            .expect("the assistant call carries an id");
+        assert_eq!(
+            converted[2].tool_call_id.as_deref(),
+            Some(carrier_call_id.as_str()),
+            "a recovered result id must be resolved through the same map as the call"
+        );
+        assert_eq!(
+            converted[2].name.as_deref(),
+            Some("shell"),
+            "a recovered result must carry the paired assistant tool-call's name"
+        );
     }
 
     #[tokio::test]
@@ -12627,6 +13488,9 @@ mod tests {
             model: "mistral-large-latest".to_string(),
             messages: provider.convert_messages_for_native(&messages, true),
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -12842,6 +13706,7 @@ mod tests {
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -13491,6 +14356,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -13517,6 +14385,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -13554,6 +14425,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -13735,6 +14609,7 @@ mod tests {
             Some(0.7),
             true,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&request).unwrap();
@@ -14195,6 +15070,237 @@ mod tests {
     }
 
     #[test]
+    fn stream_tool_call_delta_slot_continues_last_when_omitted() {
+        let empty: Vec<StreamToolCallAccumulator> = Vec::new();
+        let one = vec![StreamToolCallAccumulator {
+            id: Some("call_1".to_string()),
+            name: Some("memory_store".to_string()),
+            arguments: "{".to_string(),
+            extra_content: None,
+        }];
+        let arg_only = StreamToolCallDelta {
+            index: None,
+            id: None,
+            function: Some(StreamFunctionDelta {
+                name: None,
+                arguments: Some(r#""key":"x"}"#.to_string()),
+            }),
+            name: None,
+            arguments: None,
+            extra_content: None,
+        };
+        assert_eq!(stream_tool_call_delta_slot(&arg_only, &empty), 0);
+        assert_eq!(stream_tool_call_delta_slot(&arg_only, &one), 0);
+        assert_eq!(
+            stream_tool_call_delta_slot(
+                &StreamToolCallDelta {
+                    index: Some(1),
+                    id: None,
+                    function: None,
+                    name: None,
+                    arguments: None,
+                    extra_content: None,
+                },
+                &one
+            ),
+            1
+        );
+        // Old unwrap_or(len) would have returned 1 here and opened a 2nd slot.
+        assert_ne!(stream_tool_call_delta_slot(&arg_only, &one), 1);
+    }
+
+    #[test]
+    fn stream_tool_call_accumulator_keeps_args_when_index_omitted() {
+        // llama.cpp / some OpenAI-compatible servers omit `index` on later
+        // fragments and may put the first `{` on the same delta as `name`.
+        // Missing-index argument deltas must continue the open call.
+        let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
+        let deltas = [
+            StreamToolCallDelta {
+                index: None,
+                id: Some("call_mem".to_string()),
+                function: Some(StreamFunctionDelta {
+                    name: Some("memory_store".to_string()),
+                    arguments: Some("{".to_string()),
+                }),
+                name: None,
+                arguments: None,
+                extra_content: None,
+            },
+            StreamToolCallDelta {
+                index: None,
+                id: None,
+                function: Some(StreamFunctionDelta {
+                    name: None,
+                    arguments: Some(
+                        r#""key":"dog_name","content":"My dog is named Biscuit.","category":"core"}"#
+                            .to_string(),
+                    ),
+                }),
+                name: None,
+                arguments: None,
+                extra_content: None,
+            },
+        ];
+        for delta in &deltas {
+            let index = stream_tool_call_delta_slot(delta, &tool_calls);
+            if index >= tool_calls.len() {
+                tool_calls.resize_with(index + 1, Default::default);
+            }
+            tool_calls[index].apply_delta(delta);
+        }
+        assert_eq!(
+            tool_calls.len(),
+            1,
+            "omitted index must not open a second call"
+        );
+        let mut used_tool_call_ids = std::collections::HashSet::new();
+        let tool_call = tool_calls
+            .pop()
+            .unwrap()
+            .into_provider_tool_call(false, &mut used_tool_call_ids)
+            .expect("accumulator should emit tool call");
+        assert_eq!(tool_call.name, "memory_store");
+        assert_eq!(
+            tool_call.arguments,
+            r#"{"key":"dog_name","content":"My dog is named Biscuit.","category":"core"}"#
+        );
+    }
+
+    #[test]
+    fn stream_tool_call_delta_slot_separates_distinct_calls_without_index() {
+        // Two complete calls streamed without `index` must not merge.
+        let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
+        let deltas = [
+            StreamToolCallDelta {
+                index: None,
+                id: Some("call_a".to_string()),
+                function: Some(StreamFunctionDelta {
+                    name: Some("memory_store".to_string()),
+                    arguments: Some(r#"{"key":"a"}"#.to_string()),
+                }),
+                name: None,
+                arguments: None,
+                extra_content: None,
+            },
+            StreamToolCallDelta {
+                index: None,
+                id: Some("call_b".to_string()),
+                function: Some(StreamFunctionDelta {
+                    name: Some("shell".to_string()),
+                    arguments: Some(r#"{"command":"date"}"#.to_string()),
+                }),
+                name: None,
+                arguments: None,
+                extra_content: None,
+            },
+        ];
+        for delta in &deltas {
+            let index = stream_tool_call_delta_slot(delta, &tool_calls);
+            if index >= tool_calls.len() {
+                tool_calls.resize_with(index + 1, Default::default);
+            }
+            tool_calls[index].apply_delta(delta);
+        }
+        assert_eq!(
+            tool_calls.len(),
+            2,
+            "distinct ids without index stay separate"
+        );
+        let mut used_tool_call_ids = std::collections::HashSet::new();
+        let first = tool_calls
+            .remove(0)
+            .into_provider_tool_call(false, &mut used_tool_call_ids)
+            .expect("first call");
+        let second = tool_calls
+            .remove(0)
+            .into_provider_tool_call(false, &mut used_tool_call_ids)
+            .expect("second call");
+        assert_eq!(first.id, "call_a");
+        assert_eq!(first.name, "memory_store");
+        assert_eq!(first.arguments, r#"{"key":"a"}"#);
+        assert_eq!(second.id, "call_b");
+        assert_eq!(second.name, "shell");
+        assert_eq!(second.arguments, r#"{"command":"date"}"#);
+    }
+
+    fn tool_call_delta_at(index: usize) -> StreamToolCallDelta {
+        StreamToolCallDelta {
+            index: Some(index),
+            id: None,
+            function: Some(StreamFunctionDelta {
+                name: Some("shell".to_string()),
+                arguments: None,
+            }),
+            name: None,
+            arguments: None,
+            extra_content: None,
+        }
+    }
+
+    #[test]
+    fn stream_tool_call_index_of_usize_max_is_a_malformed_stream() {
+        let mut tool_calls = vec![StreamToolCallAccumulator::default()];
+        let result = apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(usize::MAX));
+        assert!(matches!(result, Err(StreamError::Json(_))), "{result:?}");
+        assert_eq!(tool_calls.len(), 1);
+    }
+
+    #[test]
+    fn stream_tool_call_index_far_past_the_open_calls_is_a_malformed_stream() {
+        let mut tool_calls = Vec::new();
+        let result = apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(1_000_000));
+        assert!(matches!(result, Err(StreamError::Json(_))), "{result:?}");
+        assert!(tool_calls.is_empty());
+    }
+
+    #[test]
+    fn stream_tool_call_index_may_skip_a_few_slots_but_not_more() {
+        let mut tool_calls = Vec::new();
+        let step = MAX_STREAM_TOOL_CALL_INDEX_STEP;
+        assert!(apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(step)).is_ok());
+        assert_eq!(tool_calls.len(), step + 1);
+
+        let too_far = tool_calls.len() + step + 1;
+        assert!(
+            apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(too_far)).is_err()
+        );
+        assert_eq!(tool_calls.len(), step + 1);
+    }
+
+    #[test]
+    fn stream_tool_call_slots_stop_at_the_cap() {
+        let mut tool_calls = Vec::new();
+        for index in 0..MAX_STREAM_TOOL_CALL_SLOTS {
+            assert!(
+                apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(index)).is_ok(),
+                "slot {index} is within the cap"
+            );
+        }
+        let over = tool_call_delta_at(MAX_STREAM_TOOL_CALL_SLOTS);
+        assert!(apply_stream_tool_call_delta(&mut tool_calls, &over).is_err());
+        assert_eq!(tool_calls.len(), MAX_STREAM_TOOL_CALL_SLOTS);
+    }
+
+    #[tokio::test]
+    async fn sse_tool_call_index_out_of_range_ends_the_stream_with_an_error() {
+        let events = collect_stream_events(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1000000,\"function\":{\"name\":\"x\",\"arguments\":\"\"}}]}}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        assert!(
+            matches!(events.last(), Some(Err(StreamError::Json(_)))),
+            "expected a malformed-stream error: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::ToolCall(_)))),
+            "no tool call may be emitted from a malformed stream: {events:?}"
+        );
+    }
+
+    #[test]
     fn stream_tool_call_accumulator_mistral_normalizes_invalid_id() {
         let mut acc = StreamToolCallAccumulator::default();
         acc.apply_delta(&StreamToolCallDelta {
@@ -14553,6 +15659,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -14605,6 +15712,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                         budget_tokens: 2048,
                         display: None,
@@ -14678,6 +15786,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -14726,6 +15835,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -14777,6 +15887,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -14819,6 +15930,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &[ChatMessage::system("be brief"), ChatMessage::user("hello")],
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -14867,6 +15979,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
@@ -15765,6 +16878,7 @@ mod tests {
             true,
             false,
             None,
+            None,
         );
         let default_message = &default_request.messages[0];
         assert_eq!(default_message.role, "assistant");
@@ -15801,6 +16915,7 @@ mod tests {
             None,
             true,
             false,
+            None,
             None,
         );
         let groq_message = &groq_request.messages[0];
@@ -16546,6 +17661,7 @@ mod tests {
             crate::traits::ChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -16603,6 +17719,7 @@ mod tests {
             crate::traits::ChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -16680,6 +17797,7 @@ mod tests {
             crate::traits::ChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "test-model",
@@ -16860,6 +17978,7 @@ mod tests {
             crate::traits::ChatRequest {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "gpt-test",
@@ -16901,6 +18020,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: None,
             stream_options: None,
             reasoning_effort: None,
@@ -16922,6 +18044,189 @@ mod tests {
             body.get("temperature").is_none(),
             "unset temperature must be omitted from the request body, got: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn sampling_params_reach_wire_across_chat_and_streaming_paths() {
+        use axum::{Json, Router, routing::post};
+        use futures_util::StreamExt as _;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use zeroclaw_api::tool::ToolSpec;
+
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |body: String| {
+                let captured = Arc::clone(&captured_for_route);
+                async move {
+                    let is_stream = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("stream").and_then(serde_json::Value::as_bool))
+                        .unwrap_or(false);
+                    captured.lock().unwrap().push(body);
+                    if is_stream {
+                        axum::response::IntoResponse::into_response((
+                            [("content-type", "text/event-stream")],
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+                        ))
+                    } else {
+                        axum::response::IntoResponse::into_response(Json(serde_json::json!({
+                            "choices": [{"message": {"content": "ok"}}]
+                        })))
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = OpenAiCompatibleModelProvider::builder("custom.local")
+            .display_name("Custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("k"))
+            .auth_style(AuthStyle::Bearer)
+            .top_p(Some(0.92))
+            .top_k(Some(0))
+            .min_p(Some(0.05))
+            .build();
+
+        let _ = provider
+            .chat_with_system(Some("sys"), "hello", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        let messages = vec![ChatMessage::user("hi")];
+        let tools = vec![ToolSpec::new(
+            "echo",
+            "Echo text",
+            serde_json::json!({"type": "object", "properties": {}}),
+        )];
+        let _ = provider
+            .chat(
+                ProviderChatRequest::new(&messages).with_tools(&tools),
+                "qwen3",
+                Some(0.7),
+            )
+            .await
+            .unwrap();
+
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "qwen3",
+            Some(0.7),
+            StreamOptions {
+                enabled: true,
+                count_tokens: false,
+            },
+        );
+        while stream.next().await.is_some() {}
+
+        let default_provider = OpenAiCompatibleModelProvider::builder("custom.default")
+            .display_name("Custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("k"))
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let _ = default_provider
+            .chat_with_system(None, "hello", "qwen3", None)
+            .await
+            .unwrap();
+
+        server.abort();
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        for (idx, raw) in bodies[..3].iter().enumerate() {
+            let json: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                json.get("top_p").and_then(serde_json::Value::as_f64),
+                Some(0.92),
+                "request {idx} missing top_p: {raw}"
+            );
+            assert_eq!(
+                json.get("top_k").and_then(serde_json::Value::as_u64),
+                Some(0),
+                "request {idx} missing top_k=0: {raw}"
+            );
+            assert_eq!(
+                json.get("min_p").and_then(serde_json::Value::as_f64),
+                Some(0.05),
+                "request {idx} missing min_p: {raw}"
+            );
+        }
+
+        let unset: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+        assert!(unset.get("top_p").is_none());
+        assert!(unset.get("top_k").is_none());
+        assert!(unset.get("min_p").is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_extra_overrides_sampling_params_without_duplicate_keys() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |body: String| {
+                let captured = Arc::clone(&captured_for_route);
+                async move {
+                    captured.lock().unwrap().push(body);
+                    Json(serde_json::json!({
+                        "choices": [{"message": {"content": "ok"}}]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = OpenAiCompatibleModelProvider::builder("custom.override")
+            .display_name("Custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("k"))
+            .auth_style(AuthStyle::Bearer)
+            .top_p(Some(0.9))
+            .top_k(Some(40))
+            .min_p(Some(0.05))
+            .extra_body(serde_json::json!({
+                "top_p": 0.75,
+                "min_p": 0.1
+            }))
+            .build();
+
+        let _ = provider
+            .chat_with_system(None, "hello", "qwen3", None)
+            .await
+            .unwrap();
+        server.abort();
+
+        let raw = captured.lock().unwrap()[0].clone();
+        assert_eq!(
+            raw.matches("\"top_p\"").count(),
+            1,
+            "raw JSON must not emit duplicate top_p keys: {raw}"
+        );
+        assert_eq!(
+            raw.matches("\"min_p\"").count(),
+            1,
+            "raw JSON must not emit duplicate min_p keys: {raw}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["top_p"], serde_json::json!(0.75));
+        assert_eq!(json["top_k"], serde_json::json!(40));
+        assert_eq!(json["min_p"], serde_json::json!(0.1));
     }
 
     #[test]
@@ -17690,4 +18995,128 @@ mod tests {
             "the declared count header must not ride the delivered text: {text}"
         );
     }
+
+    #[tokio::test]
+    async fn sse_decoders_drain_final_events_after_invalid_utf8_and_split_multibyte() {
+        use axum::{Router, body::Body, routing::get};
+        use futures_util::StreamExt;
+
+        // Build two network chunks:
+        // Chunk 1: a malformed 0xFF byte, followed immediately in the SAME read by a
+        // complete SSE event, followed by the first 2 bytes of a 3-byte UTF-8 char ('中' = E4 B8 AD).
+        // Chunk 2: the final byte (0xAD) completing '中' and closing the SSE event + [DONE].
+        let mut chunk1 = Vec::new();
+        chunk1.push(0xFF);
+        chunk1.extend_from_slice(
+            b"\ndata: {\"choices\":[{\"delta\":{\"content\":\"after-bad\"}}]}\n",
+        );
+        chunk1.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"content\":\"");
+        chunk1.extend_from_slice(&[0xE4, 0xB8]); // first 2 bytes of '中'
+
+        let mut chunk2 = Vec::new();
+        chunk2.push(0xAD); // final byte of '中'
+        chunk2.extend_from_slice(b"\"}}]}\ndata: [DONE]\n");
+
+        let c1 = chunk1.clone();
+        let c2 = chunk2.clone();
+        let app = Router::new().route(
+            "/sse",
+            get(move || {
+                let c1 = c1.clone();
+                let c2 = c2.clone();
+                async move {
+                    let s = futures_util::stream::iter(vec![
+                        Ok::<_, std::io::Error>(c1),
+                        Ok::<_, std::io::Error>(c2),
+                    ]);
+                    Body::from_stream(s)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let bound = crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT);
+
+        // 1. Verify sse_bytes_to_chunks
+        let resp = client
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
+        let chunks: Vec<String> = sse_bytes_to_chunks(resp, false, bound)
+            .filter_map(|item| async move {
+                let c = item.ok()?;
+                (!c.is_final && !c.delta.is_empty()).then_some(c.delta)
+            })
+            .collect()
+            .await;
+        assert_eq!(chunks, vec!["after-bad".to_string(), "中".to_string()]);
+
+        // 2. Verify sse_bytes_to_events_for_contract
+        let resp2 = client
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
+        let events: Vec<String> = sse_bytes_to_events_for_contract(resp2, false, false, bound)
+            .filter_map(|item| async move {
+                match item.ok()? {
+                    StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await;
+        assert_eq!(events, vec!["after-bad".to_string(), "中".to_string()]);
+
+        // 3. Verify single-read, 1-byte, and 7-byte chunking across mixed invalid UTF-8 + valid
+        // multi-byte chars + completion sentinel on both streaming APIs.
+        {
+            use futures_util::TryStreamExt as _;
+            const WIRE: &[u8] =
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"a\xff\xc3\xa9\xfez\"}}]}\r\n\
+                \r\ndata: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}\n\ndata: [DONE]\n\n";
+            for width in [WIRE.len(), 1, 7] {
+                let response = || {
+                    let reads = stream::iter(WIRE.chunks(width).map(Ok::<_, std::io::Error>));
+                    let body = reqwest::Body::wrap_stream(reads);
+                    reqwest::Response::from(axum::http::Response::new(body))
+                };
+                let chunks: Vec<_> = sse_bytes_to_chunks(
+                    response(),
+                    false,
+                    crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                )
+                .try_collect()
+                .await
+                .unwrap();
+                assert!(
+                    matches!(chunks.as_slice(), [first, tail, end]
+                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && !first.is_final
+                            && tail.delta == "tail" && !tail.is_final && end.is_final),
+                    "width {width}: {chunks:?}"
+                );
+                let events: Vec<_> = sse_bytes_to_events(response(), false)
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
+                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),
+                    "width {width}: {events:?}"
+                );
+            }
+        }
+
+        server.abort();
+    }
 }
+
+#[cfg(test)]
+#[path = "compatible_qwen_video_tests.rs"]
+mod qwen_video_tests;

@@ -473,6 +473,18 @@ impl Chat {
                     });
                     return refusal(sender, &error).await;
                 }
+                // The core's session methods carry no breadcrumb context, so
+                // the field is refused rather than silently dropped. Absent,
+                // null or blank means "no context", as on the operator socket.
+                let blank = |value: &Value| value.as_str().is_some_and(|t| t.trim().is_empty());
+                if !parsed["trim_context"].is_null() && !blank(&parsed["trim_context"]) {
+                    let error = json!({
+                        "type": "error",
+                        "message": "trim_context is not available on a signed-in dashboard chat",
+                        "code": "TRIM_CONTEXT_UNSUPPORTED",
+                    });
+                    return refusal(sender, &error).await;
+                }
                 self.turn(sender, receiver, ping, stopping, content).await
             }
             other => {
@@ -961,6 +973,9 @@ impl TurnRelay {
                 return Relayed::Continue;
             }
             SessionUpdateEvent::BudgetWarning { .. } => return Relayed::Continue,
+            // Delegate child activity is a live TUI affordance; the dashboard
+            // chat frame protocol has no slot for it yet.
+            SessionUpdateEvent::DelegateActivity { .. } => return Relayed::Continue,
             SessionUpdateEvent::AgentMessageChunk { text, .. } => {
                 json!({ "type": "chunk", "content": text })
             }
@@ -1041,6 +1056,7 @@ fn event_session(event: &SessionUpdateEvent) -> &str {
         | SessionUpdateEvent::ApprovalRequest { session_id, .. }
         | SessionUpdateEvent::ContextUsage { session_id, .. }
         | SessionUpdateEvent::Plan { session_id, .. }
+        | SessionUpdateEvent::DelegateActivity { session_id, .. }
         | SessionUpdateEvent::TurnComplete { session_id, .. }
         | SessionUpdateEvent::BudgetWarning { session_id, .. }
         | SessionUpdateEvent::HistoryTrimmed { session_id, .. } => session_id,
@@ -1133,7 +1149,7 @@ impl ContextMeter {
         {
             done["model_context_window"] = Value::from(window);
         }
-        self.display.add_to_done(&mut done);
+        crate::ws::add_trim_to_done(&self.display, &mut done);
         done
     }
 }
