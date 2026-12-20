@@ -11,7 +11,8 @@ const DEFAULT_KILO_CLI_BINARY: &str = "kilo";
 
 /// Model name used to signal "use the model_provider's own default model".
 const DEFAULT_MODEL_MARKER: &str = "default";
-/// KiloCLI requests are bounded to avoid hung subprocesses.
+/// KiloCLI requests are bounded to avoid hung subprocesses. Used when the
+/// alias leaves `timeout_secs` unset or zero.
 const KILO_CLI_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Avoid leaking oversized stderr payloads.
 const MAX_KILO_CLI_STDERR_CHARS: usize = 512;
@@ -27,6 +28,8 @@ pub struct KiloCliModelProvider {
     alias: String,
     /// Path to the `kilo` binary.
     binary_path: PathBuf,
+    /// Wall-clock budget for one `kilo` invocation.
+    timeout: Duration,
 }
 
 /// Typed builder for [`KiloCliModelProvider`].
@@ -37,6 +40,7 @@ pub struct KiloCliModelProvider {
 pub struct KiloCliBuilder {
     alias: String,
     binary_path: Option<String>,
+    timeout_secs: Option<u64>,
 }
 
 impl KiloCliBuilder {
@@ -50,14 +54,26 @@ impl KiloCliBuilder {
         self
     }
 
+    /// Set the per-request deadline from the alias `timeout_secs`. `None`
+    /// or zero keeps the default.
+    pub fn timeout_secs(mut self, timeout_secs: Option<u64>) -> Self {
+        self.timeout_secs = timeout_secs;
+        self
+    }
+
     pub fn build(self) -> KiloCliModelProvider {
         let binary_path = self
             .binary_path
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_KILO_CLI_BINARY));
+        let timeout = self
+            .timeout_secs
+            .filter(|secs| *secs > 0)
+            .map_or(KILO_CLI_REQUEST_TIMEOUT, Duration::from_secs);
         KiloCliModelProvider {
             alias: self.alias,
             binary_path,
+            timeout,
         }
     }
 }
@@ -69,6 +85,7 @@ impl KiloCliModelProvider {
         KiloCliBuilder {
             alias: alias.to_string(),
             binary_path: None,
+            timeout_secs: None,
         }
     }
 
@@ -196,7 +213,7 @@ impl KiloCliModelProvider {
             })?;
         }
 
-        let output = timeout(KILO_CLI_REQUEST_TIMEOUT, child.wait_with_output())
+        let output = timeout(self.timeout, child.wait_with_output())
             .await
             .map_err(|_| {
                 ::zeroclaw_log::record!(
@@ -205,13 +222,13 @@ impl KiloCliModelProvider {
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                         .with_attrs(::serde_json::json!({
                             "binary": self.binary_path.display().to_string(),
-                            "timeout": format!("{:?}", KILO_CLI_REQUEST_TIMEOUT),
+                            "timeout": format!("{:?}", self.timeout),
                         })),
                     "kilocli: request timed out"
                 );
                 anyhow::Error::msg(format!(
                     "KiloCLI request timed out after {:?} (binary: {})",
-                    KILO_CLI_REQUEST_TIMEOUT,
+                    self.timeout,
                     self.binary_path.display()
                 ))
             })?
@@ -337,6 +354,20 @@ mod tests {
     }
 
     #[test]
+    fn timeout_secs_sets_deadline_and_zero_keeps_default() {
+        let default = KiloCliModelProvider::builder("test").build();
+        assert_eq!(default.timeout, KILO_CLI_REQUEST_TIMEOUT);
+        let zero = KiloCliModelProvider::builder("test")
+            .timeout_secs(Some(0))
+            .build();
+        assert_eq!(zero.timeout, KILO_CLI_REQUEST_TIMEOUT);
+        let custom = KiloCliModelProvider::builder("test")
+            .timeout_secs(Some(600))
+            .build();
+        assert_eq!(custom.timeout, Duration::from_secs(600));
+    }
+
+    #[test]
     fn new_ignores_blank_binary_path() {
         let p = KiloCliModelProvider::builder("test")
             .binary_path(Some("   "))
@@ -379,6 +410,7 @@ mod tests {
         let model_provider = KiloCliModelProvider {
             alias: "test".to_string(),
             binary_path: PathBuf::from("/nonexistent/path/to/kilo"),
+            timeout: KILO_CLI_REQUEST_TIMEOUT,
         };
         let result = model_provider.invoke_cli("hello", "default").await;
         assert!(result.is_err());

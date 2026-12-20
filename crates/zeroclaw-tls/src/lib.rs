@@ -7,6 +7,8 @@
 //! consumer crate's configuration struct, keeping this crate free of upward
 //! dependencies on `zeroclaw-config` and friends.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 use anyhow::{Context, Result};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -283,9 +285,13 @@ pub fn enrollment_sas(pairing_code: &str, ca_fingerprint_hex: &str) -> String {
     hasher.update(pairing_code.trim().as_bytes());
     hasher.update([0u8]);
     hasher.update(ca_fingerprint_hex.trim().to_lowercase().as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    let s = digest[..8].to_uppercase();
-    format!("{}-{}", &s[..4], &s[4..8])
+    // Upper-case hex of the first four digest bytes, in two groups of two.
+    let digest = hasher.finalize();
+    format!(
+        "{}-{}",
+        hex::encode_upper(&digest[..2]),
+        hex::encode_upper(&digest[2..4])
+    )
 }
 
 /// A client certificate verifier that delegates to a base verifier and then
@@ -835,6 +841,15 @@ mod tests {
         assert!(tofu.observed_pin().is_none());
         assert!(tofu.verify_server_cert(&der, &[], &name, &[], now).is_ok());
         assert_eq!(tofu.observed_pin().as_deref(), Some(fp.as_str()));
+    }
+
+    #[test]
+    fn enrollment_sas_value_is_stable_across_releases() {
+        // Daemon and client compute the SAS independently, possibly from
+        // different releases, so the exact value is part of the contract.
+        assert_eq!(enrollment_sas("270391", "aa11bb22"), "6791-21FA");
+        assert_eq!(enrollment_sas(" 270391 ", "AA11BB22"), "6791-21FA");
+        assert_eq!(enrollment_sas("日本", "ÉCOLE"), "BE2F-D1D4");
     }
 
     #[test]
