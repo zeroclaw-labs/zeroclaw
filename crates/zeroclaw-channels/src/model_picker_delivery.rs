@@ -477,6 +477,12 @@ impl DispatchOwnership {
             message_id: message_id.to_string(),
         }
     }
+
+    /// Settle now rather than at scope end, so a caller can order the
+    /// settlement against its other releases. Same effect as a drop.
+    pub(crate) fn release(self) {
+        drop(self);
+    }
 }
 
 impl Drop for DispatchOwnership {
@@ -523,10 +529,10 @@ mod tests {
         );
     }
 
-    // The test-serialization lock is held across the whole test
-    // (including the ack wait) on purpose: the registry is
-    // process-global and the default runner is parallel.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     #[tokio::test]
     async fn registered_selection_confirm_fires() {
         let _guard = test_lock();
@@ -535,10 +541,10 @@ mod tests {
         assert!(ack.wait().await.is_ok());
     }
 
-    // The test-serialization lock is held across the whole test
-    // (including the ack wait) on purpose: the registry is
-    // process-global and the default runner is parallel.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     #[tokio::test]
     async fn confirm_without_registration_is_a_noop() {
         let _guard = test_lock();
@@ -550,10 +556,10 @@ mod tests {
         assert!(ack.wait().await.is_ok());
     }
 
-    // The test-serialization lock is held across the whole test
-    // (including the ack wait) on purpose: the registry is
-    // process-global and the default runner is parallel.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     #[tokio::test]
     async fn cancelled_registration_never_fires() {
         let _guard = test_lock();
@@ -670,10 +676,10 @@ mod tests {
         assert!(!is_registered("selection-revoked-apply"));
     }
 
-    // The test-serialization lock is held across the whole test
-    // (including the ack wait) on purpose: the registry is
-    // process-global and the default runner is parallel.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     #[tokio::test]
     async fn apply_holds_claim_through_mutation_so_revoke_reports_already_applied() {
         let _guard = test_lock();
@@ -819,9 +825,10 @@ mod tests {
         assert!(super::take_revoked("selection-fresh-revoked"));
     }
 
-    // The test-serialization lock is held across the ack wait on purpose:
-    // the registry is process-global and the default runner is parallel.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     #[tokio::test]
     async fn dropped_selection_wakes_waiting_callback_and_settles_on_revoke() {
         let _guard = test_lock();
@@ -870,6 +877,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn released_ownership_settles_at_the_call() {
+        let _guard = test_lock();
+        // The dispatch loop releases ownership explicitly to order the
+        // settlement ahead of its permits, so the release itself must
+        // reclaim the revoked marker exactly as the drop does.
+        let mut ack = super::register("selection-released-revoked");
+        ack.mark_enqueued();
+        assert!(matches!(
+            super::revoke("selection-released-revoked"),
+            super::RevokeOutcome::Won
+        ));
+        drop(ack);
+        let ownership = super::DispatchOwnership::hold("selection-released-revoked");
+        assert!(is_registered("selection-released-revoked"));
+        ownership.release();
+        assert!(!is_registered("selection-released-revoked"));
+        assert!(!super::take_revoked("selection-released-revoked"));
+    }
+
+    #[tokio::test]
     async fn dropped_selection_is_reclaimed_when_callback_aborts_before_revoke() {
         let _guard = test_lock();
         // The dispatch dropped the message while the callback was waiting,
@@ -908,9 +935,10 @@ mod tests {
         assert!(!is_registered("selection-dropped-gate"));
     }
 
-    // The test-serialization lock is held across the ack wait on purpose:
-    // the registry is process-global and the default runner is parallel.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     #[tokio::test]
     async fn dispatch_ownership_is_inert_for_applied_and_unregistered_messages() {
         let _guard = test_lock();
@@ -959,9 +987,10 @@ mod tests {
         );
     }
 
-    // The test-serialization lock is held across the ack wait on purpose:
-    // the registry is process-global and the default runner is parallel.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     #[tokio::test]
     async fn revoke_parked_on_mutation_claim_leaves_registry_lock_free_and_terminates() {
         let _guard = test_lock();

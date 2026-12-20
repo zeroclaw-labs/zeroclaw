@@ -20,6 +20,21 @@ The runtime registry source of truth is
 `all_tools_with_runtime`, and `register_skill_tools_with_context_and_runtime`.
 The shared tool implementations live primarily under `crates/zeroclaw-tools/`.
 
+## Default model-visible selection
+
+The canonical minimal selection is `CORE_TOOL_NAMES` in
+`crates/zeroclaw-config/src/builtin_tools.rs`: eleven built-ins, narrowed by
+existing agent and caller policy. The default, `[tools].optional = ["*"]`, is
+full; under minimal, additional built-ins must be named in `[tools].optional`
+before construction. See [Minimal and full tools](../tools/overview.md#minimal-and-full-tools)
+for compiled availability and recovery instructions. Configured plugins, MCP
+servers, skills and peripherals keep their own activation and permission paths.
+
+The buckets below describe implementation ownership and possible future homes.
+They do not declare either model catalog or authorize removing an existing
+implementation. `git_operations` remains in the approved eleven while its
+long-term classification and replacement-first requirements remain below.
+
 ## Classification Buckets
 
 | Bucket | Meaning | Next action |
@@ -57,6 +72,8 @@ product integrations.
 | `TodoWrite` | Maintains the agent's structured task list inside the runtime tool surface; keep its stable tool name and lifecycle behavior in core. |
 | `read_skill` and skill-defined tools with `kind = "shell"`, `kind = "http"`, or `kind = "builtin"` | Skills are an intended extension surface, but the runtime bridge that turns installed skills into tools is core. |
 
+`model_routing_config upsert_agent` is a partial-update surface: omitted agent, risk-profile, and runtime-profile fields remain unchanged, and its dirty-path save preserves unrelated TOML values and comments. Explicit risk or runtime controls isolate the named agent's profile before mutation rather than changing a shared profile. Because same-risk automatic delegation compares profile names, isolating an explicit risk-profile change can remove that implicit relationship with former profile peers; configure the peers as explicit delegates when that reach should remain. The tool refuses to modify an older on-disk schema until `zeroclaw config migrate` updates it. The tool still writes outside config-commit admission, so runtime publication and same-path concurrent-writer coordination remain separate concerns.
+
 ## Feature-Gate Candidates
 
 These tools are first-party today, but they deserve explicit feature/config
@@ -72,7 +89,7 @@ boundaries because they add platform, dependency, network, or UI surface area.
 | `knowledge` | Config-gated knowledge surface. | Keep gated while relationship memory and graph workflows are still being promoted into user-facing docs and skills. |
 | `file_upload`, `file_upload_bundle`, `file_download` | Config-gated data movement. | Keep gated; these are policy-sensitive data movement tools and need an explicit replacement before externalization. |
 | `backup`, `data_management` | Backup mutates local state; data management currently exposes retention preview and storage statistics only. | Keep explicit config boundaries. Re-enable confirmed data-management purge only after its owned categories, confirmation/audit behavior, and rollback contract are defined. |
-| `screenshot`, `image_info`, `canvas` | Visual/UI tool surface. | Keep for now; classify with the visual/UI tool surface once plugin and dashboard boundaries settle. |
+| `screenshot`, `image_info`, `read_image`, `canvas` | Visual/UI tool surface. | Keep for now; classify with the visual/UI tool surface once plugin and dashboard boundaries settle. |
 | `llm_task` | Provider-dependent subtask execution. | Keep until provider-scoped subtask execution has a separate contract from delegation. |
 | `security_ops` | Config-gated security operations. | Keep gated; security operations need first-party policy visibility until a plugin can advertise equivalent permissions, receipts, and rollback. |
 | `verifiable_intent` | Config-gated trust policy. **The `vi_verify` tool is temporarily withheld from the model-visible registry.** | Keep gated and first-party; intent issuance and verification affect trust policy and should stay first-party until the credential boundary is stable. No chain verifier exists yet, so `vi_verify` is not registered even when `verifiable_intent.enabled = true`; enabling the section now only emits a warning naming that gap, traced at process startup, again on each daemon reload, and once more when a `zeroclaw config patch` turns the section from disabled to enabled, and reported by `zeroclaw doctor` and the config API as the `verifiable_intent_tool_withheld` validation warning so it survives `observability.log_persistence = "none"`. Withholding the tool does not remove the issuance and verification library paths, which remain available to embedders. Restore registration only behind a verify-and-evaluate path that consumes a verified chain result, retiring both channels in that same change. |
@@ -89,7 +106,7 @@ replacement surface exists. Until then, keep them compatible and policy-visible.
 | Tool(s) | Likely long-term home | Why |
 |---|---|---|
 | `notion`, `jira`, `microsoft365`, `google_workspace`, `linkedin`, `composio` | Plugin, MCP server, or CLI-backed integration. | These mostly wrap third-party products and authentication models that can evolve independently from the core runtime. |
-| `claude_code`, `claude_code_runner`, `codex_cli`, `gemini_cli`, `opencode_cli` | CLI-backed integration or skill package. | The external CLI already owns authentication, command behavior, and release cadence; ZeroClaw should preserve receipts and policy if it invokes them. |
+| `claude_code`, `claude_code_runner`, `codex_cli`, `opencode_cli` | CLI-backed integration or skill package. | The external CLI already owns authentication, command behavior, and release cadence; ZeroClaw should preserve receipts and policy if it invokes them. |
 | `email_search`, `email_read` | Channel companion plugin or MCP server. | Email search/read is useful but tied to external account auth and channel setup rather than the baseline agent contract. |
 | `discord_search` | Channel companion plugin or archive-query skill. | It depends on a Discord archive database produced by the channel; keep it close to that channel until the archive API is explicit. |
 | `image_gen`, `cloud_ops`, `cloud_patterns`, `project_intel`, `report_template` | Skill package, plugin, or MCP server. | These are optional workflows or vendor/data-service wrappers rather than core execution primitives. |
@@ -100,7 +117,7 @@ replacement surface exists. Until then, keep them compatible and policy-visible.
 `git_operations` is [tier 1](#tier-1-core) because FND-001 D5 lists it as core.
 The row above records a possible later home, which would first need D5 amended.
 
-`claude_code`, `codex_cli`, `gemini_cli`, and `opencode_cli` are
+`claude_code`, `codex_cli`, and `opencode_cli` are
 [tier 2](#tier-2-host-coupled) because they run through the runtime's shared
 sandbox; externalization remains a later candidate.
 
@@ -199,7 +216,7 @@ keeps constructing them.
 | Canvas | `canvas` | The canvas store shared with the gateway. |
 | ACP delivery | `deliver_file` | Admitted only on ACP turns; its helpers are used by the ACP server. |
 | Provider-bound | `llm_task` | Builds a provider from the agent's credential outside the provider source. |
-| Sandbox-bound coding CLIs | `claude_code`, `codex_cli`, `gemini_cli`, `opencode_cli` | The coding-CLI executor wraps the runtime adapter and the shared sandbox. Opt-in by config, but runtime-constructed. |
+| Sandbox-bound coding CLIs | `claude_code`, `codex_cli`, `opencode_cli` | The coding-CLI executor wraps the runtime adapter and the shared sandbox. Opt-in by config, but runtime-constructed. |
 | Live config | `a2a_discover`, `a2a_send`, `a2a_get_task`, `a2a_cancel`, `file_download` | They hold the live config handle; the A2A client also uses a process-wide route cache. |
 | Runtime-defined | `security_ops` | Lives in the runtime crate and uses its security playbook and vulnerability modules. |
 | Built outside the factory | `execute_pipeline`, `tool_search`, `mcp_resources`, `mcp_prompts` | Minted by the scoped registry assembly from the registry itself or from the MCP registry. |
@@ -216,7 +233,7 @@ application-owned tool source and for an optional-tools feature (proposed as
 
 | Family | Tools | Registered on a default config |
 |---|---|---|
-| Utilities | `calculator`, `weather`, `pushover`, `screenshot`, `image_info` | Always |
+| Utilities | `calculator`, `weather`, `pushover`, `screenshot`, `image_info`, `read_image` | Always |
 | Browser | `browser_open`, `browser`, `browser_delegate`, `text_browser` | `browser_open` yes, because the browser section is enabled by default; the others no |
 | Network | `http_request`, `web_search_tool` | Yes, both default to enabled |
 | SaaS integrations | `notion`, `jira`, `linkedin`, `composio`, `google_workspace`, `microsoft365` | No |
@@ -230,11 +247,11 @@ application-owned tool source and for an optional-tools feature (proposed as
 Registration on a default config follows the config defaults:
 `[browser].enabled`, `[http_request].enabled`, `[web_search].enabled`, and
 `[backup].enabled` default to true, while `[browser].automation_enabled` and
-every other gate in this table is off or unset. Nine tier 3 tools therefore
+every other gate in this table is off or unset. Ten tier 3 tools therefore
 register on a default config: `calculator`, `weather`, `pushover`,
-`screenshot`, `image_info`, `browser_open`, `http_request`, `web_search_tool`,
-and `backup`. Existing configs receive these nine tools without opting in, so
-any later gating must first migrate them.
+`screenshot`, `image_info`, `read_image`, `browser_open`, `http_request`,
+`web_search_tool`, and `backup`. Existing configs receive these ten tools
+without opting in, so any later gating must first migrate them.
 
 ### Deviation from the FND-001 baseline
 

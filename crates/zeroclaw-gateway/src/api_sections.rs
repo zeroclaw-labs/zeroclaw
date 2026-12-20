@@ -3,18 +3,23 @@
 //! raw prop paths. OpenAPI is authoritative for the exact route set.
 
 use axum::{
+    Json,
     extract::{Query, State},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use zeroclaw_api::grants::Verb;
 use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
+use zeroclaw_config::schema::Config;
+use zeroclaw_runtime::quickstart::{self, FieldDescriptor, FieldSection};
 use zeroclaw_runtime::rpc::types::{
     CatalogModelProvider, CatalogModelsResult, CatalogResponse, ConfigSectionEntry,
     ConfigSectionsResult, ConfigStatusResult, PickerItem, PickerResponse, SelectItemResponse,
 };
 
 use super::AppState;
-use super::api_config::{persist_and_swap, try_compute_drift};
+use super::api_config::{config_commit_admission_error, persist_and_swap, try_compute_drift};
+use super::principal_gate::{RequestPrincipal, authorize_whole_config_write};
 
 /// `GET /api/config/catalog` — list every model provider the CLI wizard knows
 /// about. The dashboard shows these in the "+ Add model provider" picker so
@@ -67,32 +72,87 @@ pub async fn handle_catalog_models(
     State(state): State<AppState>,
     Query(q): Query<ModelsQuery>,
 ) -> Response {
-    let local = zeroclaw_runtime::quickstart::model_provider_is_local(&q.model_provider);
-    let catalog_provider_ref = q.catalog_provider_ref();
-    // Snapshot config so the catalog resolves the alias credential and can reach
-    // the native /models endpoint (surfacing new native-only models that the
-    // models.dev snapshot may not carry yet) instead of silently falling back.
-    let cfg = state.config.read().clone();
-    let (models, pricing, live) =
-        match zeroclaw_runtime::quickstart::model_catalog_with_config_result(
-            Some(&cfg),
-            &catalog_provider_ref,
-        )
-        .await
-        {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                return error_response(ConfigApiError::new(
-                    ConfigApiCode::ValidationFailed,
-                    error.to_string(),
-                ));
-            }
+    let config = state.config.read().clone();
+    catalog_models(&config, q, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DraftModelsRequest {
+    model_provider: String,
+    alias: Option<String>,
+    uri: String,
+}
+
+pub(crate) fn supports_draft_catalog_uri(provider: &str, fields: &[FieldDescriptor]) -> bool {
+    // Draft discovery is an outbound operation. Limit it to the documented
+    // custom and OpenAI-compatible local-server slots with a URI field.
+    matches!(
+        provider,
+        "custom" | "lmstudio" | "llamacpp" | "sglang" | "vllm" | "osaurus" | "litellm"
+    ) && fields.iter().any(|field| field.key == "uri")
+}
+
+/// Preview the operator's unsaved URI under the same authority as Quickstart
+/// apply. The existing read endpoint only takes a provider reference.
+pub(crate) async fn handle_draft_catalog_models(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+    Json(request): Json<DraftModelsRequest>,
+) -> Response {
+    let config = {
+        let commit = match state.begin_config_commit().await {
+            Ok(commit) => commit,
+            Err(error) => return error_response(config_commit_admission_error(error)),
         };
+        if let Err(denied) =
+            authorize_whole_config_write(&principal, &[Verb::Create, Verb::Update], &commit)
+        {
+            return denied.into_response();
+        }
+        commit.current_config()
+    };
+    let query = ModelsQuery {
+        model_provider: request.model_provider,
+        alias: request.alias,
+    };
+    catalog_models(&config, query, Some(&request.uri)).await
+}
+
+async fn catalog_models(config: &Config, query: ModelsQuery, draft_uri: Option<&str>) -> Response {
+    let catalog_provider_ref = query.catalog_provider_ref();
+    let result = if let Some(uri) = draft_uri
+        && config
+            .providers
+            .models
+            .find_by_name(&catalog_provider_ref)
+            .is_none()
+    {
+        let fields = quickstart::field_shape(FieldSection::ModelProvider, &query.model_provider);
+        if !supports_draft_catalog_uri(&query.model_provider, &fields) {
+            return error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                "This provider does not support model discovery from an unsaved URI",
+            ));
+        }
+        quickstart::model_catalog_for_draft_uri(&query.model_provider, uri).await
+    } else {
+        quickstart::model_catalog_with_config_result(Some(config), &catalog_provider_ref).await
+    };
+    let (models, pricing, live) = match result {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            return error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                error.to_string(),
+            ));
+        }
+    };
     axum::Json(CatalogModelsResult {
-        model_provider: q.model_provider,
+        local: quickstart::model_provider_is_local(&query.model_provider),
+        model_provider: query.model_provider,
         models,
         pricing,
-        local,
         live,
     })
     .into_response()
@@ -123,6 +183,7 @@ pub fn derive_section_status(cfg: &zeroclaw_config::schema::Config) -> ConfigSta
         "fresh_install"
     };
     ConfigStatusResult {
+        application: None,
         needs_quickstart: !ready,
         reason: reason.to_string(),
         has_partial_state,
@@ -613,7 +674,6 @@ fn storage_rank(key: &str) -> usize {
         "postgres" => 1,
         "qdrant" => 2,
         "markdown" => 3,
-        "lucid" => 4,
         _ => 99,
     }
 }
@@ -631,9 +691,6 @@ fn storage_description(key: &str) -> Option<&'static str> {
         }
         "markdown" => {
             Some("Human-readable files with simple local storage and no database service.")
-        }
-        "lucid" => {
-            Some("Bridge to local lucid-memory CLI while keeping SQLite-style local operation.")
         }
         _ => None,
     }
@@ -1240,7 +1297,10 @@ mod tests {
     }
 
     fn assert_common_dev_template_contract(cfg: &zeroclaw_config::schema::Config) {
-        assert_eq!(cfg.schema_version, 3);
+        assert_eq!(
+            cfg.schema_version,
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
 
         let provider = cfg
             .providers
@@ -1283,13 +1343,16 @@ mod tests {
         assert_eq!(cfg.gateway.port, 42617);
         assert_eq!(cfg.gateway.host, "[::]");
         assert!(cfg.gateway.allow_public_bind);
-        assert!(!cfg.gateway.require_pairing);
     }
 
     #[test]
     fn dev_config_template_preserves_dispatch_contract() {
         let cfg = parse_dev_template(DEV_CONFIG_TEMPLATE, "dev/config.template.toml");
         assert_common_dev_template_contract(&cfg);
+        assert!(
+            cfg.gateway.require_pairing,
+            "dev/config.template.toml is shipped in production Alpine images and must require pairing by default"
+        );
 
         assert_eq!(
             cfg.gateway.web_dist_dir.as_deref(),
@@ -1306,6 +1369,7 @@ mod tests {
     fn dev_harness_template_preserves_runtime_contract() {
         let cfg = parse_dev_template(DEV_HARNESS_TEMPLATE, "dev/config.harness-test.toml");
         assert_common_dev_template_contract(&cfg);
+        assert!(!cfg.gateway.require_pairing);
 
         let runtime = cfg
             .runtime_profile_for_agent("default")
@@ -1329,6 +1393,7 @@ mod tests {
                 "glob_search",
                 "content_search",
                 "image_info",
+                "read_image",
                 "git_operations",
             ]
         );
@@ -1371,7 +1436,7 @@ mod tests {
         let mut cfg = zeroclaw_config::schema::Config::default();
         let cases = [
             ("providers.models", "atomic_chat"),
-            ("providers.models", "gemini_cli"),
+            ("providers.models", "grok_cli"),
             ("providers.transcription", "local_whisper"),
         ];
 
@@ -1386,8 +1451,8 @@ mod tests {
             "created Atomic Chat alias should land in the atomic_chat provider map",
         );
         assert!(
-            cfg.providers.models.gemini_cli.contains_key("default"),
-            "created Gemini CLI alias should land in the gemini_cli provider map",
+            cfg.providers.models.grok_cli.contains_key("default"),
+            "created Grok CLI alias should land in the grok_cli provider map",
         );
         assert!(
             cfg.providers
@@ -1619,7 +1684,6 @@ mod tests {
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),
             #[cfg(feature = "webauthn")]
             webauthn: None,
@@ -2520,12 +2584,16 @@ mod tests {
         let cfg = empty_cfg();
         let items = storage_picker(&cfg);
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
-        for expected in ["sqlite", "postgres", "qdrant", "markdown", "lucid"] {
+        for expected in ["sqlite", "postgres", "qdrant", "markdown"] {
             assert!(
                 keys.contains(&expected),
                 "storage picker must list `{expected}`, got: {keys:?}",
             );
         }
+        assert!(
+            !keys.contains(&"lucid"),
+            "the removed Lucid backend must not be offered, got: {keys:?}",
+        );
         // Fresh config — no kind should be badged.
         assert!(
             items.iter().all(|i| i.badge.is_none()),

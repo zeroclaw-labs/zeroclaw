@@ -421,16 +421,33 @@ impl ModelProvider for RouterModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    async fn chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
         let (provider_idx, resolved_model) = self.resolve(model);
         let (provider_name, model_provider) = &self.model_providers[provider_idx];
         with_exact_dispatch_route(
             provider_name.clone(),
             resolved_model.clone(),
-            ProviderDispatch::from_ref(&**model_provider).chat(
+            ProviderDispatch::from_ref(&**model_provider).chat_with_tool_round_policy(
                 request,
                 &resolved_model,
                 temperature,
+                policy,
             ),
         )
         .await
@@ -531,6 +548,23 @@ impl ModelProvider for RouterModelProvider {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            options,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+    }
+
+    fn stream_chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> BoxStream<'static, StreamResult<StreamEvent>> {
         mark_current_dispatch_composite();
         let (provider_idx, resolved_model) = self.resolve(model);
         let (provider_name, model_provider) = &self.model_providers[provider_idx];
@@ -554,10 +588,12 @@ impl ModelProvider for RouterModelProvider {
             let tools: Option<Vec<zeroclaw_api::tool::ToolSpec>> =
                 request.tools.map(<[zeroclaw_api::tool::ToolSpec]>::to_vec);
             let thinking = request.thinking;
+            let thinking_level = request.thinking_level;
             return stream::once(async move {
                 let request = ChatRequest {
                     messages: &messages,
                     tools: tools.as_deref(),
+                    thinking_level,
                     thinking,
                 };
                 // The synthesized call is still a routed dispatch: the
@@ -566,10 +602,11 @@ impl ModelProvider for RouterModelProvider {
                 match with_exact_dispatch_route(
                     provider_name,
                     resolved_model.clone(),
-                    ProviderDispatch::from_ref(&*provider).chat(
+                    ProviderDispatch::from_ref(&*provider).chat_with_tool_round_policy(
                         request,
                         &resolved_model,
                         temperature,
+                        policy,
                     ),
                 )
                 .await
@@ -595,13 +632,21 @@ impl ModelProvider for RouterModelProvider {
         stream_with_exact_dispatch_route(
             provider_name.clone(),
             resolved_model.clone(),
-            ProviderDispatch::from_ref(&**model_provider).stream_chat(
+            ProviderDispatch::from_ref(&**model_provider).stream_chat_with_tool_round_policy(
                 request,
                 &resolved_model,
                 temperature,
                 options,
+                policy,
             ),
         )
+    }
+
+    fn supports_single_tool_rounds(&self, model: &str) -> bool {
+        let (index, resolved_model) = self.resolve(model);
+        self.model_providers[index]
+            .1
+            .supports_single_tool_rounds(&resolved_model)
     }
 
     fn capabilities(&self) -> crate::traits::ProviderCapabilities {
@@ -824,6 +869,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -1169,6 +1215,7 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         assert!(router.supports_exact_request_replay(request, "hint:safe"));
@@ -1821,6 +1868,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "hint:route",
@@ -1901,6 +1949,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let events: Vec<_> = router
@@ -2032,6 +2081,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let events: Vec<_> = router
@@ -2080,6 +2130,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -2158,6 +2209,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -2233,6 +2285,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let events: Vec<_> = router
@@ -2398,6 +2451,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "hint:reasoning",

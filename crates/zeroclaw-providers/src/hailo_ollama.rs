@@ -1177,13 +1177,12 @@ impl HailoOllamaModelProvider {
     fn strip_think_tags(content: &str) -> String {
         let mut result = String::new();
         let mut remaining = content;
-        while let Some(start) = remaining.find("<think>") {
-            result.push_str(&remaining[..start]);
-            let after_start = &remaining[start + "<think>".len()..];
-            let Some(end) = after_start.find("</think>") else {
+        while let Some((before, after_start)) = remaining.split_once("<think>") {
+            result.push_str(before);
+            let Some((_, after_end)) = after_start.split_once("</think>") else {
                 return result;
             };
-            remaining = &after_start[end + "</think>".len()..];
+            remaining = after_end;
         }
         result.push_str(remaining);
         result
