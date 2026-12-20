@@ -165,8 +165,17 @@ dotted form (`agents.researcher.model_provider`). Both are accepted; the
 server normalises.
 
 The CLI counterpart is `zeroclaw config patch <file-or-stdin>`, which applies
-the same op set against the local Config and returns the same structured
-response shape (`--json` for scripts).
+the same op set and returns the same structured response shape (`--json` for
+scripts). The op set goes through the running daemon when the patch touches
+the authorization sections (`[users]`, `[permission_profiles]`, `[oidc]`,
+`security.trust_daemon_uid`) and the daemon can take every write in it, and
+against the local Config otherwise. A patch bound for the daemon fails and
+saves nothing if it has any `test` op, because the CLI would check the
+`test` against the file, not the daemon's live configuration that the patch
+writes. Its `--json` envelope may also carry a `daemon` member
+saying whether the daemon applied the batch;
+[Authentication & principals](../security/authentication.md#when-authorization-edits-take-effect)
+lists the reason codes for a batch left pending reload.
 
 ## Secrets: write-only over HTTP
 
@@ -210,6 +219,57 @@ If the Scalar bundle can't load from the CDN (offline / air-gapped install),
 the page degrades gracefully and points you at the raw spec at
 `/api/openapi.json` so you can use any compatible viewer
 (Insomnia, Postman, Swagger UI, etc.).
+
+## Chat WebSocket: questions and messages
+
+A client of `/ws/chat` can let the agent ask it questions and send it messages.
+It opts in with the `ask_user` capability in the `connect` frame, which must be
+the first frame on the socket:
+
+```json
+{ "type": "connect", "capabilities": ["ask_user"] }
+```
+
+With the capability, `ask_user` (with choices or free-form) and
+`escalate_to_human` (with or without `wait_for_response`) work on the
+conversation. Without it, the socket behaves as if these frames did not exist:
+the tools fail there, and an `ask_response` frame is answered with
+`UNKNOWN_MESSAGE_TYPE`. The `poll` tool is not supported on this socket either
+way.
+
+The gateway sends a question as `ask_request`. An empty `choices` list means a
+free-form question. `timeout_secs` is how long the tool waits.
+
+```json
+{ "type": "ask_request", "request_id": "<uuid>", "question": "Deploy now?", "choices": ["Yes", "No"], "timeout_secs": 300 }
+```
+
+The client replies with either an answer or a dismissal:
+
+```json
+{ "type": "ask_response", "request_id": "<uuid>", "answer": "Yes" }
+{ "type": "ask_response", "request_id": "<uuid>", "dismissed": true }
+```
+
+A response carries exactly one of `answer` or `dismissed: true`. An `answer`
+must be a non-empty string, and for a question with choices it must equal one of
+them. An invalid response gets an `error` frame with the code
+`INVALID_ASK_RESPONSE` and the question stays pending. A response for an unknown
+or expired `request_id` is ignored.
+
+A message that needs no reply, such as an escalation sent without waiting,
+arrives as `channel_message`:
+
+```json
+{ "type": "channel_message", "content": "..." }
+```
+
+`ask_request` and `channel_message` can arrive before the `tool_call` or `chunk`
+frames that precede them in the turn. A question does not survive a reconnect:
+closing the socket, or aborting the turn, fails the waiting tool at once.
+
+A dashboard sign-in session that is not an administrator session chats through
+the daemon core instead. The capability has no effect on that path.
 
 ## Event stream contract
 

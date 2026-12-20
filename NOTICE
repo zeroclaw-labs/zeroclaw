@@ -45,7 +45,7 @@ See Cargo.lock for a complete dependency list.
 Verifiable Intent Specification
 ================================
 
-The crates/zeroclaw-runtime/src/verifiable_intent/ module is a Rust-native
+The crates/zeroclaw-tools/src/verifiable_intent/ module is a Rust-native
 reimplementation based on the Verifiable Intent open specification and
 reference implementation:
 
