@@ -5453,12 +5453,15 @@ mod tests {
     #[tokio::test]
     async fn matrix_goal_captures_provenance_after_answered_resume() {
         use zeroclaw_infra::session_backend::SessionBackend as _;
-        for (cap, initial_owned, duplicate, expected_owned) in [
-            (3, true, false, true),
-            (2, true, false, false),
-            (3, false, false, false),
-            (3, true, true, false),
-            (4, true, true, true),
+        // Index into the full durable transcript to state exactly which
+        // rows the cache should capture after each append.
+        for (cap, initial_owned, duplicate, first, later, expected_owned) in [
+            (3, true, false, &[0, 1, 2][..], &[0, 2, 3][..], true),
+            (2, true, false, &[0, 2][..], &[0, 3][..], true),
+            (1, true, false, &[2][..], &[3][..], false),
+            (3, false, false, &[0, 1, 2][..], &[1, 2, 3][..], false),
+            (3, true, true, &[0, 2, 3][..], &[0, 3, 4][..], true),
+            (4, true, true, &[0, 1, 2, 3][..], &[0, 2, 3, 4][..], true),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let store =
@@ -5509,7 +5512,8 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 serde_json::to_value(captured).unwrap(),
-                serde_json::to_value(&rows[rows.len().saturating_sub(cap)..]).unwrap()
+                serde_json::to_value(first.iter().map(|&index| &rows[index]).collect::<Vec<_>>())
+                    .unwrap()
             );
             assert_eq!(
                 lease.history_has_trim_breadcrumb, expected_owned,
@@ -5525,9 +5529,9 @@ mod tests {
                 "cache eviction must not rewrite durable provenance"
             );
 
-            // A later ordinary append on the same key may evict the owned
-            // first row. The next capture must replace the previous flag,
-            // including when an identical user row is now at the front.
+            // The next capture follows the cache owner's provenance: a
+            // capacity of one evicts the marker; identical user text
+            // does not acquire ownership.
             lease
                 .append_resume_response("A later answer.".into())
                 .await
@@ -5539,12 +5543,17 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 serde_json::to_value(captured).unwrap(),
-                serde_json::to_value(&rows[rows.len().saturating_sub(cap)..]).unwrap()
+                serde_json::to_value(later.iter().map(|&index| &rows[index]).collect::<Vec<_>>())
+                    .unwrap()
             );
-            assert!(!lease.history_has_trim_breadcrumb);
+            assert_eq!(lease.history_has_trim_breadcrumb, expected_owned);
             assert_eq!(
                 serde_json::to_value(store.try_load(&key).unwrap()).unwrap(),
                 serde_json::to_value(rows).unwrap()
+            );
+            assert_eq!(
+                store.get_session_trim_breadcrumb(&key).unwrap(),
+                Some(initial_owned)
             );
         }
     }
@@ -8782,6 +8791,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             assert!(
                 request.tools.is_none(),
                 "fixture must use prompt-guided tools"
@@ -9294,6 +9306,34 @@ mod tests {
         assert_eq!(carried_user.content, objective);
     }
 
+    // Ordinary Matrix ingress classifies replies before the worker turn.
+    // Keep that tool-free request out of the fixtures' worker scripts.
+    fn matrix_fixture_reply_intent(
+        request: &ChatRequest<'_>,
+    ) -> Option<zeroclaw_providers::ChatResponse> {
+        if request.tools.is_some() {
+            return None;
+        }
+        let [system, user] = request.messages else {
+            return None;
+        };
+        (system.role == "system"
+            && user.role == "user"
+            && user
+                .content
+                .starts_with("Decide whether the assistant should send any visible reply"))
+        .then(|| zeroclaw_providers::ChatResponse {
+            text: Some("REPLY".into()),
+            tool_calls: Vec::new(),
+            usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                ..Default::default()
+            }),
+            reasoning_content: None,
+        })
+    }
+
     /// The same tool script drives both the ordinary ingress and Goal host.
     struct GoalPolicyProvider {
         requests: Mutex<Vec<Vec<ChatMessage>>>,
@@ -9337,6 +9377,9 @@ mod tests {
             _model: &str,
             _temperature: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             let mut requests = self.requests.lock().unwrap();
             requests.push(request.messages.to_vec());
             let round = requests.len();
@@ -9740,10 +9783,13 @@ mod tests {
 
         async fn chat(
             &self,
-            _: ChatRequest<'_>,
+            request: ChatRequest<'_>,
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.primary && call == 0 {
                 bail!("503 service unavailable");
@@ -10051,6 +10097,9 @@ mod tests {
             _: &str,
             temperature: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             self.0.lock().unwrap().push(GoalThinkingRequest {
                 system: request.messages[0].content.clone(),
                 temperature,
@@ -10685,6 +10734,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             let mut requests = self.requests.lock().unwrap();
             requests.push(request.messages.to_vec());
             let call = requests.len();
@@ -11258,26 +11310,8 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
-            // The ordinary host now checks reply intent through structured
-            // chat. The classifier must not consume the turn's switch call.
-            if request.tools.is_none()
-                && request.messages.last().is_some_and(|message| {
-                    message.role == "user"
-                        && message.content.starts_with(
-                            "Decide whether the assistant should send any visible reply",
-                        )
-                })
-            {
-                return Ok(zeroclaw_providers::ChatResponse {
-                    text: Some("REPLY".into()),
-                    tool_calls: Vec::new(),
-                    usage: Some(zeroclaw_api::model_provider::TokenUsage {
-                        input_tokens: Some(1),
-                        output_tokens: Some(1),
-                        ..Default::default()
-                    }),
-                    reasoning_content: None,
-                });
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
             }
             assert_eq!(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
             Ok(zeroclaw_providers::ChatResponse {
@@ -11343,6 +11377,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             assert_eq!(
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
                 0
@@ -13488,6 +13525,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             if let Some(slot) = &self.goal_token {
                 let context = zeroclaw_runtime::goal_accounting::GoalForegroundContext::current()
                     .expect("cancellation fixture must run in the Goal foreground scope");
@@ -16405,6 +16445,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             let specs = request
                 .tools
                 .unwrap_or_default()
@@ -17005,11 +17048,10 @@ mod tests {
                 assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
                 let requests = provider.requests.lock().unwrap();
                 assert_eq!(requests.len(), 3);
-                assert_eq!(
-                    requests.last().unwrap().iter().any(|row| {
+                assert!(
+                    !requests.last().unwrap().iter().any(|row| {
                         row.role == "user" && row.content.contains("Do not retry tools")
                     }),
-                    false,
                     "Goal closeout must follow this slice's tool ownership policy"
                 );
             } else {
