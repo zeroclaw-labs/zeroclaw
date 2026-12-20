@@ -40,8 +40,6 @@ pub struct OpenAiCodexModelProvider {
     auth_profile_override: Option<String>,
     responses_url: String,
     custom_endpoint: bool,
-    /// Install secret the prompt cache key is derived with.
-    install_secrets: zeroclaw_config::secrets::SecretStore,
     gateway_api_key: Option<String>,
     reasoning_effort: Option<String>,
     reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
@@ -197,8 +195,6 @@ impl OpenAiCodexModelProvider {
             .clone()
             .unwrap_or_else(default_zeroclaw_dir);
         let auth = AuthService::new(&state_dir, options.secrets_encrypt);
-        let install_secrets =
-            zeroclaw_config::secrets::SecretStore::new(&state_dir, options.secrets_encrypt);
         let responses_url = resolve_responses_url(options)?;
 
         Ok(Self {
@@ -206,7 +202,6 @@ impl OpenAiCodexModelProvider {
             auth,
             auth_profile_override: options.auth_profile_override.clone(),
             custom_endpoint: !is_default_responses_url(&responses_url),
-            install_secrets,
             responses_url,
             gateway_api_key: gateway_api_key.map(ToString::to_string),
             reasoning_effort: options.reasoning_effort.clone(),
@@ -258,7 +253,7 @@ impl OpenAiCodexModelProvider {
         }
         let scope = crate::conversation_affinity::scope()?;
         crate::conversation_affinity::keyed_token(
-            &self.install_secrets,
+            self.auth.install_secrets(),
             PROMPT_CACHE_KEY_DOMAIN,
             &scope,
         )
@@ -3315,7 +3310,8 @@ mod tests {
         let (provider, captured, server_handle, temp_dir, proxy_guard) =
             mock_default_codex_provider(replies).await;
         provider
-            .install_secrets
+            .auth
+            .install_secrets()
             .keyed_digest_or_create(b"zeroclaw.test.provision", b"")
             .expect("provision the install key");
         (provider, captured, server_handle, temp_dir, proxy_guard)
@@ -3323,7 +3319,7 @@ mod tests {
 
     fn expected_prompt_cache_key(provider: &OpenAiCodexModelProvider, session_key: &str) -> String {
         crate::conversation_affinity::keyed_token(
-            &provider.install_secrets,
+            provider.auth.install_secrets(),
             PROMPT_CACHE_KEY_DOMAIN,
             session_key,
         )
