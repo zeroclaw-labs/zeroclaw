@@ -17782,11 +17782,7 @@ mod tests {
         )];
         let _ = provider
             .chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: Some(&tools),
-                    thinking: None,
-                },
+                ProviderChatRequest::new(&messages).with_tools(&tools),
                 "qwen3",
                 Some(0.7),
             )
@@ -17794,11 +17790,7 @@ mod tests {
             .unwrap();
 
         let mut stream = provider.stream_chat(
-            ProviderChatRequest {
-                messages: &messages,
-                tools: None,
-                thinking: None,
-            },
+            ProviderChatRequest::new(&messages),
             "qwen3",
             Some(0.7),
             StreamOptions {
