@@ -220,9 +220,10 @@ fn split_message_for_teams(message: &str) -> Vec<String> {
             .char_indices()
             .nth(TEAMS_MAX_MESSAGE_CHARS)
             .map_or(remaining.len(), |(idx, _)| idx);
-        let chunk_end = preferred_teams_split_end(&remaining[..hard_split]);
-        chunks.push(remaining[..chunk_end].to_string());
-        remaining = &remaining[chunk_end..];
+        let chunk_end = preferred_teams_split_end(remaining.split_at(hard_split).0);
+        let (chunk, tail) = remaining.split_at(chunk_end);
+        chunks.push(chunk.to_string());
+        remaining = tail;
     }
     chunks
 }
@@ -238,17 +239,17 @@ fn preferred_teams_split_end(search_area: &str) -> usize {
     let long_enough = |prefix: &str| prefix.chars().count() >= min_keep;
 
     if let Some(pos) = search_area.rfind("\n\n")
-        && long_enough(&search_area[..pos])
+        && long_enough(search_area.split_at(pos).0)
     {
         return pos + 2;
     }
     if let Some(pos) = search_area.rfind('\n')
-        && long_enough(&search_area[..pos])
+        && long_enough(search_area.split_at(pos).0)
     {
         return pos + 1;
     }
     if let Some(pos) = search_area.rfind(' ')
-        && long_enough(&search_area[..pos])
+        && long_enough(search_area.split_at(pos).0)
     {
         return pos + 1;
     }

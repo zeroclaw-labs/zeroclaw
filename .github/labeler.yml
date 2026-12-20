@@ -42,13 +42,13 @@
           - "src/cli_input.rs"
           - "src/memory/cli.rs"
           - "crates/zeroclaw-commands/**"
-          - "crates/zeroclaw-runtime/src/cli_input.rs"
+          - "crates/zeroclaw-infra/src/cli_input.rs"
 
 "agent":
   - changed-files:
       - any-glob-to-any-file:
           - "src/agent/**"
-          - "crates/zeroclaw-runtime/src/agent/**"
+          - "crates/zeroclaw-kernel/src/agent/**"
 
 "channel":
   - changed-files:
@@ -264,7 +264,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/integrations/**"
-          - "crates/zeroclaw-runtime/src/integrations/**"
+          - "crates/zeroclaw-providers/src/integrations/**"
 
 "memory":
   - changed-files:
@@ -277,7 +277,6 @@
       - any-glob-to-any-file:
           - "src/memory/cli.rs"
           - "crates/zeroclaw-memory/src/backend.rs"
-          - "crates/zeroclaw-memory/src/lucid.rs"
           - "crates/zeroclaw-memory/src/markdown.rs"
           - "crates/zeroclaw-memory/src/none.rs"
           - "crates/zeroclaw-memory/src/postgres.rs"
@@ -333,6 +332,7 @@
 "runtime":
   - changed-files:
       - any-glob-to-any-file:
+          - "crates/zeroclaw-kernel/src/**"
           - "crates/zeroclaw-runtime/src/**"
 
 "runtime:wasm":
@@ -486,24 +486,24 @@
 "tool:cron":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/cron_add.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_common.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_list.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_remove.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_run.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_runs.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_update.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_add.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_common.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_list.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_remove.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_run.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_runs.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_update.rs"
 
 "tool:delegate":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/delegate.rs"
+          - "crates/zeroclaw-kernel/src/tools/delegate.rs"
 
 "tool:file":
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-tools/src/file_edit.rs"
-          - "crates/zeroclaw-runtime/src/tools/file_read.rs"
+          - "crates/zeroclaw-kernel/src/tools/file_read.rs"
           - "crates/zeroclaw-tools/src/file_write.rs"
           - "crates/zeroclaw-tools/src/glob_search.rs"
           - "crates/zeroclaw-tools/src/content_search.rs"
@@ -542,32 +542,34 @@
 "tool:shell":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/shell.rs"
+          - "crates/zeroclaw-kernel/src/tools/shell.rs"
           - "crates/zeroclaw-gateway/src/node_tool.rs"
           - "crates/zeroclaw-tools/src/cli_discovery.rs"
 
 "tool:sop":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/sop_advance.rs"
-          - "crates/zeroclaw-runtime/src/tools/sop_approve.rs"
-          - "crates/zeroclaw-runtime/src/tools/sop_execute.rs"
-          - "crates/zeroclaw-runtime/src/tools/sop_list.rs"
-          - "crates/zeroclaw-runtime/src/tools/sop_status.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_advance.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_approve.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_execute.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_list.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_status.rs"
 
 "tool:web":
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-tools/src/web_fetch.rs"
           - "crates/zeroclaw-tools/src/web_search_tool.rs"
+          - "crates/zeroclaw-tools/src/web_search_tool/**"
           - "crates/zeroclaw-tools/src/web_search_provider_routing.rs"
           - "crates/zeroclaw-tools/src/http_request.rs"
 
 "tool:security":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/security_ops.rs"
-          - "crates/zeroclaw-runtime/src/tools/verifiable_intent.rs"
+          - "crates/zeroclaw-kernel/src/tools/security_ops.rs"
+          - "crates/zeroclaw-tools/src/verifiable_intent_tool.rs"
+          - "crates/zeroclaw-tools/src/verifiable_intent/**"
 
 "tool:cloud":
   - changed-files:
@@ -579,7 +581,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/tunnel/**"
-          - "crates/zeroclaw-runtime/src/tunnel/**"
+          - "crates/zeroclaw-tunnel/**"
 
 "observability":
   - changed-files:

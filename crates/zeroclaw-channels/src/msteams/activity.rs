@@ -189,19 +189,19 @@ pub fn split_conversation_id(raw: &str) -> (&str, Option<&str>) {
 pub fn unwrap_mention_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("<at>") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + "<at>".len()..];
-        match after.find("</at>") {
-            Some(end_rel) => {
+    while let Some((before, after)) = rest.split_once("<at>") {
+        out.push_str(before);
+        match after.split_once("</at>") {
+            Some((name, tail)) => {
                 // Keep the inner display name, drop only the tags.
-                out.push_str(&after[..end_rel]);
-                rest = &after[end_rel + "</at>".len()..];
+                out.push_str(name);
+                rest = tail;
             }
             None => {
                 // Unclosed tag: keep the remainder verbatim rather than
                 // dropping user text.
-                out.push_str(&rest[start..]);
+                out.push_str("<at>");
+                out.push_str(after);
                 rest = "";
                 break;
             }
@@ -227,13 +227,12 @@ fn remove_literal_closing_gap(text: &str, literal: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(literal) {
-        out.push_str(&rest[..at]);
-        rest = &rest[at + literal.len()..];
+    while let Some((before, after)) = rest.split_once(literal) {
+        out.push_str(before);
         while out.ends_with([' ', '\t']) {
             out.pop();
         }
-        let tail = rest.trim_start_matches([' ', '\t']);
+        let tail = after.trim_start_matches([' ', '\t']);
         // Nothing to join across at a line boundary: the words the mention
         // separated are on different lines, or there is no word on one side.
         let joins_words = !(out.is_empty()
@@ -257,15 +256,14 @@ fn remove_literal_closing_gap(text: &str, literal: &str) -> String {
 pub fn decode_html_entities(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find('&') {
-        out.push_str(&rest[..start]);
-        let tail = &rest[start..];
-        let Some(end) = tail.find(';').filter(|&end| end <= 10) else {
+    while let Some((before, tail)) = rest.split_once('&') {
+        out.push_str(before);
+        let Some((entity, after)) = tail.split_once(';').filter(|(entity, _)| entity.len() < 10)
+        else {
             out.push('&');
-            rest = &tail[1..];
+            rest = tail;
             continue;
         };
-        let entity = &tail[1..end];
         let decoded = match entity {
             "amp" => Some('&'),
             "lt" => Some('<'),
@@ -286,11 +284,11 @@ pub fn decode_html_entities(text: &str) -> String {
         match decoded {
             Some(ch) => {
                 out.push(ch);
-                rest = &tail[end + 1..];
+                rest = after;
             }
             None => {
                 out.push('&');
-                rest = &tail[1..];
+                rest = tail;
             }
         }
     }

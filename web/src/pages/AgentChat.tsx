@@ -105,12 +105,8 @@ function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens, 
 }
 
 /**
- * Route entry point for `/agent/:alias`. Reads the alias from the URL and
- * hands it to the multi-agent ChatWorkspace as the initial chat to open and
- * activate. The workspace itself owns the set of open chats and never
- * remounts on tab/layout switches, so the alias is passed as a prop (not used
- * as a React `key`) — that keeps every chat's AgentProvider WebSocket alive
- * across tab switches. Missing alias → redirect to the agents list.
+ * Passes the route's alias to ChatWorkspace. The unkeyed workspace keeps its
+ * open panes and their WebSockets across chat routes and tab switches.
  */
 export default function AgentChat() {
   const { alias } = useParams<{ alias: string }>();
@@ -184,6 +180,12 @@ export interface AgentChatStatus {
   messageCount: number;
 }
 
+interface ChatUrlRequest {
+  fresh: boolean;
+  prompt: string | null;
+  finish: () => void;
+}
+
 /**
  * Full chat view for a single agent. Must be rendered inside an
  * `<AgentProvider>` (it calls `useAgent()` internally). Exported so the
@@ -194,17 +196,17 @@ export interface AgentChatStatus {
  * changes per pane without itself subscribing to the agent context — used to
  * drive the streaming and unread indicators in the tab bar.
  *
- * `takeUrlPrompt` is given to the one pane a `?q=` link opened. It returns the
- * link's prompt the first time it is called and null after that.
+ * `urlRequest` belongs to the pane opened by the link. The workspace supplies
+ * a new request for each navigation.
  */
 export function AgentChatInner({
   agentAlias,
   onStatus,
-  takeUrlPrompt,
+  urlRequest,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
-  takeUrlPrompt?: () => string | null;
+  urlRequest?: ChatUrlRequest;
 }) {
   const {
     messages,
@@ -359,13 +361,32 @@ export function AgentChatInner({
   // does not send a box that contains it (see below).
   // The conversation whose composer gets the caret once it can be typed in.
   const [caretPendingFor, setCaretPendingFor] = useState<string | null>(null);
+  const urlProgress = useRef<{ request: ChatUrlRequest; outgoingSession: string | null } | null>(null);
   useEffect(() => {
-    const prompt = takeUrlPrompt?.();
-    if (!prompt) return;
-    prependToComposer(prompt);
-    holdForExplicitSend(draftKey, prompt);
-    setCaretPendingFor(draftKey);
-  }, [takeUrlPrompt, prependToComposer, draftKey]);
+    if (!urlRequest) {
+      urlProgress.current = null;
+      return;
+    }
+    const progress = urlProgress.current;
+    if (progress?.request === urlRequest) {
+      // Wait for the provider to commit the switch before writing any draft.
+      if (progress.outgoingSession === null || progress.outgoingSession === sessionId) return;
+    } else if (urlRequest.fresh && !conversationPerSocket) {
+      // The first hydration resolves whether the gateway stores conversations.
+      if (!hydrated) return;
+      if (startNewSession({ keepRunningTurn: true })) {
+        urlProgress.current = { request: urlRequest, outgoingSession: sessionId };
+        return;
+      }
+    }
+    urlProgress.current = { request: urlRequest, outgoingSession: null };
+    if (urlRequest.prompt) {
+      prependToComposer(urlRequest.prompt);
+      holdForExplicitSend(draftKey, urlRequest.prompt);
+      setCaretPendingFor(draftKey);
+    }
+    urlRequest.finish();
+  }, [urlRequest, conversationPerSocket, hydrated, startNewSession, sessionId, draftKey, prependToComposer]);
 
   // The box grows to the prompt at once, as it does for typed text, so a
   // prompt of several lines is in view even before the conversation loads. A

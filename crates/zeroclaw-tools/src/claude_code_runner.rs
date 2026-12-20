@@ -165,7 +165,7 @@ impl Tool for ClaudeCodeRunnerTool {
         }
 
         // Generate a unique session ID
-        let session_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+        let session_id: String = uuid::Uuid::new_v4().to_string().chars().take(8).collect();
         let session_name = self.session_name(&session_id);
 
         // Build the hook URL for Claude Code to POST events to
@@ -721,7 +721,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn successful_session_runs_ttl_cleanup() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -756,7 +755,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn expired_session_cleanup_propagates_tmux_failure() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
