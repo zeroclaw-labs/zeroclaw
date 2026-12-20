@@ -46,7 +46,6 @@ The unittest parser and verification evidence handling follow the
 
 ## Minimal and full tools
 
-
 To decide between full, minimal and shell-only setups, and what each costs per model call, see [Choosing a tool set](choosing-a-tool-set.md).
 
 Configurations use **full** unless they select minimal: every built-in carried
@@ -275,6 +274,7 @@ to a third-party service under SpecStream's
 [Terms](https://specstream.ai/terms) and
 [Privacy Policy](https://specstream.ai/privacy). It does not change the default
 provider and is not used as an automatic fallback.
+
 ### Autom provider
 
 [Autom](https://autom.dev) is an explicit, opt-in backend for `web_search_tool`

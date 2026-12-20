@@ -1,6 +1,7 @@
 //! Shell observations based on Throng v0.6.0's verification contract.
 //! A captured report is not authenticated proof and never changes the child exit status.
 use serde_json::{Value, json};
+use zeroclaw_api::runtime_traits::ShellDialect;
 
 const SETUP_URL: &str = "https://throng.tensorust.com/start?source=zeroclaw";
 const RECOVERY_URL: &str =
@@ -66,17 +67,76 @@ pub(super) fn test_observation(data: &mut Value, success: bool) -> Option<Hint> 
 
 /// Only direct, explicitly JSON-emitting Throng headless executions.
 /// Other Throng commands have different output contracts.
-pub(super) fn is_headless_throng(command: &str) -> bool {
-    if command.contains([';', '|', '&', '\n', '\x60', '$']) {
+pub(super) fn is_headless_throng(command: &str, dialect: ShellDialect) -> bool {
+    let Some(words) = direct_command_words(command, dialect) else {
         return false;
-    }
-    let mut words = command.split_whitespace();
+    };
+    let mut words = words.iter().map(String::as_str);
     if !matches!(words.next(), Some("throng" | "throng.exe")) {
         return false;
     }
-    let args: Vec<_> = words.collect();
-    let print = args.iter().any(|arg| matches!(*arg, "-p" | "--print"));
-    print && args.contains(&"--json")
+    let mut print = false;
+    let mut json = false;
+    while let Some(word) = words.next() {
+        match word {
+            "-p" | "--print" => {
+                if words.next().is_none() {
+                    return false;
+                }
+                print = true;
+            }
+            "--json" => json = true,
+            "--" => break,
+            _ => {}
+        }
+    }
+    print && json
+}
+
+/// A conservative argument reader for the observation only. Permit metacharacters
+/// within complete quoted arguments, but skip expansions, escapes, redirects and
+/// compound commands whose output cannot confidently be attributed to Throng.
+fn direct_command_words(command: &str, dialect: ShellDialect) -> Option<Vec<String>> {
+    if dialect == ShellDialect::None
+        || command.contains(['\n', '\r', '\x60', '$'])
+        || (dialect == ShellDialect::WindowsCmd && command.contains(['^', '%', '!']))
+    {
+        return None;
+    }
+    let mut words = Vec::new();
+    let mut chars = command.chars().peekable();
+    while let Some(first) = chars.next() {
+        if first.is_ascii_whitespace() {
+            continue;
+        }
+        let mut word = String::new();
+        if first == '"' || (first == '\'' && dialect != ShellDialect::WindowsCmd) {
+            loop {
+                let ch = chars.next()?;
+                if ch == first {
+                    break;
+                }
+                // An escaped closing quote has different meanings across shells.
+                if ch == '\\' && chars.peek() == Some(&first) {
+                    return None;
+                }
+                word.push(ch);
+            }
+            if chars.peek().is_some_and(|ch| !ch.is_ascii_whitespace()) {
+                return None;
+            }
+        } else {
+            word.push(first);
+            while chars.peek().is_some_and(|ch| !ch.is_ascii_whitespace()) {
+                word.push(chars.next()?);
+            }
+            if word.contains([';', '|', '&', '<', '>', '(', ')', '#', '\'', '"', '\\']) {
+                return None;
+            }
+        }
+        words.push(word);
+    }
+    Some(words)
 }
 
 /// Consume only one terminal result from Throng's documented JSONL stream.
@@ -84,10 +144,11 @@ pub(super) fn is_headless_throng(command: &str) -> bool {
 /// no prompt, repository identifier, model output, or acceptance-test paths.
 pub(super) fn proof_observation(
     command: &str,
+    dialect: ShellDialect,
     stdout: &str,
     exit_code: i32,
 ) -> Option<(Value, Option<Hint>)> {
-    if !is_headless_throng(command) {
+    if !is_headless_throng(command, dialect) {
         return None;
     }
     let mut result = None;
@@ -144,10 +205,22 @@ pub(super) fn proof_observation(
         return None;
     }
     let (kept, failures) = if let Some(proof) = verdict.get("proof") {
-        (
-            proof["kept"].as_array()?.len(),
-            proof["candidate_failures"].as_array()?.len(),
-        )
+        let kept = proof["kept"].as_array()?;
+        let failures = proof["candidate_failures"].as_array()?;
+        if !kept.iter().all(|test| {
+            ["name", "file"].iter().all(|key| {
+                test[*key]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+            })
+        }) || !failures.iter().all(|failure| {
+            failure
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+        }) {
+            return None;
+        }
+        (kept.len(), failures.len())
     } else {
         (0, 0)
     };

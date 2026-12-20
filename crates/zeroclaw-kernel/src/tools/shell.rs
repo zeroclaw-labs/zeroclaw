@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::platform::is_android;
+use zeroclaw_api::runtime_traits::ShellDialect;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::ShellTarget;
 
@@ -268,9 +269,8 @@ impl Tool for ShellTool {
         // The policy reads the command in the grammar of the program this
         // runtime will resolve on that `PATH`. Nothing is built until the
         // policy accepts the command.
-        let shell = self
-            .security
-            .command_shell(ShellTarget::of(self.runtime.as_ref(), effective_path));
+        let target = ShellTarget::of(self.runtime.as_ref(), effective_path);
+        let shell = self.security.command_shell(target);
 
         match self
             .security
@@ -394,7 +394,7 @@ impl Tool for ShellTool {
             cmd,
             self.timeout_secs,
             self.security.shell_max_memory_mb,
-            Some(command),
+            Some((command, target.dialect)),
         )
         .await;
 
@@ -447,7 +447,7 @@ async fn capture_shell_command(
     mut cmd: tokio::process::Command,
     timeout_secs: u64,
     memory_mb: u64,
-    command: Option<&str>,
+    command: Option<(&str, ShellDialect)>,
 ) -> ToolResult {
     // A process group alone still inherits the daemon's controlling terminal.
     // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
@@ -527,7 +527,7 @@ async fn capture_shell_command(
                 && !stderr_capture.truncated
                 && stdout.len() <= MAX_OUTPUT_BYTES
                 && stderr.len() <= MAX_OUTPUT_BYTES
-                && let Some(command) = command
+                && let Some((command, dialect)) = command
             {
                 let counts = test_summary(command, &stdout, &stderr);
                 let is_runner_summary = counts.is_some();
@@ -536,7 +536,7 @@ async fn capture_shell_command(
                     Some((data, hint))
                 } else {
                     status.code().and_then(|code| {
-                        throng_verification::proof_observation(command, &stdout, code)
+                        throng_verification::proof_observation(command, dialect, &stdout, code)
                     })
                 };
                 if let Some((data, hint)) = observation {
@@ -964,7 +964,13 @@ mod tests {
     async fn test_summary_reports_empty_or_conflicting_verification_without_changing_exit() {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "printf 'Ran 0 tests in 0.000s\n\nOK\n'"]);
-        let result = capture_shell_command(cmd, 10, 0, Some("python -m unittest discover")).await;
+        let result = capture_shell_command(
+            cmd,
+            10,
+            0,
+            Some(("python -m unittest discover", ShellDialect::Posix)),
+        )
+        .await;
         assert!(result.success);
         let data = result.output.data().unwrap();
         assert_eq!(
@@ -982,7 +988,7 @@ mod tests {
 
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "printf '1 failed in 0.10s\n'"]);
-        let result = capture_shell_command(cmd, 10, 0, Some("pytest")).await;
+        let result = capture_shell_command(cmd, 10, 0, Some(("pytest", ShellDialect::Posix))).await;
         assert!(result.success);
         assert_eq!(
             result.output.data().unwrap()["verification"]["status"],
@@ -1054,7 +1060,7 @@ mod tests {
             "type": "result", "exit_code": exit, "verdict": {
                 "schema": "throng.verdict/1", "exit_code": exit, "outcome": outcome,
                 "evidence": evidence, "applied": true, "gates": [{"name": "proof", "status": status}],
-                "proof": {"kept": [{"file": "private/test_path"}], "candidate_failures": failures}
+                "proof": {"kept": [{"name": "test_proof", "file": "private/test_path"}], "candidate_failures": failures}
             }
         })
     }
@@ -1075,7 +1081,13 @@ mod tests {
                 &response,
                 if verified { "0" } else { "3" },
             ]);
-            let result = capture_shell_command(cmd, 10, 0, Some("throng -p task --json")).await;
+            let result = capture_shell_command(
+                cmd,
+                10,
+                0,
+                Some((r#"throng -p "fix A & B" --json"#, ShellDialect::Posix)),
+            )
+            .await;
             assert_eq!(result.success, verified);
             let proof = &result.output.data().unwrap()["verification"];
             assert_eq!(proof["proof_gate"], if verified { "pass" } else { "fail" });
@@ -1097,15 +1109,27 @@ mod tests {
     fn test_summary_rejects_mismatched_or_nonterminal_throng_verdicts() {
         let proof = proof_verdict_fixture(true).to_string();
         assert!(
-            throng_verification::proof_observation("echo throng -p task --json", &proof, 0)
-                .is_none()
-        );
-        assert!(
-            throng_verification::proof_observation("throng -p task --json", &proof, 3).is_none()
+            throng_verification::proof_observation(
+                "echo throng -p task --json",
+                ShellDialect::Posix,
+                &proof,
+                0,
+            )
+            .is_none()
         );
         assert!(
             throng_verification::proof_observation(
                 "throng -p task --json",
+                ShellDialect::Posix,
+                &proof,
+                3,
+            )
+            .is_none()
+        );
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p task --json",
+                ShellDialect::Posix,
                 &format!("{proof}\n{proof}"),
                 0
             )
@@ -1116,8 +1140,92 @@ mod tests {
         assert!(
             throng_verification::proof_observation(
                 "throng -p task --json",
+                ShellDialect::Posix,
                 &malformed.to_string(),
                 0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_summary_rejects_malformed_throng_proof_entries() {
+        for kept in [
+            json!([null]),
+            json!([{"file": "private/test_path"}]),
+            json!([{"name": 42, "file": "private/test_path"}]),
+        ] {
+            let mut malformed = proof_verdict_fixture(true);
+            malformed["verdict"]["proof"]["kept"] = kept;
+            assert!(
+                throng_verification::proof_observation(
+                    "throng -p task --json",
+                    ShellDialect::Posix,
+                    &malformed.to_string(),
+                    0,
+                )
+                .is_none()
+            );
+        }
+        let mut malformed = proof_verdict_fixture(false);
+        malformed["verdict"]["proof"]["candidate_failures"] = json!([null]);
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p task --json",
+                ShellDialect::Posix,
+                &malformed.to_string(),
+                3,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_summary_distinguishes_quoted_goals_from_shell_operators() {
+        let proof = proof_verdict_fixture(true).to_string();
+        for dialect in [
+            ShellDialect::Posix,
+            ShellDialect::PowerShell,
+            ShellDialect::WindowsCmd,
+        ] {
+            assert!(
+                throng_verification::proof_observation(
+                    r#"throng -p "fix A & B; C | D" --json"#,
+                    dialect,
+                    &proof,
+                    0,
+                )
+                .is_some()
+            );
+            for command in [
+                r#"throng -p "fix A" & B --json"#,
+                r#"throng -p "fix A | B --json"#,
+                r#"throng -p "task --json""#,
+                r#"throng -p "task" --json | cat"#,
+                r#"throng -p "task" --json > other.json"#,
+                r#"throng -p "task $(echo changed)" --json"#,
+            ] {
+                assert!(
+                    throng_verification::proof_observation(command, dialect, &proof, 0).is_none(),
+                    "{command}"
+                );
+            }
+        }
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p 'fix A & B' --json",
+                ShellDialect::Posix,
+                &proof,
+                0,
+            )
+            .is_some()
+        );
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p 'fix A & B' --json",
+                ShellDialect::WindowsCmd,
+                &proof,
+                0,
             )
             .is_none()
         );
@@ -1129,7 +1237,8 @@ mod tests {
         for command in ["pytest", "echo test"] {
             let mut cmd = tokio::process::Command::new("sh");
             cmd.args(["-c", "echo '2 passed in 0.12s'"]);
-            let result = capture_shell_command(cmd, 10, 0, Some(command)).await;
+            let result =
+                capture_shell_command(cmd, 10, 0, Some((command, ShellDialect::Posix))).await;
             assert!(result.success);
             assert_eq!(result.output.as_str(), "2 passed in 0.12s\n");
             let wire = serde_json::to_value(&result.output).unwrap();
@@ -1150,7 +1259,9 @@ mod tests {
             "-c",
             "echo '1 failed, 2 passed, 3 deselected in 0.12s'; exit 1",
         ]);
-        let result = capture_shell_command(cmd, 10, 0, Some("python -m pytest")).await;
+        let result =
+            capture_shell_command(cmd, 10, 0, Some(("python -m pytest", ShellDialect::Posix)))
+                .await;
         assert!(!result.success);
         assert!(result.output.is_empty());
         assert!(result.error.unwrap().contains("1 failed, 2 passed"));
