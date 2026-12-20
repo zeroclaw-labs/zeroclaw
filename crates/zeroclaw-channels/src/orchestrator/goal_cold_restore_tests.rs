@@ -904,7 +904,15 @@ async fn cold_scenario_inner(
             .is_some()
     );
     if let ColdEntry::GoalCapped { cap, oversized } = entry {
-        let cache = expected[expected.len().saturating_sub(cap)..].to_vec();
+        // After the read-only restore, the durable appends go through the
+        // ordinary cache owner. It retains the original marker when the
+        // durable restore did not evict it and there is room for a turn.
+        let mut cache = expected[expected.len().saturating_sub(cap)..].to_vec();
+        let marker_in_cache = !oversized && cap >= 2;
+        if marker_in_cache {
+            cache.remove(0);
+            cache.insert(0, expected[0].clone());
+        }
         assert_eq!(
             serde_json::to_value(context.conversation_histories.lock().unwrap().peek(&key))
                 .unwrap(),
@@ -912,7 +920,7 @@ async fn cold_scenario_inner(
         );
         assert_eq!(
             context.history_crumb_flags.lock().unwrap().peek(&key),
-            Some(&(!oversized && cap >= expected.len()))
+            Some(&marker_in_cache)
         );
         assert_eq!(
             backend.inner.get_session_trim_breadcrumb(&key).unwrap(),
