@@ -76,6 +76,16 @@ pub fn bind<'a>(
     Ok((program, bound))
 }
 
+/// The runtime translates these categories. Never pass input values, paths or
+/// a runtime's raw error chain to the skill caller.
+#[derive(Debug)]
+pub enum PrepareError {
+    Arguments,
+    Policy(zeroclaw_config::policy::CommandRefusal),
+    Runtime,
+    ChangedInvocation,
+}
+
 /// Prepare, but never launch, the exact policy-checked invocation. The caller
 /// must supply the registered, composed `tool_name` (not a call argument), apply
 /// its selected sandbox and supervise the process before execution.
@@ -86,19 +96,21 @@ pub fn prepare(
     input: &Value,
     policy: &zeroclaw_config::policy::SecurityPolicy,
     runtime: &dyn zeroclaw_api::runtime_traits::RuntimeAdapter,
-) -> anyhow::Result<tokio::process::Command> {
-    let (program, args) = bind(template, declared, input).map_err(anyhow::Error::msg)?;
+) -> Result<tokio::process::Command, PrepareError> {
+    let (program, args) = bind(template, declared, input).map_err(|_| PrepareError::Arguments)?;
     let launcher = policy
         .validate_literal_argv(tool_name, program, &args)
-        .map_err(anyhow::Error::msg)?;
-    let cmd = runtime.build_literal_command(&launcher, &args, &policy.workspace_dir)?;
+        .map_err(PrepareError::Policy)?;
+    let cmd = runtime
+        .build_literal_command(&launcher, &args, &policy.workspace_dir)
+        .map_err(|_| PrepareError::Runtime)?;
     let built = cmd.as_std();
-    anyhow::ensure!(
-        built.get_program() == launcher.as_os_str()
-            && built.get_args().eq(args.iter().map(std::ffi::OsStr::new))
-            && built.get_current_dir() == Some(policy.workspace_dir.as_path()),
-        "runtime changed the policy-checked direct invocation"
-    );
+    if built.get_program() != launcher.as_os_str()
+        || !built.get_args().eq(args.iter().map(std::ffi::OsStr::new))
+        || built.get_current_dir() != Some(policy.workspace_dir.as_path())
+    {
+        return Err(PrepareError::ChangedInvocation);
+    }
     Ok(cmd)
 }
 

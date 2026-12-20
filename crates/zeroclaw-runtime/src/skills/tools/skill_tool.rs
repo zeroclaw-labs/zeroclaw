@@ -130,6 +130,27 @@ impl SkillShellTool {
     }
 }
 
+fn literal_command_error(error: zeroclaw_tools::skill_tool::argv::PrepareError) -> anyhow::Error {
+    use zeroclaw_config::policy::CommandRefusal as Denied;
+    use zeroclaw_tools::skill_tool::argv::PrepareError as Error;
+
+    let key = match error {
+        Error::Arguments => "tool-skill-argv-invalid-arguments",
+        Error::Policy(Denied::Executable) => "tool-skill-argv-executable-denied",
+        Error::Policy(Denied::Unresolved) => "tool-skill-argv-unresolved",
+        Error::Policy(Denied::Identity) => "tool-skill-argv-identity",
+        Error::Policy(Denied::DirectInvocation) => "tool-skill-argv-direct-denied",
+        Error::Policy(Denied::Argument) => "tool-skill-argv-argument-denied",
+        Error::Policy(Denied::Path) => "tool-skill-argv-path-denied",
+        Error::Policy(Denied::HighRisk) => "tool-skill-argv-risk-denied",
+        Error::Policy(Denied::HighRiskApproval) => "tool-skill-argv-high-approval",
+        Error::Policy(Denied::MediumRiskApproval) => "tool-skill-argv-medium-approval",
+        Error::Runtime => "tool-skill-argv-build-failed",
+        Error::ChangedInvocation => "tool-skill-argv-changed-invocation",
+    };
+    anyhow::Error::msg(crate::i18n::get_required_cli_string(key))
+}
+
 #[async_trait]
 impl Tool for SkillShellTool {
     fn name(&self) -> &str {
@@ -173,7 +194,8 @@ impl Tool for SkillShellTool {
                     &args,
                     &self.security,
                     self.runtime.as_ref(),
-                )?;
+                )
+                .map_err(literal_command_error)?;
                 if let Some(reason) =
                     crate::tools::runtime_command_error::memory_watchdog_support_error(
                         self.security.shell_max_memory_mb,
@@ -835,11 +857,9 @@ mod tests {
                 assert_eq!(result.output.as_bytes(), text.as_bytes());
             } else {
                 let error = result.unwrap_err();
-                assert!(
-                    error
-                        .to_string()
-                        .contains("Executable not allowed by security policy"),
-                    "{error}"
+                assert_eq!(
+                    error.to_string(),
+                    crate::i18n::get_required_cli_string("tool-skill-argv-executable-denied")
                 );
                 assert!(!marker.try_exists().unwrap());
             }

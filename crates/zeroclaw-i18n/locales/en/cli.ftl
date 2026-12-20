@@ -1861,6 +1861,18 @@ sop-rpc-policy-missing = SOP approval policy '{$name}' is not configured.
 sop-rpc-policy-unavailable = The parked SOP policy is unavailable: {$reason}.
 
 # ── Runtime command construction — shell and skill shell tools ──
+tool-skill-argv-invalid-arguments = Supply one string for each declared skill argument, with no extra arguments or NUL characters.
+tool-skill-argv-executable-denied = Executable not allowed by security policy. Check the executable grant for this skill tool.
+tool-skill-argv-unresolved = The granted executable could not be resolved.
+tool-skill-argv-identity = The resolved executable does not match the granted launcher.
+tool-skill-argv-direct-denied = Security policy does not permit direct invocation of this executable.
+tool-skill-argv-argument-denied = Security policy blocked a skill argument.
+tool-skill-argv-path-denied = Security policy blocked a path in a skill argument.
+tool-skill-argv-risk-denied = Security policy blocks this high-risk command.
+tool-skill-argv-high-approval = This high-risk command requires explicit approval from an operator.
+tool-skill-argv-medium-approval = This medium-risk command requires explicit approval from an operator.
+tool-skill-argv-build-failed = The runtime could not prepare the direct skill command.
+tool-skill-argv-changed-invocation = The runtime changed the approved command, arguments or working directory. The skill was not started.
 tool-skill-argv-no-sandbox-context = Direct skill execution requires the selected sandbox or an explicit no-sandbox policy.
 tool-runtime-command-build-failed = Failed to build runtime command: {$error}
 tool-runtime-command-wait-failed = Failed to wait for runtime command: {$error}

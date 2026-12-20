@@ -116,6 +116,7 @@ mod unix {
     use std::process::Command;
     use std::sync::Arc;
     use zeroclaw_api::tool::Tool;
+    use zeroclaw_runtime::i18n::get_required_cli_string;
     use zeroclaw_runtime::platform::{NativeRuntime, RuntimeAdapter, ShellDialect};
     use zeroclaw_runtime::security::SecurityPolicy;
     use zeroclaw_runtime::skills::skills_to_tools_with_context_and_runtime;
@@ -227,6 +228,62 @@ mod unix {
     }
 
     #[tokio::test]
+    async fn registered_argv_refusals_use_the_disk_locale_and_fall_back_per_key() {
+        const PROBE: &str = "ZC_ARGV_LOCALE_TEST_CHILD";
+        if std::env::var_os(PROBE).is_none() {
+            // Locale selection is cached process-wide. Use a fresh process so the
+            // other registry tests and the operator's config are never modified.
+            let root = tempfile::tempdir().unwrap();
+            let locale = root.path().join("data/ftl/fi");
+            fs::create_dir_all(&locale).unwrap();
+            fs::write(root.path().join("config.toml"), "locale = 'fi'\n").unwrap();
+            fs::write(
+                locale.join("cli.ftl"),
+                concat!(
+                    "tool-skill-argv-executable-denied = Ei oikeutta.\n",
+                    "tool-skill-argv-invalid-arguments = Tarkista argumentit.\n",
+                ),
+            )
+            .unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .env("ZEROCLAW_CONFIG_DIR", root.path())
+                .env(PROBE, "1")
+                .args([
+                    "--exact",
+                    "unix::registered_argv_refusals_use_the_disk_locale_and_fall_back_per_key",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let argv = template(&recorder(root.path(), "recorder"));
+        let mut policy = native_policy(root.path(), &argv[0]);
+        policy.skill_executable_grants.clear();
+        let tools = assemble("shell", &argv, policy, Arc::new(NativeRuntime::new()));
+        let err = tools[0].execute(input()).await.unwrap_err();
+        assert_eq!(err.to_string(), "Ei oikeutta.");
+        let err = tools[0].execute(json!({})).await.unwrap_err();
+        assert_eq!(err.to_string(), "Tarkista argumentit.");
+        let missing = template(&root.path().join("missing-recorder"));
+        let error = registered(root.path(), "shell", &missing)
+            .execute(input())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The granted executable could not be resolved."
+        );
+        assert!(!root.path().join("called").try_exists().unwrap());
+    }
+
+    #[tokio::test]
     async fn denied_executable_never_starts() {
         for kind in ["shell", "script"] {
             let root = tempfile::tempdir().unwrap();
@@ -246,11 +303,9 @@ mod unix {
                 .execute(input())
                 .await
                 .expect_err("denied executable must not run");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Executable not allowed by security policy"),
-                "{error}"
+            assert_eq!(
+                error.to_string(),
+                get_required_cli_string("tool-skill-argv-executable-denied")
             );
             assert!(!marker.try_exists().unwrap(), "denied recorder started");
 
@@ -296,9 +351,9 @@ mod unix {
             .execute(json!({"text":"commit","label":""}))
             .await
             .expect_err("operation requires approval");
-        assert!(
-            error.to_string().contains("requires explicit approval"),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            get_required_cli_string("tool-skill-argv-medium-approval")
         );
         assert!(!root.path().join("called").try_exists().unwrap());
     }
@@ -358,14 +413,18 @@ mod unix {
         let argv = vec![executable.to_str().unwrap().to_owned(), "{{text}}".into()];
         let tool = registered(root.path(), "shell", &argv);
         let call = |text| json!({"text":text,"label":""});
-        for blocked in [
-            "config",
-            "../outside-fixture",
-            "--file=../outside-fixture",
-            "-C../outside-fixture",
+        for (blocked, key) in [
+            ("config", "tool-skill-argv-argument-denied"),
+            // A bare first argument is checked as a Git subcommand before path checks.
+            ("../outside-fixture", "tool-skill-argv-argument-denied"),
+            ("--file=../outside-fixture", "tool-skill-argv-path-denied"),
+            ("-C../outside-fixture", "tool-skill-argv-path-denied"),
         ] {
-            let result = tool.execute(call(blocked)).await;
-            assert!(!result.is_ok_and(|out| out.success), "allowed: {blocked}");
+            let error = tool
+                .execute(call(blocked))
+                .await
+                .expect_err("blocked skill argument");
+            assert_eq!(error.to_string(), get_required_cli_string(key), "{blocked}");
             assert!(!root.path().join("called").exists());
         }
         let control = tool.execute(call("status")).await.unwrap();

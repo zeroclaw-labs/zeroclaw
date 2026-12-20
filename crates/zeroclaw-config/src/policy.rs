@@ -12,6 +12,30 @@ use zeroclaw_api::runtime_traits::ShellDialect;
 // Re-export from zeroclaw-config.
 pub use crate::autonomy::AutonomyLevel;
 
+/// Structured refusals let skill callers localize policy failures without
+/// matching English diagnostics or exposing the launcher path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CommandRefusal {
+    #[error("Executable not allowed by security policy")]
+    Executable,
+    #[error("Granted executable could not be resolved")]
+    Unresolved,
+    #[error("Direct executable identity differs after resolution")]
+    Identity,
+    #[error("Direct invocation not permitted for this executable")]
+    DirectInvocation,
+    #[error("Argument blocked by security policy")]
+    Argument,
+    #[error("Path blocked by security policy")]
+    Path,
+    #[error("Command blocked: high-risk command is disallowed by policy")]
+    HighRisk,
+    #[error("Command requires explicit approval from an operator (high-risk operation)")]
+    HighRiskApproval,
+    #[error("Command requires explicit approval from an operator (medium-risk operation)")]
+    MediumRiskApproval,
+}
+
 /// Risk score for shell command execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandRiskLevel {
@@ -5156,22 +5180,20 @@ impl SecurityPolicy {
         let risk = self.command_risk_level_for_grammar(command, shell);
 
         self.authorize_command_risk(risk, approved)
+            .map_err(|reason| reason.to_string())
     }
 
     fn authorize_command_risk(
         &self,
         risk: CommandRiskLevel,
         approved: bool,
-    ) -> Result<CommandRiskLevel, String> {
+    ) -> Result<CommandRiskLevel, CommandRefusal> {
         if risk == CommandRiskLevel::High {
             if self.block_high_risk_commands {
-                return Err("Command blocked: high-risk command is disallowed by policy".into());
+                return Err(CommandRefusal::HighRisk);
             }
             if self.autonomy == AutonomyLevel::Supervised && !approved {
-                return Err(
-                    "Command requires explicit approval from an operator (high-risk operation)"
-                        .into(),
-                );
+                return Err(CommandRefusal::HighRiskApproval);
             }
         }
 
@@ -5180,10 +5202,7 @@ impl SecurityPolicy {
             && self.require_approval_for_medium_risk
             && !approved
         {
-            return Err(
-                "Command requires explicit approval from an operator (medium-risk operation)"
-                    .into(),
-            );
+            return Err(CommandRefusal::MediumRiskApproval);
         }
 
         Ok(risk)

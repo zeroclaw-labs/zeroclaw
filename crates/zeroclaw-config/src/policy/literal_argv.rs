@@ -18,12 +18,14 @@ impl SecurityPolicy {
         tool_name: &str,
         program: &str,
         args: &[String],
-    ) -> Result<PathBuf, String> {
-        const DENIED: &str = "Executable not allowed by security policy";
+    ) -> Result<PathBuf, CommandRefusal> {
         if !cfg!(unix) || self.autonomy == AutonomyLevel::ReadOnly {
-            return Err(DENIED.into());
+            return Err(CommandRefusal::Executable);
         }
-        let launcher = self.skill_executable_grants.get(tool_name).ok_or(DENIED)?;
+        let launcher = self
+            .skill_executable_grants
+            .get(tool_name)
+            .ok_or(CommandRefusal::Executable)?;
         let declared = Path::new(program);
         let matches = if declared.is_absolute() {
             declared.as_os_str() == launcher.as_os_str()
@@ -34,29 +36,29 @@ impl SecurityPolicy {
                 && launcher.file_name() == Some(declared.as_os_str())
         };
         if !launcher.is_absolute() || !matches {
-            return Err(DENIED.into());
+            return Err(CommandRefusal::Executable);
         }
 
         let resolved = crate::platform::resolve_executable_with_path(
             launcher.as_os_str(),
             std::iter::empty::<&Path>(),
         )
-        .map_err(|e| format!("Granted executable could not be resolved: {e}"))?;
+        .map_err(|_| CommandRefusal::Unresolved)?;
         let installed = launcher
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or(DENIED)?;
+            .ok_or(CommandRefusal::Executable)?;
         let target = resolved
             .file_name()
             .and_then(|s| s.to_str())
-            .ok_or(DENIED)?;
+            .ok_or(CommandRefusal::Executable)?;
         // Versioned installs may end in either <name>-<version> or just
         // <version>. Do not silently accept an unrelated multicall alias.
         if installed != target && !is_version_target(installed, target) {
-            return Err("Direct executable identity differs after resolution".into());
+            return Err(CommandRefusal::Identity);
         }
         if args.iter().any(|arg| arg.contains('\0')) {
-            return Err("NUL in direct argument".into());
+            return Err(CommandRefusal::Argument);
         }
         let lower = args
             .iter()
@@ -79,7 +81,7 @@ impl SecurityPolicy {
                     && (arg.split_once('=').is_some_and(|(_, value)| check(value))
                         || attached_short_option_value(arg).is_some_and(check)))
             {
-                return Err("Path blocked by security policy".into());
+                return Err(CommandRefusal::Path);
             }
         }
         Ok(resolved)
@@ -90,7 +92,7 @@ impl SecurityPolicy {
         base: &str,
         args: &[String],
         lower: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<(), CommandRefusal> {
         // An interpreter or launcher could treat a literal operand as another
         // program. A shell-backed skill is not a grant to do that with argv.
         if matches!(
@@ -115,10 +117,10 @@ impl SecurityPolicy {
                 | "sudo"
                 | "su"
         ) {
-            return Err("Direct invocation not permitted for this executable".into());
+            return Err(CommandRefusal::DirectInvocation);
         }
         if !self.is_args_safe(base, lower, args) {
-            return Err("Argument blocked by security policy".into());
+            return Err(CommandRefusal::Argument);
         }
         // Shell syntax is not present. Only executable/argument based risk
         // applies. No implicit approval, including for direct or nested calls.
@@ -181,20 +183,17 @@ mod tests {
         let check =
             |p: &SecurityPolicy, arg: &str| p.validate_literal_argv(TOOL, name, &[arg.into()]);
         assert!(check(&policy, "status").is_ok());
-        assert!(
-            check(&policy, "config")
-                .unwrap_err()
-                .contains("Argument blocked")
+        assert_eq!(
+            check(&policy, "config").unwrap_err(),
+            CommandRefusal::Argument
         );
-        assert!(
-            check(&policy, "--file=../outside")
-                .unwrap_err()
-                .contains("Path blocked")
+        assert_eq!(
+            check(&policy, "--file=../outside").unwrap_err(),
+            CommandRefusal::Path
         );
-        assert!(
-            check(&policy, "commit")
-                .unwrap_err()
-                .contains("requires explicit approval")
+        assert_eq!(
+            check(&policy, "commit").unwrap_err(),
+            CommandRefusal::MediumRiskApproval
         );
         policy.autonomy = AutonomyLevel::ReadOnly;
         assert!(check(&policy, "status").is_err());
@@ -230,21 +229,21 @@ mod tests {
                     .unwrap(),
                 target.canonicalize().unwrap()
             );
-            assert!(
+            assert_eq!(
                 policy
                     .validate_literal_argv(TOOL, name, &["-m".into()])
-                    .unwrap_err()
-                    .contains("Argument blocked")
+                    .unwrap_err(),
+                CommandRefusal::Argument
             );
         }
         let renamed = links.join("reporter");
         symlink(&target, &renamed).unwrap();
         policy.skill_executable_grants.insert(TOOL.into(), renamed);
-        assert!(
+        assert_eq!(
             policy
                 .validate_literal_argv(TOOL, "reporter", &[])
-                .unwrap_err()
-                .contains("identity differs")
+                .unwrap_err(),
+            CommandRefusal::Identity
         );
     }
 
@@ -254,19 +253,15 @@ mod tests {
         let (mut policy, _) = fixture(dir.path(), "curl");
         policy.allowed_commands = vec!["curl".into()];
         policy.autonomy = AutonomyLevel::Full;
-        assert!(
-            policy
-                .validate_literal_argv(TOOL, "curl", &[])
-                .unwrap_err()
-                .contains("high-risk command is disallowed")
+        assert_eq!(
+            policy.validate_literal_argv(TOOL, "curl", &[]).unwrap_err(),
+            CommandRefusal::HighRisk
         );
         policy.block_high_risk_commands = false;
         policy.autonomy = AutonomyLevel::Supervised;
-        assert!(
-            policy
-                .validate_literal_argv(TOOL, "curl", &[])
-                .unwrap_err()
-                .contains("requires explicit approval")
+        assert_eq!(
+            policy.validate_literal_argv(TOOL, "curl", &[]).unwrap_err(),
+            CommandRefusal::HighRiskApproval
         );
     }
 
