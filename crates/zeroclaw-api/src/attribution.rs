@@ -353,6 +353,7 @@ pub enum TranscriptionProviderKind {
     Groq,
     AssemblyAi,
     Google,
+    Custom,
     Plugin,
 }
 
@@ -381,7 +382,6 @@ pub enum MemoryKind {
     Qdrant,
     Postgres,
     Mariadb,
-    Lucid,
     None,
     Plugin,
 }

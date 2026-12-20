@@ -78,11 +78,20 @@ pub struct GiteaComment {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub issue_url: String,
+    #[serde(default)]
+    pub pull_request_url: String,
 }
 
 impl GiteaComment {
+    /// PR conversation comments carry an empty `issue_url` and set `pull_request_url` instead.
     pub fn issue_number(&self) -> Option<u64> {
-        self.issue_url.rsplit('/').next()?.parse().ok()
+        [&self.issue_url, &self.pull_request_url]
+            .into_iter()
+            .find(|url| !url.is_empty())?
+            .rsplit('/')
+            .next()?
+            .parse()
+            .ok()
     }
 }
 
