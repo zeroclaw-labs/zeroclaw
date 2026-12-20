@@ -27950,7 +27950,7 @@ api_key = "anthropic-key"
         let retained = &durable[usize::from(trim_prior_turn)..];
         let rounds = if fail_after_set { 1 } else { 2 };
         assert_eq!(retained.len(), 2 + 2 * rounds);
-        for exchange in retained[1..1 + 2 * rounds].chunks_exact(2) {
+        for exchange in retained[1..1 + 2 * rounds].as_chunks::<2>().0 {
             assert_eq!(exchange[0].role, "assistant");
             assert_eq!(exchange[1].role, "user");
             assert!(exchange[1].content.starts_with("[Tool results]"));
