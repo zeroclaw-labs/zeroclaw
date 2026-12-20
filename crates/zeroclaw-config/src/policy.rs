@@ -1,6 +1,8 @@
 use anyhow::Context as _;
 use parking_lot::Mutex;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroclaw_api::runtime_traits::ShellDialect;
@@ -352,6 +354,9 @@ pub struct SecurityPolicy {
     pub block_high_risk_commands: bool,
     pub shell_env_passthrough: Vec<String>,
     pub shell_timeout_secs: u64,
+    /// Native subprocess resident-memory threshold in MiB; zero disables it.
+    /// Carried from the runtime profile alongside the shell timeout.
+    pub shell_max_memory_mb: u64,
     /// Tool name allowlist. `None` is unrestricted (default for agents
     /// without an explicit `risk_profile.allowed_tools` setting).
     /// `Some(vec![])` denies every tool. `Some(list)` admits only the
@@ -410,7 +415,13 @@ impl SecurityPolicy {
 /// Default allowed commands for Unix platforms.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn default_allowed_commands() -> Vec<String> {
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            unused_mut,
+            reason = "only the Linux build pushes `free` onto the list"
+        )
+    )]
     let mut cmds = vec![
         "git".into(),
         "npm".into(),
@@ -522,6 +533,14 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         "~/.gem".into(),
         "~/.terraform.d".into(),
         "~/.azure".into(),
+        "~/.zshenv".into(),
+        "~/.zprofile".into(),
+        "~/.zshrc".into(),
+        "~/.zlogin".into(),
+        "~/.bash_profile".into(),
+        "~/.bashrc".into(),
+        "~/.bash_login".into(),
+        "~/.profile".into(),
         "~/.zsh_history".into(),
         "~/.bash_history".into(),
     ]
@@ -584,7 +603,20 @@ pub(crate) fn windows_default_forbidden_paths_with(
     // Portable Unix-style homes that also exist under the Windows user profile.
     // Keep ~/.gnupg and ~/.config: operators may still store credentials there
     // (WSL/Git Bash layouts, relocated tools) even when AppData roots are set.
-    for homeish in ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config"] {
+    for homeish in [
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.config",
+        "~/.zshenv",
+        "~/.zprofile",
+        "~/.zshrc",
+        "~/.zlogin",
+        "~/.bash_profile",
+        "~/.bashrc",
+        "~/.bash_login",
+        "~/.profile",
+    ] {
         push_unique(&mut paths, homeish.into());
     }
 
@@ -793,6 +825,8 @@ pub enum EscalationViolation {
     /// ceiling. The shell budget is a runaway-process guard; raising
     /// it on the child side defeats the parent's intent.
     ShellTimeoutExceeded { child: u64, parent: u64 },
+    /// Child raises or disables an enabled subprocess memory threshold.
+    ShellMemoryExceeded { child: u64, parent: u64 },
     /// Child flips `block_high_risk_commands` from `true` (parent) to
     /// `false`, opening the high-risk command surface the parent
     /// closed.
@@ -849,6 +883,10 @@ impl std::fmt::Display for EscalationViolation {
                 f,
                 "subagent shell_timeout_secs={child} exceeds parent's {parent}"
             ),
+            Self::ShellMemoryExceeded { child, parent } => write!(
+                f,
+                "subagent shell_max_memory_mb={child} raises or disables parent's {parent} MiB threshold"
+            ),
             Self::BlockHighRiskCommandsDisabledByChild => write!(
                 f,
                 "subagent attempts to set block_high_risk_commands=false but the parent enforces it"
@@ -884,6 +922,7 @@ impl Default for SecurityPolicy {
             block_high_risk_commands: true,
             shell_env_passthrough: vec![],
             shell_timeout_secs: 60,
+            shell_max_memory_mb: 0,
             allowed_tools: None,
             excluded_tools: None,
             auto_approve: vec![],
@@ -1615,7 +1654,7 @@ fn open_backtick_frame(
 /// ends the delimiter word. The backslash removal done while cutting is not
 /// modeled, so a delimiter with a backslash or backtick there is unproven.
 fn read_heredoc_delimiter(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    chars: &mut std::iter::Peekable<impl Iterator<Item = char>>,
     current: &mut String,
     backslash_is_literal: bool,
     in_backtick: bool,
@@ -1954,10 +1993,21 @@ fn split_unquoted_segments_checked(
     command: &str,
     shell: impl Into<ShellGrammar>,
 ) -> Result<Vec<String>, UnreadableHeredoc> {
-    let shell = shell.into();
-    let (mut segments, balanced) = scan_unquoted_segments(command, shell, true)?;
+    split_unquoted_segments_with_heredocs(command, shell.into(), None)
+}
+
+fn split_unquoted_segments_with_heredocs(
+    command: &str,
+    shell: ShellGrammar,
+    mut strict_heredocs: Option<&mut StrictHeredocScan>,
+) -> Result<Vec<String>, UnreadableHeredoc> {
+    let (mut segments, balanced) =
+        scan_unquoted_segments(command, shell, true, strict_heredocs.as_deref_mut())?;
     if !balanced {
-        let (flat, _) = scan_unquoted_segments(command, shell, false)?;
+        if let Some(scan) = strict_heredocs {
+            scan.quoted_bodies.clear();
+        }
+        let (flat, _) = scan_unquoted_segments(command, shell, false, None)?;
         segments.extend(flat);
     }
     Ok(segments)
@@ -1973,6 +2023,178 @@ fn split_unquoted_segments(command: &str, shell: impl Into<ShellGrammar>) -> Vec
     split_unquoted_segments_checked(command, shell).unwrap_or_default()
 }
 
+#[derive(Default)]
+struct StrictHeredocScan {
+    quoted_openers: Vec<(usize, String)>,
+    quoted_count: usize,
+    quoted_bodies: Vec<Range<usize>>,
+    requires_raw_body_checks: bool,
+}
+
+impl StrictHeredocScan {
+    fn record_body(&mut self, body: Range<usize>, terminator: &[u8]) {
+        // The retained terminator must not change the raw check's quote state.
+        if terminator
+            .iter()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+        {
+            self.quoted_bodies.push(body);
+        }
+    }
+
+    fn command_for_raw_checks(
+        &self,
+        command: &str,
+        segments: &[String],
+    ) -> Result<Option<String>, ()> {
+        let mut data_only = true;
+        for (index, opener) in &self.quoted_openers {
+            let Some(segment) = segments
+                .get(*index)
+                .filter(|segment| segment.starts_with(opener))
+            else {
+                data_only = false;
+                continue;
+            };
+            let normalized = normalized_shell_command(segment, ShellDialect::Posix);
+            let Some((executable, args)) = normalized.words.split_first() else {
+                data_only = false;
+                continue;
+            };
+            if heredoc_interpreter_runs_stdin(executable, args) {
+                return Err(());
+            }
+            // A literal body is still executable input to some programs.
+            // Only omit it for known data consumers, not arbitrary allowlist entries.
+            data_only &= match executable.as_str() {
+                "cat" | "patch" => true,
+                "git" => {
+                    git_effective_subcommand_index(args).is_some_and(|index| args[index] == "apply")
+                        && !args.iter().any(|arg| {
+                            git_arg_is_long_option_or_abbreviation(arg, "--unsafe-paths")
+                        })
+                }
+                _ => false,
+            };
+        }
+        if !data_only
+            || self.requires_raw_body_checks
+            || self.quoted_bodies.is_empty()
+            || self.quoted_bodies.len() != self.quoted_count
+        {
+            return Ok(None);
+        }
+
+        let mut syntax = String::new();
+        let mut start = 0;
+        for body in &self.quoted_bodies {
+            syntax.push_str(&command[start..body.start]);
+            start = body.end;
+        }
+        syntax.push_str(&command[start..]);
+        // A pipeline can forward the body to an executable that treats it as code.
+        Ok((!syntax.contains('|')).then_some(syntax))
+    }
+}
+
+fn heredoc_interpreter_runs_stdin(executable: &str, args: &[String]) -> bool {
+    let base = command_basename_for_shell(executable, ShellDialect::Posix);
+    if !matches!(
+        base,
+        "python" | "python3" | "node" | "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "fish"
+    ) {
+        return false;
+    }
+    let shell = matches!(base, "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh");
+    let is_stdin = |operand: &str| matches!(operand, "" | "-" | "/dev/stdin");
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().is_none_or(is_stdin);
+        }
+        if is_stdin(arg) {
+            return true;
+        }
+        if !arg.starts_with('-') && !(shell && arg.starts_with('+')) {
+            return false;
+        }
+        match interpreter_option_takes_value(base, arg) {
+            Some(false) => {}
+            Some(true) if args.next().is_some() => {}
+            // An option can force stdin, or consume what looks like a script.
+            _ => return true,
+        }
+    }
+    true
+}
+
+fn interpreter_option_takes_value(base: &str, arg: &str) -> Option<bool> {
+    let (option, inline_value) = arg
+        .split_once('=')
+        .map_or((arg, false), |(name, _)| (name, true));
+    match base {
+        "python" | "python3" if option == "--check-hash-based-pycs" => Some(!inline_value),
+        "python" | "python3" => {
+            let mut flags = arg.strip_prefix('-')?.bytes().peekable();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    b'W' | b'X' | b'Q' => return Some(flags.peek().is_none()),
+                    b'b' | b'B' | b'd' | b'E' | b'I' | b'O' | b'P' | b'q' | b's' | b'S' | b'u'
+                    | b'v' | b'x' => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
+        "node" => match option {
+            "-r"
+            | "--require"
+            | "--import"
+            | "-C"
+            | "--conditions"
+            | "--loader"
+            | "--experimental-loader"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--input-type"
+            | "--max-old-space-size" => Some(!inline_value),
+            "--trace-warnings"
+            | "--no-warnings"
+            | "--trace-deprecation"
+            | "--no-deprecation"
+            | "--enable-source-maps"
+            | "--experimental-vm-modules"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--check" => Some(false),
+            _ => None,
+        },
+        "fish" => match option {
+            "--no-config" | "-N" | "--login" | "-l" | "--no-execute" | "-n" => Some(false),
+            "--debug" | "-d" | "--debug-output" | "-o" | "--profile" | "-p" => Some(!inline_value),
+            _ => None,
+        },
+        _ if base == "bash" && matches!(option, "--init-file" | "--rcfile") => Some(!inline_value),
+        _ if base == "bash" && matches!(arg, "--noprofile" | "--norc" | "--posix" | "--login") => {
+            Some(false)
+        }
+        _ => {
+            let mut flags = arg.strip_prefix(['-', '+'])?.bytes().peekable();
+            flags.peek()?;
+            while let Some(flag) = flags.next() {
+                match flag {
+                    b'o' if flags.peek().is_none() => return Some(true),
+                    b'O' if base == "bash" && flags.peek().is_none() => return Some(true),
+                    b'a' | b'e' | b'f' | b'h' | b'l' | b'm' | b'n' | b't' | b'u' | b'v' | b'x'
+                    | b'C' => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
+    }
+}
+
 /// One pass of [`split_unquoted_segments_checked`]. `model_substitutions`
 /// enables the POSIX substitution, subshell, `case`, and comment model. The
 /// returned flag is `false` when that model ended unbalanced.
@@ -1980,6 +2202,7 @@ fn scan_unquoted_segments(
     command: &str,
     shell: ShellGrammar,
     model_substitutions: bool,
+    mut strict_heredocs: Option<&mut StrictHeredocScan>,
 ) -> Result<(Vec<String>, bool), UnreadableHeredoc> {
     let dialect = shell.dialect;
     let mut segments = Vec::new();
@@ -2033,7 +2256,15 @@ fn scan_unquoted_segments(
     // Backslash state for finding a backtick's closer, which ignores quotes,
     // comments, and heredoc bodies (see the backtick check below).
     let mut backtick_escaped = false;
-    let mut chars = command.chars().peekable();
+    let byte_index = Cell::new(0);
+    let mut quoted_body_start = None;
+    let mut chars = command
+        .char_indices()
+        .map(|(index, ch)| {
+            byte_index.set(index);
+            ch
+        })
+        .peekable();
 
     while let Some(ch) = chars.next() {
         let opener = last_syntax_char.take();
@@ -2182,6 +2413,9 @@ fn scan_unquoted_segments(
                         }
                         continue;
                     }
+                    if strict_heredocs.is_some() && !joins_lines && frames.is_empty() {
+                        quoted_body_start.get_or_insert(byte_index.get());
+                    }
                     if ch == '\n' {
                         // `<<-` removes leading tabs before the comparison, and
                         // nothing else. A tab-only line is therefore the blank
@@ -2237,6 +2471,16 @@ fn scan_unquoted_segments(
                         }
                         let ends = bash_ends;
                         if ends {
+                            if let (Some(scan), Some(start), Some(terminator)) = (
+                                strict_heredocs.as_deref_mut(),
+                                quoted_body_start.take(),
+                                delim,
+                            ) {
+                                scan.record_body(
+                                    start..byte_index.get() - physical.len(),
+                                    terminator,
+                                );
+                            }
                             // Terminator line reached. Start the next queued
                             // heredoc body from the same command line, if any.
                             heredoc_delimiter = pending_heredocs.pop_front();
@@ -2376,7 +2620,41 @@ fn scan_unquoted_segments(
                                 ) {
                                     // A proven one-line delimiter. Its body is
                                     // data, so it is safe to skip.
-                                    Some(Ok(delimiter)) => pending_heredocs.push_back(delimiter),
+                                    Some(Ok(delimiter)) => {
+                                        if let Some(scan) = strict_heredocs.as_deref_mut() {
+                                            if delimiter.joins_lines || !frames.is_empty() {
+                                                scan.requires_raw_body_checks = true;
+                                            } else {
+                                                // Shell word boundaries are narrower than
+                                                // Rust's Unicode whitespace.
+                                                scan.requires_raw_body_checks |=
+                                                    chars.peek().is_some_and(|ch| {
+                                                        !matches!(
+                                                            ch,
+                                                            ' ' | '\t'
+                                                                | '\n'
+                                                                | ';'
+                                                                | '|'
+                                                                | '&'
+                                                                | '<'
+                                                                | '>'
+                                                        )
+                                                    });
+                                                scan.quoted_count += 1;
+                                                if scan
+                                                    .quoted_openers
+                                                    .last()
+                                                    .is_none_or(|(idx, _)| *idx != segments.len())
+                                                {
+                                                    scan.quoted_openers.push((
+                                                        segments.len(),
+                                                        current.trim_start().into(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        pending_heredocs.push_back(delimiter);
+                                    }
                                     // The opener is a heredoc, but its delimiter
                                     // uses syntax this scanner cannot prove
                                     // (`$"..."`, an unclosed quote, a newline
@@ -2540,6 +2818,24 @@ fn scan_unquoted_segments(
     while let Some(frame) = pop_segment_frame(&mut frames, &mut segments) {
         if let Some(mut resume) = frame.resume {
             push_segment(&mut segments, &mut resume);
+        }
+    }
+
+    if let (Some(scan), Some(start), Some(delimiter)) = (
+        strict_heredocs,
+        quoted_body_start,
+        heredoc_delimiter.as_ref(),
+    ) {
+        let final_line = if delimiter.strip_tabs {
+            heredoc_line_buf.trim_start_matches('\t')
+        } else {
+            &heredoc_line_buf
+        };
+        if delimiter.terminator.as_deref() == Some(final_line.as_bytes()) {
+            scan.record_body(
+                start..command.len() - heredoc_line_buf.len(),
+                final_line.as_bytes(),
+            );
         }
     }
 
@@ -4135,6 +4431,29 @@ fn split_powershell_pipeline_syntax(command: &str) -> Option<Vec<String>> {
                     segments.push(segment.to_string());
                     current.clear();
                 }
+                // PowerShell also ends a token at vertical tab, form feed, NEL,
+                // and every Unicode space, line, or paragraph separator, and it
+                // reads U+2018-U+201B as single quotes and U+201C-U+201E as
+                // double quotes. This grammar and the checks after it only know
+                // ASCII spaces, tabs, and quotes, so they would disagree with
+                // PowerShell about where a token starts. Fail closed.
+                ch if ch.is_whitespace() || ('\u{2018}'..='\u{201e}').contains(&ch) => {
+                    return None;
+                }
+                // `@` starts splatting, an array subexpression, a hashtable, or
+                // a here-string only where PowerShell starts a token: at the
+                // start of an argument, after a `-Name:` parameter, after a `,`
+                // array separator, or after a `$name.member` read. Inside a bare
+                // argument it is literal text (`user@example.com`); a following
+                // `(`, `{`, or quote is still rejected by its own arm or the
+                // mixed-token check.
+                '@' if token_has_bare
+                    && !token_body.ends_with([',', ':'])
+                    && !token_body.contains('$') =>
+                {
+                    token_body.push(ch);
+                    current.push(ch);
+                }
                 // These characters introduce expressions, statements,
                 // redirection, splatting, or alternate invocation forms.
                 ';' | '\r' | '\n' | '&' | '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' | '@' => {
@@ -4807,7 +5126,7 @@ impl SecurityPolicy {
             }
             if self.autonomy == AutonomyLevel::Supervised && !approved {
                 return Err(
-                    "Command requires explicit approval (approved=true): high-risk operation"
+                    "Command requires explicit approval from an operator (high-risk operation)"
                         .into(),
                 );
             }
@@ -4819,7 +5138,8 @@ impl SecurityPolicy {
             && !approved
         {
             return Err(
-                "Command requires explicit approval (approved=true): medium-risk operation".into(),
+                "Command requires explicit approval from an operator (medium-risk operation)"
+                    .into(),
             );
         }
 
@@ -5035,6 +5355,20 @@ impl SecurityPolicy {
             return split_unquoted_segments_checked(command, shell).is_ok();
         }
 
+        // A failed split is not proof that every command segment was allowed.
+        let mut heredocs = StrictHeredocScan::default();
+        let Ok(segments) = split_unquoted_segments_with_heredocs(
+            command,
+            shell,
+            (dialect == ShellDialect::Posix).then_some(&mut heredocs),
+        ) else {
+            return false;
+        };
+        let Ok(syntax) = heredocs.command_for_raw_checks(command, &segments) else {
+            return false;
+        };
+        let command = syntax.as_deref().unwrap_or(command);
+
         if command.contains('`')
             || contains_unquoted_shell_variable_expansion(command)
             || contains_unmodeled_shell_word_expansion(command, dialect)
@@ -5087,12 +5421,6 @@ impl SecurityPolicy {
             return false;
         }
 
-        // Split on unquoted command separators and validate each sub-command.
-        // An unreadable heredoc yields no segments, which must not read as
-        // "every segment is allowed".
-        let Ok(segments) = split_unquoted_segments_checked(command, shell) else {
-            return false;
-        };
         for segment in &segments {
             let normalized = normalized_shell_command(segment, dialect);
             if normalized.has_ambiguous_redirection || normalized.has_leading_env_assignment {
@@ -6253,6 +6581,15 @@ impl SecurityPolicy {
                 parent: parent.shell_timeout_secs,
             });
         }
+        if parent.shell_max_memory_mb > 0
+            && (self.shell_max_memory_mb == 0
+                || self.shell_max_memory_mb > parent.shell_max_memory_mb)
+        {
+            return Err(EscalationViolation::ShellMemoryExceeded {
+                child: self.shell_max_memory_mb,
+                parent: parent.shell_max_memory_mb,
+            });
+        }
         if parent.block_high_risk_commands && !self.block_high_risk_commands {
             return Err(EscalationViolation::BlockHighRiskCommandsDisabledByChild);
         }
@@ -6325,6 +6662,7 @@ impl SecurityPolicy {
             block_high_risk_commands: risk_profile.block_high_risk_commands,
             shell_env_passthrough: risk_profile.shell_env_passthrough.clone(),
             shell_timeout_secs: runtime.shell_timeout_secs,
+            shell_max_memory_mb: runtime.shell_max_memory_mb,
             allowed_tools: risk_profile.effective_allowed_tools(),
             excluded_tools: if risk_profile.excluded_tools.is_empty() {
                 None
@@ -6907,18 +7245,17 @@ mod tests {
             level: AutonomyLevel::Supervised,
             ..crate::schema::RiskProfileConfig::default()
         };
-        let runtime = RuntimeProfileConfig {
-            max_actions_per_hour: 99,
-            max_cost_per_day_cents: 1234,
-            shell_timeout_secs: 300,
-            ..RuntimeProfileConfig::default()
-        };
+        let runtime: RuntimeProfileConfig = toml::from_str(
+            "max_actions_per_hour = 99\nmax_cost_per_day_cents = 1234\nshell_timeout_secs = 300\nshell_max_memory_mb = 768",
+        )
+        .unwrap();
 
         let policy = SecurityPolicy::from_profiles(&risk, Some(&runtime), Path::new("/ws"));
 
         assert_eq!(policy.max_actions_per_hour, 99);
         assert_eq!(policy.max_cost_per_day_cents, 1234);
         assert_eq!(policy.shell_timeout_secs, 300);
+        assert_eq!(policy.shell_max_memory_mb, 768);
     }
 
     #[test]
@@ -6935,6 +7272,7 @@ mod tests {
         assert_eq!(policy.max_actions_per_hour, 20);
         assert_eq!(policy.max_cost_per_day_cents, 500);
         assert_eq!(policy.shell_timeout_secs, 60);
+        assert_eq!(policy.shell_max_memory_mb, 0);
     }
 
     fn unix_forbidden_path_policy() -> SecurityPolicy {
@@ -7608,6 +7946,112 @@ mod tests {
     }
 
     #[test]
+    fn powershell_grammar_accepts_at_sign_inside_a_bare_argument() {
+        // PowerShell treats `@` as splatting, an array subexpression, a
+        // hashtable, or a here-string only where a token starts. Inside a bare
+        // argument it is ordinary text, so an email address or a `user@host`
+        // target reaches the native command unchanged.
+        for command in [
+            "himalaya message compose --to user@example.com --body test",
+            "git log --author=dev@example.com",
+            "ssh deploy@build-host uptime",
+            "echo a@b@c",
+            "echo -to=@literal",
+        ] {
+            assert!(
+                split_powershell_pipeline_syntax(command).is_some(),
+                "a mid-argument `@` is literal text: {command}"
+            );
+        }
+
+        // Where PowerShell starts a new token at `@`, the grammar still fails
+        // closed: at the start of an argument or command, after a `-Name:`
+        // parameter, and after the `,` array separator.
+        for command in [
+            "echo @args",
+            "@args",
+            "echo hi | @args",
+            "echo @'",
+            "echo -InputObject:@args",
+            "echo a,@args",
+            "echo @(Get-Item env:path)",
+            "echo @{a=1}",
+            "echo a@(Get-Item env:path)",
+            "echo a@{a=1}",
+            "echo a@\"x\"",
+            // PowerShell ends a token at these whitespace characters and at a
+            // typographic quote, and after a `$name.member` read, so the `@`
+            // that follows starts a splat.
+            "ls\u{a0}@HOME",
+            "ls\u{b}@HOME",
+            "ls\u{c}@HOME",
+            "ls\u{3000}@HOME",
+            "ls \u{2018}x\u{2019}@HOME",
+            "echo $a.b@HOME",
+        ] {
+            assert_eq!(
+                split_powershell_pipeline_syntax(command),
+                None,
+                "`@` that starts a PowerShell token must be rejected: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_treats_powershell_email_argument_like_any_other_argument() {
+        // An allowlisted command that takes an email address must reach the
+        // same gates as the command without it, not fail the allowlist.
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            allowed_commands: vec!["himalaya".into()],
+            require_approval_for_medium_risk: true,
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+        let plain = "himalaya message compose --body test";
+        let with_email = "himalaya message compose --to user@example.com --body test";
+
+        for approved in [false, true] {
+            let expected =
+                p.validate_command_execution_for_shell(plain, approved, ShellDialect::PowerShell);
+            let actual = p.validate_command_execution_for_shell(
+                with_email,
+                approved,
+                ShellDialect::PowerShell,
+            );
+            assert_eq!(actual, expected, "approved={approved}");
+            if let Err(error) = actual {
+                assert!(
+                    !error.contains("not allowed by security policy"),
+                    "an email address argument must not fail the allowlist: {error}"
+                );
+            }
+        }
+        assert!(
+            p.validate_command_execution_for_shell(with_email, true, ShellDialect::PowerShell)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_blocks_powershell_splat_after_unicode_whitespace() {
+        // PowerShell splits `ls<U+00A0>@HOME` into `ls` and the splat `@HOME`.
+        // The default policy must refuse it rather than see one bare argument.
+        let p = default_policy();
+        for approved in [false, true] {
+            let denied = p.validate_command_execution_for_shell(
+                "ls\u{a0}@HOME",
+                approved,
+                ShellDialect::PowerShell,
+            );
+            assert!(
+                denied.is_err(),
+                "a splat after U+00A0 must be refused, approved={approved}, got {denied:?}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_blocks_powershell_provider_hidden_by_mixed_quoting() {
         // End-to-end through the dialect-aware validator: a default-allowlisted
         // read command must not launder an `Env:` provider read past policy by
@@ -7665,7 +8109,10 @@ mod tests {
 
         let denied = p.validate_command_execution("touch test.txt", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"),);
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (medium-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("touch test.txt", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::Medium);
@@ -8510,7 +8957,10 @@ mod tests {
 
         let denied = p.validate_command_execution("curl https://api.example.com", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"));
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (high-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("curl https://api.example.com", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::High);
@@ -9509,6 +9959,126 @@ mod tests {
         assert!(!p.is_command_allowed("cat <<EOF\nhello\nEOF\nrm -rf /"));
         // Unterminated heredoc — entire input stays as one segment (safe: cat is allowed).
         assert!(p.is_command_allowed("cat <<EOF\nhello world"));
+    }
+
+    #[test]
+    fn quoted_heredoc_bodies_are_literal_data() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "cat <<'EOF'\nprint(\"hi\")\nEOF",
+            "cat <<\"EOF\"\nprint(\"hi\")\nEOF",
+            "cat <<-'EOF'\n\tprint(\"hi\")\n\tEOF",
+            "git apply <<'EOF'\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-def add(a, b): return a - b\n+def add(a, b): return a + b\nEOF",
+            "cat <<'EOF'\na * b\nEOF",
+            "cat <<'EOF'\n$HOME\nEOF",
+            "cat <<'A' <<'B'\n(\"unterminated\nA\n$HOME\nB\necho done",
+            "echo before; cat <<'EOF'\nprint(1)\nEOF\necho after",
+        ] {
+            assert!(policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn unquoted_heredoc_bodies_keep_strict_checks() {
+        let policy = SecurityPolicy::default();
+        assert!(policy.is_command_allowed("cat <<EOF\nhello world\nEOF"));
+        for command in [
+            "cat <<EOF\nprint(\"hi\")\nEOF",
+            "git apply <<EOF\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-def add(a, b): return a - b\n+def add(a, b): return a + b\nEOF",
+            "cat <<EOF\na * b\nEOF",
+            "cat <<EOF\n$HOME\nEOF",
+            "cat <<EOF\n$(echo expanded)\nEOF",
+            "cat <<'LITERAL' <<EOF\nprint(1)\nLITERAL\n$HOME\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn commands_around_quoted_heredocs_remain_checked() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "rm -rf / ; cat <<'EOF'\nprint(1)\nEOF",
+            "cat <<'EOF'; rm -rf /\nprint(1)\nEOF",
+            "cat <<'EOF'\nprint(1)\nEOF\nrm -rf /",
+            "cat $(echo unsafe) <<'EOF'\nprint(1)\nEOF",
+            "cat <<-'EOF'\n\tprint(1)\n\tEOF\nrm -rf /",
+            "cat <<'EOF'\n\"\nEOF\necho $HOME",
+            "cat <<'EOF' | python3 -\nprint(1)\nEOF",
+            "git apply --unsafe-paths <<'EOF'\nprint(1)\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn interpreters_cannot_read_a_literal_heredoc_as_a_program() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "python3 - <<'EOF'\nprint(1)\nEOF",
+            "python3 - <<'EOF'\npass\nEOF",
+            "python3 <<'EOF'\npass\nEOF",
+            "node - <<'EOF'\n1 + 1\nEOF",
+            "node <<'EOF'\n1 + 1\nEOF",
+            "<<'EOF' python3 -\npass\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+        assert!(policy.is_command_allowed("cat <<'EOF'\nprint(1)\nEOF\npython3 script.py"));
+        assert!(policy.is_command_allowed("python3 script.py <<'EOF'\nhello world\nEOF"));
+
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["patch".into(), "sh".into(), "custom".into()],
+            ..policy
+        };
+        assert!(policy.is_command_allowed("patch <<'EOF'\nprint(1)\nEOF"));
+        assert!(!policy.is_command_allowed("sh <<'EOF'\necho hello\nEOF"));
+        assert!(policy.is_command_allowed("sh script.sh <<'EOF'\nhello world\nEOF"));
+        assert!(!policy.is_command_allowed("custom <<'EOF'\nprint(1)\nEOF"));
+    }
+
+    #[test]
+    fn named_interpreter_scripts_accept_literal_heredocs_after_options() {
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["python3".into(), "node".into(), "bash".into()],
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "python3 -u script.py <<'EOF'\nhello\nEOF",
+            "python3 -uW ignore -X dev script.py <<'EOF'\nhello\nEOF",
+            "python3 -Wignore -- script.py <<'EOF'\nhello\nEOF",
+            "node --trace-warnings app.js <<'EOF'\nhello\nEOF",
+            "node -r preload.cjs app.js <<'EOF'\nhello\nEOF",
+            "node --require=preload.cjs app.js <<'EOF'\nhello\nEOF",
+            "bash -x -o errexit script.sh <<'EOF'\nhello\nEOF",
+        ] {
+            assert!(policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn interpreter_options_do_not_hide_stdin_programs() {
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["python3".into(), "node".into(), "bash".into()],
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "python3 -u - <<'EOF'\npass\nEOF",
+            "python3 -u <<'EOF'\npass\nEOF",
+            "python3 -W ignore <<'EOF'\npass\nEOF",
+            "python3 -X dev -- - <<'EOF'\npass\nEOF",
+            "python3 -u /dev/stdin <<'EOF'\npass\nEOF",
+            "python3 -Biu script.py <<'EOF'\npass\nEOF",
+            "node --trace-warnings - <<'EOF'\n1 + 1\nEOF",
+            "node --require preload.cjs <<'EOF'\n1 + 1\nEOF",
+            "node --require=preload.cjs <<'EOF'\n1 + 1\nEOF",
+            "node -i app.js <<'EOF'\n1 + 1\nEOF",
+            "bash -x <<'EOF'\necho hello\nEOF",
+            "bash -o errexit <<'EOF'\necho hello\nEOF",
+            "bash -xs script.sh <<'EOF'\necho hello\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
     }
 
     #[test]
@@ -12498,6 +13068,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn default_forbidden_paths_include_shell_startup_files() {
+        let paths = default_forbidden_paths();
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                paths.iter().any(|path| path == startup_file),
+                "default forbidden_paths must include {startup_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_startup_files_stay_forbidden_when_home_is_allowed() {
+        let Some(home) = home_dir() else {
+            eprintln!("skipped: no home directory in the test environment");
+            return;
+        };
+        let policy = SecurityPolicy {
+            workspace_only: false,
+            workspace_dir: home,
+            ..SecurityPolicy::default()
+        };
+
+        assert!(policy.is_path_allowed("~/ordinary-file"));
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                !policy.is_path_allowed(startup_file),
+                "{startup_file} must remain forbidden inside an allowed home workspace"
+            );
+        }
+    }
+
     // ── §1.2 Path resolution / symlink bypass tests ──────────
 
     #[test]
@@ -13414,6 +14034,41 @@ mod tests {
             EscalationViolation::ShellTimeoutExceeded { child, parent }
             if child == 600 && parent == 30
         ));
+    }
+
+    #[test]
+    fn ensure_no_escalation_enforces_shell_memory_threshold() {
+        let parent = SecurityPolicy {
+            shell_max_memory_mb: 512,
+            ..parent_policy_for_escalation_tests()
+        };
+        for threshold in [0, 513] {
+            let child = SecurityPolicy {
+                shell_max_memory_mb: threshold,
+                ..parent.clone()
+            };
+            assert!(matches!(
+                child.ensure_no_escalation_beyond(&parent),
+                Err(EscalationViolation::ShellMemoryExceeded { child, parent })
+                    if child == threshold && parent == 512
+            ));
+        }
+        for threshold in [256, 512] {
+            let child = SecurityPolicy {
+                shell_max_memory_mb: threshold,
+                ..parent.clone()
+            };
+            assert!(child.ensure_no_escalation_beyond(&parent).is_ok());
+        }
+        let unbounded_parent = SecurityPolicy {
+            shell_max_memory_mb: 0,
+            ..parent.clone()
+        };
+        assert!(
+            parent
+                .ensure_no_escalation_beyond(&unbounded_parent)
+                .is_ok()
+        );
     }
 
     #[test]
