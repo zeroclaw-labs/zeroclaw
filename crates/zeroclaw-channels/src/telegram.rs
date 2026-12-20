@@ -10228,9 +10228,8 @@ impl Channel for TelegramChannel {
             .unwrap_or_default();
         ::zeroclaw_log::record!(
             DEBUG,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
-                ::serde_json::json!({"error": format!("{}", err), "status": status.to_string()})
-            ),
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"error": err, "status": status.to_string()})),
             "editMessageText (reasoning draft) failed; falling back to plain text"
         );
         self.update_draft(recipient, message_id, answer).await
