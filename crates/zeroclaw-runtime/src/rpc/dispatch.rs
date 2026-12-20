@@ -35623,6 +35623,15 @@ mod tests {
             .map(|row| (row.message.content, row.created_at.expect("seeded time")))
             .collect();
         assert_eq!(seeded.len(), over_cap.len());
+        {
+            use zeroclaw_infra::session_backend::{AdoptOutcome, SessionBackend};
+            assert!(matches!(
+                chat_backend
+                    .adopt_session_agent_alias(&session_key, "test-agent")
+                    .unwrap(),
+                AdoptOutcome::Adopted
+            ));
+        }
 
         dispatcher
             .handle_session_new_for_test(&json!({
