@@ -395,6 +395,10 @@ const translations: Record<Locale, Record<string, string>> = {
 
   en: {
     'http_credentials.browser_grant_warning': 'A browser origin grant also authorizes later password confirmations, including sensitive actions on that origin. Browser credential submission is experimental and disabled by default independently of these grants; enable it only with synthetic credentials in a disposable fixture.',
+    'xmpp.allowed_users': 'Allowed users',
+    'xmpp.create_policy': 'Create authorization policy for this channel',
+    'xmpp.allowed_users_help': 'Authorization uses peer groups for this channel. Add bare account JIDs to external_peers; ignore rules override grants. An empty list denies everyone. Bind the channel to an enabled agent separately.',
+    'xmpp.manage_peer_groups': 'Create or manage peer groups',
     'plugin_tls.title': "Plugin TLS credentials",
     'http_credentials.user_password': "Username and password credentials",
     'http_credentials.api_key': "API token credentials",
@@ -8214,6 +8218,10 @@ const translations: Record<Locale, Record<string, string>> = {
 
   pt: {
     'http_credentials.browser_grant_warning': 'Uma autorização de origem do navegador também permite confirmações posteriores de senha, inclusive ações sensíveis nessa origem. O envio de credenciais pelo navegador é experimental e vem desativado, independentemente destas autorizações; ative apenas com credenciais sintéticas em um ambiente descartável.',
+    'xmpp.allowed_users': 'Usuários autorizados',
+    'xmpp.create_policy': 'Criar política de autorização para este canal',
+    'xmpp.allowed_users_help': 'A autorização usa os peer groups deste canal. Adicione JIDs de contas, sem recurso, em external_peers; regras ignore prevalecem. Uma lista vazia nega todos. Vincule o canal separadamente a um agente habilitado.',
+    'xmpp.manage_peer_groups': 'Criar ou gerenciar peer groups',
     'plugin_tls.title': "Credenciais TLS de plugins",
     'http_credentials.user_password': "Credenciais de usuário e senha",
     'http_credentials.api_key': "Credenciais de token de API",
