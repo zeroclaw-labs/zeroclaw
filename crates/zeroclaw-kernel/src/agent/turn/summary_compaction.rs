@@ -398,6 +398,7 @@ pub(crate) async fn compact_after_turn(
                 messages: &messages,
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             &mut attempts,
         );

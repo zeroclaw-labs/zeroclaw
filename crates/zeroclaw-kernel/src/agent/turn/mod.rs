@@ -1726,12 +1726,14 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     subject: InitialIngressSubject<'a>,
     reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
-) -> impl std::future::Future<Output = Result<String>> + 'a {
+    bridge_profile_effort: bool,
+) -> impl std::future::Future<Output = Result<String>> + Send + 'a {
     zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(run_tool_call_loop_impl(
         p,
         Some(subject),
         reported_usage,
         repetition_guard,
+        bridge_profile_effort,
     )))
 }
 
@@ -1740,12 +1742,13 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
 pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
-) -> impl std::future::Future<Output = Result<String>> + 'a {
+) -> impl std::future::Future<Output = Result<String>> + Send + 'a {
     zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(run_tool_call_loop_impl(
         p,
         None,
         None,
         repetition_guard,
+        false,
     )))
 }
 
@@ -1753,7 +1756,7 @@ pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
-        Box::pin(run_tool_call_loop_impl(p, None, None, None)),
+        Box::pin(run_tool_call_loop_impl(p, None, None, None, false)),
     ))
 }
 
@@ -1783,17 +1786,23 @@ async fn run_tool_call_loop_impl<'a>(
     initial_ingress: Option<InitialIngressSubject<'a>>,
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    bridge_profile_effort: bool,
 ) -> Result<String> {
+    let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
     zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
         .scope(
             store,
-            Box::pin(run_tool_call_loop_scoped(
-                p,
-                initial_ingress,
-                seed_reported_usage,
-                repetition_guard,
-            )),
+            zeroclaw_providers::with_video_read_policy(
+                policy,
+                Box::pin(run_tool_call_loop_scoped(
+                    p,
+                    initial_ingress,
+                    seed_reported_usage,
+                    repetition_guard,
+                    bridge_profile_effort,
+                )),
+            ),
         )
         .await
 }
@@ -1803,6 +1812,7 @@ async fn run_tool_call_loop_scoped<'a>(
     initial_ingress: Option<InitialIngressSubject<'a>>,
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    bridge_profile_effort: bool,
 ) -> Result<String> {
     let model_switch_state = p
         .exec
@@ -2276,7 +2286,7 @@ async fn run_tool_call_loop_scoped<'a>(
                         Some(state) => (Some(&mut *state.cache), Some(&mut *state.provider_state)),
                         None => (None, None),
                     };
-                    let summary_result = finish_after_max_iterations(
+                    let summary_call = finish_after_max_iterations(
                         injected_memory_preamble,
                         model_provider,
                         turn_state.history,
@@ -2317,6 +2327,10 @@ async fn run_tool_call_loop_scoped<'a>(
                             keep_prior_turns: keep_tool_context_turns,
                             known_tools: &known_tool_names,
                         },
+                    );
+                    let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
+                        bridge_profile_effort,
+                        Box::pin(summary_call),
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -3052,15 +3066,7 @@ async fn run_tool_call_loop_scoped<'a>(
             );
         }
 
-        let ProviderCallOutcome {
-            chat_result,
-            attempts,
-            accepted_route,
-            streamed_live_deltas,
-            streamed_protocol_suppressed,
-            streamed_visible_text,
-            image_recovery_succeeded,
-        } = call_provider(
+        let provider_call = call_provider(
             &ctx,
             active_model_provider,
             active_model_provider_name,
@@ -3069,6 +3075,7 @@ async fn run_tool_call_loop_scoped<'a>(
             zeroclaw_api::model_provider::ChatRequest {
                 messages: &provider_request_messages,
                 tools: request_tools,
+                thinking_level: zeroclaw_api::current_native_thinking_level(),
                 thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
                     .try_with(Clone::clone)
                     .ok()
@@ -3079,6 +3086,18 @@ async fn run_tool_call_loop_scoped<'a>(
             policy,
             iteration,
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
+        );
+        let ProviderCallOutcome {
+            chat_result,
+            attempts,
+            accepted_route,
+            streamed_live_deltas,
+            streamed_protocol_suppressed,
+            streamed_visible_text,
+            image_recovery_succeeded,
+        } = zeroclaw_providers::dispatch::scope_profile_effort(
+            bridge_profile_effort,
+            Box::pin(provider_call),
         )
         .await?;
         let accepted_request_messages = if image_recovery_succeeded {
@@ -4121,7 +4140,7 @@ async fn run_tool_call_loop_scoped<'a>(
         Some(state) => (Some(&mut *state.cache), Some(&mut *state.provider_state)),
         None => (None, None),
     };
-    let summary_result = finish_after_max_iterations(
+    let summary_call = finish_after_max_iterations(
         injected_memory_preamble,
         model_provider,
         turn_state.history,
@@ -4162,6 +4181,10 @@ async fn run_tool_call_loop_scoped<'a>(
             keep_prior_turns: keep_tool_context_turns,
             known_tools: &known_tool_names,
         },
+    );
+    let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
+        bridge_profile_effort,
+        Box::pin(summary_call),
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -4800,8 +4823,8 @@ pub async fn drive_live_sop_actions(
                     // depth — a depth >= 2 step naming the outer agent compares
                     // against the re-assembled child's alias and re-assembles
                     // instead of inheriting the child's scope.
-                    let needs_reassembly =
-                        step_needs_reassembly(agent_alias, step_alias) || foreign_owner;
+                    let changes_agent = step_needs_reassembly(agent_alias, step_alias);
+                    let needs_reassembly = changes_agent || foreign_owner;
                     let reassembly_alias = step_alias.or(agent_alias);
                     // A foreign owner's execution is memoized apart from this
                     // session's own, and keyed by the owner's whole scope: the
@@ -4934,6 +4957,17 @@ pub async fn drive_live_sop_actions(
                             .and_then(|owned| owned.execution_admission.as_ref())
                             .map(AgentExecutionAdmission::config)
                             .or(execution_config);
+                        // A different agent resolves its own level; owner-only
+                        // reassembly keeps the caller's selection. The legacy
+                        // budget remains unchanged on both paths.
+                        let step_native_level = if changes_agent {
+                            owned.and_then(|owned| {
+                                let thinking = &owned.agent.resolved.thinking;
+                                thinking.native_thinking.then_some(thinking.default_level)
+                            })
+                        } else {
+                            zeroclaw_api::current_native_thinking_level()
+                        };
                         let (
                             eff_model_provider,
                             eff_provider_name,
@@ -5119,7 +5153,9 @@ pub async fn drive_live_sop_actions(
                                     step_call_sink.clone(),
                                     crate::agent::history_trim::scope_breadcrumb_context(
                                     step_breadcrumb_context,
-                                    Box::pin(run_tool_call_loop(ToolLoop {
+                                    Box::pin(zeroclaw_api::NATIVE_THINKING_LEVEL.scope(
+                                        step_native_level,
+                                        run_tool_call_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
                                         ResolvedModelAccess {
                                             model_provider: eff_model_provider,
@@ -5246,7 +5282,7 @@ pub async fn drive_live_sop_actions(
                                     // The step runs on the queuing loop's
                                     // binding, same-agent or cross-agent.
                                     capability_binding,
-                                    })),
+                                    }))),
                                     ),
                                 )
                             )

@@ -912,7 +912,7 @@ enum InboundSlot {
     Ready(InboundTurn),
     Debounced {
         turn: InboundTurn,
-        content: tokio::sync::oneshot::Receiver<String>,
+        content: tokio::sync::oneshot::Receiver<DebouncedContent>,
     },
 }
 
@@ -1537,8 +1537,12 @@ async fn route_inbound_slot(
         InboundSlot::Ready(turn) => turn,
         InboundSlot::Debounced { mut turn, content } => match content.await {
             Ok(combined) => {
-                turn.turn.inbound_content.clone_from(&combined);
-                turn.turn.msg.content = combined;
+                turn.turn.inbound_content.clone_from(&combined.text);
+                turn.turn.msg.content = combined.text;
+                turn.turn
+                    .msg
+                    .attachments
+                    .extend(combined.follow_up_attachments);
                 turn
             }
             Err(_) => return,
@@ -1610,21 +1614,19 @@ fn spawn_inbound_routing(
     ));
 }
 
-/// Drive one debounce bucket into the lane slot reserved for it.
-///
-/// The debouncer replaces its result sender on every re-arm, so the receiver
-/// handed out with the first message of a bucket resolves to `Err` as soon as
-/// a follow-up extends the window. The forwarder waits for the replacement the
-/// dispatch loop hands over and keeps the reserved position, which is what
-/// makes bucket order equal receive order.
-/// A bucket extension: the debouncer's replacement result receiver together
-/// with the aggregate-admission permit of the follow-up that extended the
-/// window. The permit must live exactly as long as the extension's content is
-/// retained inside the debouncer, so it travels with the receiver instead of
-/// being released at the dispatch loop.
+/// The opener already owns its attachments and determines reply modality.
+/// Only the follow-ups need to transfer their media to the reserved slot.
+struct DebouncedContent {
+    text: String,
+    follow_up_attachments: Vec<zeroclaw_api::media::MediaAttachment>,
+}
+
+/// Each re-arm replaces the receiver. Keep the follow-up's original media
+/// and admission permit with that replacement until this bucket resolves.
 type DebounceBucketExtension = (
     tokio::sync::oneshot::Receiver<String>,
     tokio::sync::OwnedSemaphorePermit,
+    Vec<zeroclaw_api::media::MediaAttachment>,
 );
 
 /// Retire the open debounce bucket a cancelled turn owns.
@@ -1659,7 +1661,7 @@ fn spawn_debounce_forwarder(
     first: tokio::sync::oneshot::Receiver<String>,
     tasks: &Arc<IngressTaskTracker>,
 ) -> (
-    tokio::sync::oneshot::Receiver<String>,
+    tokio::sync::oneshot::Receiver<DebouncedContent>,
     tokio::sync::mpsc::UnboundedSender<DebounceBucketExtension>,
 ) {
     let (slot_tx, slot_rx) = tokio::sync::oneshot::channel();
@@ -1667,6 +1669,7 @@ fn spawn_debounce_forwarder(
 
     tasks.spawn(async move {
         let mut pending = first;
+        let mut follow_up_attachments = Vec::new();
         // Admission permits of every follow-up retained in this bucket. They
         // are held until the bucket resolves either way — delivery (the
         // combined content collapses into one turn covered by the first
@@ -1677,12 +1680,16 @@ fn spawn_debounce_forwarder(
         loop {
             match pending.await {
                 Ok(combined) => {
-                    let _ = slot_tx.send(combined);
+                    let _ = slot_tx.send(DebouncedContent {
+                        text: combined,
+                        follow_up_attachments,
+                    });
                     drop(extension_permits);
                     return;
                 }
                 Err(_) => match updates_rx.recv().await {
-                    Some((next, permit)) => {
+                    Some((next, permit, attachments)) => {
+                        follow_up_attachments.extend(attachments);
                         extension_permits.push(permit);
                         pending = next;
                     }
@@ -9632,6 +9639,14 @@ fn resolve_channel_ack_reactions(
             .get(alias)
             .and_then(|c| c.ack_reactions)
             .unwrap_or(ctx.ack_reactions),
+        // Nostr acks are opt-in per channel and do not inherit the global
+        // default; see `NostrConfig::ack_reactions`.
+        "nostr" => ctx
+            .prompt_config
+            .channels
+            .nostr
+            .get(alias)
+            .is_some_and(|c| c.effective_ack_reactions()),
         _ => ctx.ack_reactions,
     }
 }
@@ -11125,8 +11140,10 @@ async fn process_channel_message_body(
                     channel_restriction.clone(),
                     tool_loop,
                 );
-            let tool_loop = zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                .scope(thinking.params.native_thinking, tool_loop);
+            let tool_loop = zeroclaw_runtime::agent::thinking::scope_native_thinking(
+                &thinking.params,
+                tool_loop,
+            );
             let tool_loop = zeroclaw_runtime::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
                 .scope(receipt_scope.clone(), tool_loop);
             let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
@@ -13069,24 +13086,36 @@ fn channel_sop_target(msg: &zeroclaw_api::channel::ChannelMessage) -> Option<Str
         })
 }
 
-/// Resolve effective debounce window: a per-channel override with a positive
-/// value wins, otherwise falls back to the global default from `ChannelsConfig`.
-/// A per-channel value of `0` is treated as unset (falls back to global).
+/// Resolve an inbound window without changing the adapter's own timers
+/// (notably the filesystem watcher's separate debounce setting).
 fn resolve_effective_debounce_window(
-    global_ms: u64,
+    channels: &zeroclaw_config::schema::ChannelsConfig,
     channel: &str,
     channel_alias: Option<&str>,
-    telegram_configs: &std::collections::HashMap<String, zeroclaw_config::schema::TelegramConfig>,
-) -> std::time::Duration {
-    let per_channel_ms = if channel == "telegram" {
-        channel_alias
-            .and_then(|alias| telegram_configs.get(alias))
+    registry: &HashMap<String, Arc<dyn Channel>>,
+) -> Duration {
+    let alias = channel_alias.filter(|alias| !alias.is_empty());
+    // Some adapters omit the alias. Only singletons have a bare registry
+    // key. Never infer an alias from a different instance of the same type.
+    if !channels.debounce_ms_by_alias.is_empty()
+        && let Some(key) = alias.or_else(|| registry.get(channel).map(|ch| ch.alias()))
+        && !key.is_empty()
+        && let Some(&ms) = channels
+            .debounce_ms_by_alias
+            .get(&composite_channel_key(channel, Some(key)))
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
+    }
+    if channel == "telegram"
+        && let Some(ms) = alias
+            .and_then(|key| channels.telegram.get(key))
             .and_then(|cfg| cfg.debounce_ms)
-            .filter(|ms| *ms > 0)
-    } else {
-        None
-    };
-    std::time::Duration::from_millis(per_channel_ms.unwrap_or(global_ms))
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_millis(channels.debounce_ms)
 }
 
 /// Drop guard reclaiming abandoned model-picker delivery-ack
@@ -13415,14 +13444,11 @@ async fn run_message_dispatch_loop_until_cancelled(
             let debounce_key =
                 message_debounce_key(runtime_conversation_history_key(ctx.as_ref(), &msg), &msg);
 
-            // Resolve effective debounce window: per-channel override wins,
-            // otherwise falls back to the global default from ChannelsConfig.
-            // A per-channel value of 0 is treated as unset (falls back to global).
             let debounce_window = resolve_effective_debounce_window(
-                ctx.prompt_config.channels.debounce_ms,
+                &ctx.live_config.read().channels,
                 &msg.channel,
                 msg.channel_alias.as_deref(),
-                &ctx.prompt_config.channels.telegram,
+                &ctx.channels_by_name,
             );
 
             let debounce_result = tokio::select! {
@@ -13445,29 +13471,36 @@ async fn run_message_dispatch_loop_until_cancelled(
                     // liveness would race the window expiry, and a receiver
                     // sent to a forwarder whose bucket just fired would be
                     // dropped unread — silently losing the new message.
+                    let mut msg = msg;
                     let (rx, pending_work) = match debounce_buckets.get(&debounce_key) {
-                        Some(bucket) if extended => match bucket.send((rx, pending_work)) {
-                            Ok(()) => continue,
-                            // An extended bucket always has a live forwarder
-                            // (it can only retire after consuming the bucket's
-                            // final receiver). If the invariant ever breaks,
-                            // reserving a fresh slot loses ordering but never
-                            // the message.
-                            Err(returned) => {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(::serde_json::json!({"debounce": debounce_key})),
-                                    "debounce forwarder retired before its bucket was delivered"
-                                );
-                                debounce_buckets.remove(&debounce_key);
-                                returned.0
+                        Some(bucket) if extended => {
+                            match bucket.send((rx, pending_work, msg.attachments)) {
+                                Ok(()) => continue,
+                                // An extended bucket always has a live forwarder
+                                // (it can only retire after consuming the bucket's
+                                // final receiver). If the invariant ever breaks,
+                                // reserving a fresh slot loses ordering but never
+                                // the message.
+                                Err(returned) => {
+                                    ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(
+                                            module_path!(),
+                                            ::zeroclaw_log::Action::Note
+                                        )
+                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                        .with_attrs(
+                                            ::serde_json::json!({"debounce": debounce_key})
+                                        ),
+                                        "debounce forwarder retired before its bucket was delivered"
+                                    );
+                                    debounce_buckets.remove(&debounce_key);
+                                    let (rx, permit, attachments) = returned.0;
+                                    msg.attachments = attachments;
+                                    (rx, permit)
+                                }
                             }
-                        },
+                        }
                         _ => (rx, pending_work),
                     };
 
@@ -16333,7 +16366,8 @@ fn collect_configured_channels_with_authority(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("email", &alias))
             };
-            let mut channel = EmailChannel::new(email_cfg.clone(), alias.clone(), peer_resolver);
+            let mut channel = EmailChannel::new(email_cfg.clone(), alias.clone(), peer_resolver)
+                .with_workspace_dir(config.channel_workspace_dir(&format!("email.{alias}")));
             if email_cfg.oauth2.is_some() {
                 channel = channel.with_auth_service(auth_service.clone());
             }
@@ -17241,11 +17275,25 @@ pub async fn doctor_channels(config: Config) -> Result<()> {
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("nostr", &alias))
             };
+            let ack_reactions: Arc<dyn Fn() -> bool + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || {
+                    cfg_arc
+                        .read()
+                        .channels
+                        .nostr
+                        .get(&alias)
+                        .is_some_and(|ns| ns.effective_ack_reactions())
+                })
+            };
             channels.push(ConfiguredChannel {
                 display_name: "Nostr",
                 alias: Some(alias.clone()),
                 channel: Arc::new(
-                    NostrChannel::new(&private_key, relays, alias, peer_resolver).await?,
+                    NostrChannel::new(&private_key, relays, alias, peer_resolver)
+                        .await?
+                        .with_ack_reactions(ack_reactions),
                 ),
             });
         }
@@ -18308,12 +18356,25 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                         let alias = alias.clone();
                         Arc::new(move || cfg_arc.read().channel_external_peers("nostr", &alias))
                     };
+                    let ack_reactions: Arc<dyn Fn() -> bool + Send + Sync> = {
+                        let cfg_arc = config_arc.clone();
+                        let alias = alias.clone();
+                        Arc::new(move || {
+                            cfg_arc
+                                .read()
+                                .channels
+                                .nostr
+                                .get(&alias)
+                                .is_some_and(|ns| ns.effective_ack_reactions())
+                        })
+                    };
                     configured_channels.push(ConfiguredChannel {
                         display_name: "Nostr",
                         alias: Some(alias.clone()),
                         channel: Arc::new(
                             NostrChannel::new(&private_key, relays, alias, peer_resolver)
                                 .await?
+                                .with_ack_reactions(ack_reactions)
                                 .with_data_dir(nostr_data_dir.clone()),
                         ),
                     });
@@ -21746,6 +21807,7 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 pub(crate) mod tests {
     use super::*;
 
+    mod debounce_batches;
     mod history_breadcrumb;
     mod max_iteration_history;
     mod turn_delegate_cancellation;
@@ -48460,6 +48522,7 @@ api_key = "other-key"
         );
         let mut prompt_config = zeroclaw_config::schema::Config::default();
         prompt_config.channels.debounce_ms = 300;
+        ctx.live_config = zeroclaw_config::live::LiveConfig::new(prompt_config.clone()).handle();
         ctx.prompt_config = Arc::new(prompt_config);
         ctx.model_routes = Arc::new(vec![zeroclaw_config::schema::ModelRouteConfig {
             hint: "fast".into(),
@@ -49909,6 +49972,221 @@ api_key = "other-key"
                 "too many arguments".into()
             ))
         );
+    }
+
+    type NativeThinkingCapture = (String, Option<ThinkingLevel>, Option<u32>);
+
+    #[derive(Default)]
+    struct NativeThinkingCaptureModelProvider {
+        requests: std::sync::Mutex<Vec<NativeThinkingCapture>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for NativeThinkingCaptureModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("channel turns must preserve the explicit request")
+        }
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            let user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .unwrap()
+                .content
+                .clone();
+            self.requests.lock().unwrap().push((
+                user,
+                request.thinking_level,
+                request.thinking.map(|thinking| thinking.budget_tokens),
+            ));
+            tokio::task::yield_now().await;
+            Ok(zeroclaw_providers::ChatResponse {
+                text: Some("native channel complete".into()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+    impl zeroclaw_api::attribution::Attributable for NativeThinkingCaptureModelProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "native-thinking-capture"
+        }
+    }
+
+    fn native_thinking_channel_context(
+        dir: &std::path::Path,
+        level: ThinkingLevel,
+        native: bool,
+        provider: Arc<NativeThinkingCaptureModelProvider>,
+        channel: Arc<dyn Channel>,
+    ) -> Arc<ChannelRuntimeContext> {
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: dir.join("data"),
+            config_path: dir.join("config.toml"),
+            ..Default::default()
+        };
+        config.runtime_profiles.insert(
+            "native".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                thinking: ThinkingConfig {
+                    default_level: level,
+                    native_thinking: native,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "test-agent".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "native".into(),
+                model_provider: "custom.native".into(),
+                ..Default::default()
+            },
+        );
+        let agent = config.resolved_agent_config("test-agent").unwrap();
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            provider,
+            config,
+            agent,
+            "custom.native",
+            None,
+        );
+        Arc::get_mut(&mut ctx).unwrap().workspace_dir = Arc::new(dir.to_path_buf());
+        ctx
+    }
+
+    #[tokio::test]
+    async fn channel_native_thinking_profiles_remain_isolated_on_concurrent_turns() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(NativeThinkingCaptureModelProvider::default());
+        let channel: Arc<dyn Channel> = Arc::new(SendMessageRecordingChannel {
+            channel_name: "discord",
+            ..Default::default()
+        });
+        let low = native_thinking_channel_context(
+            temp.path(),
+            ThinkingLevel::Low,
+            true,
+            Arc::clone(&provider),
+            Arc::clone(&channel),
+        );
+        let high = native_thinking_channel_context(
+            temp.path(),
+            ThinkingLevel::High,
+            true,
+            Arc::clone(&provider),
+            channel,
+        );
+        let mut fast = scope_test_msg("sender-fast", "room", None);
+        fast.content = "fast-profile".into();
+        fast.id = "native-fast".into();
+        let mut deep = scope_test_msg("sender-deep", "room", None);
+        deep.content = "deep-profile".into();
+        deep.id = "native-deep".into();
+        tokio::join!(
+            process_channel_message(low, fast, CancellationToken::new()),
+            process_channel_message(high, deep, CancellationToken::new()),
+        );
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (message, level, budget) in requests.iter() {
+            if message.contains("fast-profile") {
+                assert_eq!((*level, *budget), (Some(ThinkingLevel::Low), None));
+            } else {
+                assert!(message.contains("deep-profile"));
+                assert_eq!((*level, *budget), (Some(ThinkingLevel::High), Some(10_000)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_native_thinking_precedence_and_session_resets_reach_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(NativeThinkingCaptureModelProvider::default());
+        let channel: Arc<dyn Channel> = Arc::new(SendMessageRecordingChannel {
+            channel_name: "discord",
+            ..Default::default()
+        });
+        let ctx = native_thinking_channel_context(
+            temp.path(),
+            ThinkingLevel::High,
+            true,
+            Arc::clone(&provider),
+            Arc::clone(&channel),
+        );
+        for (index, content) in [
+            "/thinking max",
+            "/think:low inline-native",
+            "session-native",
+            "/new",
+            "new-native",
+            "/thinking minimal",
+            "minimal-native",
+            "/thinking reset",
+            "reset-native",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut msg = scope_test_msg("sender", "room", None);
+            msg.id = format!("native-{index}");
+            msg.content = content.into();
+            if content.starts_with('/') && !content.starts_with("/think:") {
+                assert!(handle_runtime_command_if_needed(&ctx, &msg, Some(&channel)).await);
+            } else {
+                process_channel_message(Arc::clone(&ctx), msg, CancellationToken::new()).await;
+            }
+        }
+        assert_eq!(
+            provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.1)
+                .collect::<Vec<_>>(),
+            vec![
+                Some(ThinkingLevel::Low),
+                Some(ThinkingLevel::Max),
+                Some(ThinkingLevel::High),
+                Some(ThinkingLevel::Minimal),
+                Some(ThinkingLevel::High)
+            ]
+        );
+        let opted_out = native_thinking_channel_context(
+            temp.path(),
+            ThinkingLevel::High,
+            false,
+            Arc::clone(&provider),
+            channel,
+        );
+        let mut msg = scope_test_msg("sender", "room", None);
+        msg.id = "native-opt-out".into();
+        msg.content = "/think:max opt-out-native".into();
+        process_channel_message(opted_out, msg, CancellationToken::new()).await;
+        assert_eq!(provider.requests.lock().unwrap().last().unwrap().1, None);
     }
 
     #[test]
@@ -53297,6 +53575,39 @@ This is an example JSON object for profile settings."#;
             "Nostr channel with only a disabled owner must not pass the gate (#8013): got {:?}",
             active
         );
+    }
+
+    #[test]
+    fn nostr_ack_reactions_are_opt_in_and_ignore_global_default() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        for (alias, ack_reactions) in [("unset", None), ("on", Some(true)), ("off", Some(false))] {
+            config.channels.nostr.insert(
+                alias.to_string(),
+                zeroclaw_config::schema::NostrConfig {
+                    enabled: true,
+                    ack_reactions,
+                    ..Default::default()
+                },
+            );
+        }
+        let ctx = ChannelRuntimeContext {
+            ack_reactions: true,
+            prompt_config: Arc::new(config),
+            ..(*router_test_ctx()).clone()
+        };
+        let resolve = |alias: &str| {
+            let msg = zeroclaw_api::channel::ChannelMessage {
+                channel: "nostr".to_string(),
+                channel_alias: Some(alias.to_string()),
+                ..Default::default()
+            };
+            resolve_channel_ack_reactions(&ctx, &msg)
+        };
+        // `[channels].ack_reactions = true` must not switch Nostr acks on.
+        assert!(!resolve("unset"));
+        assert!(!resolve("missing"));
+        assert!(resolve("on"));
+        assert!(!resolve("off"));
     }
 
     #[cfg(feature = "channel-nostr")]
@@ -63167,72 +63478,68 @@ mod omitted_feature_tests {
 #[cfg(test)]
 mod debounce_resolution_tests {
     use super::resolve_effective_debounce_window;
-    use std::collections::HashMap;
     use std::time::Duration;
-    use zeroclaw_config::schema::TelegramConfig;
+    use zeroclaw_config::schema::{ChannelsConfig, TelegramConfig};
 
     #[test]
-    fn per_channel_debounce_zero_falls_back_to_global() {
-        let mut telegram_configs = HashMap::new();
-        telegram_configs.insert(
-            "default".into(),
-            TelegramConfig {
-                debounce_ms: Some(0),
+    fn qualified_aliases_override_only_their_own_window() {
+        let mut channels = ChannelsConfig {
+            debounce_ms: 1000,
+            ..Default::default()
+        };
+        channels
+            .debounce_ms_by_alias
+            .insert("discord.inbox".into(), 200);
+        channels
+            .debounce_ms_by_alias
+            .insert("signal.inbox".into(), 0);
+        let window = |name, alias| {
+            resolve_effective_debounce_window(&channels, name, alias, &Default::default())
+        };
+        assert_eq!(window("discord", Some("inbox")), Duration::from_millis(200));
+        for (name, alias) in [
+            ("discord", None),
+            ("discord", Some("other")),
+            ("signal", Some("inbox")),
+            ("telegram", Some("inbox")),
+        ] {
+            assert_eq!(window(name, alias), Duration::from_millis(1000));
+        }
+    }
+
+    #[test]
+    fn telegram_keeps_its_legacy_override_unless_a_positive_map_entry_wins() {
+        for (legacy, mapped, expected) in [
+            (None, None, 1000),
+            (Some(0), None, 1000),
+            (Some(500), None, 500),
+            (Some(500), Some(0), 500),
+            (Some(500), Some(200), 200),
+        ] {
+            let mut channels = ChannelsConfig {
+                debounce_ms: 1000,
                 ..Default::default()
-            },
-        );
-        let duration =
-            resolve_effective_debounce_window(1000, "telegram", Some("default"), &telegram_configs);
-        assert_eq!(duration, Duration::from_millis(1000));
-    }
-
-    #[test]
-    fn per_channel_debounce_positive_overrides_global() {
-        let mut telegram_configs = HashMap::new();
-        telegram_configs.insert(
-            "default".into(),
-            TelegramConfig {
-                debounce_ms: Some(500),
-                ..Default::default()
-            },
-        );
-        let duration =
-            resolve_effective_debounce_window(1000, "telegram", Some("default"), &telegram_configs);
-        assert_eq!(duration, Duration::from_millis(500));
-    }
-
-    #[test]
-    fn per_channel_debounce_none_falls_back_to_global() {
-        let mut telegram_configs = HashMap::new();
-        telegram_configs.insert(
-            "default".into(),
-            TelegramConfig {
-                debounce_ms: None,
-                ..Default::default()
-            },
-        );
-        let duration =
-            resolve_effective_debounce_window(1000, "telegram", Some("default"), &telegram_configs);
-        assert_eq!(duration, Duration::from_millis(1000));
-    }
-
-    #[test]
-    fn non_telegram_channel_uses_global() {
-        let telegram_configs = HashMap::new();
-        let duration = resolve_effective_debounce_window(1000, "discord", None, &telegram_configs);
-        assert_eq!(duration, Duration::from_millis(1000));
-    }
-
-    #[test]
-    fn unknown_telegram_alias_uses_global() {
-        let telegram_configs = HashMap::new();
-        let duration = resolve_effective_debounce_window(
-            1000,
-            "telegram",
-            Some("nonexistent"),
-            &telegram_configs,
-        );
-        assert_eq!(duration, Duration::from_millis(1000));
+            };
+            channels.telegram.insert(
+                "default".into(),
+                TelegramConfig {
+                    debounce_ms: legacy,
+                    ..Default::default()
+                },
+            );
+            if let Some(ms) = mapped {
+                channels
+                    .debounce_ms_by_alias
+                    .insert("telegram.default".into(), ms);
+            }
+            let duration = resolve_effective_debounce_window(
+                &channels,
+                "telegram",
+                Some("default"),
+                &Default::default(),
+            );
+            assert_eq!(duration, Duration::from_millis(expected));
+        }
     }
 }
 
