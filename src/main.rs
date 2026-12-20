@@ -170,6 +170,28 @@ fn migration_notice_text(notice: &crate::config::migration::MigrationNotice, pat
                 format!("warning: lowered config key `{key}` in {path} to its maximum: {reason}"),
             )
         }
+        MigrationNotice::Replaced {
+            path: key,
+            replacement,
+            reason,
+        } => {
+            let reason = match crate::config::migration::retired_value_reason_id(reason) {
+                Some(id) => t(id, reason),
+                None => reason.to_string(),
+            };
+            ta(
+                "cli-config-retired-value-replaced",
+                &[
+                    ("key", key),
+                    ("path", path),
+                    ("replacement", replacement),
+                    ("reason", &reason),
+                ],
+                format!(
+                    "warning: replaced the retired value of config key `{key}` in {path} with `{replacement}`: {reason}"
+                ),
+            )
+        }
     }
 }
 
@@ -904,6 +926,26 @@ fn print_no_command_help(cmd: clap::Command) -> Result<()> {
     Ok(())
 }
 
+/// Make a serving process the owner of every process it spawns, so that
+/// killing it, by any means, also ends its browser sessions, MCP servers and
+/// shell commands instead of leaving them holding its listening port open.
+/// Only Windows needs this: there, the kernel does it through a kill-on-close
+/// job object. A host that refuses the job leaves the process unconfined, as
+/// before, with a warning.
+#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
+fn own_process_tree() {
+    #[cfg(windows)]
+    if let Err(error) = zeroclaw_config::platform::job_object::confine_process_tree() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({ "error": error.to_string() })),
+            "the process could not take ownership of its process tree; child processes may outlive it"
+        );
+    }
+}
+
 #[cfg(windows)]
 fn pause_after_no_command_help() {
     println!();
@@ -1177,7 +1219,7 @@ enum Commands {
         #[arg(long, hide = true)]
         model: Option<String>,
 
-        /// Memory backend (sqlite, lucid, markdown, none).
+        /// Memory backend (sqlite, markdown, none).
         #[arg(long, hide = true)]
         memory: Option<String>,
 
@@ -2411,12 +2453,11 @@ async fn run_quickstart_cli(
                 }
             }
             QuickstartChecklistAction::Memory => {
-                let kinds: [MemoryChoice; 6] = [
+                let kinds: [MemoryChoice; 5] = [
                     MemoryChoice::Sqlite,
                     MemoryChoice::Markdown,
                     MemoryChoice::Postgres,
                     MemoryChoice::Qdrant,
-                    MemoryChoice::Lucid,
                     MemoryChoice::None,
                 ];
                 #[allow(clippy::no_effect_underscore_binding)]
@@ -2425,7 +2466,6 @@ async fn run_quickstart_cli(
                     | MemoryChoice::Markdown
                     | MemoryChoice::Postgres
                     | MemoryChoice::Qdrant
-                    | MemoryChoice::Lucid
                     | MemoryChoice::None => (),
                 };
                 let labels: Vec<String> = kinds
@@ -11290,6 +11330,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             // swap the binary on disk (after which `current_exe()` resolves to a
             // "(deleted)" path on Linux). Used by the post-loop self-respawn.
             zeroclaw_runtime::restart::record_launch();
+            own_process_tree();
 
             // Reload loop. `daemon::run` returns DaemonExit::Shutdown on
             // SIGINT/SIGTERM (loop ends) or DaemonExit::Reload after a
@@ -13002,6 +13043,12 @@ Add pricing to the active provider profile or supply a catalog entry."
                     drop(supervisor.shutdown().await);
                 }
                 result
+            }
+            #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+            ChannelCommands::XmppInbox { args } => {
+                let result = zeroclaw_channels::xmpp::inbox_admin::run(&args)?;
+                println!("{}", serde_json::to_string(&result)?);
+                Ok(())
             }
             ChannelCommands::Doctor => Box::pin(channels::doctor_channels(config)).await,
             other => Box::pin(channels::handle_command(other, &config)).await,
@@ -17281,6 +17328,7 @@ async fn run_gateway_if_enabled(
     // can self-respawn after the listener is released. Must mirror the same
     // call in the Daemon branch.
     zeroclaw_runtime::restart::record_launch();
+    own_process_tree();
     // With no daemon, this command owns what the daemon would: the
     // live-pricing refresher and the gateway-start hook, which fires once
     // the listener reports its bound address.
@@ -18718,11 +18766,18 @@ mod tests {
                 );
             }
         }
-        // Lowered values: each reason, and the notice line that carries it.
+        // Lowered and replaced values: each reason, and the notice line that
+        // carries it.
         let capped = crate::config::migration::CAPPED_KEYS
             .iter()
             .map(|key| key.reason_id)
-            .chain(["cli-config-capped-key-lowered"]);
+            .chain(["cli-config-capped-key-lowered"])
+            .chain(
+                crate::config::migration::RETIRED_VALUES
+                    .iter()
+                    .map(|value| value.reason_id),
+            )
+            .chain(["cli-config-retired-value-replaced"]);
         for id in capped {
             for (locale, cli_ftl) in locales {
                 let entry = format!("{id} = ");
