@@ -693,6 +693,7 @@ pub fn parse_approval_reply(
     test,
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-whatsapp-cloud",
     feature = "whatsapp-web"
 ))]
