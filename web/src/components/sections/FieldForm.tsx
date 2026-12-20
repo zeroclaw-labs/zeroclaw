@@ -957,7 +957,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
 
     const reload = useCallback(async (
       showLoading = true,
-      refreshedBy?: ReadonlySet<string>,
+      save?: { paths: ReadonlySet<string>; submittedAt: number },
       keepBaselineOnError = false,
     ) => {
       const startedAt = ++loadClock.current;
@@ -979,17 +979,17 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           setEntries(nextEntries);
           setLoadError(null);
           baselineCurrent.current = true;
-          if (refreshedBy) {
-            // Applied readback supersedes only older feedback for saved paths.
+          if (save) {
+            // The PATCH may have been submitted before more recent feedback.
             setSaveFailure((failure) =>
-              failure && failure.reportedAt < startedAt &&
-                failure.paths.every((path) => refreshedBy.has(path))
+              failure && failure.reportedAt < save.submittedAt &&
+                failure.paths.every((path) => save.paths.has(path))
                 ? null
                 : failure,
             );
           }
           // Only an applied server read can prove a staged input is already saved.
-          reconcileSavedInputs(savedDraftInputs(nextEntries), refreshedBy);
+          reconcileSavedInputs(savedDraftInputs(nextEntries), save?.paths);
         }
       } catch (e) {
         if (version !== loadVersion.current) return;
@@ -1005,10 +1005,10 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
 
     useEffect(() => {
       void reload();
-      const unsubscribe = subscribeToSave(async (paths) => {
+      const unsubscribe = subscribeToSave(async (paths, submittedAt) => {
         if ([...paths].some((path) => !prefix || path === prefix ||
             path.startsWith(prefix.endsWith(".") ? prefix : `${prefix}.`))) {
-          await reload(false, paths);
+          await reload(false, { paths, submittedAt });
         }
       });
       return () => {
@@ -1136,13 +1136,13 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
             message: `${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message}${detail}`,
             field: env.path ? env : undefined,
             paths: env.path ? [env.path] : ops.map(({ path }) => path),
-            reportedAt: ++loadClock.current,
+            reportedAt: configDraft.nextSaveSequence(),
           });
         } else {
           setSaveFailure({
             message: `${t("fieldform.save_failed_prefix")}${e instanceof Error ? e.message : String(e)}`,
             paths: ops.map(({ path }) => path),
-            reportedAt: ++loadClock.current,
+            reportedAt: configDraft.nextSaveSequence(),
           });
         }
         return false;
