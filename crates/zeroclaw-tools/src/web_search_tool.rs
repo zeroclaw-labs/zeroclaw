@@ -753,7 +753,9 @@ impl WebSearchTool {
             )
             .await
             .map_err(codex_search_failure)?;
-        Ok(ToolResult::ok(serde_json::to_string(&result)?))
+        let output = serde_json::to_string(&result)?;
+        record_codex_sources(query, result.source_urls());
+        Ok(ToolResult::ok(output))
     }
 
     /// Resolve the Brave API key, preferring the boot-time value but falling
@@ -3017,6 +3019,15 @@ const DUCKDUCKGO_BLOCK_MESSAGE_KEY: &str = "tool-web-search-tool-error-duckduckg
 static DUCKDUCKGO_BLOCK_MESSAGE: LazyLock<String> =
     LazyLock::new(|| crate::i18n::get_required_tool_string(DUCKDUCKGO_BLOCK_MESSAGE_KEY));
 
+fn record_codex_sources<'a>(query: &str, sources: impl Iterator<Item = &'a str>) {
+    if let Some(store) = zeroclaw_api::link_provenance::LinkProvenance::current() {
+        let links = sources
+            .filter_map(|s| reqwest::Url::parse(s).ok())
+            .collect();
+        crate::helpers::link_provenance::record_search_urls(&store, query, links);
+    }
+}
+
 fn codex_search_failure(err: anyhow::Error) -> anyhow::Error {
     use zeroclaw_providers::openai_codex::{search::SearchError, usage::CodexUsageError};
     // Only the tool's own dispatch callback has already selected a Fluent message.
@@ -3497,6 +3508,37 @@ fn read_searxng_ca_pem(path: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_search_records_exact_sources_only_in_the_current_conversation() {
+        use crate::helpers::link_provenance::{ProvenanceMatch, check};
+        use zeroclaw_api::link_provenance::LinkProvenance;
+
+        let store = Arc::new(LinkProvenance::new());
+        let cited = "https://docs.example/guide?edition=2";
+        let extra = "https://other.example/part!";
+        let echoed = "https://sub.query.example/page";
+        let seen = |s: &str| check(&reqwest::Url::parse(s).unwrap(), Some(&store), &[]);
+        assert_eq!(seen(cited), None);
+        zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(Some(store.clone()), async {
+                record_codex_sources("query.example", [cited, extra, echoed].into_iter());
+            })
+            .await;
+        assert_eq!(seen(cited), Some(ProvenanceMatch::SeenLink));
+        assert_eq!(seen(extra), Some(ProvenanceMatch::SeenLink));
+        assert_eq!(seen(echoed), None);
+        assert_eq!(seen("https://docs.example/guide?edition=3"), None);
+        assert_eq!(seen("https://other.example/part"), None);
+        assert!(!store.has_principal_host("docs.example"));
+        let other = LinkProvenance::new();
+        assert_eq!(
+            check(&reqwest::Url::parse(cited).unwrap(), Some(&other), &[]),
+            None
+        );
+        record_codex_sources("another query", ["https://unscoped.example/a"].into_iter());
+        assert_eq!(seen("https://unscoped.example/a"), None);
+    }
 
     #[test]
     fn codex_search_uses_shared_guidance_only_for_provider_rate_limits() {

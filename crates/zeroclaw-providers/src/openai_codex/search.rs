@@ -65,6 +65,16 @@ pub struct SearchAnswer {
     additional_sources: Vec<String>,
 }
 
+impl SearchAnswer {
+    /// Only structured sources returned to the caller, never links in generated prose.
+    pub fn source_urls(&self) -> impl Iterator<Item = &str> {
+        self.citations
+            .iter()
+            .chain(&self.additional_sources)
+            .map(String::as_str)
+    }
+}
+
 fn request_body(model: &str, query: &str) -> Value {
     // Never interpret a user query as an image, attachment, or chat history.
     let user = response_message_item("user", vec![json!({"type":"input_text","text":query})]);
@@ -418,6 +428,17 @@ mod tests {
         assert_eq!(r.citations, ["https://example.org/cited"]);
         assert_eq!(r.additional_sources, ["https://example.org/another"]);
     }
+    #[test]
+    fn codex_search_provenance_excludes_prose_and_unreturned_sources() {
+        let mut output = items();
+        output[1]["content"][0]["text"] = json!("See https://prose.example/only");
+        let result = parse_stream(&end(output), 2).unwrap();
+        assert_eq!(
+            result.source_urls().collect::<Vec<_>>(),
+            ["https://example.org/cited", "https://example.org/another"]
+        );
+    }
+
     #[test]
     fn codex_backend_excerpts_only_over_limit_and_keeps_full_answer_sources() {
         let mut output = items();
