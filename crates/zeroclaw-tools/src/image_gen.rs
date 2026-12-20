@@ -776,8 +776,8 @@ impl Tool for ImageGenTool {
     }
 
     fn description(&self) -> &str {
-        "Generate an image from a text prompt using the configured image model. \
-         Saves the result to the workspace images directory and returns the file path."
+        static DESCRIPTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DESCRIPTION.get_or_init(|| get_required_tool_string("tool-image-gen"))
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -1549,10 +1549,12 @@ mod tests {
     }
 
     #[test]
-    fn tool_description_is_nonempty() {
+    fn tool_spec_uses_localized_image_description() {
         let tool = test_tool();
-        assert!(!tool.description().is_empty());
-        assert!(tool.description().contains("image"));
+        assert_eq!(
+            tool.spec().description,
+            get_required_tool_string("tool-image-gen")
+        );
     }
 
     #[test]
