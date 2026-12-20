@@ -601,7 +601,7 @@ mod tests {
     use super::{PreparedToolCalls, prepare_tool_calls};
     use crate::agent::tool_execution::ToolExecutionOutcome;
     use crate::agent::turn::context::TurnCtx;
-    use crate::agent::turn::post_exec::record_executed_outcomes;
+    use crate::agent::turn::post_exec::{record_executed_outcomes, store_executed_outcomes};
     use crate::agent::turn::{DraftEvent, StreamDelta};
     use crate::observability::NoopObserver;
     use crate::ports::skills::SkillTool;
@@ -731,11 +731,9 @@ mod tests {
         .await
         .expect("preparation should accept the test call");
 
-        record_executed_outcomes(
-            &ctx,
+        let completed_metadata = store_executed_outcomes(
             &prepared.executable_indices,
             &prepared.executable_calls,
-            &prepared.stream_calls,
             vec![crate::agent::tool_execution::CompletedToolExecution {
                 executed_tool_name: Some("test_tool".into()),
                 loop_refused: false,
@@ -750,6 +748,14 @@ mod tests {
                 },
             }],
             &mut prepared.ordered_results,
+        );
+        record_executed_outcomes(
+            &ctx,
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            &prepared.stream_calls,
+            &completed_metadata,
+            &prepared.ordered_results,
             0,
         )
         .await;
@@ -1017,11 +1023,9 @@ mod tests {
         assert!(duplicate.output.contains("duplicate"));
 
         // The surviving call completes normally through the after hook.
-        record_executed_outcomes(
-            &ctx,
+        let completed_metadata = store_executed_outcomes(
             &prepared.executable_indices,
             &prepared.executable_calls,
-            &prepared.stream_calls,
             vec![crate::agent::tool_execution::CompletedToolExecution {
                 executed_tool_name: Some("test_tool".into()),
                 loop_refused: false,
@@ -1036,6 +1040,14 @@ mod tests {
                 },
             }],
             &mut prepared.ordered_results,
+        );
+        record_executed_outcomes(
+            &ctx,
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            &prepared.stream_calls,
+            &completed_metadata,
+            &prepared.ordered_results,
             0,
         )
         .await;
@@ -1108,14 +1120,20 @@ mod tests {
                     },
                 },
             )
-            .collect();
+            .collect::<Vec<_>>();
+        let completed_metadata = store_executed_outcomes(
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            outcomes,
+            &mut prepared.ordered_results,
+        );
         record_executed_outcomes(
             &ctx,
             &prepared.executable_indices,
             &prepared.executable_calls,
             &prepared.stream_calls,
-            outcomes,
-            &mut prepared.ordered_results,
+            &completed_metadata,
+            &prepared.ordered_results,
             0,
         )
         .await;
