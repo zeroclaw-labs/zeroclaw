@@ -941,6 +941,7 @@ fn update_job_authorized_with_owner<G>(
         // Resolve current authority only after SQLite grants the writer, and hold
         // it through the UPDATE, its commit, and the returned row projection.
         let _authority = authorize(&job)?;
+        let explicit_resume = patch.enabled == Some(true);
         let mut schedule_changed = false;
 
         if let Some(schedule) = patch.schedule {
@@ -1133,6 +1134,13 @@ fn update_job_authorized_with_owner<G>(
         // owner between the read above and this write.
         if changed == 0 {
             anyhow::bail!("Cron job '{job_id}' not found");
+        }
+        if explicit_resume {
+            conn.execute(
+                "UPDATE cron_jobs SET skipped_occurrence_digest = NULL WHERE id = ?1",
+                [&job.id],
+            )
+            .context("Failed to rearm skipped cron occurrence")?;
         }
         tx.commit()?;
         resolve_declarative_shell_output_format(config, &mut job);
@@ -1612,6 +1620,7 @@ pub fn persist_run_result(
         if update_job {
             apply_run_completion_state(
                 &tx,
+                config,
                 job,
                 job_state_at,
                 status,
@@ -1637,7 +1646,7 @@ pub fn persist_run_completion_state(
     with_initialized_connection(config, |conn| {
         let tx = conn.unchecked_transaction()?;
         if job_accepts_completion(&tx, job)? {
-            apply_run_completion_state(&tx, job, job_state_at, status, output, action)?;
+            apply_run_completion_state(&tx, config, job, job_state_at, status, output, action)?;
         }
         tx.commit()
             .context("Failed to commit cron completion state")
@@ -1973,6 +1982,19 @@ fn declaration_digest(
     Ok(format!("v1:{:x}", hash.finalize()))
 }
 
+fn config_declaration_digest_for_job(config: &Config, job: &CronJob) -> Result<Option<String>> {
+    let backup = (job.id == "__builtin_backup")
+        .then(|| builtin_backup_declaration(config))
+        .flatten();
+    let Some(declaration) = backup.as_ref().or_else(|| config.cron.get(&job.id)) else {
+        return Ok(None);
+    };
+    let Some(owner) = config.agent_for_cron_job(&job.id) else {
+        return Ok(None);
+    };
+    declaration_digest(declaration, owner).map(Some)
+}
+
 fn declaration_digest_matches(
     config: &Config,
     job: &CronJob,
@@ -1984,16 +2006,8 @@ fn declaration_digest_matches(
     if job.source != "declarative" {
         return Ok(true);
     }
-    let backup = (job.id == "__builtin_backup")
-        .then(|| builtin_backup_declaration(config))
-        .flatten();
-    let Some(declaration) = backup.as_ref().or_else(|| config.cron.get(&job.id)) else {
-        return Ok(false);
-    };
-    let Some(owner) = config.agent_for_cron_job(&job.id) else {
-        return Ok(false);
-    };
-    Ok(digest == Some(declaration_digest(declaration, owner)?.as_str()))
+    let expected = config_declaration_digest_for_job(config, job)?;
+    Ok(expected.is_some() && digest == expected.as_deref())
 }
 
 /// Compare the execution-bearing projection of a selected job against its
@@ -2288,26 +2302,28 @@ pub fn sync_declarative_jobs(
                 // Update existing declarative job — preserve runtime state
                 // (next_run, last_run, last_status, last_output, created_at).
                 // Only update the schedule's next_run if the schedule itself changed.
-                let (current_schedule_raw, skipped_disabled, previous_digest): (
-                    Option<String>,
-                    bool,
-                    Option<String>,
-                ) = tx.query_row(
-                    "SELECT schedule,
-                            enabled IS 0 AND last_status IS 'skipped_precondition' AND source IS 'declarative',
-                            declaration_digest
-                     FROM cron_jobs WHERE id = ?1",
+                let (current_schedule_raw, skipped_digest) = tx.query_row(
+                    "SELECT schedule, skipped_occurrence_digest FROM cron_jobs WHERE id = ?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    },
                 )?;
                 let schedule_changed = current_schedule_raw.as_deref() != Some(&schedule_json);
                 // A clean skip consumes this one-shot occurrence. Reconcile
                 // the same receipt without implicitly rearming it. A changed
                 // declaration or an explicit resume can arm it again.
-                let keep_disabled = delete_after_run
-                    && skipped_disabled
-                    && previous_digest.is_some()
-                    && previous_digest == digest;
+                let keep_disabled =
+                    delete_after_run && skipped_digest.is_some() && skipped_digest == digest;
+                if !keep_disabled && skipped_digest.is_some() {
+                    tx.execute(
+                        "UPDATE cron_jobs SET skipped_occurrence_digest = NULL WHERE id = ?1",
+                        [id],
+                    )?;
+                }
 
                 if schedule_changed {
                     let next_run = next_run_for_schedule(&schedule, now)?;
@@ -2657,6 +2673,7 @@ pub fn with_initialized_connection_for_test<T>(
 
 fn apply_run_completion_state(
     conn: &Connection,
+    config: &Config,
     job: &CronJob,
     job_state_at: DateTime<Utc>,
     status: &str,
@@ -2664,6 +2681,16 @@ fn apply_run_completion_state(
     action: RunCompletionAction,
 ) -> Result<()> {
     let bounded_output = output.map(truncate_cron_output);
+    // A declaration may change while the hook runs. Record the receipt of
+    // the admitted declaration, not a newer receipt on the live row.
+    let skipped_receipt = if action == RunCompletionAction::Disable
+        && status == "skipped_precondition"
+        && job.source == "declarative"
+    {
+        config_declaration_digest_for_job(config, job)?
+    } else {
+        None
+    };
 
     match action {
         RunCompletionAction::Reschedule => {
@@ -2690,13 +2717,17 @@ fn apply_run_completion_state(
             let changed = conn
                 .execute(
                     "UPDATE cron_jobs
-                     SET enabled = 0, last_run = ?1, last_status = ?2, last_output = ?3
+                     SET enabled = 0, last_run = ?1, last_status = ?2, last_output = ?3,
+                         skipped_occurrence_digest = CASE
+                             WHEN ?2 = 'skipped_precondition' AND source = 'declarative'
+                             THEN ?5 ELSE NULL END
                      WHERE id = ?4",
                     params![
                         job_state_at.to_rfc3339(),
                         status,
                         bounded_output.as_deref(),
                         job.id,
+                        skipped_receipt,
                     ],
                 )
                 .context("Failed to disable completed one-shot cron job")?;
@@ -2836,6 +2867,7 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
     add_column_if_missing(conn, "cron_jobs", "allowed_tools", "TEXT")?;
     add_column_if_missing(conn, "cron_jobs", "source", "TEXT DEFAULT 'imperative'")?;
     add_column_if_missing(conn, "cron_jobs", "declaration_digest", "TEXT")?;
+    add_column_if_missing(conn, "cron_jobs", "skipped_occurrence_digest", "TEXT")?;
     add_column_if_missing(
         conn,
         "cron_jobs",
@@ -2884,6 +2916,7 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
     drop_cron_runs_job_fk(conn)?;
     recover_config_only_ownership(conn, config)?;
     run_ownership_migration(conn)?;
+    run_skipped_occurrence_migration(conn)?;
 
     #[cfg(feature = "plugins-wasm")]
     super::outbox::initialize_schema(conn)?;
@@ -2951,10 +2984,8 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
 /// `PRAGMA user_version` step claimed by the one-time run-history ownership
 /// migration. The cron database's marker is a monotonic ladder: a future data
 /// migration claims the next integer and gates on `< its step`, never reusing
-/// or lowering an earlier one. The marker commits in the same transaction as
-/// the migration's writes, so "column exists but the data migration never ran"
-/// is not a reachable durable state: either both committed or the migration
-/// re-runs.
+/// or lowering an earlier one. Each migration's data and marker commit together;
+/// additive schema columns may exist before their data migration runs.
 ///
 /// Ownership recovered from configuration deliberately does NOT advance this
 /// marker: `recover_config_only_ownership` runs on every open, because a claim
@@ -3105,6 +3136,43 @@ fn run_ownership_migration(conn: &Connection) -> Result<()> {
         warn_if_quarantined(conn)?;
     }
     Ok(())
+}
+
+/// Preserve disabled one-shot rows written by earlier builds. Their latest
+/// summary and bounded history cannot prove whether a manual run overwrote a
+/// scheduled skip, so migration conservatively requires an explicit resume or
+/// declaration change for any disabled declarative one-shot with a receipt.
+fn run_skipped_occurrence_migration(conn: &Connection) -> Result<()> {
+    const VERSION: i64 = 2;
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current >= VERSION {
+        return Ok(());
+    }
+    let tx = begin_immediate(conn, "skipped occurrence migration")?;
+    let current: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current >= VERSION {
+        return Ok(());
+    }
+    let has_disabled: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cron_jobs
+         WHERE source = 'declarative' AND enabled = 0 AND delete_after_run = 1
+           AND declaration_digest IS NOT NULL AND skipped_occurrence_digest IS NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_disabled {
+        tx.execute(
+            "UPDATE cron_jobs SET skipped_occurrence_digest = declaration_digest
+             WHERE source = 'declarative' AND enabled = 0 AND delete_after_run = 1
+               AND declaration_digest IS NOT NULL AND skipped_occurrence_digest IS NULL",
+            [],
+        )
+        .context("Failed to preserve legacy disabled declarative one-shots")?;
+    }
+    tx.execute_batch(&format!("PRAGMA user_version = {VERSION}"))
+        .context("Failed to record skipped occurrence migration")?;
+    tx.commit()
+        .context("Failed to commit skipped occurrence migration")
 }
 
 /// Emit the operator-facing notice for run-history rows whose current
@@ -7261,6 +7329,168 @@ mod tests {
     /// `sync_declarative_jobs` can resolve an owning agent for each entry.
     fn seed_claiming_agent(config: &mut Config, ids: &[&str]) {
         claim_job_in_config(config, "test-agent", true, ids);
+    }
+
+    #[test]
+    fn legacy_disabled_one_shots_migrate_conservatively_and_resume_clears_receipt() {
+        use zeroclaw_config::schema::CronScheduleDecl;
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["disabled", "active", "recurring"]);
+        let at = (Utc::now() + ChronoDuration::minutes(5)).to_rfc3339();
+        for id in ["disabled", "active"] {
+            config.cron.insert(
+                id.into(),
+                zeroclaw_config::schema::CronJobDecl {
+                    command: Some("echo body".into()),
+                    schedule: CronScheduleDecl::At { at: at.clone() },
+                    ..Default::default()
+                },
+            );
+        }
+        let (id, decl) = make_shell_decl("recurring", "*/5 * * * *", "echo body");
+        config.cron.insert(id, decl);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+
+        // Model an old DB with no consumed-occurrence column and a manual
+        // failure as the latest summary; even its earlier skip may be pruned.
+        let conn = Connection::open(cron_db(&config)).unwrap();
+        conn.execute_batch(
+            "UPDATE cron_jobs SET enabled = 0, last_status = 'precondition_failed'
+             WHERE id IN ('disabled', 'recurring');
+             ALTER TABLE cron_jobs DROP COLUMN skipped_occurrence_digest;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        assert!(!get_job(&config, "disabled").unwrap().enabled);
+        assert!(get_job(&config, "active").unwrap().enabled);
+        assert!(get_job(&config, "recurring").unwrap().enabled);
+        with_initialized_connection(&config, |conn| {
+            let receipt: Option<String> = conn.query_row(
+                "SELECT skipped_occurrence_digest FROM cron_jobs WHERE id = 'disabled'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(receipt.is_some());
+            let recurring: Option<String> = conn.query_row(
+                "SELECT skipped_occurrence_digest FROM cron_jobs WHERE id = 'recurring'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(recurring.is_none());
+            Ok(())
+        })
+        .unwrap();
+
+        update_job(
+            &config,
+            "disabled",
+            CronJobPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        assert!(get_job(&config, "disabled").unwrap().enabled);
+    }
+
+    #[test]
+    fn skipped_occurrence_survives_receipt_rewrite_failure() {
+        use zeroclaw_config::schema::CronScheduleDecl;
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["rollback"]);
+        config.cron.insert(
+            "rollback".into(),
+            zeroclaw_config::schema::CronJobDecl {
+                command: Some("echo body".into()),
+                schedule: CronScheduleDecl::At {
+                    at: (Utc::now() + ChronoDuration::minutes(5)).to_rfc3339(),
+                },
+                ..Default::default()
+            },
+        );
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let job = get_job(&config, "rollback").unwrap();
+        persist_run_completion_state(
+            &config,
+            &job,
+            Utc::now(),
+            "skipped_precondition",
+            None,
+            RunCompletionAction::Disable,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_skip_receipt BEFORE UPDATE OF skipped_occurrence_digest
+                 ON cron_jobs BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            update_job(
+                &config,
+                "rollback",
+                CronJobPatch {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(!get_job(&config, "rollback").unwrap().enabled);
+        with_initialized_connection(&config, |conn| {
+            conn.execute_batch("DROP TRIGGER reject_skip_receipt")?;
+            Ok(())
+        })
+        .unwrap();
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        assert!(!get_job(&config, "rollback").unwrap().enabled);
+    }
+
+    #[test]
+    fn late_skip_retains_original_declaration_receipt() {
+        use zeroclaw_config::schema::CronScheduleDecl;
+        let tmp = TempDir::new().unwrap();
+        let mut original = test_config(&tmp);
+        seed_claiming_agent(&mut original, &["late-skip"]);
+        original.cron.insert(
+            "late-skip".into(),
+            zeroclaw_config::schema::CronJobDecl {
+                command: Some("echo original".into()),
+                schedule: CronScheduleDecl::At {
+                    at: (Utc::now() + ChronoDuration::minutes(5)).to_rfc3339(),
+                },
+                ..Default::default()
+            },
+        );
+        sync_declarative_jobs(&original, &original.cron).unwrap();
+        let selected = get_job(&original, "late-skip").unwrap();
+        let mut changed = original.clone();
+        changed.cron.get_mut("late-skip").unwrap().command = Some("echo new".into());
+        sync_declarative_jobs(&changed, &changed.cron).unwrap();
+
+        // Completion from the old snapshot arrives after reconciliation of
+        // a changed declaration. Its skip must not consume the new receipt.
+        persist_run_completion_state(
+            &original,
+            &selected,
+            Utc::now(),
+            "skipped_precondition",
+            None,
+            RunCompletionAction::Disable,
+        )
+        .unwrap();
+        sync_declarative_jobs(&changed, &changed.cron).unwrap();
+        let current = get_job(&changed, "late-skip").unwrap();
+        assert!(current.enabled);
+        assert_eq!(current.command, "echo new");
     }
 
     #[test]

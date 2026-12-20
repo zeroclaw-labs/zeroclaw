@@ -3935,7 +3935,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn skipped_oneshot_is_retained_but_disabled() {
-        use zeroclaw_config::schema::CronPreHookDecl;
+        use zeroclaw_api::tool::Tool;
+        use zeroclaw_config::schema::{CronPreHookDecl, RuntimeKind};
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
         config.risk_profiles.get_mut(TEST_AGENT).unwrap().level =
@@ -3945,6 +3946,7 @@ mod tests {
             .get_mut(TEST_AGENT)
             .unwrap()
             .allowed_commands = vec!["*".into()];
+        config.scheduler.max_run_history = 1;
         let id = "one-shot-hook";
         config
             .agents
@@ -3974,7 +3976,32 @@ mod tests {
         assert!(!cron::get_job(&config, id).unwrap().enabled);
         let runs = cron::list_runs(&config, id, 10).unwrap();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].status, "skipped_precondition");
+        assert_eq!(
+            runs[0].status, "skipped_precondition",
+            "{:?}",
+            runs[0].output
+        );
+
+        // A later manual run may update the latest summary, but it must not
+        // un-consume the scheduled occurrence when reconciliation runs.
+        // An unsupported runtime fails the same unchanged hook before it can
+        // run; no Docker process or external service is started by this test.
+        let mut manual_config = config.clone();
+        manual_config.runtime.kind = RuntimeKind::Docker;
+        let tool = crate::tools::CronRunTool::new(
+            Arc::new(manual_config),
+            Arc::new(test_security(&config)),
+            TEST_AGENT,
+        );
+        let manual = tool
+            .execute(serde_json::json!({"job_id": id}))
+            .await
+            .unwrap();
+        assert!(!manual.success, "{manual:?}");
+        assert_eq!(
+            cron::get_job(&config, id).unwrap().last_status.as_deref(),
+            Some("precondition_failed")
+        );
 
         // Evaluate catch-up after the designated time, with a fresh database
         // read as on restart. No sleeping or clock change is needed.
@@ -3990,7 +4017,9 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(cron::list_runs(&config, id, 10).unwrap().len(), 1);
+        let retained = cron::list_runs(&config, id, 10).unwrap();
+        assert_eq!(retained.len(), 1, "the scheduled skip was pruned");
+        assert_eq!(retained[0].status, "precondition_failed");
 
         // Explicit resume may rearm the skipped occurrence. It remains
         // enabled on reconciliation, unlike a skip left untouched at restart.
