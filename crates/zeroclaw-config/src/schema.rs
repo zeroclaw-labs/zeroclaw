@@ -17982,6 +17982,7 @@ impl ChannelsConfig {
             "discord" => excluded!(discord),
             "slack" => excluded!(slack),
             "mattermost" => excluded!(mattermost),
+            "msteams" => excluded!(msteams),
             "webhook" => excluded!(webhook),
             "imessage" => excluded!(imessage),
             "matrix" => excluded!(matrix),
@@ -19471,6 +19472,8 @@ pub struct MSTeamsConfig {
     /// Overrides the global `[proxy]` setting for this channel only.
     #[tab(Advanced)]
     #[serde(default)]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub proxy_url: Option<String>,
 
     /// Tools excluded from this channel's tool spec. When set, these tools

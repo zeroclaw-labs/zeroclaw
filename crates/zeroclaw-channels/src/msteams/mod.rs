@@ -523,13 +523,7 @@ impl MsTeamsChannel {
                 let factor = 0.75 + (rand::random::<f64>() * 0.5);
                 // Safe: `factor` is in [0.75, 1.25] so the product is
                 // non-negative, and an f64→u64 cast saturates on overflow.
-                #[allow(
-                    clippy::cast_precision_loss,
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss
-                )]
-                let jittered = ((base as f64) * factor) as u64;
-                jittered
+                ((base as f64) * factor) as u64
             }
         };
         Duration::from_millis(ms.min(CONNECTOR_RETRY_MAX_DELAY_MS))
