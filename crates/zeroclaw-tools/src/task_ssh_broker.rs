@@ -540,7 +540,7 @@ impl OwnedMaster {
             .context("missing supervisor diagnostics")?;
         let diagnostics = Arc::new(std::sync::Mutex::new(DiagnosticTail::default()));
         let tail = diagnostics.clone();
-        let diagnostic_reader = tokio::spawn(async move {
+        let diagnostic_reader = zeroclaw_spawn::spawn!(async move {
             let mut buffer = zeroize::Zeroizing::new([0u8; 2048]);
             loop {
                 match stderr.read(&mut buffer[..]).await {
@@ -835,7 +835,7 @@ async fn lease(
         Ok(())
     };
     let key = format!("{:x}", Sha256::digest(fingerprint));
-    let path = dir.join(&key[..24]);
+    let path = dir.join(key.chars().take(24).collect::<String>());
     let entry = pool.lock().await.entry(path.clone()).or_default().clone();
     let mut state = entry.lock().await;
     recheck().context("tool-native-ssh-credential")?;
