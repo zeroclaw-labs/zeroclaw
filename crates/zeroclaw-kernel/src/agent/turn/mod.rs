@@ -1788,17 +1788,21 @@ async fn run_tool_call_loop_impl<'a>(
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     bridge_profile_effort: bool,
 ) -> Result<String> {
+    let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
     zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
         .scope(
             store,
-            Box::pin(run_tool_call_loop_scoped(
-                p,
-                initial_ingress,
-                seed_reported_usage,
-                repetition_guard,
-                bridge_profile_effort,
-            )),
+            zeroclaw_providers::with_video_read_policy(
+                policy,
+                Box::pin(run_tool_call_loop_scoped(
+                    p,
+                    initial_ingress,
+                    seed_reported_usage,
+                    repetition_guard,
+                    bridge_profile_effort,
+                )),
+            ),
         )
         .await
 }
