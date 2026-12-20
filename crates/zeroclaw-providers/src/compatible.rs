@@ -21,7 +21,7 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool_carrier::{
-    classify, is_tool_result_carrier, rebuild_carrier, render_prompt_tool_carrier,
+    CarrierParts, classify, is_tool_result_carrier, rebuild_carrier, render_prompt_tool_carrier,
 };
 use zeroclaw_config::schema::{CacheTtl, ToolResultImagePolicy};
 
@@ -3641,27 +3641,13 @@ impl OpenAiCompatibleModelProvider {
         MessageContent::Parts(parts)
     }
 
-    /// Resolve one tool-result carrier's model-facing content from its
-    /// declared attachments: `image_url` parts from the image entries when
-    /// the provider takes them, or the fixed omission notice under the
-    /// `omit` policy. The body is never scanned for markers.
+    /// Lift declared visual attachments only. Never scan the body for markers.
     fn tool_carrier_content(
         &self,
         body: &str,
         attachments: &[RenderedMarker],
         allow_image_parts: bool,
     ) -> MessageContent {
-        if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
-            if attachments.is_empty() {
-                return MessageContent::Text(body.to_string());
-            }
-            let mut text = body.to_string();
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-            return MessageContent::Text(text);
-        }
         if !allow_image_parts {
             return MessageContent::Text(body.to_string());
         }
@@ -3695,22 +3681,31 @@ impl OpenAiCompatibleModelProvider {
         MessageContent::Parts(parts)
     }
 
-    /// Drop a declared carrier's attachments under the `omit` policy, keeping
-    /// the body verbatim and appending the fixed notice. Legacy carriers
-    /// (no attachments key) pass through untouched: their bodies are text,
-    /// nothing promotes from them, and there is nothing to omit.
-    fn sanitize_tool_result_message(content: &str) -> String {
-        let Some(mut parts) = classify("tool", content).filter(|parts| parts.declared) else {
-            return content.to_string();
-        };
-        if parts.attachments.is_empty() {
-            return content.to_string();
+    /// Apply image omission before native normalization and at serialization
+    /// for prompt carriers and callers that serialize native messages directly.
+    fn omit_tool_images(parts: &mut CarrierParts) -> bool {
+        let before = parts.attachments.len();
+        parts
+            .attachments
+            .retain(|marker| marker.kind != MarkerKind::Image);
+        if parts.attachments.len() == before {
+            return false;
         }
         if !parts.text.is_empty() {
             parts.text.push_str("\n\n");
         }
         parts.text.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-        rebuild_carrier("tool", content, &parts, &[])
+        true
+    }
+
+    fn sanitize_tool_result_message(content: &str) -> String {
+        let Some(mut parts) = classify("tool", content).filter(|parts| parts.declared) else {
+            return content.to_string();
+        };
+        if !Self::omit_tool_images(&mut parts) {
+            return content.to_string();
+        }
+        rebuild_carrier("tool", content, &parts, &parts.attachments)
     }
 
     fn message_content_for_role(
@@ -3720,7 +3715,7 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
     ) -> MessageContent {
         if role == "tool"
-            && let Some(parts) = classify(role, content)
+            && let Some(mut parts) = classify(role, content)
         {
             // `classify` never returns `None` for a tool message: raw text
             // and a non-string payload are legacy carriers whose text is
@@ -3730,6 +3725,9 @@ impl OpenAiCompatibleModelProvider {
             // its declared attachments (this is the path `chat_with_history`
             // takes, where the whole envelope string arrives here) and its
             // body is never scanned.
+            if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
+                Self::omit_tool_images(&mut parts);
+            }
             let attachments = if parts.declared {
                 parts.attachments
             } else {
@@ -3739,8 +3737,11 @@ impl OpenAiCompatibleModelProvider {
         }
         if matches!(self.name.as_str(), "Qwen" | "Qwen Code")
             && role == "user"
-            && let Some(carrier) = classify(role, content).filter(|carrier| carrier.declared)
+            && let Some(mut carrier) = classify(role, content).filter(|carrier| carrier.declared)
         {
+            if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
+                Self::omit_tool_images(&mut carrier);
+            }
             // Keep the external-tool envelope after lifting visual parts.
             // Non-visual references still belong to the rendered carrier text.
             let retained: Vec<_> = carrier
@@ -3942,7 +3943,12 @@ impl OpenAiCompatibleModelProvider {
         // OpenAI-compatible endpoints accept image parts only in user messages,
         // so relocation delivers the image to the model without the tool-result
         // 400 and without discarding it the way `omit` does.
-        if self.tool_result_image_policy == ToolResultImagePolicy::Relocate {
+        // Under Omit the images are already gone, but a Qwen tool video
+        // still belongs in a user message.
+        if matches!(
+            self.tool_result_image_policy,
+            ToolResultImagePolicy::Relocate | ToolResultImagePolicy::Omit
+        ) {
             Self::relocate_tool_result_images(native)
         } else {
             native

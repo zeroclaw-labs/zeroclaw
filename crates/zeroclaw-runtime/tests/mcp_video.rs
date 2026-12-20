@@ -14,12 +14,18 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
+use zeroclaw_config::schema::ToolResultImagePolicy;
 
 const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
 
 #[tokio::test]
 async fn mcp_video_reaches_qwen_http_through_native_and_xml_agent_turns() {
-    for prompt_mode in [false, true] {
+    for (prompt_mode, policy_setting) in [
+        (false, ToolResultImagePolicy::default()),
+        (true, ToolResultImagePolicy::default()),
+        (false, ToolResultImagePolicy::Omit),
+        (true, ToolResultImagePolicy::Omit),
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let policy = test_policy(directory.path());
         let (tool, mcp) = video_tool(policy.clone(), MP4).await;
@@ -40,6 +46,7 @@ async fn mcp_video_reaches_qwen_http_through_native_and_xml_agent_turns() {
         let options = zeroclaw_providers::ModelProviderRuntimeOptions {
             provider_api_url: Some(provider_http.uri()),
             native_tools: Some(!prompt_mode),
+            tool_result_image_policy: policy_setting,
             ..Default::default()
         };
         let provider = zeroclaw_providers::create_model_provider_with_options(
@@ -82,6 +89,7 @@ async fn mcp_video_reaches_qwen_http_through_native_and_xml_agent_turns() {
                     .strip_prefix("data:video/mp4;base64,")
                     .unwrap();
                 assert_eq!(STANDARD.decode(data).unwrap(), MP4);
+                assert!(!body.to_string().contains("tool-result image omitted"));
                 assert!(body.to_string().contains("[VIDEO:/never-read.mp4]"));
                 if prompt_mode {
                     assert!(body.to_string().contains("[Tool results]"), "{body}");
