@@ -1,7 +1,7 @@
 use aes::Aes256;
 use async_trait::async_trait;
 use base64::Engine as _;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
 use reqwest::multipart::{Form, Part};
@@ -987,8 +987,9 @@ fn decrypt_lark_webhook_body(body: &[u8], encrypt_key: Option<&str>) -> anyhow::
     let key = Sha256::digest(encrypt_key.as_bytes());
     let iv = &encrypted[..16];
     let mut ciphertext = encrypted[16..].to_vec();
-    let plaintext = cbc::Decryptor::<Aes256>::new(&key, iv.into())
-        .decrypt_padded_mut::<Pkcs7>(&mut ciphertext)
+    let plaintext = cbc::Decryptor::<Aes256>::new_from_slices(&key, iv)
+        .map_err(|error| anyhow::Error::msg(format!("invalid webhook key or IV: {error}")))?
+        .decrypt_padded::<Pkcs7>(&mut ciphertext)
         .map_err(|error| {
             anyhow::Error::msg(format!("failed to decrypt webhook payload: {error}"))
         })?;
@@ -3242,6 +3243,10 @@ impl Channel for LarkChannel {
         recipient: &str,
         request: &zeroclaw_api::channel::ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        // This approval card interprets its body as Markdown, not literal data.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let approval_id = Uuid::new_v4().to_string();
         let card = build_approval_card(
             &approval_id,
@@ -4367,6 +4372,35 @@ fn should_respond_in_group(
 mod tests {
     use super::*;
     use axum::{body::to_bytes, extract::State, http::StatusCode};
+
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let server = wiremock::MockServer::start().await;
+        let mut channel = make_channel();
+        channel.api_base_override = Some(server.uri());
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("chat", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        assert!(channel.pending_approvals.lock().await.is_empty());
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("HTTP requests")
+                .is_empty()
+        );
+    }
 
     fn with_bot_open_id(ch: LarkChannel, bot_open_id: &str) -> LarkChannel {
         ch.set_resolved_bot_open_id(Some(bot_open_id.to_string()));
@@ -6904,14 +6938,15 @@ mod tests {
         }
 
         fn encrypted_body(plaintext: &[u8], encrypt_key: &str) -> Vec<u8> {
-            use cbc::cipher::{BlockEncryptMut, block_padding::Pkcs7};
+            use cbc::cipher::{BlockModeEncrypt, block_padding::Pkcs7};
 
             let key = Sha256::digest(encrypt_key.as_bytes());
             let iv = [0x42; 16];
             let mut ciphertext = vec![0; plaintext.len() + 16];
             ciphertext[..plaintext.len()].copy_from_slice(plaintext);
-            let ciphertext = cbc::Encryptor::<Aes256>::new(&key, (&iv).into())
-                .encrypt_padded_mut::<Pkcs7>(&mut ciphertext, plaintext.len())
+            let ciphertext = cbc::Encryptor::<Aes256>::new_from_slices(&key, &iv)
+                .unwrap()
+                .encrypt_padded::<Pkcs7>(&mut ciphertext, plaintext.len())
                 .unwrap();
             let mut encrypted = iv.to_vec();
             encrypted.extend_from_slice(ciphertext);
@@ -7276,6 +7311,7 @@ mod tests {
                 ch.request_approval_attributed(
                     "oc_test_chat",
                     &ChannelApprovalRequest {
+                        strict_session_prompt_approval: false,
                         tool_name: "demo_tool".to_string(),
                         arguments_summary: "demo args".to_string(),
                         raw_arguments: None,
