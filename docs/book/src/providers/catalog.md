@@ -691,6 +691,17 @@ model = "z-ai/glm-5.3"
 api_key = "..."
 ```
 
+**Inference.net**: slot `inference_net`. OpenAI-compatible endpoint
+`https://api.inference.net/v1` with bearer-token auth.
+`GET https://api.inference.net/v1/models` lists available model IDs without a
+key. Create a key at [inference.net/dashboard](https://inference.net/dashboard).
+
+```toml
+[providers.models.inference_net.default]
+model = "deepseek-v4.1-flash-1017"
+api_key = "..."
+```
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 
@@ -737,10 +748,16 @@ OAuth-backed Qwen accounts use the same slot with `auth_mode = "o_auth"`.
 
 ```toml
 [providers.models.minimax.intl]
-model    = "MiniMax-M3"                       # or MiniMax-M2.7, MiniMax-M2.7-highspeed
+model    = "MiniMax-M3.1-Flash"               # or MiniMax-M3
 api_key  = "..."
 endpoint = "intl"                            # variants: cn, intl
 ```
+
+The direct MiniMax fallback catalog recommends `MiniMax-M3.1-Flash` first, then
+`MiniMax-M3`. Discovered MiniMax text choices put the same pair first when they
+are returned, while retaining every other catalog ID, including gateway and
+`:free` routes. Existing saved or explicitly entered model IDs remain valid
+configuration choices.
 
 For MiniMax's Anthropic-compatible API, use `[providers.models.anthropic.minimax]` with `uri = "https://api.minimax.io/anthropic"` (Global) or `uri = "https://api.minimaxi.com/anthropic"` (China) instead.
 

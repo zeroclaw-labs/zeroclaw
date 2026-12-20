@@ -28,6 +28,17 @@ pub mod service;
 mod suggestions;
 pub mod testing;
 
+#[cfg(test)]
+mod agent_integration_tests;
+#[cfg(test)]
+mod delegate_integration_tests;
+#[cfg(test)]
+mod loop_integration_tests;
+#[cfg(test)]
+mod prompt_integration_tests;
+#[cfg(test)]
+mod scoped_integration_tests;
+
 pub use crate::ports::skills::{
     Skill, SkillSlashChoice, SkillSlashOption, SkillTool, SlashOptionKind,
     SlashOptionKindDescriptor, skills_prompt_mode_with_loader_fallback, slash_option_kinds,
@@ -515,22 +526,6 @@ pub fn load_skills_for_agent_from_config_audited(
         config,
         agent_alias,
     )
-}
-
-/// Load skills using explicit open-skills settings.
-pub fn load_skills_with_open_skills_settings(
-    workspace_dir: &Path,
-    open_skills_enabled: bool,
-    open_skills_dir: Option<&str>,
-    allow_scripts: bool,
-) -> Vec<Skill> {
-    load_skills_with_open_skills_config(
-        workspace_dir,
-        Some(open_skills_enabled),
-        open_skills_dir,
-        Some(allow_scripts),
-    )
-    .0
 }
 
 fn load_skills_with_open_skills_config(
@@ -1442,10 +1437,8 @@ fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
 fn split_skill_frontmatter(content: &str) -> Option<(String, String)> {
     let normalized = content.replace("\r\n", "\n");
     let rest = normalized.strip_prefix("---\n")?;
-    if let Some(idx) = rest.find("\n---\n") {
-        let frontmatter = rest[..idx].to_string();
-        let body = rest[idx + 5..].to_string();
-        return Some((frontmatter, body));
+    if let Some((frontmatter, body)) = rest.split_once("\n---\n") {
+        return Some((frontmatter.to_string(), body.to_string()));
     }
     if let Some(frontmatter) = rest.strip_suffix("\n---") {
         return Some((frontmatter.to_string(), String::new()));

@@ -519,7 +519,11 @@ fn sanitize_telegram_command_name(raw: &str) -> String {
     if trimmed.len() <= TELEGRAM_COMMAND_NAME_MAX_LEN {
         trimmed.to_string()
     } else {
-        trimmed[..TELEGRAM_COMMAND_NAME_MAX_LEN]
+        // `result` holds only ASCII, so the first 32 chars are the first 32 bytes.
+        trimmed
+            .chars()
+            .take(TELEGRAM_COMMAND_NAME_MAX_LEN)
+            .collect::<String>()
             .trim_end_matches('_')
             .to_string()
     }
@@ -719,13 +723,18 @@ fn wrap_markdown_tables(text: &str, max_columns: usize) -> String {
     let mut out = String::with_capacity(text.len() + spans.len() * 8);
     let mut cursor = 0usize;
     for span in spans {
-        out.push_str(&text[cursor..span.start]);
+        // Spans are whole lines of `text`, in order.
+        let (Some(before), Some(raw)) =
+            (text.get(cursor..span.start), text.get(span.start..span.end))
+        else {
+            return text.to_string();
+        };
+        out.push_str(before);
         if max_columns > 0 && span.columns <= max_columns {
-            out.push_str(&text[span.start..span.end]);
+            out.push_str(raw);
         } else {
-            let raw = &text[span.start..span.end];
             let body = raw.trim_end_matches(['\n', '\r']);
-            let trailing = &raw[body.len()..];
+            let trailing = raw.strip_prefix(body).unwrap_or_default();
             out.push_str("```\n");
             out.push_str(body);
             out.push('\n');
@@ -734,7 +743,7 @@ fn wrap_markdown_tables(text: &str, max_columns: usize) -> String {
         }
         cursor = span.end;
     }
-    out.push_str(&text[cursor..]);
+    out.push_str(text.get(cursor..).unwrap_or_default());
     out
 }
 
@@ -770,23 +779,31 @@ fn split_plain_keeping_fences(message: &str, limit: usize) -> Vec<String> {
             .max(1);
         let hard = byte_index_after_chars(remaining, room.min(remaining.chars().count()));
         let mut end = hard;
-        if let Some(pos) = remaining[..hard].rfind('\n') {
-            let candidate = pos + '\n'.len_utf8();
-            if remaining[..pos].chars().count() >= room / 2 && candidate > 0 {
+        if let Some((before_newline, _)) = remaining
+            .get(..hard)
+            .and_then(|area| area.rsplit_once('\n'))
+        {
+            let candidate = before_newline.len() + '\n'.len_utf8();
+            if before_newline.chars().count() >= room / 2 && candidate > 0 {
                 end = candidate;
             }
         }
         if end == 0 {
             end = remaining.chars().next().map_or(1, char::len_utf8);
         }
-        let raw = &remaining[..end];
+        // `end` is a char boundary: from `byte_index_after_chars`, just past
+        // an ASCII `\n`, or the length of the first char.
+        let Some((raw, rest)) = remaining.split_at_checked(end) else {
+            chunks.push(build_telegram_chunk(remaining, starts_in_code_block, false));
+            break;
+        };
         in_code_block = code_block_state_after(raw, starts_in_code_block);
         chunks.push(build_telegram_chunk(
             raw,
             starts_in_code_block,
             in_code_block,
         ));
-        remaining = &remaining[end..];
+        remaining = rest;
     }
     chunks
 }
@@ -805,17 +822,24 @@ fn split_plain_for_limit(text: &str, limit: usize) -> Vec<String> {
         }
         let hard = byte_index_after_chars(rest, limit);
         let mut end = hard;
-        if let Some(pos) = rest[..hard].rfind('\n') {
-            let candidate = pos + '\n'.len_utf8();
-            if rest[..pos].chars().count() >= limit / 2 && candidate > 0 {
+        if let Some((before_newline, _)) = rest.get(..hard).and_then(|area| area.rsplit_once('\n'))
+        {
+            let candidate = before_newline.len() + '\n'.len_utf8();
+            if before_newline.chars().count() >= limit / 2 && candidate > 0 {
                 end = candidate;
             }
         }
         if end == 0 {
             end = rest.chars().next().map_or(1, char::len_utf8);
         }
-        chunks.push(rest[..end].to_string());
-        rest = &rest[end..];
+        // `end` is a char boundary: from `byte_index_after_chars`, just past
+        // an ASCII `\n`, or the length of the first char.
+        let Some((chunk, after)) = rest.split_at_checked(end) else {
+            chunks.push(rest.to_string());
+            break;
+        };
+        chunks.push(chunk.to_string());
+        rest = after;
     }
     chunks
 }
@@ -855,17 +879,23 @@ fn split_message_protecting(
         if range.start < cursor || range.end > message.len() || range.start > range.end {
             continue;
         }
-        if range.start > cursor {
-            let mut parts = split_plain_keeping_fences(&message[cursor..range.start], limit);
+        // A range off a char boundary is skipped like the malformed ones above.
+        let (Some(before), Some(piece)) = (
+            message.get(cursor..range.start),
+            message.get(range.start..range.end),
+        ) else {
+            continue;
+        };
+        if !before.is_empty() {
+            let mut parts = split_plain_keeping_fences(before, limit);
             merge_into_last(&mut chunks, &mut parts, limit);
             chunks.extend(parts);
         }
-        let piece = &message[range.start..range.end];
         append_limited_pieces(&mut chunks, piece, limit);
         cursor = range.end;
     }
-    if cursor < message.len() {
-        let mut parts = split_plain_keeping_fences(&message[cursor..], limit);
+    if let Some(tail) = message.get(cursor..).filter(|tail| !tail.is_empty()) {
+        let mut parts = split_plain_keeping_fences(tail, limit);
         merge_into_last(&mut chunks, &mut parts, limit);
         chunks.extend(parts);
     }
@@ -999,14 +1029,21 @@ fn split_message_for_telegram_keeping_tables(message: &str) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cursor = 0usize;
     for span in spans {
-        if span.start > cursor {
-            append_plain_telegram_chunks(&mut chunks, &message[cursor..span.start]);
+        // Spans are whole lines of `message`, in order.
+        let (Some(before), Some(table)) = (
+            message.get(cursor..span.start),
+            message.get(span.start..span.end),
+        ) else {
+            return split_message_for_telegram(message);
+        };
+        if !before.is_empty() {
+            append_plain_telegram_chunks(&mut chunks, before);
         }
-        append_protected_piece(&mut chunks, &message[span.start..span.end]);
+        append_protected_piece(&mut chunks, table);
         cursor = span.end;
     }
-    if cursor < message.len() {
-        append_plain_telegram_chunks(&mut chunks, &message[cursor..]);
+    if let Some(tail) = message.get(cursor..).filter(|tail| !tail.is_empty()) {
+        append_plain_telegram_chunks(&mut chunks, tail);
     }
     if chunks.is_empty() {
         vec![String::new()]
@@ -1021,7 +1058,7 @@ fn neutralize_rich_markdown(text: &str) -> String {
     let mut math_block: Option<String> = None;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\r', '\n']);
-        let newline = &line[content.len()..];
+        let newline = line.strip_prefix(content).unwrap_or_default();
         if math_block.is_some() {
             if content.trim() == "$$" {
                 let rendered = math_block.take().unwrap_or_default();
@@ -1056,44 +1093,53 @@ fn neutralize_rich_markdown(text: &str) -> String {
     out
 }
 
+/// The char that starts at byte `index` of `text`; `None` at the end or off a
+/// char boundary. The byte scanners below only step by whole chars or past
+/// ASCII delimiters, so their `index` is always a boundary.
+fn char_at(text: &str, index: usize) -> Option<char> {
+    text.get(index..)?.chars().next()
+}
+
 fn neutralize_rich_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let mut index = 0usize;
     while index < line.len() {
         if bytes[index] == b'\\' {
-            let ch = line[index..].chars().next().unwrap_or('\\');
+            let ch = char_at(line, index).unwrap_or('\\');
             out.push(ch);
             index += ch.len_utf8();
             if index < line.len() {
-                let next = line[index..].chars().next().unwrap_or('\0');
+                let next = char_at(line, index).unwrap_or('\0');
                 out.push(next);
                 index += next.len_utf8();
             }
             continue;
         }
         if bytes[index] == b'`'
-            && let Some(end) = matching_backtick_span(&line[index..])
+            && let Some(span) = line
+                .get(index..)
+                .and_then(|rest| rest.get(..matching_backtick_span(rest)?))
         {
-            out.push_str(&line[index..index + end]);
-            index += end;
+            out.push_str(span);
+            index += span.len();
             continue;
         }
         if bytes[index] == b'!'
-            && let Some((len, replacement)) = rewrite_markdown_image(&line[index..])
+            && let Some((len, replacement)) = line.get(index..).and_then(rewrite_markdown_image)
         {
             out.push_str(&replacement);
             index += len;
             continue;
         }
         if bytes[index] == b'$'
-            && let Some((len, inner)) = take_math_span(&line[index..])
+            && let Some((len, inner)) = line.get(index..).and_then(take_math_span)
         {
             out.push_str(inner);
             index += len;
             continue;
         }
-        let Some(ch) = line[index..].chars().next() else {
+        let Some(ch) = char_at(line, index) else {
             break;
         };
         out.push(ch);
@@ -1134,19 +1180,23 @@ fn take_math_span(line: &str) -> Option<(usize, &str)> {
         if end == 0 {
             return None;
         }
-        Some((end + 4, &rest[..end]))
+        Some((end + 4, rest.get(..end)?))
     } else if let Some(rest) = line.strip_prefix('$') {
         let end = find_unescaped(rest, "$")?;
         if end == 0 {
             return None;
         }
-        let inner = &rest[..end];
+        // `end` is the offset of the closing ASCII `$`.
+        let (inner, closing) = rest.split_at_checked(end)?;
         // `$400 and $x^2$` must not become one span. A real inline span does not
         // start or end with whitespace, and it does not close in front of a digit.
         if inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace) {
             return None;
         }
-        if rest[end + 1..].starts_with(|ch: char| ch.is_ascii_digit()) {
+        if closing
+            .strip_prefix('$')?
+            .starts_with(|ch: char| ch.is_ascii_digit())
+        {
             return None;
         }
         Some((end + 2, inner))
@@ -1165,15 +1215,18 @@ fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
         if bytes[index] == b'\\' {
             index += 1;
             if index < bytes.len() {
-                let next = text[index..].chars().next().unwrap_or('\0');
+                let next = char_at(text, index).unwrap_or('\0');
                 index += next.len_utf8();
             }
             continue;
         }
-        if text[index..].starts_with(delimiter) {
+        if text
+            .get(index..)
+            .is_some_and(|rest| rest.starts_with(delimiter))
+        {
             return Some(index);
         }
-        let ch = text[index..].chars().next().unwrap_or('\0');
+        let ch = char_at(text, index).unwrap_or('\0');
         index += ch.len_utf8();
     }
     None
@@ -1181,12 +1234,10 @@ fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
 
 fn rewrite_markdown_image(text: &str) -> Option<(usize, String)> {
     let rest = text.strip_prefix("![")?;
-    let bracket_end = rest.find(']')?;
-    let alt = &rest[..bracket_end];
-    let after_bracket = rest.get(bracket_end + 1..)?;
+    let (alt, after_bracket) = rest.split_once(']')?;
     let url_body = after_bracket.strip_prefix('(')?;
     let paren_end = matching_paren_end(url_body)?;
-    let url = &url_body[..paren_end];
+    let url = url_body.get(..paren_end)?;
     if url.is_empty() {
         return None;
     }
@@ -1195,7 +1246,7 @@ fn rewrite_markdown_image(text: &str) -> Option<(usize, String)> {
     } else {
         format!("[{alt}]({url})")
     };
-    let len = 2 + bracket_end + 1 + 1 + paren_end + 1;
+    let len = 2 + alt.len() + 1 + 1 + paren_end + 1;
     Some((len, replacement))
 }
 
@@ -1211,7 +1262,7 @@ fn matching_paren_end(body: &str) -> Option<usize> {
         if bytes[index] == b'\\' {
             index += 1;
             if index < bytes.len() {
-                let next = body[index..].chars().next().unwrap_or('\0');
+                let next = char_at(body, index).unwrap_or('\0');
                 index += next.len_utf8();
             }
             continue;
@@ -1226,7 +1277,7 @@ fn matching_paren_end(body: &str) -> Option<usize> {
             }
             _ => {}
         }
-        let ch = body[index..].chars().next().unwrap_or('\0');
+        let ch = char_at(body, index).unwrap_or('\0');
         index += ch.len_utf8();
     }
     None
@@ -1554,11 +1605,16 @@ fn split_message_for_telegram(message: &str) -> Vec<String> {
             has_previous,
         );
 
-        let raw_chunk = &remaining[..chunk_end];
+        // `chunk_end` is a char boundary: from `byte_index_after_chars` or
+        // just past an ASCII `\n` or ` `.
+        let Some((raw_chunk, rest)) = remaining.split_at_checked(chunk_end) else {
+            chunks.push(build_telegram_chunk(remaining, in_code_block, false));
+            break;
+        };
         let starts_in_code_block = in_code_block;
         in_code_block = code_block_state_after(raw_chunk, in_code_block);
         chunks.push(build_telegram_chunk(raw_chunk, starts_in_code_block, true));
-        remaining = &remaining[chunk_end..];
+        remaining = rest;
     }
 
     chunks
@@ -1728,9 +1784,10 @@ fn max_nonfinal_telegram_raw_chars(
 
     for take in (1..=upper).rev() {
         let end = byte_index_after_chars(remaining, take);
-        if telegram_chunk_send_len(&remaining[..end], starts_in_code_block, has_previous, true)
-            <= TELEGRAM_MAX_MESSAGE_LENGTH
-        {
+        if remaining.get(..end).is_some_and(|prefix| {
+            telegram_chunk_send_len(prefix, starts_in_code_block, has_previous, true)
+                <= TELEGRAM_MAX_MESSAGE_LENGTH
+        }) {
             return take;
         }
     }
@@ -1754,17 +1811,21 @@ fn preferred_telegram_split_end(
     starts_in_code_block: bool,
     has_previous: bool,
 ) -> usize {
-    let search_area = &remaining[..hard_split];
+    // `hard_split` comes from `byte_index_after_chars`; a miss finds no
+    // newline or space and keeps the hard split.
+    let search_area = remaining.get(..hard_split).unwrap_or_default();
     let candidate_fits = |end: usize| {
         end > 0
             && end < remaining.len()
-            && telegram_chunk_send_len(&remaining[..end], starts_in_code_block, has_previous, true)
-                <= TELEGRAM_MAX_MESSAGE_LENGTH
+            && remaining.get(..end).is_some_and(|prefix| {
+                telegram_chunk_send_len(prefix, starts_in_code_block, has_previous, true)
+                    <= TELEGRAM_MAX_MESSAGE_LENGTH
+            })
     };
 
-    if let Some(pos) = search_area.rfind('\n') {
-        let end = pos + '\n'.len_utf8();
-        if search_area[..pos].chars().count() >= max_take / 2 && candidate_fits(end) {
+    if let Some((before_newline, _)) = search_area.rsplit_once('\n') {
+        let end = before_newline.len() + '\n'.len_utf8();
+        if before_newline.chars().count() >= max_take / 2 && candidate_fits(end) {
             return end;
         }
     }
@@ -2230,7 +2291,9 @@ fn strip_tool_call_tags(message: &str) -> String {
     crate::orchestrator::strip_tool_call_tags(message)
 }
 
-fn find_matching_close(s: &str) -> Option<usize> {
+/// Split `s`, the text after an opening `[`, at the `]` that closes it:
+/// `(marker, text after the ])`.
+fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
         match ch {
@@ -2238,7 +2301,9 @@ fn find_matching_close(s: &str) -> Option<usize> {
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    // `i` is the offset of an ASCII `]` from `char_indices`.
+                    let (marker, at_close) = s.split_at_checked(i)?;
+                    return Some((marker, at_close.strip_prefix(']')?));
                 }
             }
             _ => {}
@@ -2250,24 +2315,21 @@ fn find_matching_close(s: &str) -> Option<usize> {
 fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0;
+    let mut rest = message;
 
-    while cursor < message.len() {
-        let Some(open_rel) = message[cursor..].find('[') else {
-            cleaned.push_str(&message[cursor..]);
+    while !rest.is_empty() {
+        let Some((before, after_open)) = rest.split_once('[') else {
+            cleaned.push_str(rest);
             break;
         };
 
-        let open = cursor + open_rel;
-        cleaned.push_str(&message[cursor..open]);
+        cleaned.push_str(before);
 
-        let Some(close_rel) = find_matching_close(&message[open + 1..]) else {
-            cleaned.push_str(&message[open..]);
+        let Some((marker, after_close)) = split_at_matching_close(after_open) else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
             break;
         };
-
-        let close = open + 1 + close_rel;
-        let marker = &message[open + 1..close];
 
         let parsed = marker.split_once(':').and_then(|(kind, target)| {
             let kind = TelegramAttachmentKind::from_marker(kind)?;
@@ -2284,10 +2346,12 @@ fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) 
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[open..=close]);
+            cleaned.push('[');
+            cleaned.push_str(marker);
+            cleaned.push(']');
         }
 
-        cursor = close + 1;
+        rest = after_close;
     }
 
     (cleaned.trim().to_string(), attachments)
@@ -2312,6 +2376,10 @@ pub struct TelegramChannel {
     /// state at message-time. The grant authorizes every member of the listed
     /// group without bypassing the mention gate, deny entries, or approvals.
     trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Resolves `channels.telegram.<alias>.trusted_dm_users` from canonical
+    /// state at message-time. The grant authorizes private-chat senders
+    /// without granting mention-gate bypass, deny overrides, or approvals.
+    trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     persist: Option<zeroclaw_runtime::LiveConfigAuthority>,
     pairing: Option<PairingGuard>,
     typing_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -3251,7 +3319,24 @@ impl TelegramChannel {
         ) {
             return true;
         }
-        chat_id.is_some_and(|chat_id| self.is_trusted_group_scope(chat_id, thread_id))
+        // The model picker is a non-approval callback, so it follows both
+        // grants. Scope still decides which one applies: a private-chat
+        // callback needs a trusted DM user, while a group callback needs a
+        // trusted group or topic entry.
+        let chat_type = message
+            .and_then(|message| message.pointer("/chat/type"))
+            .and_then(serde_json::Value::as_str);
+        match chat_type {
+            Some("private") => callback
+                .get("from")
+                .and_then(|from| from.get("id"))
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|user_id| self.is_trusted_dm_user_id(user_id)),
+            Some("group" | "supergroup") => {
+                chat_id.is_some_and(|chat_id| self.is_trusted_group_scope(chat_id, thread_id))
+            }
+            _ => false,
+        }
     }
 
     async fn prevalidate_model_picker_callback(&self, callback: &serde_json::Value) -> bool {
@@ -3981,6 +4066,8 @@ impl TelegramChannel {
             peer_resolver,
             trusted_group_resolver: Arc::new(Vec::new)
                 as Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+            trusted_dm_user_resolver: Arc::new(Vec::new)
+                as Arc<dyn Fn() -> Vec<String> + Send + Sync>,
             persist: None,
             pairing,
             stream_mode: StreamMode::Off,
@@ -4052,6 +4139,16 @@ impl TelegramChannel {
         trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Self {
         self.trusted_group_resolver = trusted_group_resolver;
+        self
+    }
+
+    /// Set the resolver used for `channels.telegram.<alias>.trusted_dm_users`.
+    /// Resolved live so the grant tracks the shared config without a restart.
+    pub fn with_trusted_dm_user_resolver(
+        mut self,
+        trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.trusted_dm_user_resolver = trusted_dm_user_resolver;
         self
     }
 
@@ -5903,8 +6000,13 @@ impl TelegramChannel {
                 continue;
             }
 
+            // `at_idx` comes from `char_indices` and `@` is one byte, so both
+            // `at_idx` and `username_start` are char boundaries.
             if at_idx > 0 {
-                let prev = text[..at_idx].chars().next_back().unwrap_or(' ');
+                let prev = text
+                    .get(..at_idx)
+                    .and_then(|before| before.chars().next_back())
+                    .unwrap_or(' ');
                 if Self::is_telegram_username_char(prev) {
                     continue;
                 }
@@ -5913,7 +6015,11 @@ impl TelegramChannel {
             let username_start = at_idx + 1;
             let mut username_end = username_start;
 
-            for (rel_idx, candidate_ch) in text[username_start..].char_indices() {
+            for (rel_idx, candidate_ch) in text
+                .get(username_start..)
+                .unwrap_or_default()
+                .char_indices()
+            {
                 if Self::is_telegram_username_char(candidate_ch) {
                     username_end = username_start + rel_idx + candidate_ch.len_utf8();
                 } else {
@@ -5925,7 +6031,7 @@ impl TelegramChannel {
                 continue;
             }
 
-            let mention_username = &text[username_start..username_end];
+            let mention_username = text.get(username_start..username_end).unwrap_or_default();
             if mention_username.eq_ignore_ascii_case(bot_username) {
                 spans.push((at_idx, username_end));
             }
@@ -6034,6 +6140,21 @@ impl TelegramChannel {
             .any(|scope| scope.matches(chat_id, thread_id))
     }
 
+    fn is_trusted_dm_user_id(&self, user_id: i64) -> bool {
+        // Direct messages come from positive user IDs. A group chat ID or the
+        // group wildcard must not admit a private-chat sender here.
+        if user_id <= 0 {
+            return false;
+        }
+        (self.trusted_dm_user_resolver)().iter().any(|entry| {
+            let entry = entry.trim();
+            entry == "*"
+                || entry
+                    .parse::<i64>()
+                    .is_ok_and(|trusted_id| trusted_id == user_id)
+        })
+    }
+
     /// Whether `chat_id` is in topic-only mode and `thread_id` is outside its
     /// allowed topics.
     ///
@@ -6048,6 +6169,9 @@ impl TelegramChannel {
                 continue;
             };
             match scope {
+                // The wildcard trusts every group as a whole, so it never puts
+                // a group into topic-only mode.
+                TrustedGroupScope::Wildcard => return false,
                 TrustedGroupScope::Group {
                     chat_id: scoped_chat,
                 } if scoped_chat == chat_id => return false,
@@ -6096,15 +6220,36 @@ impl TelegramChannel {
         self.is_trusted_group_scope(chat_id, Self::message_topic_thread_id(message))
     }
 
+    /// Whether `message` is a private chat from a user listed in
+    /// `channels.telegram.<alias>.trusted_dm_users`.
+    fn is_trusted_dm_message(&self, message: &serde_json::Value) -> bool {
+        if message
+            .get("chat")
+            .and_then(|chat| chat.get("type"))
+            .and_then(serde_json::Value::as_str)
+            != Some("private")
+        {
+            return false;
+        }
+        let Some(user_id) = message
+            .get("from")
+            .and_then(|from| from.get("id"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return false;
+        };
+        self.is_trusted_dm_user_id(user_id)
+    }
+
     /// Inbound admission for the message parsers: the sender allowlist admits
-    /// the identity set, or the message comes from a configured trusted group.
+    /// the identity set, or the message comes from a configured trusted group
+    /// (groups only) or trusted DM user (private chats only).
     ///
     /// `ignore` deny entries are evaluated first and win over both grants.
     /// Topic-only groups then reject every message outside their listed topics,
     /// including messages from peer-authorized senders. The approval path
-    /// deliberately keeps using [`Self::is_any_user_allowed`], so a
-    /// trusted-group member can talk to the agent without gaining approval
-    /// authority.
+    /// deliberately keeps using [`Self::is_any_user_allowed`], so a trusted
+    /// sender can talk to the agent without gaining approval authority.
     fn is_inbound_sender_authorized(&self, message: &serde_json::Value) -> bool {
         let owned: Vec<String> = Self::authorization_identities(message)
             .iter()
@@ -6127,18 +6272,20 @@ impl TelegramChannel {
         ) {
             return true;
         }
-        if identities.is_empty() || !self.is_trusted_group_message(message) {
+        if identities.is_empty()
+            || !(self.is_trusted_group_message(message) || self.is_trusted_dm_message(message))
+        {
             return false;
         }
         // `/bind` must reach the pairing path, not the agent. The listener
         // only calls `handle_unauthorized_message` after every parser declines
         // the update, so admitting the bind text here would turn the one-time
         // code into ordinary model input.
-        let bind_text = message
-            .get("text")
-            .or_else(|| message.get("caption"))
-            .and_then(serde_json::Value::as_str);
-        !bind_text.is_some_and(|text| Self::extract_bind_code(text).is_some())
+        let rich_or_text = incoming_message_text(message);
+        let bind_text = rich_or_text
+            .as_deref()
+            .or_else(|| message.get("caption").and_then(serde_json::Value::as_str));
+        bind_text.is_none_or(|text| Self::extract_bind_code(text).is_none())
     }
 
     fn approval_callback_context(callback: &serde_json::Value) -> (Vec<String>, Option<String>) {
@@ -6311,10 +6458,12 @@ impl TelegramChannel {
 
         let bind_code = Self::extract_bind_code(text);
 
-        // A trusted-group member is already admitted for this chat. Do not
-        // send the unauthorized notice for ordinary group traffic; keep the
-        // `/bind <code>` path available so DM pairing is unchanged.
-        if self.is_trusted_group_message(message) && bind_code.is_none() {
+        // A trusted sender is already admitted for this chat. Do not send the
+        // unauthorized notice for ordinary traffic; keep the `/bind <code>`
+        // path available so pairing is unchanged.
+        if (self.is_trusted_group_message(message) || self.is_trusted_dm_message(message))
+            && bind_code.is_none()
+        {
             return;
         }
 
@@ -7691,82 +7840,85 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             let mut i = 0;
             let bytes = line.as_bytes();
             let len = bytes.len();
+            // `i` only steps by whole chars or past ASCII markers, so it is
+            // always a char boundary of `line`.
             while i < len {
                 // Bold: **text** or __text__
                 if i + 1 < len
                     && bytes[i] == b'*'
                     && bytes[i + 1] == b'*'
-                    && let Some(end) = line[i + 2..].find("**")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("**"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<b>{inner}</b>");
-                    i += 4 + end;
                     continue;
                 }
                 if i + 1 < len
                     && bytes[i] == b'_'
                     && bytes[i + 1] == b'_'
-                    && let Some(end) = line[i + 2..].find("__")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("__"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<b>{inner}</b>");
-                    i += 4 + end;
                     continue;
                 }
                 // Italic: *text* or _text_ (single)
                 if bytes[i] == b'*'
                     && (i == 0 || bytes[i - 1] != b'*')
-                    && let Some(end) = line[i + 1..].find('*')
-                    && end > 0
+                    && let Some((inner, _)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once('*'))
+                    && !inner.is_empty()
                 {
-                    let inner = Self::escape_html(&line[i + 1..i + 1 + end]);
+                    i += 2 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<i>{inner}</i>");
-                    i += 2 + end;
                     continue;
                 }
                 // Inline code: `code`
                 if bytes[i] == b'`'
                     && (i == 0 || bytes[i - 1] != b'`')
-                    && let Some(end) = line[i + 1..].find('`')
+                    && let Some((inner, _)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once('`'))
                 {
-                    let inner = Self::escape_html(&line[i + 1..i + 1 + end]);
+                    i += 2 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<code>{inner}</code>");
-                    i += 2 + end;
                     continue;
                 }
                 // Markdown link: [text](url)
                 if bytes[i] == b'['
-                    && let Some(bracket_end) = line[i + 1..].find(']')
+                    && let Some((text_part, after_bracket)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once(']'))
+                    && let Some((url, _)) = after_bracket
+                        .strip_prefix('(')
+                        .and_then(|rest| rest.split_once(')'))
+                    && (url.starts_with("http://") || url.starts_with("https://"))
                 {
-                    let text_part = &line[i + 1..i + 1 + bracket_end];
-                    let after_bracket = i + 1 + bracket_end + 1; // position after ']'
-                    if after_bracket < len
-                        && bytes[after_bracket] == b'('
-                        && let Some(paren_end) = line[after_bracket + 1..].find(')')
-                    {
-                        let url = &line[after_bracket + 1..after_bracket + 1 + paren_end];
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            let text_html = Self::escape_html(text_part);
-                            let url_html = Self::escape_html(url);
-                            let _ = write!(line_out, "<a href=\"{url_html}\">{text_html}</a>");
-                            i = after_bracket + 1 + paren_end + 1;
-                            continue;
-                        }
-                    }
+                    let text_html = Self::escape_html(text_part);
+                    let url_html = Self::escape_html(url);
+                    let _ = write!(line_out, "<a href=\"{url_html}\">{text_html}</a>");
+                    // `[` text `](` url `)`
+                    i += 1 + text_part.len() + 2 + url.len() + 1;
+                    continue;
                 }
                 // Strikethrough: ~~text~~
                 if i + 1 < len
                     && bytes[i] == b'~'
                     && bytes[i + 1] == b'~'
-                    && let Some(end) = line[i + 2..].find("~~")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("~~"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<s>{inner}</s>");
-                    i += 4 + end;
                     continue;
                 }
                 // Default: escape HTML entities
-                let Some(ch) = line[i..].chars().next() else {
+                let Some(ch) = char_at(line, i) else {
                     break;
                 };
                 match ch {
@@ -9827,7 +9979,8 @@ impl Channel for TelegramChannel {
                         }
                         end = next;
                     }
-                    &text[..end]
+                    // `end` is just past a whole char from `char_indices`.
+                    text.get(..end).unwrap_or_default()
                 } else {
                     text
                 };
@@ -10868,12 +11021,37 @@ impl TelegramChannel {
              {tap_instruction}",
         );
 
+        // Single source of truth: this list drives both the rendered buttons
+        // and the offered_actions recorded on the pending entry, so the
+        // resolver can never accept an action the card did not present.
+        let approval_choices = [
+            (
+                ChannelApprovalResponse::Approve,
+                format!("✅ {btn_approve}"),
+                "approve",
+            ),
+            (
+                ChannelApprovalResponse::Deny,
+                format!("❌ {btn_deny}"),
+                "deny",
+            ),
+            (
+                ChannelApprovalResponse::AlwaysApprove,
+                format!("✅✅ {btn_always}"),
+                "always",
+            ),
+        ];
+        let keyboard: Vec<serde_json::Value> = approval_choices
+            .iter()
+            .map(|(_, label, action)| {
+                serde_json::json!({
+                    "text": label,
+                    "callback_data": format!("approval:{approval_id}:{action}"),
+                })
+            })
+            .collect();
         let reply_markup = serde_json::json!({
-            "inline_keyboard": [[
-                { "text": format!("✅ {btn_approve}"),  "callback_data": format!("approval:{}:approve", approval_id) },
-                { "text": format!("❌ {btn_deny}"),     "callback_data": format!("approval:{}:deny", approval_id) },
-                { "text": format!("✅✅ {btn_always}"), "callback_data": format!("approval:{}:always", approval_id) },
-            ]]
+            "inline_keyboard": [keyboard],
         });
 
         let mut body = serde_json::json!({
@@ -10895,6 +11073,12 @@ impl TelegramChannel {
                 sender: tx,
                 destination: chat_id.to_string(),
                 tool_name: request.tool_name.clone(),
+                offered_actions: Some(
+                    approval_choices
+                        .iter()
+                        .map(|(action, _, _)| action.clone())
+                        .collect(),
+                ),
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -11095,6 +11279,14 @@ mod tests {
         mention_only: bool,
         groups: Vec<String>,
     ) -> TelegramChannel {
+        telegram_channel_with_trusted_grants(mention_only, groups, Vec::new())
+    }
+
+    fn telegram_channel_with_trusted_grants(
+        mention_only: bool,
+        groups: Vec<String>,
+        dm_users: Vec<String>,
+    ) -> TelegramChannel {
         TelegramChannel::new(
             "token".into(),
             "telegram_test_alias",
@@ -11102,6 +11294,36 @@ mod tests {
             mention_only,
         )
         .with_trusted_group_resolver(Arc::new(move || groups.clone()))
+        .with_trusted_dm_user_resolver(Arc::new(move || dm_users.clone()))
+    }
+
+    fn telegram_private_message(text: &str, user_id: i64, username: &str) -> serde_json::Value {
+        serde_json::json!({
+            "update_id": 100,
+            "message": {
+                "message_id": 100,
+                "text": text,
+                "from": { "id": user_id, "username": username },
+                "chat": { "id": user_id, "type": "private" }
+            }
+        })
+    }
+
+    fn telegram_group_message(
+        text: &str,
+        chat_id: i64,
+        user_id: i64,
+        username: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "update_id": 101,
+            "message": {
+                "message_id": 101,
+                "text": text,
+                "from": { "id": user_id, "username": username },
+                "chat": { "id": chat_id, "type": "supergroup" }
+            }
+        })
     }
 
     fn telegram_group_text_update(
@@ -16700,6 +16922,18 @@ mod tests {
     }
 
     #[test]
+    fn split_message_protecting_skips_a_range_off_a_char_boundary() {
+        // Byte 1 is inside `日`. Such a range is skipped like the other
+        // malformed ranges the splitter already ignores, and the text is
+        // split as plain text.
+        let message = "日本語 text";
+        let inside_first_char = 1..4;
+        let chunks =
+            split_message_protecting(message, 100, std::slice::from_ref(&inside_first_char));
+        assert_eq!(chunks, vec![message.to_string()]);
+    }
+
+    #[test]
     fn split_wide_table_keeps_fence_across_rich_chunks() {
         let budget = rich_text_budget();
         let header = (0..21)
@@ -21399,6 +21633,7 @@ mod tests {
                 sender: tx,
                 destination: "-100200300".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -21430,6 +21665,7 @@ mod tests {
                 sender: tx,
                 destination: "-100200300:42".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -21446,6 +21682,342 @@ mod tests {
             resolution,
             crate::util::PendingApprovalResolution::Rejected,
             "trusted-topic admission must not grant approval authority"
+        );
+    }
+
+    #[test]
+    fn trusted_group_wildcard_admits_any_group_and_topic() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["*".into()]);
+
+        for chat_id in [-100_200_300, -100_999_999] {
+            let update = telegram_group_message("hello from any group", chat_id, 777, "stranger");
+            assert!(
+                ch.parse_update_message(&update).is_some(),
+                "the group wildcard must admit every group"
+            );
+        }
+
+        let topic = serde_json::json!({
+            "update_id": 102,
+            "message": {
+                "message_id": 102,
+                "text": "hello from a forum topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "is_topic_message": true,
+                "message_thread_id": 42
+            }
+        });
+        let msg = ch
+            .parse_update_message(&topic)
+            .expect("the group wildcard must cover every forum topic");
+        assert_eq!(msg.thread_ts.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn trusted_group_wildcard_does_not_admit_direct_messages() {
+        let ch = telegram_channel_with_trusted_grants(false, vec!["*".into()], Vec::new());
+        let update = telegram_private_message("hello in a DM", 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "trusted_groups is a group-only grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_wildcard_admits_any_private_sender() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+
+        for user_id in [111, 222] {
+            let update = telegram_private_message("hello in a DM", user_id, "stranger");
+            let msg = ch
+                .parse_update_message(&update)
+                .expect("the DM wildcard must admit any private sender");
+            assert_eq!(msg.reply_target, user_id.to_string());
+        }
+    }
+
+    #[test]
+    fn trusted_dm_users_admit_only_listed_private_senders() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["111".into()]);
+
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 111, "listed"))
+                .is_some(),
+            "a listed user ID must be admitted"
+        );
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 222, "unlisted"))
+                .is_none(),
+            "an unlisted user ID must not be admitted by the grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_users_do_not_admit_groups() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["777".into()]);
+        let update = telegram_group_message("hello from a group", -100_200_300, 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "trusted_dm_users is a private-chat-only grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_wildcard_respects_ignore_deny_entries() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["*".into()]));
+        let update = telegram_private_message("hello", 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "an ignore entry must win over the trusted-DM grant"
+        );
+    }
+
+    #[test]
+    fn trusted_group_wildcard_still_requires_mention_when_mention_only() {
+        let ch = telegram_channel_with_trusted_groups(true, vec!["*".into()]);
+        *ch.bot_username.lock() = Some("testbot".to_string());
+
+        assert!(
+            ch.parse_update_message(&telegram_group_message(
+                "just talking to the group",
+                -100_200_300,
+                777,
+                "stranger"
+            ))
+            .is_none(),
+            "the wildcard must not bypass the group mention gate"
+        );
+        assert!(
+            ch.parse_update_message(&telegram_group_message(
+                "@testbot hello",
+                -100_200_300,
+                777,
+                "stranger"
+            ))
+            .is_some(),
+            "an addressed message must still pass the group mention gate"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_bind_command_does_not_reach_the_agent() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+        let mut update = telegram_private_message("/bind 123456", 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "a trusted-DM bind command must fall through to the pairing handler"
+        );
+
+        let message = update["message"].as_object_mut().unwrap();
+        message.remove("text");
+        message.insert(
+            "rich_message".into(),
+            serde_json::json!({"blocks": [{"type": "paragraph", "text": "/bind 123456"}]}),
+        );
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "a rich-only trusted-DM bind command must fall through to the pairing handler"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_model_picker_callback_is_allowed() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["777".into()]);
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": 777, "type": "private" } }
+        });
+
+        assert!(
+            ch.model_picker_callback_user_is_allowed(&callback),
+            "the non-approval model picker must follow the trusted-DM grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_model_picker_callback_rejects_ignored_sender() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["*".into()]));
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": 777, "type": "private" } }
+        });
+
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback),
+            "an explicit ignore must win over the trusted-DM picker fallback"
+        );
+    }
+
+    #[test]
+    fn trusted_group_wildcard_does_not_authorize_private_model_picker_callback() {
+        let ch = telegram_channel_with_trusted_grants(false, vec!["*".into()], Vec::new());
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": 777, "type": "private" } }
+        });
+
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback),
+            "the group wildcard must not leak into a private-chat callback"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_resolver_tracks_live_config_without_rebuilding_the_channel() {
+        let alias = "telegram_test_alias";
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            alias.to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                trusted_dm_users: vec!["111".into()],
+                ..Default::default()
+            },
+        );
+        let authority = LiveConfigAuthority::new(config);
+        let cfg_arc = authority.live_handle();
+        let resolver_alias = alias.to_string();
+        let trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = cfg_arc.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .telegram
+                    .get(&resolver_alias)
+                    .map(|tg| tg.trusted_dm_users.clone())
+                    .unwrap_or_default()
+            })
+        };
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            alias.to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_trusted_dm_user_resolver(trusted_dm_user_resolver);
+
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 222, "stranger"))
+                .is_none()
+        );
+
+        let mut updated = authority.snapshot_config();
+        updated
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("alias configured above")
+            .trusted_dm_users = vec!["222".into()];
+        authority.publish_for_test(updated);
+
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 222, "stranger"))
+                .is_some(),
+            "the live config change must apply to the next message"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_user_authorizes_attachment_sender() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+        let message = serde_json::json!({
+            "message_id": 102,
+            "chat": { "id": 777, "type": "private" },
+            "from": { "id": 777, "username": "stranger" },
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+
+        assert_eq!(
+            ch.allowed_attachment_sender(&message).as_deref(),
+            Some("stranger"),
+            "the attachment gate must use the trusted-DM grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_dm_user_cannot_resolve_approval() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "trusted-dm-approval".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "777".to_string(),
+                tool_name: "shell".to_string(),
+                offered_actions: None,
+            },
+        );
+
+        let resolution = crate::util::resolve_pending_approval(
+            &ch.pending_approvals,
+            "trusted-dm-approval",
+            ChannelApprovalResponse::Approve,
+            ch.is_any_user_allowed(["stranger", "777"]),
+            "777",
+        )
+        .await;
+
+        assert_eq!(
+            resolution,
+            crate::util::PendingApprovalResolution::Rejected,
+            "trusted-DM admission must not grant approval authority"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_user_can_still_resolve_approval_next_to_trusted_dm_grant() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["operator".into()]),
+            false,
+        )
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["*".into()]));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "peer-approval".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "777".to_string(),
+                tool_name: "shell".to_string(),
+                offered_actions: None,
+            },
+        );
+
+        let resolution = crate::util::resolve_pending_approval(
+            &ch.pending_approvals,
+            "peer-approval",
+            ChannelApprovalResponse::Approve,
+            ch.is_any_user_allowed(["operator", "999"]),
+            "777",
+        )
+        .await;
+
+        assert_eq!(
+            resolution,
+            crate::util::PendingApprovalResolution::Resolved,
+            "peer authorization must keep approval authority when grants are present"
         );
     }
 
@@ -23712,7 +24284,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
         assert_eq!(body["chat_id"], "456");
         let text = body["text"].as_str().unwrap();
-        assert!(text.contains("5s limit"), "notice names the limit: {text}");
+        assert_eq!(text, VoiceDropReason::TooLong { limit_secs: 5 }.notice());
     }
 
     #[tokio::test]
@@ -23933,30 +24505,19 @@ mod tests {
 
     #[tokio::test]
     async fn voice_drop_notices_name_the_reason_without_internals() {
+        // Notices follow the process locale, so only check what every
+        // translation shares; the English wording is pinned in
+        // `zeroclaw-runtime`'s `telegram_voice_drop_en_wording_fits_audio_uploads`.
         let too_long = VoiceDropReason::TooLong { limit_secs: 900 }.notice();
-        assert!(too_long.contains("900s limit"));
-
-        // The parser accepts audio uploads as well as voice notes, and a
-        // permanent retrieval failure includes files that are too big — the
-        // advice must fit both, not steer a music-file sender to a microphone
-        // or tell them to resend a file Telegram just refused.
-        let unavailable = VoiceDropReason::FileUnavailable.notice();
-        assert!(
-            unavailable.contains("smaller or shorter"),
-            "retrieval-failure advice must cover the too-big case: {unavailable}"
-        );
+        assert!(too_long.contains("900"), "{too_long}");
 
         for notice in [
             too_long,
-            unavailable,
+            VoiceDropReason::FileUnavailable.notice(),
             VoiceDropReason::EmptyTranscript.notice(),
         ] {
             assert!(
-                !notice.contains("microphone") && !notice.contains("voice"),
-                "wording must fit audio uploads, not just voice notes: {notice}"
-            );
-            assert!(
-                notice.starts_with("⚠️ Audio message skipped:"),
+                notice.starts_with("⚠️ "),
                 "every notice says what happened up front: {notice}"
             );
             assert!(
@@ -24930,6 +25491,7 @@ mod tests {
                     sender,
                     destination: "-2001".to_string(),
                     tool_name: format!("tool-{i}"),
+                    offered_actions: None,
                 },
             );
             approval_receivers.push((i, receiver));
@@ -29401,6 +29963,7 @@ mod tests {
                 sender: tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -29456,6 +30019,7 @@ mod tests {
                 sender: approve_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         assert_eq!(
@@ -29569,6 +30133,7 @@ mod tests {
                 sender: approval_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         let (message_tx, mut message_rx) = tokio::sync::mpsc::channel(1);
@@ -29682,6 +30247,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -29951,6 +30517,7 @@ mod tests {
                 sender: resp_tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -30305,6 +30872,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         // the callback claims the entry first and its response is already in
@@ -30336,6 +30904,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -30484,6 +31053,72 @@ mod tests {
         }
         assert_eq!(ids.len(), 1, "all three buttons share one approval id");
         assert_eq!(actions, vec!["approve", "deny", "always"]);
+    }
+
+    #[tokio::test]
+    async fn approval_card_records_the_offered_actions_for_the_pending_entry() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 1 }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "fake-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_mock_api_base(mock_server.uri())
+            .with_approval_timeout_secs(1),
+        );
+
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+
+        let requester = Arc::clone(&ch);
+        let request_task = zeroclaw_spawn::spawn!(async move {
+            let _ = requester.request_approval("12345", &request).await;
+        });
+
+        // Inspect the pending entry while the short approval timeout is still
+        // ticking: the prod Telegram path must record Some(offered) so the
+        // resolver rejects actions the card never presented.
+        let mut offered = None;
+        for _ in 0..100 {
+            let guard = ch.pending_approvals.lock().await;
+            if let Some(pending) = guard.values().next() {
+                offered = Some(pending.offered_actions.clone());
+                break;
+            }
+            drop(guard);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let offered = offered.expect("approval entry was registered");
+        assert_eq!(
+            offered,
+            Some(vec![
+                zeroclaw_api::channel::ChannelApprovalResponse::Approve,
+                zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove,
+            ]),
+            "prod Telegram card must record exactly the actions its buttons offer"
+        );
+
+        request_task.await.unwrap();
     }
 
     #[tokio::test]
