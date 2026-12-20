@@ -28,10 +28,10 @@ use super::schema::{
     OpencodeModelProviderConfig, OsaurusModelProviderConfig, OvhModelProviderConfig,
     PerplexityModelProviderConfig, QianfanModelProviderConfig, QwenModelProviderConfig,
     RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
-    SiliconflowModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
-    TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
-    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
-    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    SiliconflowModelProviderConfig, StandardComputeModelProviderConfig, StepfunModelProviderConfig,
+    SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
+    UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
+    VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
     ZerorouterModelProviderConfig,
 };
 use super::schema::{
@@ -204,6 +204,7 @@ macro_rules! for_each_model_provider_slot {
             (vercel, "vercel", VercelModelProviderConfig),
             (cloudflare, "cloudflare", CloudflareModelProviderConfig),
             (atlascloud, "atlascloud", AtlasCloudModelProviderConfig),
+            (standardcompute, "standardcompute", StandardComputeModelProviderConfig),
             (cheaperinference, "cheaperinference", CheaperInferenceModelProviderConfig),
             (bf16, "bf16", Bf16ModelProviderConfig),
             (lowrefusal, "lowrefusal", LowRefusalModelProviderConfig),

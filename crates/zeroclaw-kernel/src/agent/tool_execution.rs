@@ -621,8 +621,11 @@ async fn execute_one_tool_with_provenance(
     // Boxed so the tool future lives on the heap. Held inline, the scoped
     // future made the turn future large enough to overflow a 2 MiB test
     // thread stack (cron_uses_memory_free_8695).
-    let execute =
-        scope_parent_turn_events(parent_events, Box::pin(execute)).instrument(tool_span.clone());
+    let execute = scope_parent_turn_events(
+        parent_events,
+        Box::pin(crate::agent::turn::without_tool_protocol_prompts(execute)),
+    )
+    .instrument(tool_span.clone());
     let (tool_result, progress) = LOCAL_FILE_DIFF_CAPTURE
         .scope(local_file_diff_capture.clone(), async {
             if let Some(model_switch_callback) = dispatch.model_switch_callback {
