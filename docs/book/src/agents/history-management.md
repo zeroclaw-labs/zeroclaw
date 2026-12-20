@@ -279,7 +279,8 @@ Each scheduled run of a bound job then does two things:
   and the job's own message, in the same cleaned form a channel turn sends.
   When the history ends with a message nobody has answered yet, the job's
   message is joined to it, as consecutive user messages are in a channel
-  turn.
+  turn. Work after the run (skill creation and skill review) still sees only
+  the job's own message: the earlier text stays with the turn it came from.
 - When the run completes with something to say, it appends one exchange to
   the conversation: the job's message, prefixed `[cron:<id> <name>]`, and the
   reply. The append goes through the writer the channel's own turns use, so
