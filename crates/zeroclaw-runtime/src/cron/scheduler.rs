@@ -67,7 +67,7 @@ pub fn is_no_reply_sentinel(output: &str) -> bool {
 pub enum AnnounceDecision {
     /// Send the output to the configured channel.
     Deliver,
-    /// Suppress delivery: the output is a quiet `NO_REPLY` sentinel.
+    /// Suppress delivery of a quiet acknowledgement.
     SuppressNoReply,
 }
 
@@ -79,12 +79,18 @@ impl AnnounceDecision {
     }
 }
 
-/// Decide whether an announce-mode output should be delivered or suppressed.
-/// Suppresses only the *quiet* `NO_REPLY` forms (see [`is_no_reply_sentinel`]);
-/// failure/refusal kinds and all real content are delivered.
+/// Decide whether an agent's heartbeat response should be announced.
 #[must_use]
 pub fn announce_delivery_decision(output: &str) -> AnnounceDecision {
-    if is_no_reply_sentinel(output) {
+    cron_announce_decision(&JobType::Agent, output)
+}
+
+fn cron_announce_decision(job_type: &JobType, output: &str) -> AnnounceDecision {
+    // Only a standalone agent acknowledgement is quiet. A shell command can
+    // print the same literal, and an agent can follow it with an alert.
+    if is_no_reply_sentinel(output)
+        || (matches!(job_type, JobType::Agent) && output.trim() == "HEARTBEAT_OK")
+    {
         AnnounceDecision::SuppressNoReply
     } else {
         AnnounceDecision::Deliver
@@ -134,7 +140,7 @@ pub enum DeliveryDisposition {
     Delivered,
     /// The delivery attempt failed.
     Failed,
-    /// Delivery was configured but deliberately withheld (NO_REPLY sentinel).
+    /// Delivery was configured but deliberately withheld (quiet acknowledgement).
     Skipped,
 }
 
@@ -447,10 +453,10 @@ async fn run_manual_job_inner(
         );
     }
 
-    // A quiet `NO_REPLY` result is withheld from live subscribers, as on
+    // A quiet result is withheld from live subscribers, as on
     // channel delivery; run history above still records it.
     if let Some(tx) = event_tx
-        && announce_delivery_decision(&outcome.output).should_deliver()
+        && cron_announce_decision(&job.job_type, &outcome.output).should_deliver()
     {
         let _ = tx.send(serde_json::json!({
             "type": "cron_result",
@@ -1051,12 +1057,14 @@ async fn process_due_jobs(
                 execution_admission.clone(),
             ))
             .await;
-            (result, execution_admission)
+            (result, job.job_type, execution_admission)
         })
     }))
     .buffer_unordered(max_concurrent);
 
-    while let Some(((job_id, success, output), _execution_admission)) = in_flight.next().await {
+    while let Some(((job_id, success, output), job_type, _execution_admission)) =
+        in_flight.next().await
+    {
         if !success {
             ::zeroclaw_log::record!(
                 WARN,
@@ -1066,9 +1074,9 @@ async fn process_due_jobs(
                 "Scheduler job '' failed: "
             );
         }
-        // Broadcast cron result to dashboard/SSE clients unless quiet `NO_REPLY`.
+        // Apply the same quiet-result policy to dashboard/SSE clients.
         if let Some(tx) = event_tx
-            && announce_delivery_decision(&output).should_deliver()
+            && cron_announce_decision(&job_type, &output).should_deliver()
         {
             let _ = tx.send(serde_json::json!({
                 "type": "cron_result",
@@ -1538,13 +1546,13 @@ async fn deliver_if_configured(
         return Ok(DeliveryDisposition::NotRequired);
     }
 
-    if !announce_delivery_decision(output).should_deliver() {
+    if !cron_announce_decision(&job.job_type, output).should_deliver() {
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Success)
                 .with_attrs(::serde_json::json!({"job_id": job.id})),
-            "Cron job returned NO_REPLY sentinel — skipping delivery"
+            "Cron job returned a quiet acknowledgement — skipping delivery"
         );
         return Ok(DeliveryDisposition::Skipped);
     }
@@ -4343,22 +4351,33 @@ mod tests {
         register_recording_delivery_fn();
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp).await;
-        let job = announce_job();
+        let mut job = announce_job();
         use std::sync::atomic::Ordering::SeqCst;
 
+        // Shell output is literal, even if it looks like an agent acknowledgement.
+        let before = DELIVERED.load(SeqCst);
+        deliver_if_configured(&config, &job, "HEARTBEAT_OK")
+            .await
+            .unwrap();
+        assert_eq!(DELIVERED.load(SeqCst), before + 1);
+
+        job.job_type = JobType::Agent;
         // Quiet sentinel forms must NOT trigger delivery.
         for quiet in [
             "NO_REPLY",
             "NO_REPLY: nothing to report",
             "NO_REPLY[INFO]: healthy",
+            "HEARTBEAT_OK",
+            "  HEARTBEAT_OK\n",
         ] {
             let before = DELIVERED.load(SeqCst);
-            deliver_if_configured(&config, &job, quiet).await.unwrap();
+            let disposition = deliver_if_configured(&config, &job, quiet).await.unwrap();
             assert_eq!(
                 DELIVERED.load(SeqCst),
                 before,
                 "quiet sentinel {quiet:?} must be suppressed (no delivery)"
             );
+            assert_eq!(disposition, DeliveryDisposition::Skipped);
         }
 
         // Real content must be delivered.
@@ -4389,6 +4408,11 @@ mod tests {
 
     #[test]
     fn heartbeat_announce_decision_matches_worker_behavior() {
+        assert!(!announce_delivery_decision("HEARTBEAT_OK").should_deliver());
+        assert!(announce_delivery_decision("HEARTBEAT_OK\ndisk full").should_deliver());
+        assert!(announce_delivery_decision("HEARTBEAT_OK: alert").should_deliver());
+        assert!(announce_delivery_decision("expected HEARTBEAT_OK").should_deliver());
+        assert!(!is_no_reply_sentinel("HEARTBEAT_OK"));
         // NO_REPLY heartbeat: suppressed.
         assert!(!announce_delivery_decision("NO_REPLY").should_deliver());
         assert!(!announce_delivery_decision("NO_REPLY[INFO]: all good").should_deliver());
