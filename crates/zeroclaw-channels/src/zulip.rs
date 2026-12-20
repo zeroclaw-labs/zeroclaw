@@ -30,6 +30,9 @@ use zeroclaw_api::channel::{
     GateChoiceKind, ListenerHealth, SendMessage,
 };
 
+/// Zulip renames a resolved topic by prefixing this marker.
+const RESOLVED_TOPIC_PREFIX: &str = "\u{2714}";
+
 /// Zulip's long-poll returns at least a heartbeat roughly every minute.
 const POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -837,6 +840,8 @@ pub struct ZulipChannel {
     /// Whether this alias answers direct messages. Several aliases can share
     /// one bot (one per stream): only one of them, or none, should take DMs.
     dm_enabled: bool,
+    /// Lowercased topic prefixes where the agent answers without a mention.
+    agent_topic_prefixes: Vec<String>,
     proxy_url: Option<String>,
     gate_key: [u8; 32],
     /// Messages without a valid marker: avoids refetching them on every ✅/❌.
@@ -870,6 +875,7 @@ impl ZulipChannel {
             stream_ids: Vec::new(),
             mention_only,
             dm_enabled: true,
+            agent_topic_prefixes: Vec::new(),
             proxy_url: None,
             // From the config type, so the Rust default cannot drift from the serde one
             approval_timeout_secs: zeroclaw_config::schema::ZulipConfig::default()
@@ -886,6 +892,26 @@ impl ZulipChannel {
     pub fn with_dm_enabled(mut self, enabled: bool) -> Self {
         self.dm_enabled = enabled;
         self
+    }
+
+    #[must_use]
+    pub fn with_agent_topic_prefixes(mut self, prefixes: &[String]) -> Self {
+        self.agent_topic_prefixes = prefixes
+            .iter()
+            .map(|p| p.trim().to_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        self
+    }
+
+    /// Whether a stream topic belongs to the agent (see `agent_topic_prefixes`).
+    fn is_agent_topic(&self, topic: &str) -> bool {
+        // Zulip marks resolved topics by prefixing "✔ "
+        let topic = topic.trim_start_matches(RESOLVED_TOPIC_PREFIX).trim_start();
+        let topic = topic.to_lowercase();
+        self.agent_topic_prefixes
+            .iter()
+            .any(|prefix| topic.starts_with(prefix.as_str()))
     }
 
     /// Whether a conversation belongs to this alias: one of its streams (or any
@@ -1285,6 +1311,8 @@ impl ZulipChannel {
         let is_direct = matches!(target, Target::Direct { .. });
         // "wildcard_mentioned" (@all) is deliberately ignored
         let mentioned = ev.flags.iter().any(|f| f == "mentioned");
+        let agent_topic =
+            matches!(&target, Target::Stream { topic, .. } if self.is_agent_topic(topic));
 
         if !self.owns_target(&target) {
             return None;
@@ -1296,6 +1324,7 @@ impl ZulipChannel {
             // "yes" while an approval waits here, to get the reminder.
             if self.mention_only
                 && !mentioned
+                && !agent_topic
                 && !self.is_gate_text_reply(&msg.content)
                 && !self.is_bare_reply_to_pending_approval(&msg.content, &target)
             {
@@ -1321,7 +1350,7 @@ impl ZulipChannel {
             channel: "zulip".to_string(),
             channel_alias: Some(self.alias.clone()),
             timestamp: msg.timestamp,
-            explicitly_addressed: is_direct || mentioned,
+            explicitly_addressed: is_direct || mentioned || agent_topic,
             ..Default::default()
         })
     }
@@ -2239,6 +2268,30 @@ mod tests {
             .parse_message(&stream_msg(OPERATOR, "[]", "ciao"), &me())
             .unwrap();
         assert!(!msg.explicitly_addressed);
+    }
+
+    fn topic_msg(topic: &str, content: &str) -> Event {
+        event(&format!(
+            r#"{{ "id": 1, "type": "message", "flags": [],
+                "message": {{ "id": 500, "sender_id": {OPERATOR}, "stream_id": 3,
+                    "subject": "{topic}", "display_recipient": "general",
+                    "content": "{content}", "timestamp": 1700000000 }} }}"#
+        ))
+    }
+
+    #[test]
+    fn agent_topic_bypasses_mention_only() {
+        let ch = channel(true).with_agent_topic_prefixes(&["Agente:".into(), " ".into()]);
+        for topic in ["agente: fatturato", "AGENTE:verbale", "✔ agente: chiuso"] {
+            let msg = ch
+                .parse_message(&topic_msg(topic, "quanto abbiamo fatturato?"), &me())
+                .unwrap_or_else(|| panic!("{topic} should reach the agent"));
+            assert!(msg.explicitly_addressed, "{topic}");
+        }
+        // Other topics still need a mention; an empty prefix matches nothing
+        for topic in ["ops: deploy", "riunione agente: no"] {
+            assert!(ch.parse_message(&topic_msg(topic, "ciao"), &me()).is_none());
+        }
     }
 
     #[test]

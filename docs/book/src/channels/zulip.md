@@ -71,6 +71,22 @@ belong to other people's conversations and never reach the agent.
 Messages from senders outside the alias's peer group are dropped and logged at
 `DEBUG`.
 
+### Agent topics (`agent_topic_prefixes`)
+
+A Zulip topic is already a conversation, so a stream can keep its human topics
+and give the agent topics of its own. With
+
+```toml
+agent_topic_prefixes = ["agent:"]
+```
+
+every message in a topic whose name starts with `agent:` (for example
+`agent: release notes`) reaches the agent without a mention, and the agent
+always answers there; other topics of the same stream still follow
+`mention_only`. Matching is case-insensitive and ignores the `✔ ` Zulip adds
+when a topic is resolved. Each topic is a separate conversation for the agent,
+so one topic per question keeps the history focused.
+
 ## Private certificate authorities
 
 For a server whose certificate is signed by an internal CA, point
