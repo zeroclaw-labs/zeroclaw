@@ -61,6 +61,11 @@ import {
   nextUtcDayStart,
   nextUtcMonthStart,
 } from "@/pages/costBudget.logic";
+import {
+  healthBg,
+  healthBorder,
+  healthColor,
+} from "@/pages/dashboardHealth.logic";
 import DoctorFixModal from "@/components/DoctorFixModal";
 
 type CostWindow = "today" | "7d" | "30d" | "month" | "all";
@@ -362,48 +367,6 @@ function formatRelative(iso: string): string {
     return `${days}${t("dashboard.rel.days_ago")}`;
   } catch {
     return iso;
-  }
-}
-
-function healthColor(status: string): string {
-  switch (status.toLowerCase()) {
-    case "ok":
-    case "healthy":
-      return "var(--color-status-success)";
-    case "warn":
-    case "warning":
-    case "degraded":
-      return "var(--color-status-warning)";
-    default:
-      return "var(--color-status-error)";
-  }
-}
-
-function healthBorder(status: string): string {
-  switch (status.toLowerCase()) {
-    case "ok":
-    case "healthy":
-      return "rgba(0, 230, 138, 0.2)";
-    case "warn":
-    case "warning":
-    case "degraded":
-      return "rgba(255, 170, 0, 0.2)";
-    default:
-      return "rgba(255, 68, 102, 0.2)";
-  }
-}
-
-function healthBg(status: string): string {
-  switch (status.toLowerCase()) {
-    case "ok":
-    case "healthy":
-      return "rgba(0, 230, 138, 0.05)";
-    case "warn":
-    case "warning":
-    case "degraded":
-      return "rgba(255, 170, 0, 0.05)";
-    default:
-      return "rgba(255, 68, 102, 0.05)";
   }
 }
 
@@ -729,7 +692,7 @@ function OverviewTab({
           </div>
           {/* The card stretches to the tallest card in its row, so on wide
               screens the list fills the card and scrolls inside it. Size
-              containment keeps a long list from making the row taller (#4178);
+              containment keeps a long list from making the row taller;
               stacked on narrow screens it keeps the fixed cap. */}
           <div className="space-y-2 overflow-y-auto max-h-48 pr-1 lg:flex-1 lg:min-h-48 lg:max-h-none lg:[contain:size]">
             {Object.entries(status.channels).length === 0 ? (
@@ -1868,6 +1831,7 @@ export default function Dashboard() {
           setCost(c.cost);
           setCostBudget(c.budget);
           setTuis(t);
+          setError(null);
         })
         .catch((err) => {
           if (!isStale()) setError(err.message);
@@ -2326,6 +2290,7 @@ function isMemorySort(v: string): v is MemorySort {
 function MemoriesTab() {
   const [entries, setEntries] = useState<MemoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
   const agentFilter = searchParams.get("agent") ?? "";
@@ -2376,26 +2341,28 @@ function MemoriesTab() {
   const setSortBy = (v: MemorySort) =>
     setFilter("sort", v === "newest" ? "" : v);
 
-  const reload = useCallback(() => {
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
-    getMemory(
+    setError(null);
+    void getMemory(
       debouncedQuery.trim() || undefined,
       categoryFilter || undefined,
       agentFilter || undefined,
     )
       .then((rows) => {
-        setEntries(rows);
-        setLoading(false);
+        if (!cancelled) setEntries(rows);
       })
       .catch((err: unknown) => {
-        setError(err instanceof Error ? err.message : String(err));
-        setLoading(false);
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
       });
-  }, [agentFilter, categoryFilter, debouncedQuery]);
-
-  useEffect(() => {
-    reload();
-  }, [reload]);
+    return () => {
+      cancelled = true;
+    };
+  }, [agentFilter, categoryFilter, debouncedQuery, refresh]);
 
   useEffect(() => {
     getMapKeys("agents")
@@ -2468,47 +2435,13 @@ function MemoriesTab() {
       setFormContent("");
       setFormCategory("");
       setFormAgent("");
-      reload();
+      setRefresh((current) => current + 1);
     } catch (e) {
       setFormError(e instanceof Error ? e.message : String(e));
     } finally {
       setSubmitting(false);
     }
   };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-48">
-        <div className="flex items-center gap-3">
-          <div
-            className="h-6 w-6 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
-          />
-          <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
-            {t("dashboard.mem.loading")}
-          </span>
-        </div>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div
-        className="rounded-2xl border p-4"
-        style={{
-          background: "var(--color-status-error-alpha-08)",
-          borderColor: "var(--color-status-error-alpha-20)",
-          color: "var(--color-status-error)",
-        }}
-      >
-        {error}
-      </div>
-    );
-  }
 
   return (
     <div className="card p-5 animate-slide-in-up space-y-4">
@@ -2520,18 +2453,20 @@ function MemoriesTab() {
         >
           {t("dashboard.mem.heading")}
         </h2>
-        <span
-          className="text-xs font-mono px-2 py-0.5 rounded-full"
-          style={{
-            background: "rgba(var(--pc-accent-rgb), 0.1)",
-            color: "var(--pc-accent)",
-          }}
-        >
-          {visibleEntries.length}
-          {visibleEntries.length !== entries.length
-            ? ` / ${entries.length}`
-            : ""}
-        </span>
+        {!loading && !error && (
+          <span
+            className="text-xs font-mono px-2 py-0.5 rounded-full"
+            style={{
+              background: "rgba(var(--pc-accent-rgb), 0.1)",
+              color: "var(--pc-accent)",
+            }}
+          >
+            {visibleEntries.length}
+            {visibleEntries.length !== entries.length
+              ? ` / ${entries.length}`
+              : ""}
+          </span>
+        )}
         <button
           type="button"
           onClick={() => {
@@ -2627,7 +2562,34 @@ function MemoriesTab() {
         </div>
       </div>
 
-      {visibleEntries.length === 0 ? (
+      {loading ? (
+      <div role="status" className="flex items-center justify-center h-48">
+        <div className="flex items-center gap-3">
+          <div
+            className="h-6 w-6 border-2 rounded-full animate-spin"
+            style={{
+              borderColor: "var(--pc-border)",
+              borderTopColor: "var(--pc-accent)",
+            }}
+          />
+          <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+            {t("dashboard.mem.loading")}
+          </span>
+        </div>
+      </div>
+      ) : error ? (
+      <div
+        role="alert"
+        className="rounded-2xl border p-4"
+        style={{
+          background: "var(--color-status-error-alpha-08)",
+          borderColor: "var(--color-status-error-alpha-20)",
+          color: "var(--color-status-error)",
+        }}
+      >
+        {error}
+      </div>
+      ) : visibleEntries.length === 0 ? (
         <p
           className="text-sm py-8 text-center"
           style={{ color: "var(--pc-text-faint)" }}
