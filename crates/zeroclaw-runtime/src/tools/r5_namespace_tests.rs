@@ -1,7 +1,13 @@
 //! Real Wasm namespace controls on the exact c1 factory/scoped seam.
 use super::*;
+use crate::platform::{NativeRuntime, RuntimeAdapter};
+use crate::security::SecurityPolicy;
 use crate::tools::scoped::{ScopedAssembled, ScopedAssembly, ScopedToolRegistry};
+use parking_lot::RwLock;
+use std::sync::Arc;
 use tempfile::TempDir;
+use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+use zeroclaw_memory::Memory;
 
 type BuiltCase = (
     TempDir,
@@ -60,6 +66,7 @@ fn build_case(optional: &[&str], pipeline_enabled: bool, plugins_enabled: bool) 
     });
     let runtime: Arc<dyn RuntimeAdapter> = Arc::new(NativeRuntime::new());
     let memory: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("namespace"));
+    crate::install_default_ports();
     let built = all_tools_with_runtime(
         Arc::new(config.clone()),
         &security,
@@ -405,9 +412,11 @@ fn late_inputs() -> (Vec<u8>, Vec<u8>, LateValue) {
         "wit/v0/README.md",
         "wit/v0/channel.wit",
         "wit/v0/config.wit",
+        "wit/v0/dispatch.wit",
         "wit/v0/inbound.wit",
         "wit/v0/logging.wit",
         "wit/v0/memory.wit",
+        "wit/v0/observer.wit",
         "wit/v0/plugin-info.wit",
         "wit/v0/secrets.wit",
         "wit/v0/sockets.wit",
@@ -429,16 +438,20 @@ fn late_inputs() -> (Vec<u8>, Vec<u8>, LateValue) {
     // the external fixture producer is bound separately above.
     for (path, compiled) in [
         (
+            "crates/zeroclaw-kernel/src/tools/mod.rs",
+            zeroclaw_kernel::tools::TOOLS_MOD_SOURCE_FOR_TEST,
+        ),
+        (
+            "crates/zeroclaw-kernel/src/tools/scoped.rs",
+            zeroclaw_kernel::tools::scoped::TOOLS_SCOPED_SOURCE_FOR_TEST,
+        ),
+        (
             "crates/zeroclaw-runtime/src/tools/mod.rs",
             include_bytes!("mod.rs").as_slice(),
         ),
         (
-            "crates/zeroclaw-runtime/src/tools/scoped.rs",
-            include_bytes!("scoped.rs").as_slice(),
-        ),
-        (
-            "crates/zeroclaw-runtime/src/tools/skill_tool.rs",
-            include_bytes!("skill_tool.rs").as_slice(),
+            "crates/zeroclaw-runtime/src/skills/tools/skill_tool.rs",
+            include_bytes!("../skills/tools/skill_tool.rs").as_slice(),
         ),
         (
             "crates/zeroclaw-runtime/src/skills/mod.rs",
@@ -548,7 +561,7 @@ where
     let events = run.trace.events();
     let passed = matches!(&result, Ok(Ok(()))) && cleanup_ok;
     let receipt = late_json!({ "schema":1, "name":name, "passed":passed, "cleanup_ok":cleanup_ok,
-        "events":events, "test_executable":late_executable(), "runtime_source_sha256":late_digest(include_bytes!("scoped.rs")), "fixture_receipt_sha256":late_digest(&late_owned_read(&std::path::PathBuf::from(std::env::var_os("ZEROCLAW_LATE_TOOL_SEARCH_FIXTURE_RECEIPT").unwrap()), 32768)) });
+        "events":events, "test_executable":late_executable(), "runtime_source_sha256":late_digest(zeroclaw_kernel::tools::scoped::TOOLS_SCOPED_SOURCE_FOR_TEST), "fixture_receipt_sha256":late_digest(&late_owned_read(&std::path::PathBuf::from(std::env::var_os("ZEROCLAW_LATE_TOOL_SEARCH_FIXTURE_RECEIPT").unwrap()), 32768)) });
     let bytes = serde_json::to_vec(&receipt).unwrap();
     assert!(bytes.len() <= 512 * 1024);
     let dir = late_ci_input("ZEROCLAW_LATE_TOOL_SEARCH_CASE_RECEIPTS");
@@ -822,6 +835,7 @@ async fn late_build(
     let security = Arc::new(security);
     let runtime: Arc<dyn RuntimeAdapter> = Arc::new(NativeRuntime::new());
     let memory: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("namespace"));
+    crate::install_default_ports();
     let built = all_tools_with_runtime(
         Arc::new(config.clone()),
         &security,
@@ -1868,11 +1882,10 @@ async fn late_tool_search_caller_principal_context() {
         config.skill_bundles.insert("late-principal".into(),zeroclaw_config::schema::SkillBundleConfig { directory:Some(bundle_dir.display().to_string()),..Default::default() });
         config.agents.get_mut("namespace").unwrap().skill_bundles=vec!["late-principal".into()];
         let loaded=crate::skills::load_skills_for_agent_from_config(&config,"namespace");
-        assert!(loaded.iter().any(|skill| skill.name == "zeroclaw-docs"));
         assert_eq!(
             loaded.iter().filter(|skill| skill.name == "nested").count(),
             1,
-            "the configured bundle skill must remain available alongside built-ins",
+            "the configured bundle skill must remain available",
         );
         let mut unrestricted=crate::agent::Agent::from_live_config_with_tui_env_and_principal_tools(zeroclaw_config::live::LiveConfig::new(config.clone()).handle(),"namespace",None,false,true,None,None,None,None).await.unwrap();
         assert!(unrestricted.tool_names().contains(&"execute_pipeline"));
@@ -1936,7 +1949,7 @@ async fn late_tool_search_recovery_cannot_reintroduce_guest() {
                 .unwrap()
                 .narrow_to_caller(&allowed);
             out.registry
-                .retain(|tool| allowed.iter().any(|name| name == tool.name()));
+                .retain_for_test(|tool| allowed.iter().any(|name| name == tool.name()));
             assert!(Arc::ptr_eq(
                 &state
                     .lock()

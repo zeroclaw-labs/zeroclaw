@@ -30,10 +30,12 @@ expect "root quickstart plugin step" "true" \
 # Runtime-only changes must run the backend job: it carries the
 # feature-gated live-config regression that protects the Agent
 # constructor's live_config forwarding.
-expect "runtime agent constructor" "true" \
-    "crates/zeroclaw-runtime/src/agent/agent.rs"
-expect "runtime live-config regression" "true" \
-    "crates/zeroclaw-runtime/src/agent/plugin_live_config.rs"
+expect "kernel agent constructor" "true" \
+    "crates/zeroclaw-kernel/src/agent/agent.rs"
+expect "kernel live-config regression" "true" \
+    "crates/zeroclaw-kernel/src/agent/plugin_live_config.rs"
+expect "kernel tools elsewhere" "true" \
+    "crates/zeroclaw-kernel/src/tools/mod.rs"
 expect "runtime elsewhere" "true" \
     "crates/zeroclaw-runtime/src/tools/mod.rs"
 
@@ -118,9 +120,12 @@ expect "smoke package builder" "true" \
 expect "mixed unrelated then artifact smoke" "true" \
     "web/src/pages/AgentChat.tsx" \
     "scripts/ci/plugin_artifact_smoke.sh"
-expect "mixed unrelated then runtime" "true" \
+expect "mixed unrelated then kernel" "true" \
     "docs/book/src/plugins/typed-config.md" \
-    "crates/zeroclaw-runtime/src/agent/agent.rs"
+    "crates/zeroclaw-kernel/src/agent/agent.rs"
+
+expect "plugin TLS credential handler" "true" "crates/zeroclaw-gateway/src/api_config.rs"
+expect "plugin TLS credential authorization test" "true" "crates/zeroclaw-gateway/src/principal_gate.rs"
 
 # Unrelated changes must keep the job skipped.
 expect "docs-only changes" "false" \
@@ -141,5 +146,8 @@ expect "other gateway test" "false" "crates/zeroclaw-gateway/tests/nodes_mdns.rs
 expect "other api source" "false" "crates/zeroclaw-api/src/lib.rs"
 expect "other infra source" "false" "crates/zeroclaw-infra/src/session_queue.rs"
 expect "empty input" "false"
+
+expect "shared base helper" "true" "scripts/ci/ensure_ci_base.sh"
+expect "shared base regression" "true" "scripts/ci/ensure_ci_base.test.sh"
 
 echo "plugin backend change filter tests: pass"
