@@ -724,22 +724,6 @@ impl SessionStore {
 
     /// Publish a rehydrated session and bind the admitted prompt's cancel
     /// token to the new incarnation before the session becomes observable.
-    pub async fn insert_for_prompt(
-        &self,
-        id: String,
-        session: RpcSession,
-        cancel_generation: u64,
-    ) -> Result<(), &'static str> {
-        self.insert_for_prompt_authorized(
-            id,
-            session,
-            cancel_generation,
-            |_| Ok(()),
-            |message| message,
-        )
-        .await
-    }
-
     pub async fn insert_for_prompt_authorized<G, E>(
         &self,
         id: String,
@@ -1799,19 +1783,6 @@ impl SessionStore {
     pub async fn history_len(&self, id: &str) -> Option<usize> {
         self.with_current_agent(id, |agent| agent.history().len())
             .await
-    }
-
-    pub async fn history_slice_from(
-        &self,
-        id: &str,
-        from: usize,
-    ) -> Option<Vec<zeroclaw_api::model_provider::ConversationMessage>> {
-        self.with_current_agent(id, |agent| {
-            // Saturate: trimming may shift indices past `from` between polls.
-            let history = agent.history();
-            history[from.min(history.len())..].to_vec()
-        })
-        .await
     }
 
     pub async fn remove(&self, id: &str) -> bool {

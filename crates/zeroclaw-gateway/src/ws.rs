@@ -27,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::channel::ChannelApprovalResponse;
-use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass, TurnOrigin};
 use zeroclaw_channels::orchestrator::consolidation::build_consolidation_model as ws_consolidation_model;
 #[cfg(test)]
 use zeroclaw_providers::turn_accounting::resolve_done_context_limits;
@@ -97,15 +96,7 @@ pub(crate) fn approval_request_frame(
 }
 
 fn gateway_steering_input(content: String) -> SteeringInput {
-    SteeringInput::new(content).with_ingress(IngressContext {
-        message_id: None,
-        source_class: SourceClass::External,
-        sender: None,
-        transport: Transport::Gateway,
-        trust: TrustClass::Untrusted,
-        origin: TurnOrigin::Interactive,
-        internal_principal: None,
-    })
+    SteeringInput::new(content).with_ingress(crate::external_gateway_ingress())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1139,8 +1130,8 @@ async fn handle_socket(
             false,
             // The gateway WebSocket turn does not transport ACP file attachments.
             false,
-            state.sop_engine.clone(),
-            state.sop_audit.clone(),
+            state.sop_engine.clone().map(Into::into),
+            state.sop_audit.clone().map(Into::into),
             Some(state.canvas_store.clone()),
             Some(execution_capability),
         )
@@ -1260,7 +1251,10 @@ async fn handle_socket(
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
             if parsed["type"].as_str() == Some("message") {
                 if let Some(content) = first_chat_message_content(text) {
-                    if !live_agent_takes_turns(&state, &agent_alias) {
+                    let trim_context = chat_message_trim_context(&parsed);
+                    if let Err(frame) = &trim_context {
+                        let _ = sender.send(Message::Text(frame.to_string().into())).await;
+                    } else if !live_agent_takes_turns(&state, &agent_alias) {
                         let _ = sender
                             .send(Message::Text(
                                 agent_not_dispatchable_frame(&agent_alias)
@@ -1339,6 +1333,7 @@ async fn handle_socket(
                                 &mut persisted_watermark,
                                 &mut title_settled,
                                 &content,
+                                trim_context.ok().flatten(),
                                 &session_key,
                                 &session_id,
                                 auth_subject.as_deref(),
@@ -1507,6 +1502,13 @@ async fn handle_socket(
                     let _ = sender.send(Message::Text(err.to_string().into())).await;
                     continue;
                 }
+                let trim_context = match chat_message_trim_context(&parsed) {
+                    Ok(trim_context) => trim_context,
+                    Err(frame) => {
+                        let _ = sender.send(Message::Text(frame.to_string().into())).await;
+                        continue;
+                    }
+                };
 
                 if !live_agent_takes_turns(&state, &agent_alias) {
                     let _ = sender
@@ -1580,6 +1582,7 @@ async fn handle_socket(
                     &mut persisted_watermark,
                     &mut title_settled,
                     &content,
+                    trim_context,
                     &session_key,
                     &session_id,
                     auth_subject.as_deref(),
@@ -2122,6 +2125,36 @@ fn needs_onboarding_ws_error(
     }))
 }
 
+/// Largest `trim_context` a chat message may carry. It rides in the trim
+/// breadcrumb of every request after a trim, so it must stay small next to
+/// the context window it is meant to survive.
+const MAX_TRIM_CONTEXT_BYTES: usize = 16 * 1024;
+
+/// The optional `trim_context` of a chat message frame: text the client wants
+/// kept in front of the model when this turn trims history. Absent, null or
+/// blank is `Ok(None)`; a non-string or oversized value is the error frame
+/// to send instead of running the turn.
+fn chat_message_trim_context(
+    parsed: &serde_json::Value,
+) -> Result<Option<Arc<str>>, serde_json::Value> {
+    match parsed.get("trim_context") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) if text.len() <= MAX_TRIM_CONTEXT_BYTES => {
+            Ok((!text.trim().is_empty()).then(|| Arc::from(text.as_str())))
+        }
+        Some(serde_json::Value::String(_)) => Err(serde_json::json!({
+            "type": "error",
+            "message": format!("trim_context exceeds {MAX_TRIM_CONTEXT_BYTES} bytes"),
+            "code": "TRIM_CONTEXT_TOO_LARGE"
+        })),
+        Some(_) => Err(serde_json::json!({
+            "type": "error",
+            "message": "trim_context must be a string",
+            "code": "INVALID_TRIM_CONTEXT"
+        })),
+    }
+}
+
 pub(crate) fn first_chat_message_content(text: &str) -> Option<String> {
     let parsed = serde_json::from_str::<serde_json::Value>(text).ok()?;
     (parsed["type"].as_str() == Some("message"))
@@ -2296,6 +2329,8 @@ async fn process_chat_message(
     // or found it named or titled already, so each socket asks at most once.
     title_settled: &mut bool,
     content: &str,
+    // Kept in the trim breadcrumb if this turn trims history.
+    trim_context: Option<Arc<str>>,
     session_key: &str,
     session_id: &str,
     // Transport-authenticated approval subject (paired-token hash), threaded so a
@@ -2361,24 +2396,30 @@ async fn process_chat_message(
         "model": turn_model,
     }));
 
-    // Set session state to running
-    let turn_id = uuid::Uuid::new_v4().to_string();
-    if let Some(ref backend) = state.session_backend {
-        let _ = backend.set_session_state(session_key, "running", Some(&turn_id));
-    }
-
     // ── Cancellation token lifecycle ─────────────────────────────
     // Create a token before the turn starts so the abort endpoint
     // can cancel it. Remove it after the turn completes regardless
     // of outcome (normal, error, or cancelled). Registration uses the
     // process-local cancellation key shared with the webhook SSE transport,
     // while persistence stays on the raw transcript key.
+    //
+    // Register before the `running` write: the abort route settles a stale row
+    // only while the session has no registered token, so publishing `running`
+    // first would let it close the turn it just admitted. With this order an
+    // abort either sees the token or finds nothing yet to settle, and the
+    // conditional settlement matches on this turn's id anyway.
     let cancel_token = Arc::new(tokio_util::sync::CancellationToken::new());
     register_cancel_token(
         &state.cancel_tokens,
         &gateway_cancel_key(session_id),
         Arc::clone(&cancel_token),
     );
+
+    // Set session state to running
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    if let Some(ref backend) = state.session_backend {
+        let _ = backend.record_session_state(session_key, "running", Some(&turn_id));
+    }
 
     // Channel for streaming turn events from the agent.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
@@ -2403,18 +2444,21 @@ async fn process_chat_message(
         );
         zeroclaw_runtime::agent::loop_::scope_session_key(
             Some(session_key_owned.clone()),
-            zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
-                turn_usage.clone(),
-                zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                    cost_tracking_context.clone(),
-                    agent
-                        .turn_streamed_with_steering_state(
-                            &content_owned,
-                            event_tx,
-                            Some(cancel_token.as_ref().clone()),
-                            Some(&mut steering_rx),
-                        )
-                        .instrument(span),
+            zeroclaw_runtime::agent::history_trim::scope_breadcrumb_context(
+                trim_context,
+                zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+                    turn_usage.clone(),
+                    zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        cost_tracking_context.clone(),
+                        agent
+                            .turn_streamed_with_steering_state(
+                                &content_owned,
+                                event_tx,
+                                Some(cancel_token.as_ref().clone()),
+                                Some(&mut steering_rx),
+                            )
+                            .instrument(span),
+                    ),
                 ),
             ),
         )
@@ -2778,7 +2822,7 @@ async fn process_chat_message(
         if let Some(ref backend) = state.session_backend
             && backend.session_exists(session_key)
         {
-            let _ = backend.set_session_state(session_key, "idle", None);
+            let _ = backend.record_session_state(session_key, "idle", None);
         }
 
         // Broadcast agent_end event
@@ -2963,7 +3007,7 @@ async fn process_chat_message(
 
             // Set session state to idle
             if let Some(ref backend) = state.session_backend {
-                let _ = backend.set_session_state(session_key, "idle", None);
+                let _ = backend.record_session_state(session_key, "idle", None);
             }
 
             // Broadcast agent_end event
@@ -3004,7 +3048,7 @@ async fn process_chat_message(
 
             // Set session state to error
             if let Some(ref backend) = state.session_backend {
-                let _ = backend.set_session_state(session_key, "error", Some(&turn_id));
+                let _ = backend.record_session_state(session_key, "error", Some(&turn_id));
             }
 
             ::zeroclaw_log::record!(
@@ -3561,7 +3605,9 @@ data: {\"type\":\"message_stop\"}\n\n",
                     .build()
                     .expect("test runtime")
                     .block_on(
-                        websocket_connect_persists_a_restore_time_trim_before_going_live_inner(),
+                        websocket_connect_persists_a_restore_time_trim_before_going_live_inner(
+                            false,
+                        ),
                     );
             })
             .expect("spawn WebSocket regression thread")
@@ -3569,7 +3615,20 @@ data: {\"type\":\"message_stop\"}\n\n",
             .expect("WebSocket regression thread must not panic");
     }
 
-    async fn websocket_connect_persists_a_restore_time_trim_before_going_live_inner() {
+    #[test]
+    fn websocket_restore_time_trim_keeps_created_at_of_retained_sqlite_rows() {
+        // The restore-time trim replaces the stored transcript. With
+        // the SQLite backend the retained rows must keep the time they were
+        // first persisted, which only holds when the agent's breadcrumb flag
+        // reaches the backend together with the replacement.
+        run_ws_regression("ws-restore-trim-sqlite-times", || {
+            websocket_connect_persists_a_restore_time_trim_before_going_live_inner(true)
+        });
+    }
+
+    async fn websocket_connect_persists_a_restore_time_trim_before_going_live_inner(
+        check_timestamps: bool,
+    ) {
         use zeroclaw_infra::session_backend::SessionBackend;
 
         let tmp = tempfile::tempdir().expect("temporary gateway workspace");
@@ -3634,9 +3693,21 @@ data: {\"type\":\"message_stop\"}\n\n",
             zeroclaw_providers::ChatMessage::user("turn three request"),
             zeroclaw_providers::ChatMessage::assistant("turn three answer"),
         ];
-        backend
-            .replace_conversation_state(&session_key, &over_cap, false)
-            .unwrap();
+        if check_timestamps {
+            // One prefix at a time, so every seeded row has its own time.
+            for end in 1..=over_cap.len() {
+                backend
+                    .replace_conversation_state(&session_key, &over_cap[..end], false)
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        } else {
+            backend
+                .replace_conversation_state(&session_key, &over_cap, false)
+                .unwrap();
+        }
+        let seeded = backend.load_with_timestamps(&session_key);
+
         // Settlement of an ownerless but non-empty session (e.g. data written
         // before ownership tracking existed) happens via the trusted migration
         // CLI (`migrate session-ownership`). Reproduce that here so the
@@ -3727,6 +3798,32 @@ data: {\"type\":\"message_stop\"}\n\n",
             Some(true),
             "restore-time trim must persist the corrected breadcrumb"
         );
+
+        if check_timestamps {
+            let stored = backend.load_with_timestamps(&session_key);
+            let newest_seeded = seeded.iter().filter_map(|m| m.created_at).max().unwrap();
+            let mut retained = 0;
+            for (i, row) in stored.iter().enumerate() {
+                let original = seeded
+                    .iter()
+                    .find(|m| m.message.content == row.message.content);
+                match original {
+                    Some(original) => {
+                        retained += 1;
+                        assert_eq!(
+                            row.created_at, original.created_at,
+                            "retained row {:?} must keep its original time",
+                            row.message.content
+                        );
+                    }
+                    None => assert!(
+                        i == 0 && row.created_at.unwrap() > newest_seeded,
+                        "only the breadcrumb is new: {row:?}"
+                    ),
+                }
+            }
+            assert!(retained > 0, "the trim must retain some rows: {stored:?}");
+        }
 
         gateway_server.abort();
     }
@@ -3852,6 +3949,19 @@ data: {{\"type\":\"message_stop\"}}\n\n"
 
         async fn spawn_with_context(context: Option<(u64, usize, usize)>) -> Self {
             Self::spawn_with(None, context, |_| {}).await
+        }
+
+        /// The same gateway with the fixture agent's history capped at
+        /// `max_history_messages`, so a turn trims what it replays.
+        async fn spawn_with_history_cap(max_history_messages: Option<usize>) -> Self {
+            Self::spawn_with(None, None, move |config| {
+                config
+                    .runtime_profiles
+                    .get_mut("fixture")
+                    .expect("fixture runtime profile")
+                    .max_history_messages = max_history_messages;
+            })
+            .await
         }
 
         /// The same gateway with dashboard sign-in offering `corp` at
@@ -4258,6 +4368,20 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .get_session_state(session_key)
                 .expect("session state")
                 .map(|state| state.state)
+        }
+
+        /// Run one turn to completion and return the stored transcript with
+        /// the time each row was persisted.
+        async fn complete_turn(
+            &mut self,
+            client: &mut WsClient,
+            session_key: &str,
+            prompt: &str,
+        ) -> Vec<zeroclaw_infra::session_backend::TimestampedMessage> {
+            self.start_parked_turn(client, prompt).await;
+            self.release_next();
+            self.wait_for_turn_to_settle(session_key).await;
+            self.backend.load_with_timestamps(session_key)
         }
 
         /// Let the next parked completion finish with `PARKED_TURN_RESPONSE`.
@@ -5480,6 +5604,108 @@ data: {\"type\":\"message_stop\"}\n\n",
     }
 
     #[test]
+    fn websocket_turn_end_keeps_created_at_of_earlier_turns_in_sqlite() {
+        run_ws_regression(
+            "ws-turn-end-times",
+            websocket_turn_end_keeps_created_at_of_earlier_turns_in_sqlite_inner,
+        );
+    }
+
+    async fn websocket_turn_end_keeps_created_at_of_earlier_turns_in_sqlite_inner() {
+        // Every turn ends by replacing the stored transcript with the agent's
+        // own history. The rows of earlier turns must keep the time they were
+        // first persisted, and only the new turn's rows take a later time.
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let session_id = "turn-end-times";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let (mut client, _) = fixture.connect(session_id).await;
+
+        let first = fixture
+            .complete_turn(&mut client, &session_key, "first prompt")
+            .await;
+        assert_eq!(first.len(), 2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second = fixture
+            .complete_turn(&mut client, &session_key, "second prompt")
+            .await;
+        assert_eq!(second.len(), 4);
+
+        for (index, row) in first.iter().enumerate() {
+            assert_eq!(
+                second[index].created_at, row.created_at,
+                "row {index} of the first turn must keep the time it was first persisted"
+            );
+        }
+        assert!(
+            second[2].created_at > first[1].created_at
+                && second[3].created_at >= second[2].created_at,
+            "the second turn's rows take later times: {second:?}"
+        );
+        drop(client);
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn websocket_turn_end_trim_keeps_created_at_of_retained_sqlite_rows() {
+        run_ws_regression(
+            "ws-turn-end-trim-times",
+            websocket_turn_end_trim_keeps_created_at_of_retained_sqlite_rows_inner,
+        );
+    }
+
+    async fn websocket_turn_end_trim_keeps_created_at_of_retained_sqlite_rows_inner() {
+        // With a history cap the agent trims older turns while a turn runs,
+        // so the transcript written at the end of the turn both drops its
+        // start and gains the new turn. A user prompt that is still stored
+        // keeps the time it was first seen with.
+        let mut fixture = ParkedTurnFixture::spawn_with_history_cap(Some(2)).await;
+        let session_id = "turn-end-trim-times";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let (mut client, _) = fixture.connect(session_id).await;
+
+        let mut first_seen = std::collections::HashMap::new();
+        let mut compared = 0;
+        let mut last_len = 0;
+        for turn in 1..=5 {
+            let prompt = format!("prompt number {turn}");
+            let rows = fixture
+                .complete_turn(&mut client, &session_key, &prompt)
+                .await;
+            last_len = rows.len();
+            for row in rows.iter().filter(|row| {
+                row.message.role == "user" && row.message.content.contains("prompt number")
+            }) {
+                let time = row.created_at.expect("RFC 3339 created_at");
+                match first_seen.entry(row.message.content.clone()) {
+                    std::collections::hash_map::Entry::Occupied(seen) => {
+                        compared += 1;
+                        assert_eq!(
+                            *seen.get(),
+                            time,
+                            "turn {turn}: {:?} must keep the time it was first persisted",
+                            row.message.content
+                        );
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(time);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            last_len < 10,
+            "the history cap trimmed the stored transcript"
+        );
+        assert!(
+            compared > 0,
+            "some prompt must survive a trim and be compared with its first time"
+        );
+        drop(client);
+        fixture.shutdown();
+    }
+
+    #[test]
     fn reconnect_during_detached_turn_refreshes_history_before_the_follow_up() {
         run_ws_regression(
             "ws-detach-reconnect-history",
@@ -6408,6 +6634,46 @@ data: {\"type\":\"message_stop\"}\n\n",
             first_chat_message_content(&text).as_deref(),
             Some("hello after an idle keepalive")
         );
+    }
+
+    #[test]
+    fn chat_message_trim_context_accepts_text_and_ignores_absent_or_blank() {
+        let frame = |value: serde_json::Value| serde_json::json!({"type": "message", "content": "hi", "trim_context": value});
+        let ledger = chat_message_trim_context(&frame(serde_json::json!("sources: a")));
+        assert_eq!(ledger.ok().flatten().as_deref(), Some("sources: a"));
+
+        let absent = serde_json::json!({"type": "message", "content": "hi"});
+        assert_eq!(chat_message_trim_context(&absent), Ok(None));
+        assert_eq!(
+            chat_message_trim_context(&frame(serde_json::Value::Null)),
+            Ok(None)
+        );
+        assert_eq!(
+            chat_message_trim_context(&frame(serde_json::json!(" \n"))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn chat_message_trim_context_rejects_non_strings_and_oversized_text() {
+        let frame = |value: serde_json::Value| serde_json::json!({"type": "message", "content": "hi", "trim_context": value});
+        let code = |value| {
+            chat_message_trim_context(&frame(value))
+                .expect_err("must be rejected")
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            code(serde_json::json!(["a"])).as_deref(),
+            Some("INVALID_TRIM_CONTEXT")
+        );
+        assert_eq!(
+            code(serde_json::json!("x".repeat(MAX_TRIM_CONTEXT_BYTES + 1))).as_deref(),
+            Some("TRIM_CONTEXT_TOO_LARGE")
+        );
+        let at_limit = "x".repeat(MAX_TRIM_CONTEXT_BYTES);
+        assert!(chat_message_trim_context(&frame(serde_json::json!(at_limit))).is_ok());
     }
 
     #[test]

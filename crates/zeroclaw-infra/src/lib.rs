@@ -1,6 +1,8 @@
 //! Channel infrastructure: session backends, debouncing, and stall watchdog.
 //! These are cross-cutting utilities used by multiple channel implementations.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod acp_session_store;
 pub mod cli_input;
 pub mod conversation_owners;
