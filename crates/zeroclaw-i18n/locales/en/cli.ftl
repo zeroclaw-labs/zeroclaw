@@ -676,7 +676,7 @@ cli-sop-workshop-manifest = Complete SOP.toml content for propose. Leave this bl
 cli-memory-reindex-about = Rebuild memory indexes and fill missing embeddings
 cli-memory-reindex-long-about = Rebuild memory indexes and fill missing embeddings. The count includes only successful updates. Check warnings for failed requests and retry when the provider is available.
 cli-memory-reindexing = Reindexing memory backend...
-cli-memory-reindex-zero = FTS rebuilt. Re-embedded 0 entries.
+cli-memory-reindex-zero = Re-embedded 0 entries.
 cli-memory-none = No memory entries found.
 cli-memory-none-at-offset = No entries at offset {$offset} (total: {$total}).
 cli-memory-next-page = Use --offset {$offset} to see the next page.
@@ -1277,6 +1277,23 @@ cli-config-secret-set = {$path} is set (encrypted secret — value not displayed
 cli-config-secret-unset = {$path} is not set (encrypted secret)
 cli-config-value-prompt = Enter value for {$path}
 cli-config-updated = {$path} updated.
+cli-config-auth-applied = Authorization change applied to the running daemon.
+cli-config-auth-pending = Saved to config.toml, but the running daemon still enforces the previous authorization policy: {$reason}. It applies at the next daemon reload or restart.
+cli-config-auth-rejected = The running daemon rejected this edit; nothing was saved: {$reason}
+cli-config-auth-rejected-hint = Use `zeroclaw config patch` to set fields that are only valid together.
+cli-config-auth-forbidden = The running daemon identified you and refused this edit; nothing was saved: {$reason}
+cli-config-auth-policy-invalid = Nothing was saved: the authorization policy this edit leaves would not compile, so the running daemon's next reload would refuse every principal: {$error}
+cli-config-auth-unknown = The running daemon did not answer; the edit may or may not have been applied. Check with: zeroclaw config get {$path}
+cli-config-auth-patch-test-op = A `test` op on `{$path}` cannot be checked against the running daemon's live configuration, so the patch was not applied; remove the `test` op, or check the value with `zeroclaw config get` first
+cli-config-auth-reason-refused = the daemon refused this caller ({$detail})
+cli-config-auth-reason-version = the running daemon is version {$daemon} and this CLI is {$cli}; restart the daemon
+cli-config-auth-reason-handshake = the daemon handshake failed ({$detail})
+cli-config-auth-reason-unreachable = a daemon may be running, but its endpoint could not be reached ({$detail})
+cli-config-auth-reason-other-daemon = the daemon answering at the socket is not the one for this configuration ({$detail})
+cli-config-auth-reason-owner-unconfirmed = another ZeroClaw process holds this configuration ({$detail}) but no daemon heartbeat confirms it; a daemon that is still starting may not see this edit until its next reload
+cli-config-auth-reason-unverified = the CLI does not verify which process serves the daemon's named pipe, so it did not send the edit
+cli-config-auth-reason-offline = this command writes config.toml directly
+cli-config-auth-reason-not-replayable = this write is one the daemon's config methods do not take, so the CLI wrote config.toml itself
 cli-config-review-hint = Run `zeroclaw config list` to review, then set required fields.
 cli-config-catalog-unavailable-manual = {"  "}⚠ Catalog for {$provider} is unavailable ({$error}); enter the model ID manually.
 model-switch-catalog-failed = Could not load catalog for configured provider profile {$provider}: {$error}
@@ -1521,6 +1538,7 @@ channel-runtime-agent-scope-rejected = Sender `{ $sender }` is not authorized fo
 channel-runtime-task-deadline = ⚠️ The task reached its processing deadline. Some actions may have completed; verify their state before retrying.
 channel-runtime-no-reply-refused = 🚫 I can't help with that request.
 channel-runtime-no-reply-failed = ⚠️ I couldn't complete that request.
+channel-runtime-checkpoint-incomplete = ⚠️ Conversation results could not be fully saved. Check operation outcomes before retrying; completed actions may be missing from saved history.
 channel-runtime-current-model-status =
     Current model_provider: `{ $provider }`
     Current model: `{ $model }`
@@ -1751,6 +1769,9 @@ cli-agent-error-provider-connection = Cannot reach the selected model provider. 
 cli-agent-error-provider-timeout = The selected model provider timed out. Try again or choose another provider.
 cli-agent-error-provider-generic = The selected model provider failed. Review provider configuration or choose another provider.
 cli-agent-error-provider-refusal = The model's safety system declined this request. Rephrase it, or configure fallback_models on the provider to auto-switch models.
+cli-agent-error-provider-output-limit = The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.
+cli-agent-error-provider-invalid-terminal = The provider sent invalid terminal metadata. The response is incomplete.
+cli-agent-error-provider-partial-response = Partial response:
 cli-doctor-context-window-ok = {$provider_ref}: context window: {$context_window} tokens
 cli-doctor-context-window-zero = {$provider_ref}: context_window is 0 (invalid; set it to the model's real context limit)
 cli-doctor-context-window-unset = {$provider_ref}: no context_window set — will use {$fallback} token fallback when selected; likely far below this model's real limit; set context_window on this profile
@@ -1876,6 +1897,7 @@ channel-approval-opt-reject-with-edit = Reject with edit
 # ── Peer-agent delivery ──
 peer-delivery-control-plane-unavailable = in-process peer delivery requires an available durable task store: {$error}
 peer-delivery-registration-failed = peer delivery rejected: {$error}
+peer-delivery-discord-external-peer = target {$target} is a Discord external peer (a user ID), but Discord delivery needs a channel or thread ID, so this send cannot be delivered; bots cannot DM other bots, and peer groups carry no channel mapping. Post in a channel or thread the peer shares with this agent and mention the peer there instead
 peer-delivery-accepted = accepted for in-process delivery to peer agent "{$recipient}" (task_id={$task_id})
 tool-git-operations-error-docker-runtime-write-unsupported = Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.
 
@@ -1957,4 +1979,7 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.
+cli-channels-xmpp-account-live-required = XMPP delivery requires the running account {$account}. Start or reload the daemon and retry.
 cli-log-flush-at-exit-failed = warning: the trace log may be missing events: {$error}
