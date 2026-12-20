@@ -2,11 +2,656 @@
 
 use crate::agent::TurnEvent;
 use crate::agent::turn::*;
+use crate::observability::NoopObserver;
 
 use anyhow::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use zeroclaw_api::model_provider::{ChatMessage, ChatResponse, ModelProvider, ToolCall};
+
+struct BudgetFencedSopAccounting;
+
+#[async_trait::async_trait]
+impl zeroclaw_goal::accounting::GoalOperationAccounting for BudgetFencedSopAccounting {
+    async fn admit(&self, _: zeroclaw_goal::accounting::GoalOperationRequest) -> Result<()> {
+        Err(zeroclaw_goal::accounting::GoalOperationFenced::BUDGET_EXHAUSTED.into())
+    }
+    fn admission_guard(&self) -> Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+        panic!("budget-fenced SOP call has no admitted operation")
+    }
+    async fn begin_dispatch(&self) -> Result<zeroclaw_goal::task::GoalDispatchStart> {
+        panic!("budget-fenced SOP call must not enter dispatch")
+    }
+    async fn settle(&self, _: zeroclaw_goal::accounting::GoalOperationSettlement) -> Result<()> {
+        panic!("refused live SOP call has no attempt to settle")
+    }
+    async fn release_unstarted(&self) -> Result<()> {
+        panic!("budget-fenced SOP call never admitted")
+    }
+    async fn pricing_complete(&self) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+struct CountingSopAccounting {
+    admissions: Arc<std::sync::atomic::AtomicUsize>,
+    settlements: Arc<std::sync::atomic::AtomicUsize>,
+    dispatch_gate: Arc<tokio::sync::Mutex<()>>,
+    dispatches: AtomicUsize,
+    expected_incomplete: Option<zeroclaw_goal::GoalAccountingState>,
+    observed: Arc<std::sync::Mutex<Vec<zeroclaw_goal::accounting::GoalOperationSettlement>>>,
+}
+
+#[async_trait::async_trait]
+impl zeroclaw_goal::accounting::GoalOperationAccounting for CountingSopAccounting {
+    async fn admit(&self, _: zeroclaw_goal::accounting::GoalOperationRequest) -> Result<()> {
+        self.admissions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn admission_guard(&self) -> Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+        assert_eq!(self.admissions.load(Ordering::SeqCst), 1);
+        Ok(zeroclaw_goal::accounting::GoalOperationGuard::new(()))
+    }
+    async fn begin_dispatch(&self) -> Result<zeroclaw_goal::task::GoalDispatchStart> {
+        let gate = Arc::clone(&self.dispatch_gate).lock_owned().await;
+        Ok(zeroclaw_goal::task::GoalDispatchStart::new(gate))
+    }
+    fn mark_dispatch_entered(&self) {
+        assert!(self.dispatch_gate.try_lock().is_err());
+        assert_eq!(self.dispatches.fetch_add(1, Ordering::SeqCst), 0);
+    }
+    async fn settle(
+        &self,
+        settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
+    ) -> Result<()> {
+        assert_eq!(self.dispatches.load(Ordering::SeqCst), 1);
+        assert!(self.dispatch_gate.try_lock().is_ok());
+        self.settlements
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.observed.lock().unwrap().push(settlement.clone());
+        if let Some(expected) = self.expected_incomplete {
+            assert_eq!(settlement.accounting_state, expected);
+            return Err(zeroclaw_goal::accounting::GoalAccountingFailure::settled(
+                settlement.accounting_state,
+                &["incomplete provider usage".into()],
+            )
+            .into());
+        }
+        Ok(())
+    }
+    async fn release_unstarted(&self) -> Result<()> {
+        panic!("this SOP fixture must settle its entered dispatch")
+    }
+    async fn pricing_complete(&self) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+fn start_sop_error_http_fixture(
+    mode: &'static str,
+    requests: Arc<std::sync::atomic::AtomicUsize>,
+) -> (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let (address_tx, address_rx) = std::sync::mpsc::sync_channel(1);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let handler = move || {
+                let requests = Arc::clone(&requests);
+                async move {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if mode == "malformed-http" {
+                        (axum::http::StatusCode::OK, axum::Json(serde_json::json!({
+                            "choices": [{"message": {"content": "response"}}],
+                            "usage": {"prompt_tokens": "invalid", "completion_tokens": 3}
+                        })))
+                    } else if mode == "valid-http" {
+                        (axum::http::StatusCode::OK, axum::Json(serde_json::json!({
+                            "choices": [{"message": {"content": "response"}}],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 3, "prompt_tokens_details": null}
+                        })))
+                    } else {
+                        (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({
+                            "error": {"message": "synthetic SOP HTTP failure"}
+                        })))
+                    }
+                }
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            address_tx.send(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let app = axum::Router::new().route("/chat/completions", axum::routing::post(handler));
+            axum::serve(listener, app).with_graceful_shutdown(async { let _ = stop_rx.await; }).await.unwrap();
+        });
+    });
+    (address_rx.recv().unwrap(), stop_tx, thread)
+}
+
+struct FailingSopProvider(Arc<std::sync::atomic::AtomicUsize>);
+
+impl zeroclaw_api::attribution::Attributable for FailingSopProvider {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        zeroclaw_api::attribution::Role::Provider(zeroclaw_api::attribution::ProviderKind::Model(
+            zeroclaw_api::attribution::ModelProviderKind::Custom,
+        ))
+    }
+    fn alias(&self) -> &str {
+        "FailingSopProvider"
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for FailingSopProvider {
+    async fn chat_with_system(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: Option<f64>,
+    ) -> Result<String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        anyhow::bail!("synthetic provider failure after dispatch")
+    }
+}
+
+// Test-only dispatch bypass: unlike ProviderDispatch, this deliberately
+// returns a string without producing a physical-attempt report.
+struct UninstrumentedSopAdapter;
+
+impl crate::sop::capability::LlmGenerateAdapter for UninstrumentedSopAdapter {
+    fn generate(&self, _: Option<&str>, _: &str) -> std::result::Result<String, String> {
+        Ok("unused ordinary result".into())
+    }
+
+    fn generate_goal_accounted(&self, _: Option<&str>, _: &str) -> Option<Result<String>> {
+        use crate::tools::model_call_gate::{
+            GoalModelCallPrecheck, goal_model_call_precheck, run_goal_model_call,
+        };
+        use zeroclaw_tools::model_call::ToolModelCallOutcome;
+
+        let ticket = match goal_model_call_precheck() {
+            GoalModelCallPrecheck::Admissible(ticket) => *ticket,
+            GoalModelCallPrecheck::Refused(error) => return Some(Err(error)),
+            GoalModelCallPrecheck::Ordinary => panic!("expected Goal scope"),
+        };
+        Some(
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                match runtime.block_on(run_goal_model_call(
+                    ticket,
+                    "test.default",
+                    "test-model",
+                    None,
+                    Box::pin(async { Ok("unaccounted".to_owned()) }),
+                )) {
+                    ToolModelCallOutcome::Completed(result) => result,
+                    ToolModelCallOutcome::Refused(error)
+                    | ToolModelCallOutcome::Stopped { stop: error, .. } => Err(error),
+                }
+            })
+            .join()
+            .expect("test bridge thread must finish"),
+        )
+    }
+}
+
+#[tokio::test]
+async fn goal_live_sop_llm_generate_budget_stop_settles_current_and_queue() {
+    use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
+    use crate::sop::capability::{
+        LlmGenerateCapability, ProviderLlmAdapter, SopCapabilityRegistry,
+    };
+    use crate::sop::step_contract::StepFailure;
+    use crate::sop::types::{
+        Sop, SopEvent, SopExecutionMode, SopPriority, SopRunAction, SopRunStatus, SopStep,
+        SopStepKind, SopTrigger, SopTriggerSource,
+    };
+    use zeroclaw_goal::accounting::{
+        GOAL_OPERATION_ACCOUNTING, GoalOperationFenced, GoalOrdinarySpendRefusal,
+    };
+
+    for failure_policy in [StepFailure::Retry { max: 2 }, StepFailure::Goto { step: 2 }] {
+        for terminal_write_failure in [false, true] {
+            for refusal_cause in [
+                "budget",
+                "goal-budget",
+                "no-accountant",
+                "no-foreground",
+                "cancelled",
+                "deadline",
+                "no-attempt",
+                "missing",
+                "provider-error",
+                "malformed-http",
+                "http-error",
+                "valid-http",
+            ] {
+                if terminal_write_failure && refusal_cause == "valid-http" {
+                    continue;
+                }
+                let directory = tempfile::tempdir().unwrap();
+                let tracker = Arc::new(
+                    crate::cost::CostTracker::new(
+                        zeroclaw_config::schema::CostConfig {
+                            enabled: true,
+                            daily_limit_usd: 1.0,
+                            monthly_limit_usd: 100.0,
+                            ..Default::default()
+                        },
+                        directory.path(),
+                    )
+                    .unwrap(),
+                );
+                if refusal_cause == "budget" {
+                    tracker
+                        .record_usage(crate::cost::types::TokenUsage::new(
+                            "test/model",
+                            1_000_000,
+                            0,
+                            0,
+                            2.0,
+                            0.0,
+                            0.0,
+                        ))
+                        .unwrap();
+                }
+                let cost = ToolLoopCostTrackingContext::new(
+                    tracker,
+                    Arc::new(crate::agent::cost::ModelProviderPricing::new()),
+                );
+                let parent_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let provider = Arc::new(CaptureProvider {
+                    requests: Arc::clone(&parent_requests),
+                });
+                let provider_errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let http_fixture = matches!(
+                    refusal_cause,
+                    "malformed-http" | "http-error" | "valid-http"
+                )
+                .then(|| start_sop_error_http_fixture(refusal_cause, Arc::clone(&provider_errors)));
+                let adapter: Arc<dyn crate::sop::capability::LlmGenerateAdapter> =
+                    if refusal_cause == "no-attempt" {
+                        Arc::new(UninstrumentedSopAdapter)
+                    } else if let Some((address, _, _)) = &http_fixture {
+                        let provider =
+                            zeroclaw_providers::openai::OpenAiModelProvider::builder("fixture")
+                                .base_url(address)
+                                .credential(Some("synthetic-key"))
+                                .build();
+                        Arc::new(ProviderLlmAdapter::with_route(
+                            Arc::new(provider),
+                            "openai.fixture".into(),
+                            "test-model".into(),
+                        ))
+                    } else if refusal_cause == "provider-error" {
+                        Arc::new(ProviderLlmAdapter::with_route(
+                            Arc::new(FailingSopProvider(Arc::clone(&provider_errors))),
+                            "test.default".into(),
+                            "test-model".into(),
+                        ))
+                    } else {
+                        Arc::new(ProviderLlmAdapter::with_route(
+                            provider.clone(),
+                            "test.default".into(),
+                            "test-model".into(),
+                        ))
+                    };
+                let mut registry = SopCapabilityRegistry::with_builtins();
+                registry.register(LlmGenerateCapability::new(Some(adapter)));
+                let sop = Sop {
+                    name: "goal-llm-budget".into(),
+                    description: "budget refusal".into(),
+                    version: "1.0.0".into(),
+                    priority: SopPriority::Normal,
+                    execution_mode: SopExecutionMode::Deterministic,
+                    triggers: vec![SopTrigger::Manual],
+                    steps: vec![
+                        SopStep {
+                            number: 1,
+                            title: "model".into(),
+                            kind: SopStepKind::Capability,
+                            capability: Some("llm.generate".into()),
+                            capability_input: Some(serde_json::json!({"instruction":"summarize"})),
+                            on_failure: failure_policy.clone(),
+                            ..SopStep::default()
+                        },
+                        SopStep {
+                            number: 2,
+                            title: "must not run".into(),
+                            kind: SopStepKind::Capability,
+                            capability: Some("noop".into()),
+                            ..SopStep::default()
+                        },
+                    ],
+                    cooldown_secs: 0,
+                    max_concurrent: 1,
+                    location: None,
+                    deterministic: true,
+                    admission_policy: Default::default(),
+                    max_pending_approvals: 0,
+                    agent: None,
+                    decision: None,
+                };
+                let mut engine = crate::sop::SopEngine::new(Default::default())
+                    .with_capabilities(Arc::new(registry));
+                if terminal_write_failure {
+                    engine = engine.with_store(Arc::new(
+                        crate::sop::engine::tests::FailFirstFinishStore::new(),
+                    ));
+                }
+                engine.set_sops_for_test(vec![sop]);
+                let action = engine
+                    .start_run(
+                        "goal-llm-budget",
+                        SopEvent {
+                            source: SopTriggerSource::Manual,
+                            topic: None,
+                            payload: None,
+                            timestamp: "2026-07-16T00:00:00Z".into(),
+                        },
+                    )
+                    .unwrap();
+                let run_id = match &action {
+                    SopRunAction::DeterministicStep { run_id, .. } => run_id.clone(),
+                    other => panic!("expected deterministic step, got {other:?}"),
+                };
+                let engine = Arc::new(std::sync::Mutex::new(engine));
+                let (later_engine, later_id, later_action) =
+                    start_single_step_with_capability(None, None);
+                let mut queued: Vec<crate::ports::sop::BoxedLiveSopAction> =
+                    vec![Box::new(crate::sop::executor::QueuedSopAction {
+                        engine: Arc::clone(&engine),
+                        audit: None,
+                        action,
+                    })];
+                if refusal_cause != "valid-http" {
+                    queued.push(Box::new(crate::sop::executor::QueuedSopAction {
+                        engine: Arc::clone(&later_engine),
+                        audit: None,
+                        action: later_action,
+                    }));
+                }
+                let control_plane =
+                    crate::control_plane::ControlPlaneHandle::open(directory.path()).unwrap();
+                let deadline = if refusal_cause == "deadline" {
+                    tokio::time::Instant::now() - Duration::from_secs(1)
+                } else {
+                    tokio::time::Instant::now() + Duration::from_secs(60)
+                };
+                let root = crate::goal_accounting::GoalForegroundContext::new_root(
+                    zeroclaw_goal::GoalExecutionScope::new("goal-sop", "matrix_goal-sop", 1)
+                        .unwrap(),
+                    control_plane,
+                    CancellationToken::new(),
+                    Some(deadline),
+                );
+                if refusal_cause == "cancelled" {
+                    root.token().cancel();
+                }
+                let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+                let mut history = vec![ChatMessage::user("parent prefix")];
+                let mut crumb = false;
+                let mut cache = std::collections::HashMap::new();
+                let multimodal = zeroclaw_config::schema::MultimodalConfig::default();
+                let pacing = zeroclaw_config::schema::PacingConfig::default();
+                let knobs = LoopKnobs::default();
+                let drive = TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                    Some(cost),
+                    drive_live_sop_actions(
+                        queued,
+                        &mut history,
+                        &mut crumb,
+                        &*provider,
+                        "capture",
+                        "capture-model",
+                        "capture-model",
+                        None,
+                        &tools,
+                        &NoopObserver,
+                        true,
+                        None,
+                        None,
+                        &multimodal,
+                        None,
+                        5,
+                        None,
+                        &[],
+                        &[],
+                        None,
+                        None,
+                        &pacing,
+                        false,
+                        false,
+                        30_000,
+                        zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(100_000),
+                        None,
+                        &knobs,
+                        "matrix",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("main"),
+                        None,
+                        None,
+                        None,
+                        &mut cache,
+                    ),
+                );
+                let admissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let settlements = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+                    if refusal_cause == "goal-budget" {
+                        Arc::new(BudgetFencedSopAccounting)
+                    } else if matches!(
+                        refusal_cause,
+                        "no-attempt"
+                            | "missing"
+                            | "provider-error"
+                            | "malformed-http"
+                            | "http-error"
+                            | "valid-http"
+                    ) {
+                        Arc::new(CountingSopAccounting {
+                            admissions: Arc::clone(&admissions),
+                            settlements: Arc::clone(&settlements),
+                            dispatch_gate: Arc::new(tokio::sync::Mutex::new(())),
+                            dispatches: AtomicUsize::new(0),
+                            expected_incomplete: match refusal_cause {
+                                "missing" | "http-error" => {
+                                    Some(zeroclaw_goal::GoalAccountingState::Missing)
+                                }
+                                "provider-error" => {
+                                    Some(zeroclaw_goal::GoalAccountingState::OutcomeUnknown)
+                                }
+                                "malformed-http" => {
+                                    Some(zeroclaw_goal::GoalAccountingState::Invalid)
+                                }
+                                _ => None,
+                            },
+                            observed: Arc::clone(&observed),
+                        })
+                    } else {
+                        Arc::new(RefusedSopAccounting)
+                    };
+                let result = match refusal_cause {
+                    "no-accountant" => root.scope(drive).await,
+                    "no-foreground" => {
+                        GOAL_OPERATION_ACCOUNTING
+                            .scope(Some(accountant), drive)
+                            .await
+                    }
+                    _ => {
+                        GOAL_OPERATION_ACCOUNTING
+                            .scope(Some(accountant), root.scope(drive))
+                            .await
+                    }
+                };
+                if let Some((_, stop, thread)) = http_fixture {
+                    stop.send(()).unwrap();
+                    thread.join().unwrap();
+                }
+                if refusal_cause == "valid-http" {
+                    result.unwrap();
+                    assert_eq!(provider_errors.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(admissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(settlements.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    let recorded = observed.lock().unwrap();
+                    assert_eq!(
+                        recorded[0].accounting_state,
+                        zeroclaw_goal::GoalAccountingState::Complete
+                    );
+                    assert_eq!(recorded[0].events.len(), 1);
+                    assert_eq!(
+                        (
+                            recorded[0].events[0].usage.input_tokens,
+                            recorded[0].events[0].usage.output_tokens
+                        ),
+                        (Some(8), Some(3))
+                    );
+                    drop(recorded);
+                    let guard = engine.lock().unwrap();
+                    let run = guard.get_run(&run_id).unwrap();
+                    assert_eq!(run.status, SopRunStatus::Completed);
+                    assert_eq!(run.step_results.len(), 2);
+                    assert!(run.step_results[0].output.contains("response"));
+                    assert_eq!(
+                        run.step_results[0].status,
+                        crate::sop::types::SopStepStatus::Completed
+                    );
+                    continue;
+                }
+                let error = result.unwrap_err();
+                assert!(error.is::<zeroclaw_api::tool::GoalChildOperationError>());
+                if matches!(refusal_cause, "cancelled" | "deadline") {
+                    assert!(error.is::<zeroclaw_api::tool::ToolExecutionCancelled>());
+                    assert!(!error.is::<GoalOrdinarySpendRefusal>());
+                } else if refusal_cause == "budget" {
+                    let refusal = error
+                        .downcast_ref::<GoalOrdinarySpendRefusal>()
+                        .expect("ordinary budget refusal survives");
+                    assert_eq!(refusal.clean_tool_phase(), !terminal_write_failure);
+                } else if refusal_cause == "goal-budget" {
+                    assert!(error.is::<GoalOperationFenced>());
+                } else if refusal_cause == "no-attempt" {
+                    assert!(format!("{error:#}").contains("no accounted provider attempt"));
+                    assert_eq!(admissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(settlements.load(std::sync::atomic::Ordering::SeqCst), 1);
+                } else if refusal_cause == "missing" {
+                    let accounting = error
+                        .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+                        .expect("missing usage must remain a typed Goal accounting failure");
+                    assert_eq!(
+                        accounting.accounting_state(),
+                        zeroclaw_goal::GoalAccountingState::Missing
+                    );
+                    assert_eq!(admissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(settlements.load(std::sync::atomic::Ordering::SeqCst), 1);
+                } else if refusal_cause == "provider-error" {
+                    let accounting = error
+                        .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+                        .expect("unknown usage must remain a typed Goal accounting failure");
+                    assert_eq!(
+                        accounting.accounting_state(),
+                        zeroclaw_goal::GoalAccountingState::OutcomeUnknown
+                    );
+                    assert!(
+                        format!("{error:#}").contains("synthetic provider failure after dispatch")
+                    );
+                    assert_eq!(provider_errors.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(admissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(settlements.load(std::sync::atomic::Ordering::SeqCst), 1);
+                } else if matches!(refusal_cause, "malformed-http" | "http-error") {
+                    let accounting = error
+                        .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+                        .expect("incomplete usage must remain a typed Goal accounting failure");
+                    let expected = if refusal_cause == "malformed-http" {
+                        zeroclaw_goal::GoalAccountingState::Invalid
+                    } else {
+                        zeroclaw_goal::GoalAccountingState::Missing
+                    };
+                    assert_eq!(accounting.accounting_state(), expected);
+                    if refusal_cause == "http-error" {
+                        assert!(format!("{error:#}").contains("synthetic SOP HTTP failure"));
+                    } else {
+                        let observed = observed.lock().unwrap();
+                        assert_eq!(
+                            observed[0]
+                                .events
+                                .iter()
+                                .filter_map(|event| event.usage.output_tokens)
+                                .sum::<u64>(),
+                            3
+                        );
+                    }
+                    assert_eq!(provider_errors.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(admissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert_eq!(settlements.load(std::sync::atomic::Ordering::SeqCst), 1);
+                } else {
+                    assert!(
+                        format!("{error:#}").contains("incomplete Goal foreground child scope")
+                    );
+                }
+                assert!(parent_requests.lock().unwrap().is_empty());
+                let mut guard = engine.lock().unwrap();
+                if terminal_write_failure {
+                    assert!(
+                        format!("{error:#}")
+                            .contains("injected first terminal persistence failure")
+                    );
+                    assert!(guard.has_pending_orphan_settlement(&run_id));
+                    assert_eq!(
+                        guard.get_run(&run_id).unwrap().status,
+                        SopRunStatus::Running
+                    );
+                    assert_eq!(guard.run_maintenance_tick().settled_orphaned_runs, 1);
+                }
+                let run = guard.get_run(&run_id).unwrap();
+                assert_eq!(run.status, SopRunStatus::Failed);
+                assert!(run.step_results.is_empty());
+                let events = guard.run_events(&run_id).unwrap();
+                let stopped: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.kind == "run_goal_operation_stopped")
+                    .collect();
+                assert_eq!(stopped.len(), 1);
+                assert_eq!(stopped[0].payload["step_started"], true);
+                drop(guard);
+                let later = later_engine.lock().unwrap();
+                assert_eq!(
+                    later.get_run(&later_id).unwrap().status,
+                    SopRunStatus::Cancelled
+                );
+                assert_eq!(
+                    later
+                        .run_events(&later_id)
+                        .unwrap()
+                        .iter()
+                        .filter(|event| event.kind == "run_goal_operation_stopped")
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+}
 
 fn memory_step_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
     use zeroclaw_config::multi_agent::{AgentMemoryConfig, MemoryBackendKind};
@@ -622,6 +1267,31 @@ fn start_single_step_for(
     String,
     crate::sop::types::SopRunAction,
 ) {
+    start_single_step_for_with_store(step_agent, capability, owner, None)
+}
+
+fn start_single_step_with_store(
+    step_agent: Option<&str>,
+    capability: Option<crate::live_config_authority::AgentExecutionCapability>,
+    store: Option<Arc<dyn crate::sop::SopRunStore>>,
+) -> (
+    Arc<std::sync::Mutex<crate::sop::SopEngine>>,
+    String,
+    crate::sop::types::SopRunAction,
+) {
+    start_single_step_for_with_store(step_agent, capability, None, store)
+}
+
+fn start_single_step_for_with_store(
+    step_agent: Option<&str>,
+    capability: Option<crate::live_config_authority::AgentExecutionCapability>,
+    owner: Option<zeroclaw_api::memory_traits::PrincipalScope>,
+    store: Option<Arc<dyn crate::sop::SopRunStore>>,
+) -> (
+    Arc<std::sync::Mutex<crate::sop::SopEngine>>,
+    String,
+    crate::sop::types::SopRunAction,
+) {
     use crate::sop::types::{
         Sop, SopEvent, SopExecutionMode, SopPriority, SopRunAction, SopStep, SopTrigger,
         SopTriggerSource,
@@ -653,6 +1323,9 @@ fn start_single_step_for(
     };
     crate::install_default_ports();
     let mut engine = crate::sop::SopEngine::new(SopConfig::default());
+    if let Some(store) = store {
+        engine = engine.with_store(store);
+    }
     if let Some(capability) = capability {
         engine = engine.with_execution_capability(capability);
     }
@@ -1371,6 +2044,402 @@ fn step1_result(
         .find(|r| r.step_number == 1)
         .expect("step 1 result recorded")
         .clone()
+}
+
+struct RefusedSopAccounting;
+
+#[test]
+fn goal_settlement_sop_cleanup_conflict_keeps_native_refusal_negative_and_attempts_later_queue() {
+    use zeroclaw_goal::accounting::GoalOrdinarySpendRefusal;
+    let (engine, id, action) = start_single_step_with_capability(None, None);
+    let current: crate::ports::sop::BoxedLiveSopAction =
+        Box::new(crate::sop::executor::QueuedSopAction {
+            engine: engine.clone(),
+            audit: None,
+            action,
+        });
+    let port = crate::ports::sop::sop_port();
+    let ticket = port
+        .prepare_goal_live_action(&current, &Default::default())
+        .unwrap()
+        .unwrap();
+    {
+        let mut guard = engine.lock().unwrap();
+        let mut sop = guard.sops()[0].clone();
+        sop.steps.push(crate::sop::SopStep {
+            number: 2,
+            title: "successor".into(),
+            ..Default::default()
+        });
+        guard.set_sops_for_test(vec![sop]);
+        let next = guard
+            .advance_step(
+                &id,
+                crate::sop::SopStepResult {
+                    step_number: 1,
+                    status: crate::sop::SopStepStatus::Completed,
+                    output: "completed prefix".into(),
+                    started_at: crate::sop::engine::now_iso8601(),
+                    completed_at: Some(crate::sop::engine::now_iso8601()),
+                    effective_agent: None,
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(next, crate::sop::SopRunAction::ExecuteStep { .. }));
+    }
+    let (later, later_id, later_action) = start_single_step_with_capability(None, None);
+    let pending =
+        std::collections::VecDeque::from(vec![Box::new(crate::sop::executor::QueuedSopAction {
+            engine: later.clone(),
+            audit: None,
+            action: later_action,
+        }) as crate::ports::sop::BoxedLiveSopAction]);
+    let source: anyhow::Error = zeroclaw_api::turn_stop::TurnStop::fatal(
+        zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted,
+        "original ordinary refusal",
+    )
+    .into();
+    let diagnostics = port.settle_goal_live_actions(Some((ticket, true)), &pending);
+    let error = test_attach_goal_sop_cleanup(
+        GoalOrdinarySpendRefusal::new(source, true).into(),
+        diagnostics,
+    );
+    let proofs: Vec<_> = error
+        .chain()
+        .filter_map(|source| source.downcast_ref::<GoalOrdinarySpendRefusal>())
+        .map(GoalOrdinarySpendRefusal::clean_tool_phase)
+        .collect();
+    assert_eq!(proofs, vec![false, true]);
+    assert!(format!("{error:#}").contains("original ordinary refusal"));
+    assert!(format!("{error:#}").contains("Goal SOP cleanup conflict"));
+    assert_eq!(
+        zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+        zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+    );
+    assert!(engine.lock().unwrap().has_pending_orphan_settlement(&id));
+    assert_eq!(engine.lock().unwrap().get_run(&id).unwrap().current_step, 2);
+    assert_eq!(
+        engine.lock().unwrap().get_run(&id).unwrap().step_results[0].output,
+        "completed prefix"
+    );
+    assert_eq!(
+        later.lock().unwrap().get_run(&later_id).unwrap().status,
+        crate::sop::SopRunStatus::Cancelled
+    );
+}
+
+#[async_trait::async_trait]
+impl zeroclaw_goal::accounting::GoalOperationAccounting for RefusedSopAccounting {
+    fn admission_guard(&self) -> Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+        panic!("refused SOP call has no admitted operation")
+    }
+    async fn begin_dispatch(&self) -> Result<zeroclaw_goal::task::GoalDispatchStart> {
+        panic!("refused SOP call must not enter dispatch")
+    }
+    async fn release_unstarted(&self) -> Result<()> {
+        panic!("refused SOP call never admitted")
+    }
+    async fn admit(&self, _: zeroclaw_goal::accounting::GoalOperationRequest) -> Result<()> {
+        panic!("ordinary refusal precedes Goal accounting admission")
+    }
+    async fn settle(&self, _: zeroclaw_goal::accounting::GoalOperationSettlement) -> Result<()> {
+        panic!("refused live SOP call has no attempt to settle")
+    }
+    async fn pricing_complete(&self) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn goal_settlement_live_sop_refusal_stops_same_and_reassembled_steps_and_queue() {
+    use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
+    use crate::observability::noop::NoopObserver;
+    use crate::sop::step_contract::StepFailure;
+    use std::collections::HashSet;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalOrdinarySpendRefusal};
+
+    for reassembled in [false, true] {
+        for failure_policy in [StepFailure::Retry { max: 2 }, StepFailure::Goto { step: 2 }] {
+            for terminal_write_failure in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let tracker = Arc::new(
+                    crate::cost::CostTracker::new(
+                        zeroclaw_config::schema::CostConfig {
+                            enabled: true,
+                            daily_limit_usd: 1.0,
+                            monthly_limit_usd: 100.0,
+                            ..Default::default()
+                        },
+                        directory.path(),
+                    )
+                    .unwrap(),
+                );
+                tracker
+                    .record_usage(crate::cost::types::TokenUsage::new(
+                        "test/model",
+                        1_000_000,
+                        0,
+                        0,
+                        2.0,
+                        0.0,
+                        0.0,
+                    ))
+                    .unwrap();
+                let cost = ToolLoopCostTrackingContext::new(
+                    tracker,
+                    Arc::new(crate::agent::cost::ModelProviderPricing::new()),
+                );
+                let sop_store: Arc<dyn crate::sop::SopRunStore> = if terminal_write_failure {
+                    Arc::new(crate::sop::engine::tests::FailFirstFinishStore::new())
+                } else {
+                    Arc::new(crate::sop::store::InMemoryRunStore::new())
+                };
+                let (engine, run_id, mut action) = start_single_step_with_store(
+                    reassembled.then_some("stepper"),
+                    None,
+                    Some(sop_store.clone()),
+                );
+                {
+                    let mut guard = engine.lock().unwrap();
+                    let mut sop = guard.sops()[0].clone();
+                    sop.steps[0].on_failure = failure_policy.clone();
+                    sop.steps.push(crate::sop::SopStep {
+                        number: 2,
+                        title: "must not run".into(),
+                        ..Default::default()
+                    });
+                    guard.set_sops_for_test(vec![sop]);
+                }
+                if let crate::sop::SopRunAction::ExecuteStep { step, .. } = &mut action {
+                    step.on_failure = failure_policy.clone();
+                }
+                let (later_engine, later_id, later_action) =
+                    start_single_step_with_capability(None, None);
+                let queued = vec![
+                    crate::sop::executor::QueuedSopAction {
+                        engine: engine.clone(),
+                        audit: None,
+                        action,
+                    },
+                    crate::sop::executor::QueuedSopAction {
+                        engine: later_engine.clone(),
+                        audit: None,
+                        action: later_action.clone(),
+                    },
+                    crate::sop::executor::QueuedSopAction {
+                        engine: later_engine.clone(),
+                        audit: None,
+                        action: later_action,
+                    },
+                ];
+                let parent_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let child_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let provider = CaptureProvider {
+                    requests: parent_requests.clone(),
+                };
+                let config = zeroclaw_config::schema::Config::default();
+                let handle = SopStepReassembly {
+                    config: &config,
+                    live_config: None,
+                    memory_owner: None,
+                    capabilities: None,
+                };
+                let mut cache = std::collections::HashMap::new();
+                if reassembled {
+                    cache.insert(
+                        "stepper".to_owned(),
+                        seeded_owned(
+                            child_requests.clone(),
+                            Vec::new(),
+                            HashSet::new(),
+                            Vec::new(),
+                            None,
+                        ),
+                    );
+                }
+                let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+                let mut history = vec![ChatMessage::user("completed parent prefix")];
+                let mut crumb = false;
+                let control_plane =
+                    crate::control_plane::ControlPlaneHandle::open(directory.path()).unwrap();
+                let root = crate::goal_accounting::GoalForegroundContext::new_root(
+                    zeroclaw_goal::GoalExecutionScope::new("goal-sop", "matrix_goal-sop", 1)
+                        .unwrap(),
+                    control_plane,
+                    CancellationToken::new(),
+                    Some(tokio::time::Instant::now() + Duration::from_secs(60)),
+                );
+                let error = GOAL_OPERATION_ACCOUNTING
+                    .scope(
+                        Some(Arc::new(RefusedSopAccounting)
+                            as Arc<
+                                dyn zeroclaw_goal::accounting::GoalOperationAccounting,
+                            >),
+                        root.scope(
+                            TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                                Some(cost),
+                                drive_live_sop_actions(
+                                    queued
+                                        .into_iter()
+                                        .map(|action| {
+                                            Box::new(action)
+                                                as crate::ports::sop::BoxedLiveSopAction
+                                        })
+                                        .collect(),
+                                    &mut history,
+                                    &mut crumb,
+                                    &provider,
+                                    "capture",
+                                    "capture-model",
+                                    "capture-model",
+                                    None,
+                                    &tools,
+                                    &NoopObserver,
+                                    true,
+                                    None,
+                                    None,
+                                    &zeroclaw_config::schema::MultimodalConfig::default(),
+                                    None,
+                                    5,
+                                    None,
+                                    &[],
+                                    &[],
+                                    None,
+                                    None,
+                                    &zeroclaw_config::schema::PacingConfig::default(),
+                                    false,
+                                    false,
+                                    30_000,
+                                    zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(
+                                        100_000,
+                                    ),
+                                    None,
+                                    &LoopKnobs::default(),
+                                    "matrix",
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some("main"),
+                                    None,
+                                    Some(handle),
+                                    None,
+                                    &mut cache,
+                                ),
+                            ),
+                        ),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+                    zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+                );
+                let proofs: Vec<_> = error
+                    .chain()
+                    .filter_map(|source| source.downcast_ref::<GoalOrdinarySpendRefusal>())
+                    .map(GoalOrdinarySpendRefusal::clean_tool_phase)
+                    .collect();
+                assert_eq!(
+                    proofs,
+                    if terminal_write_failure {
+                        vec![false, true]
+                    } else {
+                        vec![true]
+                    }
+                );
+                assert!(parent_requests.lock().unwrap().is_empty());
+                assert!(child_requests.lock().unwrap().is_empty());
+                if terminal_write_failure {
+                    assert!(
+                        format!("{error:#}")
+                            .contains("injected first terminal persistence failure")
+                    );
+                    assert!(
+                        engine
+                            .lock()
+                            .unwrap()
+                            .has_pending_orphan_settlement(&run_id)
+                    );
+                    assert_eq!(
+                        engine.lock().unwrap().get_run(&run_id).unwrap().status,
+                        crate::sop::SopRunStatus::Running
+                    );
+                    assert_eq!(sop_store.claim_counts("cross-agent").unwrap(), (1, 1));
+                    assert!(
+                        !engine
+                            .lock()
+                            .unwrap()
+                            .run_events(&run_id)
+                            .unwrap()
+                            .iter()
+                            .any(|event| event.kind == "run_goal_operation_stopped")
+                    );
+                    assert_eq!(
+                        engine
+                            .lock()
+                            .unwrap()
+                            .run_maintenance_tick()
+                            .settled_orphaned_runs,
+                        1
+                    );
+                }
+                assert_eq!(
+                    engine.lock().unwrap().get_run(&run_id).unwrap().status,
+                    crate::sop::SopRunStatus::Failed
+                );
+                assert_eq!(sop_store.claim_counts("cross-agent").unwrap(), (0, 0));
+                assert!(
+                    !engine
+                        .lock()
+                        .unwrap()
+                        .has_pending_orphan_settlement(&run_id)
+                );
+                assert!(parent_requests.lock().unwrap().is_empty());
+                assert!(child_requests.lock().unwrap().is_empty());
+                assert_eq!(
+                    later_engine
+                        .lock()
+                        .unwrap()
+                        .get_run(&later_id)
+                        .unwrap()
+                        .status,
+                    crate::sop::SopRunStatus::Cancelled
+                );
+                assert_eq!(history[0].content, "completed parent prefix");
+                assert_eq!(
+                    engine
+                        .lock()
+                        .unwrap()
+                        .run_events(&run_id)
+                        .unwrap()
+                        .iter()
+                        .filter(|event| event.kind == "run_goal_operation_stopped")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    later_engine
+                        .lock()
+                        .unwrap()
+                        .run_events(&later_id)
+                        .unwrap()
+                        .iter()
+                        .filter(|event| event.kind == "run_goal_operation_stopped")
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
 }
 
 // ── Cross-agent steps inside a turn built from supplied capabilities ──
