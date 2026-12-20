@@ -1184,6 +1184,7 @@ fn read_cost_records(data_dir: &Path) -> Vec<zeroclaw_config::cost::CostRecord> 
 #[tokio::test]
 async fn matrix_goal_parent_turn_reports_agent_end_usage_like_ordinary() {
     const TEST: &str = "orchestrator::goal_conformance_tests::matrix_goal_parent_turn_reports_agent_end_usage_like_ordinary";
+    const PRECHECK_MARKER: &str = "Decide whether the assistant should send any visible reply";
     if isolated(TEST).await {
         return;
     }
@@ -1191,7 +1192,20 @@ async fn matrix_goal_parent_turn_reports_agent_end_usage_like_ordinary() {
     let tmp = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ModelResponses)
+        .respond_with(|request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            if body["messages"][1]["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(PRECHECK_MARKER))
+            {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "choices":[{"message":{"role":"assistant","content":"REPLY"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}
+                }))
+            } else {
+                ModelResponses.respond(request)
+            }
+        })
         .mount(&server)
         .await;
     let mut config = Config {
@@ -1340,9 +1354,9 @@ async fn matrix_goal_parent_turn_reports_agent_end_usage_like_ordinary() {
     )
     .await;
     let ordinary_usage = single_matrix_turn_usage(&observer.take_events());
-    assert_eq!(ordinary_usage, goal_usage);
+    assert_eq!(ordinary_usage, (goal_usage.0 + 3, goal_usage.1 + 1));
     let all_records = read_cost_records(tmp.path());
-    assert_eq!(all_records.len(), 3);
+    assert_eq!(all_records.len(), 4);
     assert_eq!(
         all_records
             .iter()
@@ -1354,11 +1368,20 @@ async fn matrix_goal_parent_turn_reports_agent_end_usage_like_ordinary() {
         .iter()
         .filter(|record| record.task_id.is_none())
         .collect();
-    assert_eq!(ordinary_records.len(), 1);
-    assert_eq!(ordinary_records[0].usage.model, "goal-worker");
+    assert_eq!(ordinary_records.len(), 2);
+    assert!(
+        ordinary_records
+            .iter()
+            .all(|record| record.usage.model == "goal-worker")
+    );
+    let mut ordinary_attempt_usage: Vec<_> = ordinary_records
+        .iter()
+        .map(|record| (record.usage.input_tokens, record.usage.output_tokens))
+        .collect();
+    ordinary_attempt_usage.sort_unstable();
+    assert_eq!(ordinary_attempt_usage, [(3, 1), goal_usage]);
     // An ordinary Matrix message that is not explicitly addressed first sends
     // the reply-intent precheck, then its parent request.
-    let precheck_marker = "Decide whether the assistant should send any visible reply";
     let requests = server.received_requests().await.unwrap();
     assert_eq!(
         requests.len(),
@@ -1368,13 +1391,13 @@ async fn matrix_goal_parent_turn_reports_agent_end_usage_like_ordinary() {
     let precheck: Value = serde_json::from_slice(&requests[2].body).unwrap();
     let precheck_prompt = precheck["messages"][1]["content"].as_str().unwrap();
     assert!(
-        precheck_prompt.starts_with(precheck_marker),
+        precheck_prompt.starts_with(PRECHECK_MARKER),
         "the ordinary turn must send its reply-intent precheck first"
     );
     let parent: Value = serde_json::from_slice(&requests[3].body).unwrap();
     assert_eq!(parent["model"], "goal-worker");
     assert!(
-        !parent["messages"].to_string().contains(precheck_marker),
+        !parent["messages"].to_string().contains(PRECHECK_MARKER),
         "the ordinary turn's last request must be its parent request"
     );
 

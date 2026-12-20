@@ -1613,7 +1613,7 @@ mod graceful_summary_metering_tests {
         assert_interrupted_summary_settles(false).await;
     }
 
-    async fn assert_ordinary_interrupted_summary_is_not_settled(cancel: bool) {
+    async fn assert_ordinary_interrupted_summary_bills_prior_attempt(cancel: bool) {
         let directory = tempfile::TempDir::new().unwrap();
         let tracker = Arc::new(
             crate::cost::CostTracker::new(
@@ -1658,13 +1658,16 @@ mod graceful_summary_metering_tests {
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let usage = *turn_usage.lock();
-        assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
+        // A stopped summary still bills the earlier completed attempt. It
+        // has no accepted answer or per-attempt usage event to publish.
+        assert_eq!((usage.input_tokens, usage.output_tokens), (80, 5));
+        assert_eq!(usage.last_input_tokens, 0);
         assert_eq!(
             tracker
                 .get_summary_in_bounds(None, None)
                 .unwrap()
                 .request_count,
-            0
+            1
         );
         while let Ok(event) = event_rx.try_recv() {
             assert!(!matches!(event, TurnEvent::Usage { .. }));
@@ -1672,13 +1675,13 @@ mod graceful_summary_metering_tests {
     }
 
     #[tokio::test]
-    async fn graceful_summary_ordinary_cancel_does_not_settle_interrupted_attempts() {
-        assert_ordinary_interrupted_summary_is_not_settled(true).await;
+    async fn graceful_summary_ordinary_cancel_bills_prior_attempt() {
+        assert_ordinary_interrupted_summary_bills_prior_attempt(true).await;
     }
 
     #[tokio::test]
-    async fn graceful_summary_ordinary_timeout_does_not_settle_interrupted_attempts() {
-        assert_ordinary_interrupted_summary_is_not_settled(false).await;
+    async fn graceful_summary_ordinary_timeout_bills_prior_attempt() {
+        assert_ordinary_interrupted_summary_bills_prior_attempt(false).await;
     }
 
     struct FailingSummaryProvider;
