@@ -186,11 +186,12 @@ boundaries are involved and only one of them is enforced:
   `"42617:42617"` publishes on every host interface Docker is configured with.
 
 The authentication boundary is {{#env-var-name gateway.require_pairing}}, which
-defaults to `true` in the schema but is `false` in the image's baked config. With
-pairing disabled the gateway answers unauthenticated requests on `/webhook`,
-`/api/config`, `/api/memory`, `/api/browse`, and the session endpoints. To serve
-other hosts, drop the `127.0.0.1:` prefix **and** enable pairing or put the
-gateway behind an authenticating reverse proxy or tunnel.
+defaults to `true` in both the schema and the image's baked config. On first
+boot, pair a client by fetching the one-time pairing code from the running
+container (`docker compose exec zeroclaw zeroclaw gateway get-paircode`) and
+exchanging it at `/pair` (or via the dashboard login prompt). Only set
+`require_pairing = false` explicitly in a mounted `config.toml` if the gateway
+is strictly isolated behind an authenticating reverse proxy or private network.
 
 ### Rootless Compose with the Debian image
 

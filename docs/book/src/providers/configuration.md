@@ -16,16 +16,18 @@ Almost every family also takes the shared fields from `ModelProviderConfig`:
 - `uri`: full endpoint override. Leave unset to use the family's endpoint resolver.
 - `model`: model identifier sent to the provider.
 - `temperature`: optional sampling temperature.
+- `top_p`, `top_k`, and `min_p`: optional advanced sampling parameters for OpenAI-compatible providers (including `custom`), OpenAI, OpenAI Responses, and OpenRouter. `top_p` (`0.0..=1.0`) sets nucleus sampling, `top_k` (`>= 0`, where `0` disables top-K filtering on backends like llama.cpp and OpenRouter) limits candidate tokens, and `min_p` (`0.0..=1.0`) sets the minimum probability threshold relative to the top token. Leave unset to omit each field from request bodies.
 - `timeout_secs`: HTTP request timeout in seconds. Setting it above 300 also raises the provider's streaming idle bound (the default 300-second cap on the gap between stream reads) for OpenAI Responses and OpenAI-compatible providers.
 - `max_tokens`: optional response length cap.
 - `extra_headers`: extra HTTP headers for custom gateways or auth bridges.
 - `fallback_models`: alternate model IDs on the same provider alias.
 - `fallback`: ordered list of other dotted provider aliases to try after this alias fails.
-- `wire_api`, `native_tools`, `provider_extra`, `think`, `thinking_passthrough`, and `chat_template_kwargs`: advanced protocol and request-body overrides.
+- `wire_api`, `provider_extra`, `think`, `thinking_passthrough`, and `chat_template_kwargs`: advanced protocol and request-body overrides.
+- `native_tools`: override native tool support for families using the shared OpenAI-compatible chat-completions builder. Explicit `true` enables native tools and `false` selects text-fallback; unset retains the family default. Groq and Custom chat-completions aliases default to text-fallback, so endpoints and models that accept OpenAI `tools` payloads need `native_tools = true`. Providers using `wire_api = "responses"` ignore this setting and retain native tool support. Hailo-Ollama does not support native tool calling and rejects `true` (see [Custom Providers](./custom.md#native-tool-calling)).
 - `vision`: override the provider's image-input (vision) capability. Leave unset to use the family's built-in default. Set `false` for a text-only model served by a vision-capable family (for example, a text model behind llama.cpp) so image messages route to a configured `[multimodal] vision_model_provider` instead of erroring; set `true` to force it on. Without a configured vision provider, a non-vision turn proceeds with media markers replaced by a placeholder when none of the latest user message's image references pass the existence, data-URI-structure, or remote-fetch-policy checks (a missing file, a malformed data URI, or a remote URL while `multimodal.allow_remote_fetch` is off). A local path counts only when it is absolute, allowed by the agent's filesystem policy (the same check the file tools apply), and exists as a file; paths the policy rejects are never probed. If any reference does pass, the turn still fails with the vision capability error. The resolvability check evaluates at most 16 absolute local-path markers per turn; for those, the policy check and the existence probe run together on a blocking thread, off the async executor. A message with more such markers treats the rest as resolvable without any check, so an oversized message fails toward the capability error instead of a silent degrade.
 - `tool_result_image_policy`: handling for images attached to native `role = "tool"` results sent to compatible chat-completions providers. A tool result's images are declared in an `attachments` array beside the result text in the tool-result carrier, never recovered from the result text itself, so literal marker syntax in a tool's output is just text. Defaults to `"relocate"`: the declared image is kept but moved into a following `role = "user"` message, so endpoints that reject image parts in a tool result (HTTP 400) still receive it with no per-provider config; verified against opencode zen (mimo-v2.5) and llama.cpp. Relocation places a user message directly after a tool message: if a backend's chat template rejects that order, fall back to `"image_url"` or `"omit"`. Set to `"image_url"` to send declared images as `image_url` parts inside the tool message, or to `"omit"` to drop them and append a fixed notice. The policy reads the `attachments` array of native carriers only; a legacy tool result (no array key) passes verbatim under all settings, because it declares nothing and its body is text. This does not change direct user images or OpenAI Responses providers.
 - `cache_passthrough`: opt into Anthropic prompt caching on chat-completions gateways that translate to the Anthropic Messages API. Adds at most two `cache_control` breakpoints per request and surfaces gateway-reported cache reads in token usage. Default `false`, requests unchanged. Requires route qualification before production use; see [Prompt cache passthrough](#prompt-cache-passthrough-chat-completions-gateways).
-- `cache_ttl`: cache entry lifetime requested for Anthropic prompt-cache markers. `"5m"` (default) or `"1h"`. Applies to the native Anthropic provider directly, and to chat-completions gateways behind `cache_passthrough`; without passthrough it is inert. Providers that emit their own cache markers by other means (openrouter) ignore the setting. See [Choosing a 1h cache lifetime](#choosing-a-1h-cache-lifetime).
+- `cache_ttl`: cache entry lifetime requested for Anthropic prompt-cache markers. `"5m"` (default), `"1h"`, or `"off"` to place no markers at all. Applies to the native Anthropic provider directly, and to chat-completions gateways behind `cache_passthrough`; without passthrough it is inert. Providers that emit their own cache markers by other means (openrouter) ignore the setting. See [Choosing a 1h cache lifetime](#choosing-a-1h-cache-lifetime).
 - `tls_ca_cert_path`: absolute path to a PEM-encoded CA certificate for TLS connections to this provider (a per-provider trust override, distinct from the gateway TLS `ca_cert_path`). Shell expansion such as `~` is not performed; leave unset to use the system trust store.
 
 Family-specific entries add their own typed fields on top of these shared fields.
@@ -167,14 +169,48 @@ Schema-mirror env overrides win at startup. They replace the in-memory credentia
 
 `zeroclaw quickstart` writes credentials to the secrets store by default. Configs you commit should not contain inline keys. For ecosystem-default names you already export in your shell (`$ANTHROPIC_API_KEY`, `$OPENROUTER_API_KEY`, …), the [env-vars reference](../reference/env-vars.md#bridging-ecosystem-default-env-vars) shows the one-line bash expansions that point a schema-mirror name at the existing value.
 
+### OpenRouter dashboard balance
+
+An OpenRouter alias may also carry a separate `management_api_key`. Enable
+`credit_balance_enabled` for that alias to opt in (the default is `false`). When an
+enabled agent uses that alias, the dashboard queries OpenRouter's credits API
+through the authenticated ZeroClaw gateway and shows the remaining account
+balance. The card is omitted when the alias is inactive, either credential is
+missing, balance reporting is disabled, or the credits API cannot be reached.
+
+In the web dashboard, open **Config → Model providers → OpenRouter → your
+alias → Connection**. Set **Management API Key**, enable **Credit Balance
+Enabled**, and save. A stored key is represented by `********`; use **Change**
+to replace it. The saved key is never read back into the browser. Disabling
+the balance option retains the key and leaves inference enabled. Installations
+upgrading from automatic balance reporting must explicitly enable this option.
+
+The card identifies the selected alias as `openrouter.<alias>`. If more than one
+enabled agent qualifies, the first agent in alphabetical order selects the
+reported alias. Credit requests honor the proxy configured for
+`model_provider.openrouter` and retain a five-second timeout.
+
+Create this credential as a Management API key in OpenRouter. It is distinct
+from the alias's inference `api_key`, is stored as a secret, and is never sent
+to the browser. For example:
+
+```toml
+[providers.models.openrouter.primary]
+api_key = "op://platform/openrouter/inference-key"
+management_api_key = "op://platform/openrouter/management-key"
+credit_balance_enabled = true
+model = "openai/gpt-4o-mini"
+```
+
 ## OAuth and subscription auth
 
 Several providers accept OAuth or subscription-style tokens instead of raw API keys. Get the token from the vendor's own dashboard or CLI flow, then drop it into the alias entry the same way you would an API key:
 
 - **Anthropic / Claude**: Console API keys and tokens generated by `claude setup-token` for Claude Max go in `api_key` on `[providers.models.anthropic.<alias>]`. In Quickstart, pick `api_key` or `setup_token`; the saved provider entry is still the canonical `anthropic` slot.
 - **OpenAI Codex subscription**: run `zeroclaw auth login --model-provider openai-codex` (or import an existing Codex CLI login with `--import ~/.codex/auth.json`), then set `requires_openai_auth = true` and leave `api_key` unset on `[providers.models.openai.<alias>]`; the runtime reads ZeroClaw's stored `openai-codex` auth profile.
-- **Gemini CLI**: `[providers.models.gemini_cli.<alias>]` shells out to the `gemini` CLI; use the CLI's own auth flow.
-- **Grok Build CLI**: `[providers.models.grok_cli.<alias>]` shells out through the documented `grok agent stdio` ACP surface. The assembled prompt is JSON-RPC on stdin, never argv or a prompt file. Auth uses the CLI login cache by default. For API-key auth, export `XAI_API_KEY` into the daemon environment and explicitly add `env_passthrough = ["XAI_API_KEY"]` to the alias; the typed alias `api_key` remains unsupported. An existing absolute `working_directory` is required and defines both the child cwd and ACP session boundary. The child environment is cleared before spawn, and `env_passthrough` defaults to empty. Other provider-owned `XAI_*` names and all `GROK_*` names are rejected. ZeroClaw defaults to `--sandbox strict`, `--permission-mode dontAsk`, an empty built-in tool set, and fail-closed ACP permission responses. `extra_args` is the explicit per-alias opt-in for relaxing those controls. The bypass flags `--always-approve`, `--dangerously-skip-permissions`, `--yolo`, and `--permission-mode=bypassPermissions` make the headless ACP client select `allow_once`; other permission modes continue to select `reject_once`. ACP transport/model/session/cwd flags plus positional and short arguments are reserved; unknown value-taking long options use `--flag=value`. Alias `vision = true` only opts ZeroClaw into sending ACP image blocks; Grok still advertises `promptCapabilities.image = false` through 0.2.118 and does not reliably use the image content - leave unset for production; see [ACP vision / image input](./catalog.md#acp-vision--image-input-current-grok-build-behavior).
+- **Gemini CLI** (retired): `[providers.models.gemini_cli.<alias>]` fails validation with migration guidance. Use `antigravity_cli` or `gemini` with an API key instead; see [Gemini CLI](./catalog.md#gemini-cli-slot-gemini_cli-retired).
+- **Antigravity CLI**: `[providers.models.antigravity_cli.<alias>]` runs `agy acp` (ACP over stdio). `auth_method` defaults to `gemini_api_key`, which sends the typed alias `api_key` only inside the ACP `authenticate` request; `agent_platform` uses Application Default Credentials; `oauth_business` is an explicit opt-in that reuses a Gemini Enterprise sign-in and is refused unless Antigravity reports a business tier; `oauth_personal` is refused because Google's terms do not permit personal sign-in inside third-party harnesses. Each alias gets an isolated Antigravity state directory, so a personal sign-in in `~/.gemini` is never reused. See [Antigravity CLI](./catalog.md#antigravity-cli-slot-antigravity_cli).
+- **Grok Build CLI**: `[providers.models.grok_cli.<alias>]` shells out through the documented `grok agent stdio` ACP surface. The assembled prompt is JSON-RPC on stdin, never argv or a prompt file. Auth uses the CLI login cache by default. For API-key auth, either set the typed alias `api_key` (placed in the child's `XAI_API_KEY` at spawn) or export `XAI_API_KEY` into the daemon environment and add `env_passthrough = ["XAI_API_KEY"]` to the alias; configuring both is rejected. An existing absolute `working_directory` is required and defines both the child cwd and ACP session boundary. The child environment is cleared before spawn, and `env_passthrough` defaults to empty. Other provider-owned `XAI_*` names and all `GROK_*` names are rejected. ZeroClaw defaults to `--sandbox strict`, `--permission-mode dontAsk`, an empty built-in tool set, and fail-closed ACP permission responses. `extra_args` is the explicit per-alias opt-in for relaxing those controls. The bypass flags `--always-approve`, `--dangerously-skip-permissions`, `--yolo`, and `--permission-mode=bypassPermissions` make the headless ACP client select `allow_once`; other permission modes continue to select `reject_once`. ACP transport/model/session/cwd flags plus positional and short arguments are reserved; unknown value-taking long options use `--flag=value`. Alias `vision = true` only opts ZeroClaw into sending ACP image blocks; Grok still advertises `promptCapabilities.image = false` through 0.2.118 and does not reliably use the image content - leave unset for production; see [ACP vision / image input](./catalog.md#acp-vision--image-input-current-grok-build-behavior).
 - **Qwen / MiniMax**: set `auth_mode = "o_auth"` on the alias entry plus the relevant `oauth_*` fields (see [env-vars → OAuth and CLI-path fields](../reference/env-vars.md#oauth-and-cli-path-fields)).
 
 ## OpenAI Astra setup
@@ -224,12 +260,14 @@ output headroom. The fields have separate owners:
 - `runtime_profiles.astra.max_tool_iterations` limits the agentic tool loop, while `max_history_messages` separately bounds retained complete user turns, including their tool exchanges. The channel sender cache retains its separate row-based limit.
 - `runtime.reasoning_effort` is the global provider-facing reasoning level.
   ZeroClaw currently accepts `minimal`, `low`, `medium`, `high`, and `xhigh`.
-  Astra's public API accepts `low`, `medium`, `high`, `xhigh`, and `max`, so use
-  a shared value until [max reasoning support](https://github.com/zeroclaw-labs/zeroclaw/issues/10705)
-  lands.
+  A runtime profile with `thinking.native_thinking = true` can override it
+  per request, including mapping `max` to the model's highest supported
+  effort. Literal global `max` validation remains separate:
+  [#10705](https://github.com/zeroclaw-labs/zeroclaw/issues/10705).
 
-Do not set provider `temperature` for Astra. The Responses adapter forwards a
-configured value and does not repair unsupported sampling parameters. Keep API
+Do not set provider `temperature` for Astra on the global/default path. That
+path forwards a configured value. A successfully mapped profile reasoning
+effort omits optional temperature when reasoning is enabled. Keep API
 validation errors distinct from account, usage-tier, region, or backend access
 restrictions.
 
@@ -255,6 +293,128 @@ active-response steering in
 programmatic tool calling in
 [#10707](https://github.com/zeroclaw-labs/zeroclaw/issues/10707). These are
 proposals until their ZeroClaw implementations and provider routes are verified.
+
+## Per-profile native reasoning effort (OpenAI)
+
+Use the existing thinking configuration to select native effort per runtime
+profile. No configuration migration is required:
+
+```toml
+[runtime_profiles.fast.thinking]
+default_level = "low"
+native_thinking = true
+
+[runtime_profiles.deep.thinking]
+default_level = "max"
+native_thinking = true
+```
+
+Profiles can share the same `openai` provider alias and endpoint. With native
+thinking enabled, the selected level overrides the global reasoning effort for
+that request. Otherwise, the provider's existing global/default behavior stays
+in effect. CLI turns use an inline directive when present, then the profile
+default. Channels use an inline directive, then the session override, then the
+profile default. Resetting a channel session restores its profile default.
+Direct Agent/RPC turns use the profile default resolved
+when the Agent is constructed. Recreate or reconnect existing Agent/RPC
+sessions after changing those defaults. This does not add directives or session
+overrides to that surface.
+
+Mapping takes place after routing and fallback select the actual model:
+
+| Profile level | Native effort |
+| --- | --- |
+| `off` | `none`, or the lowest supported effort |
+| `minimal`, `low`, `medium`, `high` | Matching effort, otherwise the next supported higher effort, capped at the maximum |
+| `max` | Highest supported effort |
+
+All six levels propagate independently of token budgets. Existing prompt and
+temperature selection, other providers' native budgets, and configuration
+serialization retain their behavior. On OpenAI wire requests that successfully
+map to enabled reasoning, the adapter omits optional temperature to avoid an
+unsupported sampling parameter. Mapping to `none` preserves temperature.
+
+This applies to the OpenAI family's Responses API, native Chat Completions and
+Codex subscription route, including OpenAI aliases with endpoint overrides.
+Responses sends `reasoning.effort`; Chat Completions sends `reasoning_effort`.
+Azure, `custom`, other compatible providers and other vendors sharing these
+adapters retain their existing behavior and raw-body override precedence.
+
+Capabilities use exact verified model IDs and documented snapshots. Public API
+sets come from the [OpenAI model documentation](https://developers.openai.com/api/docs/models);
+the native Codex subscription endpoint discovers supported efforts from its
+account-scoped model catalog. If catalog discovery is unavailable or the model
+is absent, it uses the verified subscription sets from the
+[official Codex catalog](https://github.com/openai/codex/blob/6aaf2a86b198bb0ee8f9d995e79155ad5c7f6357/codex-rs/models-manager/models.json).
+Custom Codex endpoints use only the verified subscription sets. The public
+and subscription sets can differ for the same model ID. Catalog entries with
+no recognized fixed effort preserve the configured or default effort. Client
+modes such as `ultra` and `persistent` are excluded from profile-level mapping. Chat Completions with tools maps only verified combinations.
+For models such as GPT-5.4, GPT-5.5, and GPT-5.6 that limit Chat Completions
+tools to `reasoning_effort = "none"`, this is the only mapped effort when
+tools are present. Use `wire_api = "responses"` to combine tools and reasoning.
+See the [OpenAI migration guide](https://developers.openai.com/api/docs/guides/migrate-to-responses#additional-differences).
+On the public API, GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol map `off`
+to `low`. Use Responses for tool calling. See the
+[OpenAI deployment checklist](https://developers.openai.com/api/docs/guides/deployment-checklist).
+The GPT-6.3 Astra mapping uses fixed reasoning levels from the
+[OpenAI model specification](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+and the
+[Codex model catalog](https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/codex-rs/models-manager/models.json).
+Account access is still required independently of the capability mapping.
+
+Unknown/non-reasoning models, undocumented suffixes and unsupported API/tool
+combinations preserve global/default behavior. An INFO diagnostic reports
+`requested_level`, selected provider/model, `effective_effort`, `outcome =
+"unmapped"` and the reason. DEBUG diagnostics report exact/substituted mappings
+and whether a configured global effort was overridden. Diagnostics contain an
+endpoint-override boolean, never the endpoint URL or request content.
+
+The level follows tool rounds, summaries, recovery and streaming requests.
+Independent delegates use their target profile, including its native opt-out;
+bounded delegates inherit the caller level, including background and parallel
+workers. A live SOP step that switches agents uses the executing agent's profile
+level and native-thinking setting. A step on the same agent keeps the caller's
+level. Both keep the caller's native token budget.
+
+Single-call delegates carry only the level through their existing
+call path. They add no prompt, temperature or token-budget policy. Auxiliary
+one-shot calls do not inherit the turn's native level. Direct Agent response
+caching is bypassed for every explicit native override, including budgetless
+levels, to prevent cross-profile reuse. This applies to direct Agent and RPC
+turns even when the selected provider or model ignores the profile's native
+thinking level. A turn that would otherwise hit the response cache can make
+an extra provider request, increasing latency and potentially incurring
+additional token charges.
+
+For RPC and gateway WebSocket sessions, native Anthropic Messages requests
+to Claude Sonnet 5.5 and Opus 5.5 also use the opted-in profile level.
+ZeroClaw sends it as `output_config.effort`. The `off`, `minimal`, and
+`low` levels use `low`, the lowest effort for these models. The
+`medium`, `high`, and `max` levels map directly. These models do not
+accept disabled thinking. See [Anthropic's effort guide](https://platform.claude.com/docs/en/build-with-claude/effort).
+
+This mapping leaves the prompt prefix, sampling temperature, and thinking
+block settings in their existing paths. Models outside this set retain
+their existing request settings. When a buffered request includes a
+server-side fallback outside this set, ZeroClaw leaves effort selection
+to the existing provider policy because the request has one effort value
+for all its candidates. Other routes, including gateway HTTP/SSE, ACP,
+Matrix, CLI, cron, and delegation, keep their existing behavior.
+
+Adding or changing top-level effort can invalidate existing Anthropic
+prompt-cache entries even when the system prefix stays byte-identical.
+Keep the level stable across cached turns where possible.
+
+To roll back per-profile effort, set `native_thinking = false` on the affected
+profile. This restores the global/default wire behavior without changing the
+profile's configured level. Apply the change through the runtime's existing
+reload or restart lifecycle, including recreating existing Agent/RPC sessions.
+The same toggle controls existing native token budgets for other providers.
+For a mixed-provider profile, revert the feature if those budgets must remain
+enabled while restoring the previous OpenAI behavior.
+Reverting the feature also requires reverting Rust
+request-constructor updates described in the [custom-provider guide](./custom.md#rust-request-construction).
 
 ## Container-friendly overrides
 
@@ -303,9 +463,11 @@ used for backward compatibility.
 
 ## Native thinking display (Anthropic)
 
-`agent.thinking.display` controls how Anthropic extended thinking is
-delivered when native thinking is enabled (`agent.thinking.native_thinking
-= true`). Accepted values:
+Set `display` in `[runtime_profiles.<profile>.thinking]` to control how
+Anthropic extended thinking is delivered. Select that profile with
+`runtime_profile` in the agent's `[agents.<alias>]` table. The display
+setting applies when `native_thinking = true` and the selected thinking
+level has a native token budget (`high` or `max`). Accepted values:
 
 - `off` (default): no `display` field is sent; requests are byte-identical
   to earlier ZeroClaw versions and thinking requests use the non-streaming
@@ -321,10 +483,15 @@ delivered when native thinking is enabled (`agent.thinking.native_thinking
 - `summarized`: same streaming behavior, requesting summarized thinking.
 
 ```toml
-[agent.thinking]
+[runtime_profiles.deep.thinking]
+default_level = "high"
 native_thinking = true
 display = "updates"
 ```
+
+Set `runtime_profile = "deep"` in an existing agent entry to use this
+example. If the agent already selects a runtime profile, put the
+thinking settings in that profile instead.
 
 The setting requires an Anthropic account enrolled in the
 `thinking-display-updates` beta; without enrollment the API rejects the
@@ -481,6 +648,41 @@ model = "claude-sonnet-4-5"
 cache_ttl = "1h"
 ```
 
+### Turning the markers off
+
+`cache_ttl = "off"` places no cache breakpoints at all. A prefix that is
+never reused has no cache read to amortise the write premium, so marking
+it only adds cost: every request pays the 1.25x write for an entry that
+expires unread. That is the case for a workload whose every call carries
+a fresh prefix, and for a route where the gateway applies its own caching.
+`off` suppresses the native system, tool, and rolling-message markers and
+the compatible passthrough breakpoints alike. It does not touch
+operator-supplied `cache_control` (through `provider_extra` body fields or
+raw tool JSON), since this setting governs only the markers this
+implementation places.
+
+```toml
+[providers.models.anthropic.direct]
+model = "claude-sonnet-4-5"
+cache_ttl = "off"
+```
+
+### Bedrock and gateway translation
+
+Two observations from a Bedrock deployment reached through a LiteLLM
+gateway (the shape of the gateway example above):
+
+- LiteLLM passes the `ttl` field through to Bedrock unchanged: the request
+  Bedrock receives carries the same `cache_control` object the provider
+  emitted. A gateway that rewrites or drops the field falls back to the
+  five-minute default without saying so, so confirm the translated request
+  when qualifying a route.
+- The one-hour window refreshes on a read rather than counting from the
+  write. In one measurement a cache read landed 76 minutes after the write
+  that created the entry, which a window fixed at the write could not have
+  served. A hit extends the entry's life, which is what makes the
+  break-even arithmetic above hold for a conversation that keeps resuming.
+
 ## Image input limits
 
 `[multimodal]` bounds every image that enters the request pipeline, whatever its
@@ -622,7 +824,7 @@ The Bedrock provider uses the credential paths implemented in `crates/zeroclaw-p
 1. `api_key` on the Bedrock alias, or `BEDROCK_API_KEY`, uses Bedrock bearer-token auth and takes precedence over SigV4 credentials.
 2. `AWS_ACCESS_KEY_ID` plus `AWS_SECRET_ACCESS_KEY` uses SigV4. `AWS_SESSION_TOKEN` is optional. `AWS_REGION` or `AWS_DEFAULT_REGION` selects the signing region and falls back to `us-east-1`.
 3. `credential_process` in the active profile from `~/.aws/config`, or from `AWS_CONFIG_FILE`, uses SigV4. `AWS_PROFILE` selects the profile and defaults to `default`.
-4. EC2 IMDSv2 instance credentials are the final SigV4 fallback.
+4. EC2 IMDSv2 instance credentials are the final SigV4 fallback. Set `AWS_EC2_METADATA_DISABLED=true` to skip this fallback before it makes any network request; the value is trimmed and compared case-insensitively. This does not disable the earlier credential sources.
 
 The config schema additionally defines a `providers.models.bedrock.<alias>.region`
 field, but the current implementation does not read it. The endpoint region is

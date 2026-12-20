@@ -18,10 +18,12 @@ importantly, what changes for existing remote connections.
    principal id and the permission profiles the configuration assigns it.
    OIDC identities are keyed by validated issuer + subject, local roster
    identities by their durable `[users.<name>]` principal id.
-3. Every RPC method except the two handshake methods is classified to a
+3. Every RPC method except the handshake methods is classified to a
    required resource-verb grant and refused without it. `initialize`
-   carries the credential itself, and `cert/renew` is authenticated by the
-   mutual-TLS client certificate that presents it, not by a principal.
+   carries the credential itself and binds the connection's principal.
+   `cert/renew`, `auth/refresh`, and `auth/sign_out` are admitted only over
+   mutual-TLS WSS from an active, unrevoked certificate in the issued-certificate
+   ledger and never bind a principal on their own.
    Fine-grained selectors compose on top:
    - config writes check `config_write_paths`;
    - `session/new` and `session/prompt` check the agent selector and hold
@@ -67,20 +69,124 @@ importantly, what changes for existing remote connections.
    the session's queue, so a request queued before its principal was
    narrowed or its credential expired is refused when its turn comes.
 
-Authorization is **live** for edits made through the daemon's RPC config
-methods (used by zerocode's config editor) and its supervised gateway's
-configuration API (used by the web dashboard). Both share the daemon
-generation's live configuration, config write lock, and accepted authorization
-authority. Editing `[permission_profiles]`, `[users]`, `[oidc]`, or
-`security.trust_daemon_uid` through either surface compiles and publishes the
-policy at save time, before the write returns success. Established native-token and
-local connections re-resolve at their next operation, with no reconnect or
-restart, and an OIDC connection must initialize again. The dashboard's
-pending-reload flag still covers daemon-owned subsystems that need rebuilding;
-it does not delay this authorization publication. Edits made outside the
-daemon, directly in `config.toml` or with `zeroclaw config set`, still apply
-at the next daemon reload or restart. These authorization CLI writes save to disk without
-publishing to the running daemon or triggering its reload.
+### When authorization edits take effect
+
+Authorization is **live** for edits the running daemon commits: the daemon's
+RPC config methods, which is what zerocode's config editor uses, the web
+dashboard's config API when the gateway runs under the daemon, and
+`zeroclaw config set` or `zeroclaw config patch` when the daemon accepts the
+edit from the CLI. The RPC methods and the supervised gateway share the
+daemon generation's live configuration, config write lock, and accepted
+authorization authority. Editing `[permission_profiles]`, `[users]`,
+`[oidc]`, or `security.trust_daemon_uid` that way compiles and publishes the
+policy at save time, before the write returns success. Established
+native-token and local connections re-resolve at their next operation, with
+no reconnect or restart, and an OIDC connection must initialize again. The
+dashboard's pending-reload flag still covers daemon-owned subsystems that
+need rebuilding; it does not delay this authorization publication. Edits
+made directly in `config.toml` apply at the next daemon reload or restart.
+
+For `zeroclaw config`, an authorization edit is one that writes or changes
+`[permission_profiles]`, `[users]`, `[oidc]`, or
+`security.trust_daemon_uid`. The CLI counts this configuration's daemon as
+running while its heartbeat file beside `config.toml`
+(`state/daemon_state.json`) is recent and names a live process.
+Without such a heartbeat, the CLI checks the configuration's ownership
+lock, which a daemon takes before it loads its configuration and holds
+while it runs. If another process holds the lock, typically a daemon still
+starting, before its first heartbeat, or a standalone `zeroclaw agent` or
+`zeroclaw gateway start`, the CLI sends nothing, saves the edit itself and
+reports it pending reload. Only when the lock is free does the CLI find no
+daemon: it then saves `config.toml` as before, prints nothing new, and
+contacts no endpoint, not even one an exported `ZEROCLAW_SOCKET` names; the
+edit applies when a daemon next starts.
+
+With the daemon running, `config set` and `config patch` first check that
+the endpoint is that daemon's (on Unix, the socket's peer must be this
+account or root, and its process the one the heartbeat names; on Windows,
+the process the kernel reports as the pipe's server must be the one the
+heartbeat names and run as this account or SYSTEM), then hand the edit to
+it as `config/set`, or `config/set-many` for a patch. The
+daemon validates and saves the edit, swaps it into its live configuration
+and publishes the policy before the CLI reports it applied. It commits a
+patch that also writes other paths as one batch. A patch the daemon would
+commit fails whole if it has any `test` op, whatever path it checks, before
+the daemon is contacted and with nothing saved: the CLI would check that
+`test` against its on-disk copy while every write in the patch lands on the
+daemon's live configuration. A patch the CLI saves itself, as with no
+daemon, keeps the usual meaning of its `test` ops.
+
+With the daemon running, the CLI instead saves `config.toml` itself and
+reports the edit as pending reload, naming the reason, when the daemon
+refuses the caller at the handshake, before binding a principal: a uid
+outside the roster, or any caller while the daemon is in the deny-all
+state. This lets the file's owner repair a lockout from the command line
+(see [Recovery](#recovery)). The CLI does the same when the daemon runs
+another release, fails the handshake, or cannot be reached; when the
+endpoint is not this configuration's daemon, or a check of which process
+serves its named pipe could not be completed (the CLI then sends nothing);
+and when the daemon's config methods do not take the write (clearing or
+masking a secret, a patch that creates a
+keyed-list row such as `plugins.entries`, a patch of more than 256
+writes). `config init` never commits an authorization entry through the
+daemon, so while the daemon runs it reports every one it writes as
+pending. Until a reload or restart picks up a pending edit, the running
+daemon enforces the previous policy.
+
+Before any pending save, the CLI checks that the resulting policy compiles.
+It refuses, saving nothing, only an edit that would turn a policy that
+compiles into one that does not, so with `config set` and `config init` a
+file whose policy already fails to compile can still be repaired one field
+at a time; `config patch` validates the whole resulting configuration
+first, as it always has. A save writes back the value each `ZEROCLAW_*`
+override replaced, so while such overrides set authorization inputs, the
+policy config.toml holds after the save is checked the same way as the one
+the CLI sees: a daemon started without the overrides compiles that one. The
+file check uses the actual persisted baseline and candidate after environment
+masking and incremental merging, including unrelated file edits made while
+the CLI waited for the daemon. Both policies keep the same repair allowance;
+CLI environment overrides are not reapplied when parsing the persisted file.
+So while a daemon runs or another process holds
+the ownership lock, `config init users.<name>` and
+`config init oidc.<alias>` fail, since their entries cannot compile until
+filled in, and `config init permission_profiles.<name>` is saved and
+reported pending. The command fails with the daemon's reason, and nothing
+is saved, when the daemon rejects the edit, or identifies the caller and
+then refuses it because its principal lacks the config-write grant.
+Set fields that are only valid together, such as those of a new roster or
+OIDC entry, in one `zeroclaw config patch`. If the daemon is asked and does
+not answer, the command fails without saving and names the property to
+check with `zeroclaw config get`. A standalone `zeroclaw gateway start`
+publishes its own config-API edits but picks up CLI and hand edits only at
+its restart.
+
+Human output adds one notice on stderr for an applied or pending edit.
+With `--json` there is no notice; instead the envelope of `config set`,
+`config patch` and `config init` gains a `daemon` member for an
+authorization edit the daemon applied or the CLI reports pending:
+`{"applied": true}`, or
+`{"applied": false, "pending_reload": true, "reason": R}` with `R` one of
+these codes.
+
+| `reason` | Why the CLI saved the edit itself |
+|---|---|
+| `refused` | The daemon refused this caller at the handshake, before binding a principal: its uid is outside the roster, or the daemon is in the deny-all state. |
+| `version_mismatch` | The daemon runs another release than the CLI. |
+| `handshake` | The daemon answered, but the handshake failed. |
+| `unreachable` | The heartbeat names a running daemon, but its endpoint could not be reached. |
+| `other_daemon` | The endpoint is not this configuration's daemon, so it was not sent the edit. |
+| `unverified_endpoint` | A check of which process serves the Windows named pipe could not be completed, so the CLI sent nothing. |
+| `owner_unconfirmed` | No recent heartbeat confirms a daemon, but another process holds the configuration's ownership lock, so the CLI sent nothing. |
+| `not_replayable` | The daemon's config methods do not take this write. |
+| `offline_command` | The command never commits this write through the daemon (`config init`). |
+
+A `config patch --json` that fails uses the command's JSON error envelope:
+`validation_failed` for an edit the daemon rejects as invalid, refuses for
+the principal it identified, or one that would break a compiling policy;
+`op_not_supported`, with `path` naming the tested property, for a `test` op
+in a patch the daemon would commit; and `internal_error` otherwise, with
+`path` naming the property to check when the outcome is unknown.
+
 Revoking a gateway pairing token through the gateway's pairing controls
 invalidates connections authenticated with it before their next operation.
 Removing a token from `gateway.paired_tokens` by editing config, over RPC
@@ -128,7 +234,10 @@ no trusted local route. A paired gateway token still authenticates as the
 shared operator while the policy compiles, so a client that sends one, over
 WSS or over the pipe, can repair the roster live. zerocode's local pipe
 connection sends no token, so without such a client a lockout is repaired
-by editing `config.toml` and restarting.
+by editing `config.toml` and restarting. `zeroclaw config set` and
+`config patch` send no token either: while no roster exists they verify
+the pipe's server and commit through the daemon; once one exists they are
+refused at the handshake and save the edit as pending.
 
 A client may forward its shell environment in `initialize` so the
 daemon's subprocesses see its `PATH` and credential sockets (see
@@ -166,19 +275,29 @@ local trusted path is intact on a Unix socket; on Windows, see the named
 pipe note above. Connect locally as the daemon's own uid:
 with `security.trust_daemon_uid = true` (the default) that account is the
 trusted shared operator whatever the roster says. Repair the offending
-entry over that local connection, for example in zerocode's config editor
-or with an RPC `config/set` of `users.alice.uid`, and the change is
-compiled and published at save time. Editing `config.toml` or running
-`zeroclaw config set` also repairs it, but only once the daemon reloads or
-restarts.
+entry over that local connection, for example in zerocode's config editor,
+with an RPC `config/set` of `users.alice.uid`, or with
+`zeroclaw config set` run as that account, which commits through the
+daemon on Unix (on Windows a roster already refuses the CLI at the
+handshake, so its edit is saved and pending); the change is compiled and
+published at save time. Editing
+`config.toml` by hand also repairs it, but only once the daemon reloads or
+restarts, and so does a `zeroclaw config set` that the CLI reports as
+pending. When a roster principal without the config-write grant runs
+`zeroclaw config set`, the daemon identifies it and refuses the edit, so
+the command fails and saves nothing. The refusal does not guard the file:
+the file's owner can still change `config.toml` directly, and that takes
+effect at the next reload or restart.
 
 **Locked out by a deny-all accepted state.** The policy did not compile,
 so the accepted state refuses every principal before resolution runs, the
 daemon's own uid and the shared operator included. No RPC repairs it:
 `config/set` and `config/reload` are refused along with everything else.
-Edit `config.toml` directly as its owner, then restart the daemon so the
-repaired sections are compiled and published. The daemon ignores `SIGHUP`,
-so a restart is the step that reloads it.
+Edit `config.toml` as its owner, by hand or with `zeroclaw config set`:
+the daemon refuses that command at the handshake, so the CLI saves the
+edit itself and reports it pending (`refused`). Then restart the daemon so
+the repaired sections are compiled and published. The daemon ignores
+`SIGHUP`, so a restart is the step that reloads it.
 
 If `security.trust_daemon_uid` is set to `false`, the trusted-uid route is
 gone. A policy that compiles can still be repaired live by a client that
@@ -397,7 +516,75 @@ records the new device in the existing certificate ledger and audit trail.
 Static client-certificate pins still require out-of-band provisioning. WSS still
 requires both mTLS and a valid OIDC access token on every initialize.
 The command saves the accepted access token in the owner-only local
-`zerocode-config.toml` and re-authenticates when startup needs a fresh token.
+`zerocode-config.toml`. When the provider opts in to daemon-held device refresh
+(`device_refresh = true`), `zerocode` renews expired or expiring access tokens
+silently over mutual-TLS `auth/refresh` and falls back to interactive sign-in
+only when refresh is unavailable or refused; without `device_refresh`, startup
+re-authenticates interactively when it needs a fresh token.
+
+#### Device-bound refresh grants
+
+By default, every OIDC device session ends when its access token expires. To
+keep device-bound `zerocode` sessions signed in across access-token expiry and
+laptop sleep without putting refresh tokens on client machines, opt in per
+provider:
+
+```toml
+[secrets]
+encrypt = true
+
+[oidc.corp]
+device_refresh = true
+```
+
+How daemon-held refresh grants work:
+
+- **Opt-in and encrypted at rest.** Both `[oidc.<alias>] device_refresh = true`
+  and `[secrets] encrypt = true` are required. Refresh tokens are never stored
+  in plaintext: disabling `[secrets] encrypt` stops both retention and
+  redemption.
+- **Device-bound clients only.** The daemon retains a refresh token only from
+  gateway device authorization or browser enrollment when paired with device
+  certificate issuance (`POST /api/oidc/{alias}/certificate`), binding it
+  atomically to the ledger's `device_id` (which survives `cert/renew`). Clients
+  never receive or persist a refresh token. Browser dashboard sign-in and CLI
+  commands (`zeroclaw oidc login`, `zeroclaw oidc token`) never retain or use
+  refresh tokens.
+- **Scopes remain explicit.** ZeroClaw never adds `offline_access` or any other
+  scope implicitly. If your identity provider requires a scope to issue refresh
+  tokens, list it explicitly in `[oidc.<alias>].scopes` alongside `"openid"`.
+  See [Identity providers](./identity-providers.md#keycloak) for how
+  `offline_access` changes session lifetime semantics in Keycloak.
+- **Single-flight refresh and fail-closed deletion.** Over mutual-TLS WSS,
+  `zerocode` calls `auth/refresh` ahead of `exp` and re-`initialize`s on the
+  open connection, refreshes before reconnecting after host sleep and resumes
+  by `tui_id`/`tui_sig`, and attempts at most one refresh-and-reinitialize on a
+  mid-session `-32010` before surfacing the error. The daemon serializes
+  refreshes per device, verifies every refreshed access token through the same
+  `oidc.<alias>` provider and canonical issuer + `sub`, and stores rotated
+  refresh tokens durably before releasing the new access token. Any refusal
+  (`invalid_grant`, subject mismatch, lost entitlement, revoked or lapsed
+  certificate, removed or repointed provider, or setting `device_refresh = false`)
+  deletes the grant and falls back to one interactive sign-in. An unknown IdP
+  outcome is retried at most once, never looped.
+- **Sign-out and containment.** Holding refresh tokens on the daemon means a
+  compromised daemon secret store, or a stolen device private key while its
+  certificate remains unrevoked, can mint fresh access tokens until revoked.
+  Two independent containment paths end access:
+  1. **Revoke the device certificate on the daemon** (through the certificate
+     ledger / CRL), which blocks the device's mutual-TLS handshake and deletes
+     its refresh grant immediately.
+  2. **Revoke the user or session at the IdP** (disable the user, end their SSO
+     or offline session, or revoke client sessions). The existing access token
+     expires on its own schedule; when the identity provider rejects the next
+     refresh, the daemon deletes the grant.
+  Setting `device_refresh = false` or removing/repointing the `[oidc.<alias>]`
+  entry also durably fences and retires existing grants for that alias before
+  sweeping them (blocking use immediately, even if cleanup has not finished,
+  and ensuring re-enabling the provider later cannot resurrect retired grants). A device can
+  delete its own grant via `auth/sign_out`, which commits local deletion first
+  and then attempts RFC 7009 revocation when the issuer advertises a
+  `revocation_endpoint`.
 
 ## Permission profiles
 
@@ -706,9 +893,10 @@ Turning it on needs:
 
 - `gateway.require_pairing = true`. With pairing off every dashboard
   route is open to whoever reaches the gateway, so the config is refused.
-  The official Docker image writes `require_pairing = false` into its
-  default config; set it to `true` there, or with
-  `ZEROCLAW_gateway__require_pairing=true`.
+  On a new Docker volume, the initial value comes from the image. On an
+  existing volume or with a mounted config, check the saved value. If
+  pairing is disabled, set `gateway.require_pairing = true` there or set
+  `ZEROCLAW_gateway__require_pairing=true` in the container environment.
 - HTTPS (`[gateway.tls]`, a reverse proxy with
   `trust_forwarded_headers`, or a relay-served dashboard with
   `[relay.dashboard]`, which is relay-terminated: see
@@ -818,6 +1006,10 @@ What a signed-in account can do follows its permission profile:
     open it. Use zerocode when an account needs history that outlasts its
     chat.
 
+Completing sign-in in one dashboard tab tells the other open dashboard
+tabs to check their session. A tab showing the sign-in screen then opens
+the dashboard. Ordinary reloads keep other tabs quiet.
+
 Sign-out ends the session in this ZeroClaw and drops its cookie, also
 when the session had already ended; it does not sign the user out of the
 identity provider. When a session ends (sign-out, expiry, or a
@@ -886,7 +1078,15 @@ Things to know before turning it on:
 ## Credential lifecycle
 
 - **Expiry** ends the connection's authorization at the deadline; the
-  client re-initializes with a fresh token.
+  client re-initializes with a fresh token (for an opted-in OIDC device
+  session, `zerocode` refreshes ahead of `exp` via `auth/refresh` and
+  re-initializes in place).
+- **Device refresh and sign-out**: `auth/refresh` returns a freshly verified
+  access token to an active ledger device over mutual-TLS WSS without binding a
+  principal (`initialize` remains the only principal-binding step). Turning
+  `device_refresh` off, or removing or repointing the `[oidc.<alias>]` entry,
+  retires and deletes existing grants for that alias; `auth/sign_out` deletes
+  the calling device's grant and attempts RFC 7009 revocation at the issuer.
 - **Introspection revalidation**: OIDC introspection identities carry a
   revalidation deadline; past it, the next operation is refused until the
   client re-initializes (which re-verifies against the IdP).
@@ -942,9 +1142,10 @@ durable owner's plane), so the memory tools and per-turn recall inside a
 scoped session never touch the shared plane. There is no grant that opens
 the shared plane to a scoped session. Private writes pass the same content
 scanning and policy gates as shared writes, and private operations are
-audited with the full scope when memory auditing is enabled. On memory
-backends without principal support
-(markdown, lucid, postgres, qdrant today) private memory fails closed with a
+audited with the full scope when memory auditing is enabled. The audit log
+and events record session and namespace purges as `purge` and single-key
+deletions as `forget`. On memory backends without principal support
+(markdown, postgres, qdrant today) private memory fails closed with a
 clear denial rather than silently un-scoping, which for a scoped session
 means its memory tools refuse.
 
@@ -1087,9 +1288,10 @@ opens inside an allowed root instead.
 
 ### Keycloak access-token client attribution
 
-JWKS verification accepts a signed `azp` as the OAuth client identifier when a
-typed access token has no `client_id` and the configured client declaration or
-`actor_claim` establishes a human actor. The issuer, signature, token purpose,
+With the default claim names, JWKS verification accepts a signed `azp` as the
+OAuth client identifier when a typed access token has no `client_id` and the
+configured client declaration or `actor_claim` establishes a human actor.
+The issuer, signature, token purpose,
 audience, lifetime and actor-classification checks still apply. An `azp`-only
 token cannot authenticate a service, including one classified by `actor_claim`;
 service actors still require `client_id`. A blank `client_id`, contradictory

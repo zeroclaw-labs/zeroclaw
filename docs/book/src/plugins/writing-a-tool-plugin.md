@@ -248,9 +248,9 @@ Contract points, each anchored in the host source:
 - **The schema is the model's entire view of your tool.** The host parses it
   as JSON at load (`tool parameters-schema is not valid JSON` is a hard
   registration failure) and forwards it to the LLM verbatim. Describe every
-  property. Never declare `__config` in it: that key is host-reserved, and
-  the host strips any caller-supplied value before injection precisely so the
-  model cannot pose as your operator.
+  property. Do not declare `__config` or `__agent` in it. The host reserves
+  those keys and strips caller-supplied values so the model cannot spoof
+  operator configuration or executing-agent identity.
 - **`success: false` versus `Err`.** A `ToolResult` with `success: false`
   flows back to the model as a normal tool response it can react to (retry
   with fixed arguments, apologize, pick another tool). An `Err(String)`
@@ -353,6 +353,24 @@ items = { type = "string" }
 These properties are optional, matching the guest's defaults. For a credential
 that must exist, add its name to `required` in `[config_schema]`; a denied grant
 or missing value will then prevent the component from starting.
+
+Add `caller_identity` only if the tool needs to distinguish the executing
+agent. The host strips any caller-supplied `__agent` and injects the effective
+agent alias as a string only when this permission is granted and the host
+knows the caller. Identity-dependent plugins should refuse the call if the
+field is absent; do not fall back to model-supplied identity. This field does
+not identify the user or their permissions, and is not available during
+metadata discovery. It does not change which tools bounded delegates inherit.
+
+Add `agent_dispatch` only if the tool needs to enqueue asynchronous wake turns
+for configured agents: bind `wit/v0` with `features: ["plugins-wit-v0",
+"plugins-wit-v0-dispatch"]` and call `zeroclaw::plugin::dispatch::wake`.
+Declaring `agent_dispatch` seeds an empty instance row on install, and every
+target still stays denied until an operator adds aliases (or `"*"`) to
+`plugins.entries.<key>.dispatch_agents`. A dispatch-capable tool is available
+only to unrestricted principals: non-admin RPC sessions do not receive it, even
+when their tool selectors name it, because a wake does not carry the caller's
+agent and tool restrictions into the target turn.
 
 ### Tools that call the network
 
@@ -464,11 +482,13 @@ call site.
 Two operational constraints worth repeating from the
 [plugins overview](./index.md):
 
-- **Package and tool names must not conflict with a registered tool.**
+- **Package and tool names must not conflict with a registered tool or an
+  always-reserved name.**
   Registration refuses a conflict instead of letting one tool shadow another.
   If your package name (the manifest `name`) matches an already registered
-  tool, the plugin is refused before its component is instantiated, and the
-  host logs a `WARN` event with `error_key` `plugin_package_name_conflict` in
+  tool or an always-reserved name, the plugin is refused before its component
+  is instantiated, and the host logs a `WARN` event with `error_key`
+  `plugin_package_name_conflict` in
   its `attributes`. If the name your `name` export returns matches one, the
   tool is not registered, and the `error_key` is `plugin_tool_name_conflict`.
   A `name` export that contains `__` is never registered either: MCP tools use
@@ -482,7 +502,10 @@ Two operational constraints worth repeating from the
   can be refused on another. A tool named like one a connected peripheral or
   a skill contributes is dropped later, when the agent's tools are assembled,
   with the same `plugin_tool_name_conflict` `error_key`. Pick names that are
-  unique outright. See
+  unique outright. The native session-prompt names `session_prompt_list`,
+  `session_prompt_set`, and `session_prompt_delete` are always reserved, even
+  when `channels.session_prompts_enabled = false`, so plugins cannot
+  impersonate these sensitive operations. See
   [Tool name conflicts](../developing/how-plugins-work.md#tool-name-conflicts)
   for the operator view.
 - **One tool per component.** The `tool-plugin` world exports a single `tool`

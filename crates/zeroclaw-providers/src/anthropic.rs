@@ -11,14 +11,26 @@ use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 pub use zeroclaw_api::model_provider::ModelRefusalError as AnthropicRefusalError;
-use zeroclaw_api::model_provider::ThinkingDisplay;
+use zeroclaw_api::model_provider::{
+    AnthropicIncompleteError, AnthropicIncompleteReason, ThinkingDisplay, ThinkingLevel,
+    strip_think_tags,
+};
 use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_config::schema::CacheTtl;
+use zeroclaw_tool_call_parser::strip_trailing_terminal_markers;
+
+fn supports_bridge_profile_effort(model: &str) -> bool {
+    matches!(
+        claude_model_family_version(model),
+        Some(("opus" | "sonnet", (5, 5)))
+    )
+}
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
 /// Anthropic's public API endpoint. Overrideable via `model_providers.<name>.base_url`.
 pub(crate) const BASE_URL: &str = "https://api.anthropic.com";
+use crate::dispatch::accounting::NativeIncompleteObserver;
 /// Per-image ceiling for base64-encoded payloads, shared with the multimodal
 /// structural check so this adapter and the pre-dispatch resolvability count
 /// cannot drift apart on what an image may weigh (see
@@ -111,6 +123,10 @@ pub struct AnthropicModelProvider {
     /// paths that rebuild the provider per call (e.g. the per-iteration
     /// vision route) start it empty each time.
     schema_cache: zeroclaw_api::schema::SchemaCleanCache,
+    /// Test-only override of [`AnthropicModelProvider::sends_block_binding`],
+    /// so tests can exercise the field against a local mock endpoint.
+    #[cfg(test)]
+    block_binding_override: Option<bool>,
 }
 
 #[cfg(test)]
@@ -202,6 +218,76 @@ struct NativeThinkingConfig {
     /// of the request body entirely, matching pre-beta requests byte-for-byte.
     #[serde(skip_serializing_if = "Option::is_none")]
     display: Option<ThinkingDisplay>,
+    /// Anthropic's `thinking.block_binding` beta field. A replayed thinking
+    /// block is bound to the conversation that preceded it. Where the API
+    /// checks that binding, any edit to earlier history (trimming old turns,
+    /// collapsing old tool rounds, a changed system prompt) makes it reject
+    /// the request. With `drop_block` it drops the blocks that no longer
+    /// verify, and every later one, instead. Setting the field also opts an
+    /// account the API does not check into the check, so there those blocks
+    /// are dropped rather than passed through. Set only for adaptive thinking
+    /// against Anthropic's own API; `None` leaves the key out of the request
+    /// body entirely.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_binding: Option<NativeBlockBinding>,
+    /// Set when the request asked for no native thinking but the model
+    /// thinks by default: the config then only carries `block_binding`, and
+    /// the request keeps the streaming, fallback and temperature handling of
+    /// a request without native thinking. Never serialized.
+    #[serde(skip)]
+    implicit: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct NativeBlockBinding {
+    prefix_mismatch_behavior: &'static str,
+}
+
+/// Beta feature enabling the `thinking.block_binding` request field. A request
+/// that sends the field without it is rejected.
+const ANTHROPIC_THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// Record a response's `input_transformations`: replayed thinking blocks the
+/// API dropped (`thinking_dropped`) or let through on an unenforced request
+/// (`thinking_mismatch_allowed`). Counts by type and reason only; the entries'
+/// message paths and the blocks themselves stay out of the log.
+fn record_input_transformations(model: &str, entries: &[serde_json::Value]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut by_kind: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for entry in entries {
+        let kind = entry
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let reason = entry
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        *by_kind.entry(format!("{kind}:{reason}")).or_default() += 1;
+    }
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_category(::zeroclaw_log::EventCategory::Provider)
+            .with_attrs(::serde_json::json!({
+                "model": model,
+                "entries": entries.len(),
+                "by_kind": by_kind,
+            })),
+        "anthropic dropped or flagged replayed thinking blocks"
+    );
+}
+
+/// `anthropic-beta` values the request's thinking config needs beyond the
+/// display beta. Derived from the body so the field and its beta never diverge.
+fn thinking_binding_betas(thinking: Option<&NativeThinkingConfig>) -> &'static [&'static str] {
+    if thinking.is_some_and(|config| config.block_binding.is_some()) {
+        &[ANTHROPIC_THINKING_BINDING_BETA]
+    } else {
+        &[]
+    }
 }
 
 /// Beta features carried by OAuth (Claude Code setup) tokens.
@@ -306,17 +392,38 @@ pub(crate) fn anthropic_thinking_style(model: &str) -> AnthropicThinkingStyle {
     }
 }
 
+/// Whether `model` runs Anthropic's prefix check on replayed thinking blocks
+/// ("preserved thinking"), the check `thinking.block_binding` controls.
+/// Anthropic lists Fable and Mythos 5.1 and 5.2, and Opus, Sonnet and Haiku
+/// 5.5; later versions in those families are taken to run it too. Opus 4.7
+/// and 4.8 and the 5.0 models (Opus 5, Sonnet 5, Fable 5, Mythos 5) don't,
+/// and neither do IDs with no such version. Every model that runs the check
+/// thinks adaptively when a request omits `thinking`.
+pub(crate) fn anthropic_has_preserved_thinking(model: &str) -> bool {
+    match claude_model_family_version(model) {
+        Some(("fable" | "mythos", version)) => version >= (5, 1),
+        Some(("opus" | "sonnet" | "haiku", version)) => version >= (5, 5),
+        _ => false,
+    }
+}
+
 /// `(major, minor)` of the first `claude-<family>-<major>[-<minor>]` token
 /// in a model ID. A missing minor is `0`.
 fn claude_model_version(model: &str) -> Option<(u32, u32)> {
+    claude_model_family_version(model).map(|(_, version)| version)
+}
+
+/// The family and `(major, minor)` of the first
+/// `claude-<family>-<major>[-<minor>]` token in a model ID.
+fn claude_model_family_version(model: &str) -> Option<(&'static str, (u32, u32))> {
     const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
     model.match_indices("claude-").find_map(|(at, token)| {
-        let rest = &model[at + token.len()..];
-        let family = FAMILIES
+        let rest = model.get(at + token.len()..)?;
+        let (family, rest) = FAMILIES
             .iter()
             .copied()
-            .find(|family| rest.starts_with(family))?;
-        let rest = rest[family.len()..].strip_prefix('-')?;
+            .find_map(|family| Some((family, rest.strip_prefix(family)?)))?;
+        let rest = rest.strip_prefix('-')?;
         let (major, rest) = leading_version_number(rest)?;
         // A minor is one or two digits after `-` or `.`. An eight-digit
         // snapshot date is not a minor, and neither is a later component
@@ -326,7 +433,7 @@ fn claude_model_version(model: &str) -> Option<(u32, u32)> {
             .or_else(|| rest.strip_prefix('.'))
             .and_then(leading_version_number)
             .map_or(0, |(minor, _)| minor);
-        Some((major, minor))
+        Some((family, (major, minor)))
     })
 }
 
@@ -337,7 +444,8 @@ fn leading_version_number(s: &str) -> Option<(u32, &str)> {
     if !(1..=2).contains(&digits) {
         return None;
     }
-    Some((s[..digits].parse().ok()?, &s[digits..]))
+    let (number, rest) = s.split_at_checked(digits)?;
+    Some((number.parse().ok()?, rest))
 }
 
 /// Characters legal between `data:` and `;base64,` in a data URI header: the
@@ -553,18 +661,20 @@ impl CacheControl {
         }
     }
 
-    /// Ephemeral breakpoint carrying the configured cache entry lifetime.
-    /// `FiveMinutes` serializes exactly like [`Self::ephemeral`] — the API
-    /// default needs no explicit `ttl` — so call sites can pass the
-    /// resolved TTL unconditionally without perturbing default-config
-    /// requests.
-    pub(crate) fn ephemeral_with_ttl(ttl: CacheTtl) -> Self {
+    /// Ephemeral breakpoint carrying the configured cache entry lifetime, or
+    /// `None` when caching is disabled (`CacheTtl::Off`) so no breakpoint is
+    /// written at all. `FiveMinutes` serializes exactly like
+    /// [`Self::ephemeral`] — the API default needs no explicit `ttl` — so
+    /// call sites can pass the resolved TTL unconditionally without
+    /// perturbing default-config requests.
+    pub(crate) fn ephemeral_with_ttl(ttl: CacheTtl) -> Option<Self> {
         match ttl {
-            CacheTtl::FiveMinutes => Self::ephemeral(),
-            CacheTtl::OneHour => Self {
+            CacheTtl::FiveMinutes => Some(Self::ephemeral()),
+            CacheTtl::OneHour => Some(Self {
                 cache_type: "ephemeral".to_string(),
                 ttl: Some("1h".to_string()),
-            },
+            }),
+            CacheTtl::Off => None,
         }
     }
 }
@@ -587,8 +697,8 @@ struct SystemBlock {
 
 #[derive(Debug, Deserialize)]
 struct NativeChatResponse {
-    #[serde(default)]
-    content: Vec<NativeContentIn>,
+    #[serde(default, deserialize_with = "present_native_content")]
+    content: Option<Vec<NativeContentIn>>,
     #[serde(default)]
     usage: Option<AnthropicUsage>,
     #[serde(default)]
@@ -600,6 +710,19 @@ struct NativeChatResponse {
     /// read by [`AnthropicModelProvider::server_fallback_notice`].
     #[serde(default)]
     model: Option<String>,
+    /// Replayed thinking blocks the API dropped or let through after a
+    /// history check; present when the request sent the binding beta.
+    #[serde(default)]
+    input_transformations: Vec<serde_json::Value>,
+}
+
+fn present_native_content<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<NativeContentIn>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::deserialize(deserializer).map(Some)
 }
 
 /// `stop_details` on a refusal response. `explanation` is deliberately not
@@ -614,7 +737,7 @@ struct NativeStopDetails {
 const ANTHROPIC_REFUSAL_MESSAGE: &str =
     "anthropic refusal: model declined this request (safety classifiers)";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct AnthropicUsage {
     /// Tokens *after* the last cache breakpoint — NOT the total prompt.
     /// Per Anthropic prompt-caching docs:
@@ -635,6 +758,118 @@ struct AnthropicUsage {
     /// to tell whether a fallback attempt actually served the turn.
     #[serde(default)]
     iterations: Option<Vec<AnthropicUsageIteration>>,
+}
+
+impl AnthropicUsage {
+    // A delta supplies snapshots, not increments. Missing fields do not
+    // erase snapshots from the opening event or an earlier delta.
+    fn observe_sse(&mut self, usage: Option<&serde_json::Value>) {
+        let Some(usage) = usage else { return };
+        let observed = |name| usage.get(name).and_then(serde_json::Value::as_u64);
+        self.input_tokens = observed("input_tokens").or(self.input_tokens);
+        self.output_tokens = observed("output_tokens").or(self.output_tokens);
+        self.cache_read_input_tokens =
+            observed("cache_read_input_tokens").or(self.cache_read_input_tokens);
+        self.cache_creation_input_tokens =
+            observed("cache_creation_input_tokens").or(self.cache_creation_input_tokens);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SseControl {
+    Start,
+    Delta,
+    Stop,
+    BlockStart,
+    BlockDelta,
+    BlockStop,
+    Error,
+    Ping,
+    Other,
+}
+
+impl SseControl {
+    fn of(name: &str) -> Self {
+        match name {
+            "message_start" => Self::Start,
+            "message_delta" => Self::Delta,
+            "message_stop" => Self::Stop,
+            "content_block_start" => Self::BlockStart,
+            "content_block_delta" => Self::BlockDelta,
+            "content_block_stop" => Self::BlockStop,
+            "error" => Self::Error,
+            "ping" => Self::Ping,
+            _ => Self::Other,
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Delta | Self::Stop)
+    }
+}
+
+/// Affirmative replay evidence for a capped request, not the ordinary SSE
+/// decoder. The legacy line parser also accepts some unframed input; it cannot
+/// establish that a complete event contained no other data.
+#[derive(Default)]
+struct SseCapEvidence {
+    named: Option<SseControl>,
+    data_fields: u8,
+    text_block: Option<u64>,
+    pending_stop: bool,
+}
+
+impl SseCapEvidence {
+    /// Record exact SSE fields before the legacy parser normalizes whitespace.
+    /// A second data field is ambiguous even if it carries no JSON.
+    fn observe_field(&mut self, line: &str) -> bool {
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        match field {
+            "event" => {
+                let kind = SseControl::of(value.strip_prefix(' ').unwrap_or(value));
+                self.data_fields != 0 || self.named.replace(kind).is_some()
+            }
+            "data" => {
+                self.data_fields = (self.data_fields + 1).min(2);
+                self.data_fields > 1 || !line.starts_with("data: ")
+            }
+            _ => false,
+        }
+    }
+
+    fn reset_event(&mut self) -> bool {
+        let missing_known_data =
+            self.data_fields == 0 && self.named.is_some_and(|kind| kind != SseControl::Other);
+        self.named = None;
+        self.data_fields = 0;
+        missing_known_data
+    }
+
+    fn trusts_payload(&self, line: &str, kind: SseControl, event: &serde_json::Value) -> bool {
+        line.starts_with("data: ")
+            && self.data_fields == 1
+            && self.named.is_none_or(|name| name == kind)
+            && event.get("type").and_then(|kind| kind.as_str()).is_some()
+            && match kind {
+                SseControl::BlockStart => event.get("delta").is_none(),
+                SseControl::BlockDelta | SseControl::Delta => event.get("content_block").is_none(),
+                _ => event.get("content_block").is_none() && event.get("delta").is_none(),
+            }
+    }
+
+    /// Only one properly matched text block can substantiate absence of work.
+    /// A stop with another index cannot close it for replay purposes.
+    fn observe_text_block(&mut self, kind: SseControl, event: &serde_json::Value) -> bool {
+        let index = event.get("index").and_then(|index| index.as_u64());
+        match kind {
+            SseControl::BlockStart => {
+                index.is_none_or(|index| self.text_block.replace(index).is_some())
+            }
+            SseControl::BlockDelta => index.is_none() || index != self.text_block,
+            SseControl::BlockStop => index.is_none() || index != self.text_block.take(),
+            _ => false,
+        }
+    }
 }
 
 /// One attempt inside a server-side-fallback response. Tolerant by design:
@@ -683,6 +918,8 @@ pub struct AnthropicBuilder {
     server_fallback_models: Vec<String>,
     cache_ttl: Option<CacheTtl>,
     effort: Option<String>,
+    #[cfg(test)]
+    thinking_block_binding: Option<bool>,
 }
 
 impl AnthropicBuilder {
@@ -746,6 +983,14 @@ impl AnthropicBuilder {
         self
     }
 
+    /// Force the `thinking.block_binding` decision, so tests can exercise the
+    /// field against a local mock endpoint.
+    #[cfg(test)]
+    pub(crate) fn thinking_block_binding(mut self, on: bool) -> Self {
+        self.thinking_block_binding = Some(on);
+        self
+    }
+
     pub fn build(self) -> AnthropicModelProvider {
         AnthropicModelProvider {
             alias: self.alias,
@@ -762,6 +1007,8 @@ impl AnthropicBuilder {
             cache_ttl: self.cache_ttl.unwrap_or_default(),
             effort: self.effort,
             schema_cache: zeroclaw_api::schema::SchemaCleanCache::new(),
+            #[cfg(test)]
+            block_binding_override: self.thinking_block_binding,
         }
     }
 }
@@ -780,11 +1027,56 @@ impl AnthropicModelProvider {
             server_fallback_models: Vec::new(),
             cache_ttl: None,
             effort: None,
+            #[cfg(test)]
+            thinking_block_binding: None,
         }
     }
 
     fn output_config(&self) -> Option<OutputConfig> {
         self.effort.clone().map(|effort| OutputConfig { effort })
+    }
+
+    fn request_output_config(
+        &self,
+        level: Option<ThinkingLevel>,
+        model: &str,
+        fallbacks: Option<&[NativeFallbackEntry]>,
+    ) -> Option<OutputConfig> {
+        if !crate::dispatch::profile_effort_enabled()
+            || !supports_bridge_profile_effort(model)
+            || fallbacks.is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| !supports_bridge_profile_effort(&entry.model))
+            })
+        {
+            return self.output_config();
+        }
+        match level {
+            Some(level) => {
+                let effort = match level {
+                    ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+                    ThinkingLevel::Medium => "medium",
+                    ThinkingLevel::High => "high",
+                    ThinkingLevel::Max => "max",
+                };
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_category(::zeroclaw_log::EventCategory::Provider)
+                        .with_attrs(serde_json::json!({
+                            "model": model,
+                            "requested_level": level,
+                            "effective_effort": effort,
+                        })),
+                    "applied Anthropic profile effort"
+                );
+                Some(OutputConfig {
+                    effort: effort.to_owned(),
+                })
+            }
+            None => self.output_config(),
+        }
     }
 
     fn is_setup_token(token: &str) -> bool {
@@ -842,7 +1134,7 @@ impl AnthropicModelProvider {
         model: &str,
         thinking: Option<&NativeThinkingConfig>,
     ) -> Option<Vec<NativeFallbackEntry>> {
-        if thinking.is_some() {
+        if thinking.is_some_and(|config| !config.implicit) {
             return None;
         }
         let filtered: Vec<NativeFallbackEntry> = self
@@ -870,7 +1162,7 @@ impl AnthropicModelProvider {
         let prefix = SystemBlock {
             block_type: "text".to_string(),
             text: "You are Claude Code, Anthropic's official CLI for Claude.".to_string(),
-            cache_control: Some(CacheControl::ephemeral_with_ttl(cache_ttl)),
+            cache_control: CacheControl::ephemeral_with_ttl(cache_ttl),
         };
         match system {
             Some(SystemPrompt::Blocks(mut blocks)) => {
@@ -882,7 +1174,7 @@ impl AnthropicModelProvider {
                 SystemBlock {
                     block_type: "text".to_string(),
                     text: s,
-                    cache_control: Some(CacheControl::ephemeral_with_ttl(cache_ttl)),
+                    cache_control: CacheControl::ephemeral_with_ttl(cache_ttl),
                 },
             ])),
             None => Some(SystemPrompt::Blocks(vec![prefix])),
@@ -925,7 +1217,7 @@ impl AnthropicModelProvider {
             match content {
                 NativeContentOut::Text { cache_control, .. }
                 | NativeContentOut::ToolResult { cache_control, .. } => {
-                    *cache_control = Some(CacheControl::ephemeral_with_ttl(cache_ttl));
+                    *cache_control = CacheControl::ephemeral_with_ttl(cache_ttl);
                     return true;
                 }
                 NativeContentOut::ToolUse { .. }
@@ -959,7 +1251,7 @@ impl AnthropicModelProvider {
         // Cache the last tool definition (caches all tools); the tools
         // marker carries the configured cache entry lifetime.
         if let Some(last_tool) = native_tools.last_mut() {
-            last_tool.cache_control = Some(CacheControl::ephemeral_with_ttl(self.cache_ttl));
+            last_tool.cache_control = CacheControl::ephemeral_with_ttl(self.cache_ttl);
         }
 
         Some(native_tools)
@@ -989,14 +1281,22 @@ impl AnthropicModelProvider {
                         .and_then(|t| t.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let signature = block
+                    // Anthropic accepts only signed thinking: a block whose
+                    // signature never arrived (a stream cut off mid-thinking,
+                    // or reasoning recorded by another provider) would fail
+                    // the whole request with `thinking.signature: Field
+                    // required`, so it is left out.
+                    let Some(signature) = block
                         .get("signature")
                         .and_then(|s| s.as_str())
                         .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
+                        .map(|s| s.to_string())
+                    else {
+                        continue;
+                    };
                     blocks.push(NativeContentOut::Thinking {
                         thinking,
-                        signature,
+                        signature: Some(signature),
                     });
                 }
             }
@@ -1197,31 +1497,42 @@ impl AnthropicModelProvider {
         const SCHEME: &str = "data:";
 
         let mut out: Option<String> = None;
-        // Everything before `copied` is already in `out`; `scan` is where the
-        // next search for `data:` starts. They differ whenever a `data:` was
-        // examined and left alone.
+        // Everything before `copied` is already in `out`, and `uncopied` is the
+        // text from `copied` on; `scan` is where the next search for `data:`
+        // starts. They differ whenever a `data:` was examined and left alone.
+        //
+        // Every position the sweep slices at sits just past an ASCII byte (or
+        // at either end of `text`), so the `get` and `split_at_checked` calls
+        // below always succeed. Were one ever to fail, that `data:` is left
+        // alone like one with an implausible header.
         let mut copied = 0usize;
+        let mut uncopied = text;
         let mut scan = 0usize;
 
-        while let Some(relative) = text[scan..].find(SCHEME) {
-            let start = scan + relative;
+        while let Some((skipped, after_scheme)) =
+            text.get(scan..).and_then(|rest| rest.split_once(SCHEME))
+        {
+            let start = scan + skipped.len();
             let header_start = start + SCHEME.len();
             // Walk the header forward rather than searching ahead for
             // `;base64,`: a real header holds only media-type and parameter
             // characters, so it either ends at `;base64,` or this `data:` is
             // prose. Walking keeps the pass linear.
-            let header_end =
-                header_start + Self::run_len(&text[header_start..], is_data_uri_header_char);
+            let header_len = Self::run_len(after_scheme, is_data_uri_header_char);
+            let header_end = header_start + header_len;
+            let (header, after_header) = after_scheme
+                .split_at_checked(header_len)
+                .unwrap_or_default();
             // `base64` may sit anywhere in the parameter list, which is what
             // `crate::multimodal::split_base64_image_data_uri` accepts. Requiring
             // it last would leave `data:image/png;base64;charset=x,<payload>`
             // unswept while the same header is delivered as an image elsewhere.
-            let mut header_parts = text[header_start..header_end].split(';');
+            let mut header_parts = header.split(';');
             let plausible_header = header_parts
                 .next()
                 .is_some_and(|media_type| !media_type.is_empty())
                 && header_parts.any(|parameter| parameter == "base64")
-                && text[header_end..].starts_with(',');
+                && after_header.starts_with(',');
             if !plausible_header {
                 // Resume at the character after `data:`, not at `header_end`: the
                 // four letters of `data` are header-legal, so a second `data:`
@@ -1240,17 +1551,23 @@ impl AnthropicModelProvider {
 
             let payload_start = header_end + 1;
             let end = Self::residual_payload_end(text, payload_start);
+            let (Some(kept), Some(after_payload)) = (text.get(copied..start), text.get(end..))
+            else {
+                scan = header_start;
+                continue;
+            };
 
             let buffer = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buffer.push_str(&text[copied..start]);
+            buffer.push_str(kept);
             buffer.push_str(TRUNCATED_DATA_NOTE);
             copied = end;
+            uncopied = after_payload;
             scan = end;
         }
 
         match out {
             Some(mut buffer) => {
-                buffer.push_str(&text[copied..]);
+                buffer.push_str(uncopied);
                 Cow::Owned(buffer)
             }
             None => Cow::Borrowed(text),
@@ -1315,14 +1632,14 @@ impl AnthropicModelProvider {
     fn without_trailing_scheme_prefix(text: &str, payload_start: usize, end: usize) -> usize {
         const SCHEME_NAME: &str = "data";
 
-        if !text[end..].starts_with(':') {
+        if text.as_bytes().get(end) != Some(&b':') {
             return end;
         }
         let Some(candidate) = end.checked_sub(SCHEME_NAME.len()) else {
             return end;
         };
         // Never reach back into the header: only payload bytes may be given up.
-        if candidate < payload_start || &text[candidate..end] != SCHEME_NAME {
+        if candidate < payload_start || text.get(candidate..end) != Some(SCHEME_NAME) {
             return end;
         }
         candidate
@@ -1331,20 +1648,29 @@ impl AnthropicModelProvider {
     /// End of the base64 run itself, before the overlap adjustment in
     /// [`Self::residual_payload_end`].
     fn residual_payload_run_end(text: &str, payload_start: usize) -> usize {
-        let first_end =
-            payload_start + Self::run_len(&text[payload_start..], is_base64_payload_char);
-        let first_len = first_end - payload_start;
+        // `payload_start` follows the header's `,` and every later `end`
+        // follows a base64 character or a line terminator, all ASCII, so each
+        // `get` below succeeds. Were one to fail, the run would end there.
+        let first_len = text
+            .get(payload_start..)
+            .map_or(0, |payload| Self::run_len(payload, is_base64_payload_char));
+        let first_end = payload_start + first_len;
         let mut end = first_end;
         let mut wrap_width: Option<usize> = None;
 
         loop {
-            let rest = &text[end..];
+            let Some(rest) = text.get(end..) else {
+                return end;
+            };
             let Some(gap) = Self::line_terminator_len(rest) else {
                 // The run ended at punctuation, at a space, or at the end of the
                 // string — not at a line break.
                 return end;
             };
-            let segment = Self::run_len(&rest[gap..], is_base64_payload_char);
+            let Some(next_line) = rest.get(gap..) else {
+                return end;
+            };
+            let segment = Self::run_len(next_line, is_base64_payload_char);
             match wrap_width {
                 Some(width) if segment == width => {}
                 Some(_) => return end,
@@ -1739,7 +2065,7 @@ impl AnthropicModelProvider {
             SystemPrompt::Blocks(vec![SystemBlock {
                 block_type: "text".to_string(),
                 text,
-                cache_control: Some(CacheControl::ephemeral_with_ttl(cache_ttl)),
+                cache_control: CacheControl::ephemeral_with_ttl(cache_ttl),
             }])
         });
 
@@ -2184,9 +2510,85 @@ impl AnthropicModelProvider {
         })
     }
 
+    fn incomplete_usage(usage: Option<&AnthropicUsage>) -> Option<TokenUsage> {
+        let usage = usage?;
+        let has_input = usage.input_tokens.is_some()
+            || usage.cache_read_input_tokens.is_some()
+            || usage.cache_creation_input_tokens.is_some();
+        if !has_input && usage.output_tokens.is_none() {
+            return None;
+        }
+        // An overflowing disjoint sum is not a usable input measurement.
+        let input_tokens = if has_input {
+            usage
+                .input_tokens
+                .unwrap_or(0)
+                .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
+                .and_then(|total| total.checked_add(usage.cache_creation_input_tokens.unwrap_or(0)))
+        } else {
+            None
+        };
+        Some(TokenUsage {
+            input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+        })
+    }
+
+    /// Record the response's `input_transformations`. Called where each
+    /// response is read, before the refusal check, so a refused request still
+    /// reports the blocks the API dropped.
+    fn record_response_transformations(response: &NativeChatResponse) {
+        record_input_transformations(
+            response.model.as_deref().unwrap_or("unknown"),
+            &response.input_transformations,
+        );
+    }
+
+    fn check_output_limit(
+        response: &NativeChatResponse,
+        native_thinking: bool,
+    ) -> Result<(), AnthropicIncompleteError> {
+        if response.stop_reason.as_deref() != Some("max_tokens") {
+            return Ok(());
+        }
+        let content = response.content.as_deref();
+        let text = content
+            .unwrap_or_default()
+            .iter()
+            .filter(|block| block.kind == "text")
+            .filter_map(|block| block.text.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = strip_trailing_terminal_markers(&strip_think_tags(&text));
+        let preview = (!text.trim().is_empty()).then_some(text);
+        let no_work = !native_thinking
+            && content.is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .all(|block| block.kind == "text" && block.text.is_some())
+            })
+            && !response
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.iterations.as_ref())
+                .is_some_and(|iterations| !iterations.is_empty());
+        let usage = Self::incomplete_usage(response.usage.as_ref());
+        Err(AnthropicIncompleteError::new(
+            AnthropicIncompleteReason::OutputLimit,
+            usage,
+            preview.is_none() && no_work,
+            preview,
+        ))
+    }
+
     fn parse_native_response(response: NativeChatResponse) -> ProviderChatResponse {
         let stop_reason = response.stop_reason.as_deref().unwrap_or("unknown");
-        let content_block_count = response.content.len();
+        let content = response.content.unwrap_or_default();
+        let content_block_count = content.len();
         let mut content_block_types = Vec::with_capacity(content_block_count);
         let mut text_parts = Vec::new();
         let mut thinking_parts = Vec::new();
@@ -2194,7 +2596,7 @@ impl AnthropicModelProvider {
 
         let usage = Self::normalize_usage(response.usage.as_ref());
 
-        for block in response.content {
+        for block in content {
             let kind = block.kind;
             match kind.as_str() {
                 "text" => {
@@ -2441,6 +2843,8 @@ impl AnthropicModelProvider {
                                 kind: "enabled",
                                 budget_tokens: Some(params.budget_tokens),
                                 display: params.display,
+                                block_binding: None,
+                                implicit: false,
                             },
                             self.max_tokens.max(min_required),
                         )
@@ -2450,14 +2854,57 @@ impl AnthropicModelProvider {
                             kind: "adaptive",
                             budget_tokens: None,
                             display: params.display,
+                            block_binding: self.adaptive_block_binding(model),
+                            implicit: false,
                         },
                         self.max_tokens,
                     ),
                 };
                 (Some(1.0), Some(config), max_tokens)
             }
-            None => (temperature, None, self.max_tokens),
+            None => (
+                temperature,
+                self.implicit_thinking_config(model),
+                self.max_tokens,
+            ),
         }
+    }
+
+    /// For a request with no native thinking to a model with preserved
+    /// thinking: an explicit `adaptive` config, which those models treat the
+    /// same as an omitted one, so the signed blocks they return carry
+    /// `block_binding` when replayed. `None` where this provider or model gets
+    /// no binding.
+    fn implicit_thinking_config(&self, model: &str) -> Option<NativeThinkingConfig> {
+        let block_binding = self.adaptive_block_binding(model)?;
+        Some(NativeThinkingConfig {
+            kind: "adaptive",
+            budget_tokens: None,
+            display: None,
+            block_binding: Some(block_binding),
+            implicit: true,
+        })
+    }
+
+    /// The `thinking.block_binding` object for an adaptive-thinking request
+    /// to `model`, or `None` where this provider leaves the field out or the
+    /// model runs no prefix check.
+    fn adaptive_block_binding(&self, model: &str) -> Option<NativeBlockBinding> {
+        (self.sends_block_binding() && anthropic_has_preserved_thinking(model)).then_some(
+            NativeBlockBinding {
+                prefix_mismatch_behavior: "drop_block",
+            },
+        )
+    }
+
+    /// Send `thinking.block_binding` only to Anthropic's own API: an
+    /// Anthropic-compatible proxy behind a custom `uri` may not accept the beta.
+    fn sends_block_binding(&self) -> bool {
+        #[cfg(test)]
+        if let Some(forced) = self.block_binding_override {
+            return forced;
+        }
+        self.base_url.trim_end_matches('/') == BASE_URL
     }
 
     fn http_client(&self) -> Client {
@@ -2470,16 +2917,14 @@ impl AnthropicModelProvider {
 
     /// Streaming requests have no whole-request deadline. Header acquisition
     /// and buffered error bodies are bounded separately, while successful SSE
-    /// bodies use the shared byte-idle timeout.
-    fn streaming_http_client(&self) -> Result<Client, reqwest::Error> {
-        let builder = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(STREAM_IDLE_TIMEOUT);
-        let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
-            builder,
+    /// bodies use the shared byte-idle timeout via the cached runtime proxy
+    /// client pool.
+    fn streaming_http_client(&self) -> Client {
+        zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
             "model_provider.anthropic",
-        );
-        builder.build()
+            STREAM_IDLE_TIMEOUT.as_secs(),
+            10,
+        )
     }
 
     /// Build a streaming request body from a `NativeChatRequest`.
@@ -2495,6 +2940,8 @@ impl AnthropicModelProvider {
         response: reqwest::Response,
         tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
         requested_model: &str,
+        observation: Option<NativeIncompleteObserver>,
+        native_thinking: bool,
     ) {
         use tokio_util::io::StreamReader;
 
@@ -2502,15 +2949,26 @@ impl AnthropicModelProvider {
             .bytes_stream()
             .map(|result| result.map_err(std::io::Error::other));
         let reader = StreamReader::new(byte_stream);
-        Self::parse_anthropic_sse_from_reader(reader, tx, requested_model).await;
+        Self::read_anthropic_sse(reader, tx, requested_model, observation, native_thinking).await;
     }
 
-    /// Inner loop split out of `parse_anthropic_sse` so unit tests can feed a
-    /// `Cursor<&[u8]>` directly without spinning up a mock HTTP server.
+    #[cfg(test)]
     async fn parse_anthropic_sse_from_reader<R>(
         reader: R,
         tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
         requested_model: &str,
+    ) where
+        R: tokio::io::AsyncBufRead + Unpin,
+    {
+        Self::read_anthropic_sse(reader, tx, requested_model, None, false).await;
+    }
+
+    async fn read_anthropic_sse<R>(
+        reader: R,
+        tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
+        requested_model: &str,
+        observation: Option<NativeIncompleteObserver>,
+        native_thinking: bool,
     ) where
         R: tokio::io::AsyncBufRead + Unpin,
     {
@@ -2537,6 +2995,16 @@ impl AnthropicModelProvider {
         let mut cached_input_tokens: Option<u64> = None;
         let mut cache_creation_input_tokens: Option<u64> = None;
 
+        let mut incomplete_usage = AnthropicUsage::default();
+        let mut incomplete = None;
+        let mut received_opening = false;
+        let mut recovery_veto = native_thinking;
+        let mut cap_evidence = SseCapEvidence::default();
+        let mut received_stop = false;
+        let mut sse_control: Option<SseControl> = None;
+        let mut data_seen = false;
+        let mut declared_stop = false;
+
         // The block summary only feeds the DEBUG `message_stop` event. Avoid
         // per-block String and map allocations when that event is disabled.
         let collect_debug_metadata = ::zeroclaw_log::debug_enabled();
@@ -2549,6 +3017,10 @@ impl AnthropicModelProvider {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(err) => {
+                    if incomplete.is_some() || sse_control.is_some_and(SseControl::is_terminal) {
+                        incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                        break;
+                    }
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -2565,15 +3037,59 @@ impl AnthropicModelProvider {
                     return;
                 }
             };
-            let line = line.trim().to_string();
-            if !line.starts_with("data: ") {
+            let raw_line = line.as_str();
+            let line = raw_line.trim();
+            if raw_line.is_empty() {
+                if cap_evidence.pending_stop {
+                    received_stop = true;
+                    break;
+                }
+                recovery_veto |= cap_evidence.reset_event();
+            } else {
+                let ambiguous_field = cap_evidence.observe_field(raw_line)
+                    || line.starts_with("event:") && !raw_line.starts_with("event:");
+                recovery_veto |= ambiguous_field;
+                if cap_evidence.pending_stop {
+                    // Do not run another line through JSON/usage handling in
+                    // this stop envelope. An extra data/name is decisive; an
+                    // ignored field or comment is not a separator.
+                    if ambiguous_field {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if line.is_empty() || line.starts_with("event:") {
+                if !data_seen && sse_control.is_some_and(SseControl::is_terminal) {
+                    incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                    break;
+                }
+                recovery_veto |= !data_seen && sse_control == Some(SseControl::Start);
+                sse_control = line
+                    .strip_prefix("event:")
+                    .map(|name| SseControl::of(name.trim()));
+                data_seen = false;
                 continue;
             }
-            let json_str = &line["data: ".len()..];
+            let Some(json_str) = line.strip_prefix("data: ") else {
+                // Do not turn a frame the previous parser ignored into refusal/work
+                // admission, or let its contents provide evidence of a clean cap.
+                recovery_veto |= line.starts_with("data:");
+                continue;
+            };
 
             let event: serde_json::Value = match serde_json::from_str(json_str) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(_)
+                    if incomplete.is_some() || sse_control.is_some_and(SseControl::is_terminal) =>
+                {
+                    incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                    break;
+                }
+                Err(_) => {
+                    recovery_veto = true;
+                    continue;
+                }
             };
 
             let event_type = event
@@ -2581,14 +3097,66 @@ impl AnthropicModelProvider {
                 .and_then(|t| t.as_str())
                 .unwrap_or_default();
 
+            let actual_control = SseControl::of(event_type);
+            let trusted_payload = cap_evidence.trusts_payload(raw_line, actual_control, &event);
+            recovery_veto |= !trusted_payload;
+            if let Some(named) = sse_control
+                && (named.is_terminal() || actual_control.is_terminal())
+                && (named != actual_control || data_seen)
+            {
+                incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                break;
+            }
+            if sse_control.is_some_and(|named| {
+                named != actual_control
+                    && (named == SseControl::Start || actual_control == SseControl::Start)
+            }) {
+                recovery_veto = true;
+            }
+            data_seen = true;
+
+            if incomplete.is_some() {
+                match event_type {
+                    "message_stop" => {
+                        if !trusted_payload {
+                            break;
+                        }
+                        cap_evidence.pending_stop = true;
+                        continue;
+                    }
+                    "message_delta" if trusted_payload => {}
+                    "ping" => continue,
+                    "error" => break,
+                    _ => {
+                        // No content from after a terminal declaration can
+                        // become output or enable another physical request.
+                        recovery_veto = true;
+                        continue;
+                    }
+                }
+            }
+            recovery_veto |= cap_evidence.observe_text_block(actual_control, &event);
             match event_type {
                 "message_start" => {
+                    let opening = event.get("message");
+                    recovery_veto |= received_opening
+                        || !opening.is_some_and(|message| {
+                            message.get("id").and_then(|id| id.as_str()).is_some()
+                                && message.get("role").and_then(|role| role.as_str())
+                                    == Some("assistant")
+                                && message
+                                    .get("content")
+                                    .and_then(|blocks| blocks.as_array())
+                                    .is_some_and(Vec::is_empty)
+                        });
+                    received_opening = true;
                     let model = event
                         .get("message")
                         .and_then(|m| m.get("model"))
                         .and_then(|m| m.as_str())
                         .unwrap_or("unknown");
                     let usage = event.get("message").and_then(|m| m.get("usage"));
+                    incomplete_usage.observe_sse(usage);
                     let observed_input = usage
                         .and_then(|u| u.get("input_tokens"))
                         .and_then(|t| t.as_u64());
@@ -2608,8 +3176,24 @@ impl AnthropicModelProvider {
                         cache_creation_input_tokens = Some(v);
                     }
                     ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"model": model, "input_tokens": observed_input, "cached_input_tokens": observed_cached, "cache_creation_input_tokens": observed_cache_create})), "stream: message_start");
+                    if let Some(entries) = event
+                        .get("message")
+                        .and_then(|m| m.get("input_transformations"))
+                        .and_then(|v| v.as_array())
+                    {
+                        record_input_transformations(model, entries);
+                    }
                 }
                 "content_block_start" => {
+                    recovery_veto |= !received_opening
+                        || event
+                            .pointer("/content_block/type")
+                            .and_then(|v| v.as_str())
+                            != Some("text")
+                        // This adapter emits text from deltas, not starts.
+                        // Neither absent nor unprojected text proves emptiness.
+                        || event.pointer("/content_block/text").and_then(|v| v.as_str())
+                            != Some("");
                     if let Some(block) = event.get("content_block") {
                         let block_type = block
                             .get("type")
@@ -2665,6 +3249,13 @@ impl AnthropicModelProvider {
                     }
                 }
                 "content_block_delta" => {
+                    recovery_veto |= !received_opening
+                        || event.pointer("/delta/type").and_then(|v| v.as_str())
+                            != Some("text_delta")
+                        || event
+                            .pointer("/delta/text")
+                            .and_then(|v| v.as_str())
+                            .is_none();
                     if let Some(delta) = event.get("delta") {
                         let delta_type = delta
                             .get("type")
@@ -2743,13 +3334,45 @@ impl AnthropicModelProvider {
                     }
                 }
                 "message_delta" => {
-                    let stop_reason = event
-                        .get("delta")
-                        .and_then(|d| d.get("stop_reason"))
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("none");
-                    if stop_reason != "none" && collect_debug_metadata {
-                        last_stop_reason = Some(stop_reason.to_string());
+                    incomplete_usage.observe_sse(event.get("usage"));
+                    if incomplete == Some(AnthropicIncompleteReason::OutputLimit)
+                        && let Some(observer) = &observation
+                    {
+                        observer.record(Self::incomplete_usage(Some(&incomplete_usage)));
+                    }
+                    let delta = event.get("delta").and_then(serde_json::Value::as_object);
+                    let reason = delta.and_then(|delta| delta.get("stop_reason"));
+                    // A well-formed delta can update usage without declaring another stop.
+                    if delta.is_none()
+                        || reason.is_some_and(|reason| !reason.is_null() && !reason.is_string())
+                    {
+                        recovery_veto = true;
+                        if sse_control == Some(SseControl::Delta) || incomplete.is_some() {
+                            incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                            break;
+                        }
+                    }
+                    let stop_reason = reason.and_then(|s| s.as_str());
+                    if incomplete.is_some() {
+                        recovery_veto |= stop_reason.is_some_and(|reason| reason != "max_tokens");
+                        continue;
+                    }
+                    if stop_reason == Some("max_tokens") {
+                        incomplete = Some(if declared_stop {
+                            AnthropicIncompleteReason::InvalidTerminal
+                        } else {
+                            AnthropicIncompleteReason::OutputLimit
+                        });
+                        if !declared_stop && let Some(observer) = &observation {
+                            observer.record(Self::incomplete_usage(Some(&incomplete_usage)));
+                        }
+                        continue;
+                    }
+                    if let Some(stop_reason) = stop_reason {
+                        declared_stop = true;
+                        if collect_debug_metadata && stop_reason != "none" {
+                            last_stop_reason = Some(stop_reason.to_string());
+                        }
                     }
                     // Anthropic's running-total: each `message_delta`
                     // supersedes the previous one, so we always overwrite.
@@ -2760,7 +3383,7 @@ impl AnthropicModelProvider {
                     if let Some(v) = observed_output {
                         output_tokens = Some(v);
                     }
-                    if stop_reason == "refusal" {
+                    if stop_reason == Some("refusal") {
                         // Carry billed partial tokens on the typed cause. The
                         // recovery owner accounts them once and can skip the
                         // already-refused candidate instead of replaying it.
@@ -2802,20 +3425,7 @@ impl AnthropicModelProvider {
                             .await;
                         return;
                     }
-                    if stop_reason == "max_tokens" {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"output_tokens": observed_output})),
-                            "response truncated: hit max_tokens limit. Increase provider_max_tokens in config."
-                        );
-                    } else {
-                        ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"stop_reason": stop_reason, "output_tokens": observed_output})), "stream: message_delta");
-                    }
+                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"stop_reason": stop_reason.unwrap_or("none"), "output_tokens": observed_output})), "stream: message_delta");
                 }
                 "message_stop" => {
                     // A thinking block still active at message_stop never got
@@ -2892,7 +3502,30 @@ impl AnthropicModelProvider {
             }
         }
 
-        crate::stream_guard::finish_sse_stream(tx, false, "message_stop").await;
+        if !data_seen && sse_control.is_some_and(SseControl::is_terminal) {
+            incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+        }
+        if let Some(reason) = incomplete {
+            let usage = Self::incomplete_usage(Some(&incomplete_usage));
+            if reason == AnthropicIncompleteReason::OutputLimit
+                && let Some(observer) = &observation
+            {
+                observer.record(usage.clone());
+            }
+            let error = AnthropicIncompleteError::new(
+                reason,
+                usage,
+                reason == AnthropicIncompleteReason::OutputLimit
+                    && received_opening
+                    && received_stop
+                    && cap_evidence.text_block.is_none()
+                    && !recovery_veto,
+                None,
+            );
+            let _ = tx.send(Err(Box::new(error).into())).await;
+        } else {
+            crate::stream_guard::finish_sse_stream(tx, false, "message_stop").await;
+        }
     }
 }
 
@@ -3002,7 +3635,9 @@ impl ModelProvider for AnthropicModelProvider {
 
         let chat_response: NativeChatResponse = response.json().await?;
         commit_safeguard_fallback(None);
+        Self::record_response_transformations(&chat_response);
         Self::check_refusal(&chat_response, model)?;
+        Self::check_output_limit(&chat_response, false)?;
         let safeguard_notice = Self::server_fallback_notice(&chat_response, model);
         let parsed = Self::parse_native_response(chat_response);
         let result = Self::require_terminal_text(parsed);
@@ -3108,7 +3743,7 @@ impl ModelProvider for AnthropicModelProvider {
                         "max_tokens": effective_max_tokens,
                         "tools_count": tools_count,
                         "tool_choice": tool_choice.as_ref().and_then(|value| value.get("type")).and_then(|value| value.as_str()),
-                        "thinking_enabled": thinking_config.is_some(),
+                        "thinking_enabled": thinking_config.as_ref().is_some_and(|config| !config.implicit),
                     })),
                 "anthropic provider request prepared"
             );
@@ -3116,11 +3751,19 @@ impl ModelProvider for AnthropicModelProvider {
         // Non-streaming: opt into server-side fallback when configured, unless
         // native thinking is active on this request.
         let fallbacks = self.server_fallbacks_for(model, thinking_config.as_ref());
-        let extra_betas: &[&str] = if fallbacks.is_some() {
-            &[ANTHROPIC_SERVER_FALLBACK_BETA]
+        // A request that opts into server-side fallback keeps its pre-binding
+        // shape: a fallback target need not think by default.
+        let thinking_config = if fallbacks.is_some() {
+            thinking_config.filter(|config| !config.implicit)
         } else {
-            &[]
+            thinking_config
         };
+        let mut extra_betas: Vec<&str> = thinking_binding_betas(thinking_config.as_ref()).to_vec();
+        if fallbacks.is_some() {
+            extra_betas.push(ANTHROPIC_SERVER_FALLBACK_BETA);
+        }
+        let output_config =
+            self.request_output_config(request.thinking_level, model, fallbacks.as_deref());
         let native_request = NativeChatRequest {
             model: model.to_string(),
             max_tokens: effective_max_tokens,
@@ -3132,7 +3775,7 @@ impl ModelProvider for AnthropicModelProvider {
             stream: None,
             thinking: thinking_config,
             fallbacks,
-            output_config: self.output_config(),
+            output_config,
         };
 
         let req = self
@@ -3143,7 +3786,7 @@ impl ModelProvider for AnthropicModelProvider {
             .json(&native_request);
 
         let response = self
-            .apply_auth(req, credential, thinking_display_beta, extra_betas)
+            .apply_auth(req, credential, thinking_display_beta, &extra_betas)
             .send()
             .await?;
         if !response.status().is_success() {
@@ -3157,7 +3800,9 @@ impl ModelProvider for AnthropicModelProvider {
 
         let native_response: NativeChatResponse = response.json().await?;
         commit_safeguard_fallback(None);
+        Self::record_response_transformations(&native_response);
         Self::check_refusal(&native_response, model)?;
+        Self::check_output_limit(&native_response, request.thinking.is_some())?;
         let safeguard_notice = Self::server_fallback_notice(&native_response, model);
         let parsed = Self::parse_native_response(native_response);
         if !parsed.is_semantically_empty_terminal() {
@@ -3230,6 +3875,7 @@ impl ModelProvider for AnthropicModelProvider {
             } else {
                 Some(&tool_specs)
             },
+            thinking_level: None,
             thinking: None,
         };
         self.chat(request, model, temperature).await
@@ -3339,11 +3985,16 @@ impl ModelProvider for AnthropicModelProvider {
 
         let (effective_temperature, thinking_config, effective_max_tokens) =
             self.resolve_thinking(request.thinking, temperature, model);
+        let output_config = self.request_output_config(request.thinking_level, model, None);
         let thinking_display_beta = thinking_config
             .as_ref()
             .is_some_and(|config| config.display.is_some());
+        let thinking_betas = thinking_binding_betas(thinking_config.as_ref());
 
-        if thinking_config.is_some() && !thinking_display_beta {
+        let native_thinking = thinking_config
+            .as_ref()
+            .is_some_and(|config| !config.implicit);
+        if native_thinking && !thinking_display_beta {
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -3371,7 +4022,7 @@ impl ModelProvider for AnthropicModelProvider {
                 // Streaming path (incl. this thinking `stream: None` request):
                 // never opts into server-side fallback.
                 fallbacks: None,
-                output_config: self.output_config(),
+                output_config,
             };
             // Serialize eagerly so the request body is owned and `'static`
             // across the async boundary.
@@ -3398,7 +4049,7 @@ impl ModelProvider for AnthropicModelProvider {
                     req = req.header("x-api-key", &credential);
                 }
                 if let Some(beta_features) =
-                    anthropic_beta_features(is_oauth, thinking_display_beta, &[])
+                    anthropic_beta_features(is_oauth, thinking_display_beta, thinking_betas)
                 {
                     req = req.header("anthropic-beta", beta_features);
                 }
@@ -3429,8 +4080,11 @@ impl ModelProvider for AnthropicModelProvider {
                     .await
                     .map_err(|e| StreamError::ModelProvider(format!("response decode: {e}")))?;
                 commit_safeguard_fallback(None);
+                Self::record_response_transformations(&parsed);
                 Self::check_refusal(&parsed, &requested_model)
                     .map_err(|refusal| StreamError::ModelRefusal(Box::new(refusal)))?;
+                Self::check_output_limit(&parsed, true)
+                    .map_err(|incomplete| StreamError::AnthropicIncomplete(Box::new(incomplete)))?;
                 let safeguard_notice = Self::server_fallback_notice(&parsed, &requested_model);
                 let response = Self::parse_native_response(parsed);
                 if !response.is_semantically_empty_terminal() {
@@ -3485,7 +4139,7 @@ impl ModelProvider for AnthropicModelProvider {
                         "max_tokens": effective_max_tokens,
                         "tools_count": tools_count,
                         "tool_choice": tool_choice.as_ref().and_then(|value| value.get("type")).and_then(|value| value.as_str()),
-                        "thinking_enabled": thinking_config.is_some(),
+                        "thinking_enabled": thinking_config.as_ref().is_some_and(|config| !config.implicit),
                         "thinking_display_beta": thinking_display_beta,
                     })),
                 "anthropic streaming provider request prepared"
@@ -3503,7 +4157,7 @@ impl ModelProvider for AnthropicModelProvider {
             thinking: thinking_config,
             // Streaming never opts into server-side fallback.
             fallbacks: None,
-            output_config: self.output_config(),
+            output_config,
         };
 
         let body = match Self::build_streaming_request(&native_request) {
@@ -3513,35 +4167,14 @@ impl ModelProvider for AnthropicModelProvider {
                     .boxed();
             }
         };
-        let client = match self.streaming_http_client() {
-            Ok(client) => client,
-            Err(error) => {
-                let message = format!(
-                    "Failed to build Anthropic streaming client: {}",
-                    super::format_error_chain(&error)
-                );
-                return stream::once(async move { Err(StreamError::Http(message)) }).boxed();
-            }
-        };
+        let client = self.streaming_http_client();
         let url = format!("{}/v1/messages", self.base_url);
         let is_oauth = Self::is_setup_token(&credential);
         let phase_timeout = std::time::Duration::from_secs(self.timeout_secs);
         let requested_model = model.to_string();
+        let native_thinking = request.thinking.is_some();
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(64);
-
-        ::zeroclaw_log::record!(
-            DEBUG,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Spawn)
-                .with_category(::zeroclaw_log::EventCategory::Provider)
-                .with_attrs(::serde_json::json!({
-                    "idle_timeout_secs": STREAM_IDLE_TIMEOUT.as_secs(),
-                    "channel_capacity": 64,
-                })),
-            "stream: spawning detached Anthropic SSE parser task"
-        );
-
-        let parser_handle = ::zeroclaw_spawn::spawn!(async move {
+        let parse = move |observation, tx: tokio::sync::mpsc::Sender<_>| async move {
             let mut req = client
                 .post(&url)
                 .header("anthropic-version", "2023-06-01")
@@ -3556,7 +4189,7 @@ impl ModelProvider for AnthropicModelProvider {
                 req = req.header("x-api-key", &credential);
             }
             if let Some(beta_features) =
-                anthropic_beta_features(is_oauth, thinking_display_beta, &[])
+                anthropic_beta_features(is_oauth, thinking_display_beta, thinking_betas)
             {
                 req = req.header("anthropic-beta", beta_features);
             }
@@ -3607,17 +4240,29 @@ impl ModelProvider for AnthropicModelProvider {
                 return;
             }
 
-            Self::parse_anthropic_sse(response, &tx, &requested_model).await;
-        });
+            Self::parse_anthropic_sse(
+                response,
+                &tx,
+                &requested_model,
+                observation,
+                native_thinking,
+            )
+            .await;
+        };
 
-        // The guard travels inside the unfold state so it is dropped at the
-        // exact moment the consumer drops the stream — turning a turn cancel
-        // (or normal completion) into an immediate parser-task abort instead
-        // of a leaked socket that lingers until STREAM_IDLE_TIMEOUT.
-        let guard = AbortOnDrop::new(parser_handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
+        // Bind the observer while the exact physical attempt is on the poll
+        // stack. The detached reader can then record a limit before yielding
+        // its terminal event, even if the consumer never polls that event.
+        stream::once(async move {
+            let observation = NativeIncompleteObserver::current();
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            let handle = ::zeroclaw_spawn::spawn!(parse(observation, tx));
+            let guard = AbortOnDrop::new(handle.abort_handle());
+            stream::unfold((rx, guard), |(mut rx, guard)| async move {
+                rx.recv().await.map(|event| (event, (rx, guard)))
+            })
         })
+        .flatten()
         .boxed()
     }
 }
@@ -4203,6 +4848,7 @@ data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\"
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "claude-haiku-4-5",
@@ -4384,6 +5030,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = p.chat(request, "claude-sonnet-4-5", Some(0.7)).await;
@@ -4401,6 +5048,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream = p.stream_chat(
@@ -4766,21 +5414,26 @@ data: {\"type\":\"message_stop\"}\n\n";
             budget_tokens: 10_000,
             display: None,
         };
-        for model in [
-            "claude-opus-5-5",
-            "claude-fable-5-2-fast",
-            "anthropic.claude-opus-4-7-v1:0",
-            "claude-sonnet-5",
-            "claude-sonnet-5-5",
-            "claude-haiku-5-5",
+        let bound = serde_json::json!({
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+        });
+        let plain = serde_json::json!({"type": "adaptive"});
+        for (model, expected) in [
+            ("claude-opus-5-5", &bound),
+            ("claude-fable-5-2-fast", &bound),
+            ("anthropic.claude-opus-4-7-v1:0", &plain),
+            ("claude-sonnet-5", &plain),
+            ("claude-sonnet-5-5", &bound),
+            ("claude-haiku-5-5", &bound),
         ] {
             let (temp, config, max_tokens) =
                 provider.resolve_thinking(Some(params), Some(0.7_f64), model);
             let config = config.unwrap_or_else(|| panic!("thinking config for {model}"));
             assert_eq!(
-                serde_json::to_value(&config).unwrap(),
-                serde_json::json!({"type": "adaptive"}),
-                "{model} must emit adaptive with no budget"
+                &serde_json::to_value(&config).unwrap(),
+                expected,
+                "{model} must emit adaptive with no budget, and drop_block only with preserved thinking"
             );
             assert_eq!(temp, Some(1.0), "{model}");
             assert_eq!(max_tokens, provider.max_tokens, "{model}");
@@ -4898,20 +5551,27 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     /// D5 pin: the default (5m) lifetime serializes byte-identically to the
-    /// pre-TTL wire, and only the 1h lifetime adds the `ttl` field.
+    /// pre-TTL wire, only the 1h lifetime adds the `ttl` field, and `off`
+    /// produces no marker at all.
     #[test]
     fn cache_control_ttl_serialization_pinned() {
-        let five_minutes = CacheControl::ephemeral_with_ttl(CacheTtl::FiveMinutes);
+        let five_minutes =
+            CacheControl::ephemeral_with_ttl(CacheTtl::FiveMinutes).expect("5m produces a marker");
         assert_eq!(
             serde_json::to_string(&five_minutes).unwrap(),
             r#"{"type":"ephemeral"}"#,
             "5m must serialize exactly like the pre-TTL default marker"
         );
-        let one_hour = CacheControl::ephemeral_with_ttl(CacheTtl::OneHour);
+        let one_hour =
+            CacheControl::ephemeral_with_ttl(CacheTtl::OneHour).expect("1h produces a marker");
         assert_eq!(
             serde_json::to_string(&one_hour).unwrap(),
             r#"{"type":"ephemeral","ttl":"1h"}"#,
             "1h must emit exactly one added field, in declaration order"
+        );
+        assert!(
+            CacheControl::ephemeral_with_ttl(CacheTtl::Off).is_none(),
+            "off must place no breakpoint at all"
         );
     }
 
@@ -5084,6 +5744,27 @@ data: {\"type\":\"message_stop\"}\n\n";
                 serde_json::to_string(control).unwrap(),
                 r#"{"type":"ephemeral"}"#,
                 "default markers serialize byte-identically to the pre-TTL wire"
+            );
+        }
+
+        // off: no breakpoint anywhere — not the system block, not the last
+        // tool definition, not the rolling last message.
+        let off = run_request(CacheTtl::Off).await;
+        assert!(
+            !off.to_string().contains("cache_control"),
+            "off must emit no cache_control key anywhere: {off}"
+        );
+        let mut controls = Vec::new();
+        collect_cache_controls(&off, &mut controls);
+        assert!(controls.is_empty(), "off must place zero markers: {off}");
+        for site in ["system", "tools", "messages"] {
+            assert!(
+                off.get(site).is_some(),
+                "request body must carry the {site} key: {off}"
+            );
+            assert!(
+                !off[site].to_string().contains("cache_control"),
+                "off must leave the {site} breakpoint site unmarked: {off}"
             );
         }
     }
@@ -5847,6 +6528,56 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(native_msgs[0].role, "user");
         assert_eq!(native_msgs[1].role, "assistant");
         assert_eq!(native_msgs[2].role, "user");
+    }
+
+    #[test]
+    fn convert_messages_leaves_out_thinking_that_has_no_signature() {
+        // A stream cut off by max_tokens mid-thinking stores the text with an
+        // empty signature; reasoning from another provider has none at all.
+        let reasoning = [
+            r#"{"thinking":"cut off","signature":""}"#,
+            r#"{"thinking":"from elsewhere"}"#,
+            r#"{"thinking":"kept","signature":"sig_ok"}"#,
+        ]
+        .join("\n");
+        let envelope = serde_json::json!({
+            "content": "",
+            "tool_calls": [{"id": "toolu_1", "name": "shell", "arguments": "{}"}],
+            "reasoning_content": reasoning,
+        })
+        .to_string();
+        let messages = vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(envelope),
+            ChatMessage::tool(
+                serde_json::json!({"content": "done", "tool_call_id": "toolu_1"}).to_string(),
+            ),
+        ];
+        let (_, native_msgs) =
+            AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
+        let assistant = native_msgs
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message survives conversion");
+        let thinking: Vec<_> = assistant
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                NativeContentOut::Thinking {
+                    thinking,
+                    signature,
+                } => Some((thinking.as_str(), signature.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, [("kept", Some("sig_ok"))]);
+        assert!(
+            assistant
+                .content
+                .iter()
+                .any(|block| matches!(block, NativeContentOut::ToolUse { .. })),
+            "the tool call itself is still replayed"
+        );
     }
 
     // The seam sanitizer rewrites an assistant tool-call envelope
@@ -9463,6 +10194,162 @@ data: {\"type\":\"message_stop\"}\n\n";
         (addr, captured, handle)
     }
 
+    fn composition_sibling_schemas() -> (serde_json::Value, serde_json::Value) {
+        let input = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["direct", "keyed", "named"],
+                    "description": "Connection mode"
+                },
+                "target": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": null
+                },
+                "target_alias": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": null
+                },
+                "key_path": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "default": null
+                },
+                "port": {
+                    "anyOf": [
+                        {"type": "integer", "minimum": 1, "maximum": 65535},
+                        {"type": "null"}
+                    ],
+                    "default": null
+                }
+            },
+            "required": ["mode"],
+            "allOf": [
+                {
+                    "if": {"properties": {"mode": {"const": "named"}}, "required": ["mode"]},
+                    "then": {"required": ["target_alias"]}
+                },
+                {
+                    "if": {"properties": {"mode": {"const": "keyed"}}, "required": ["mode"]},
+                    "then": {"required": ["key_path"]}
+                }
+            ],
+            "anyOf": [
+                {
+                    "properties": {"target_alias": {"type": "string", "minLength": 1}},
+                    "required": ["target_alias"]
+                },
+                {
+                    "properties": {"target": {"type": "string", "minLength": 1}},
+                    "required": ["target"]
+                }
+            ]
+        });
+        let expected = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["direct", "keyed", "named"],
+                    "description": "Connection mode"
+                },
+                "target": {"type": "string", "default": null},
+                "target_alias": {"type": "string", "default": null},
+                "key_path": {"type": "string", "default": null},
+                "port": {
+                    "type": "integer", "minimum": 1, "maximum": 65535, "default": null
+                }
+            },
+            "required": ["mode"],
+            "allOf": [
+                {
+                    "if": {"properties": {"mode": {"enum": ["named"]}}, "required": ["mode"]},
+                    "then": {"required": ["target_alias"]}
+                },
+                {
+                    "if": {"properties": {"mode": {"enum": ["keyed"]}}, "required": ["mode"]},
+                    "then": {"required": ["key_path"]}
+                }
+            ],
+            "anyOf": [
+                {
+                    "properties": {"target_alias": {"type": "string", "minLength": 1}},
+                    "required": ["target_alias"]
+                },
+                {
+                    "properties": {"target": {"type": "string", "minLength": 1}},
+                    "required": ["target"]
+                }
+            ]
+        });
+        (input, expected)
+    }
+
+    #[tokio::test]
+    async fn chat_serializes_composition_sibling_schema() {
+        let (addr, captured, server) = spawn_capturing_server().await;
+        let provider = refusal_test_provider(addr);
+        let (schema, expected) = composition_sibling_schemas();
+        let tools = vec![ToolSpec::new("select_target", "Select a target", schema)];
+        let messages = vec![ChatMessage::user("Select a target")];
+
+        let result = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: Some(&tools),
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "test-model",
+                None,
+            )
+            .await;
+        server.abort();
+        assert!(result.is_ok(), "chat failed: {:?}", result.err());
+
+        let (_, body) = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("no chat request captured");
+        assert_eq!(body["tools"][0]["name"], "select_target");
+        assert_eq!(body["tools"][0]["input_schema"], expected);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_serializes_composition_sibling_schema() {
+        let (addr, captured, server) = spawn_capturing_server().await;
+        let provider = refusal_test_provider(addr);
+        let (schema, expected) = composition_sibling_schemas();
+        let tools = vec![ToolSpec::new("select_target", "Select a target", schema)];
+        let messages = vec![ChatMessage::user("Select a target")];
+
+        let stream = provider.stream_chat(
+            ProviderChatRequest {
+                messages: &messages,
+                tools: Some(&tools),
+                thinking_level: None,
+                thinking: None,
+            },
+            "test-model",
+            None,
+            StreamOptions::new(true),
+        );
+        // This JSON-only server proves the outgoing request body, not SSE success.
+        let _events: Vec<StreamResult<StreamEvent>> = stream.collect().await;
+        server.abort();
+
+        let (_, body) = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("no streaming request captured");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["tools"][0]["name"], "select_target");
+        assert_eq!(body["tools"][0]["input_schema"], expected);
+    }
+
     /// True when any `anthropic-beta` header line carries the server-side
     /// fallback opt-in beta.
     fn carries_server_fallback_beta(headers: &axum::http::HeaderMap) -> bool {
@@ -9479,6 +10366,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let provider = AnthropicModelProvider::builder("test")
@@ -9741,6 +10629,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: messages.as_slice(),
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             };
             let stream =
@@ -9776,6 +10665,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let request = ProviderChatRequest {
                 messages: messages.as_slice(),
                 tools: None,
+                thinking_level: None,
                 thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                     budget_tokens: 1024,
                     display: None,
@@ -9819,6 +10709,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                 budget_tokens: 1024,
                 display: None,
@@ -9861,6 +10752,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let _ = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -9896,6 +10788,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", Some(0.7)).await;
@@ -9922,6 +10815,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -9953,6 +10847,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = provider.chat(request, "claude-sonnet-4-6", None).await;
@@ -10075,6 +10970,597 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[tokio::test]
+    async fn native_output_limit_json_is_not_a_completed_answer() {
+        let messages = [ChatMessage::user("hello")];
+        for stop_reason in ["end_turn", "max_tokens"] {
+            let (addr, server) = spawn_messages_server(serde_json::json!({
+                "content": [{"type": "text", "text": "Unfinished sentence"}],
+                "stop_reason": stop_reason,
+                "usage": {"input_tokens": 6, "cache_read_input_tokens": 4,
+                          "cache_creation_input_tokens": 2, "output_tokens": 3},
+            }))
+            .await;
+            let _server = AbortOnDrop::new(server.abort_handle());
+            let provider = refusal_test_provider(addr);
+            let model = "claude-sonnet-4-6";
+            let request = ProviderChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
+                    budget_tokens: 10_000,
+                    display: None,
+                }),
+                thinking_level: None,
+            };
+            let text = provider.chat_with_system(None, "hello", model, None).await;
+            let chat = provider.chat(request, model, None).await;
+            let stream: Vec<_> = provider
+                .stream_chat(request, model, None, StreamOptions::new(true))
+                .collect()
+                .await;
+            if stop_reason == "end_turn" {
+                assert_eq!(text.unwrap(), "Unfinished sentence");
+                assert_eq!(chat.unwrap().text.as_deref(), Some("Unfinished sentence"));
+                assert!(matches!(stream.last(), Some(Ok(StreamEvent::Final))));
+            } else {
+                let text = text.expect_err("string projection must reject a limit");
+                let chat = chat.expect_err("structured projection must reject a limit");
+                let [Err(StreamError::AnthropicIncomplete(stream_error))] = stream.as_slice()
+                else {
+                    panic!("synthetic stream must contain only the typed error: {stream:?}");
+                };
+                let wrapped =
+                    anyhow::Error::new(StreamError::AnthropicIncomplete(stream_error.clone()))
+                        .context("caller response wrapper");
+                assert!(crate::anthropic_incomplete_from_error(&wrapped).is_some());
+                for error in [
+                    text.downcast_ref::<AnthropicIncompleteError>().unwrap(),
+                    chat.downcast_ref::<AnthropicIncompleteError>().unwrap(),
+                    stream_error.as_ref(),
+                ] {
+                    assert_eq!(error.reason, AnthropicIncompleteReason::OutputLimit);
+                    assert_eq!(error.buffered_text(), Some("Unfinished sentence"));
+                    assert!(!error.recovery_eligible);
+                    assert!(!format!("{error:?} {error}").contains("Unfinished sentence"));
+                    let usage = error.usage.as_ref().unwrap();
+                    assert_eq!(usage.input_tokens, Some(12));
+                    assert_eq!(usage.output_tokens, Some(3));
+                    assert_eq!(usage.cached_input_tokens, Some(4));
+                    assert_eq!(usage.cache_creation_input_tokens, Some(2));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_json_is_retained_for_abandoned_dispatch() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+
+        let (addr, server) = spawn_messages_server(serde_json::json!({
+            "content": [{"type": "text", "text": "Unfinished sentence"}],
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 6, "cache_read_input_tokens": 4,
+                      "cache_creation_input_tokens": 2, "output_tokens": 3},
+        }))
+        .await;
+        let _server = AbortOnDrop::new(server.abort_handle());
+        let provider = refusal_test_provider(addr);
+        let dispatch = ProviderDispatch::from_ref(&provider);
+        let model = "claude-sonnet-4-6";
+        let messages = [ChatMessage::user("hello")];
+
+        for structured in [false, true] {
+            let scope = AccountedChatScope::new();
+            let error = scope
+                .scope(async {
+                    if structured {
+                        dispatch
+                            .chat(
+                                ProviderChatRequest {
+                                    messages: &messages,
+                                    tools: None,
+                                    thinking: None,
+                                    thinking_level: None,
+                                },
+                                model,
+                                None,
+                            )
+                            .await
+                            .expect_err("structured response was capped")
+                    } else {
+                        dispatch
+                            .chat_with_system(None, "hello", model, None)
+                            .await
+                            .expect_err("string response was capped")
+                    }
+                })
+                .await;
+            let cap = crate::anthropic_incomplete_from_error(&error).expect("typed cap error");
+            assert_eq!(cap.reason, AnthropicIncompleteReason::OutputLimit);
+
+            // The caller has not taken the ordinary call report.
+            let abandoned = scope.take_abandoned_anthropic_incomplete();
+            let [attempt] = abandoned.as_slice() else {
+                panic!("expected exactly one retained cap attempt: {abandoned:?}");
+            };
+            assert_eq!(attempt.model(), model);
+            assert!(matches!(
+                attempt.outcome(),
+                AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(12) && usage.output_tokens == Some(3)
+                    && usage.cached_input_tokens == Some(4)
+                    && usage.cache_creation_input_tokens == Some(2)
+            ));
+            assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_sse_is_not_a_completed_answer() {
+        const OPEN: &str = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",",
+            "\"model\":\"test-model\",\"content\":[],\"stop_reason\":null,",
+            "\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":4,",
+            "\"cache_creation_input_tokens\":2,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,",
+            "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,",
+            "\"delta\":{\"type\":\"text_delta\",\"text\":\"Unfinished sentence\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        const CLEAN: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n";
+        const LIMIT: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n";
+        const MASKED: &str =
+            "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n";
+        const USAGE_ONLY: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":2}}\n\n";
+        const LATE_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":7}}\n\n";
+        const NULL_REASON: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":3}}\n\n";
+        const NO_DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\"}\n\n";
+        const BAD_DELTA: &str =
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":null}\n\n";
+        const BAD_REASON: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":42}}\n\n";
+        const NO_DATA: &str = "event: message_delta\n\n";
+        const BAD_DATA: &str = "event: message_delta\ndata: {\n\n";
+        const LATE_TOOL: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"input\":{}}}\n\n";
+        use AnthropicIncompleteReason::{InvalidTerminal, OutputLimit};
+        for (expected, frames, stop, expected_output) in [
+            (None, vec![CLEAN], STOP, 3),
+            (None, vec![USAGE_ONLY, CLEAN], STOP, 3),
+            (None, vec![CLEAN, LATE_USAGE], STOP, 7),
+            (None, vec![CLEAN, NULL_REASON], STOP, 3),
+            (Some((OutputLimit, true)), vec![LIMIT], STOP, 3),
+            (Some((OutputLimit, true)), vec![USAGE_ONLY, LIMIT], STOP, 3),
+            (Some((OutputLimit, true)), vec![LIMIT, LATE_USAGE], STOP, 7),
+            (Some((OutputLimit, true)), vec![LIMIT, NULL_REASON], STOP, 3),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, NO_DELTA],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, BAD_DELTA],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, BAD_REASON],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, NO_DATA],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, BAD_DATA],
+                STOP,
+                3,
+            ),
+            (Some((InvalidTerminal, false)), vec![CLEAN, MASKED], STOP, 3),
+            (Some((InvalidTerminal, false)), vec![CLEAN, LIMIT], STOP, 3),
+            (Some((OutputLimit, false)), vec![LIMIT, LATE_TOOL], STOP, 3),
+            (Some((OutputLimit, false)), vec![LIMIT, MASKED], STOP, 3),
+            (Some((OutputLimit, false)), vec![LIMIT], "", 3),
+        ] {
+            let body = [OPEN, &frames.concat(), stop].concat();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            AnthropicModelProvider::parse_anthropic_sse_from_reader(
+                body.as_bytes(),
+                &tx,
+                "test-model",
+            )
+            .await;
+            drop(tx);
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            assert!(events.iter().any(|event| matches!(event,
+                Ok(StreamEvent::TextDelta(chunk)) if chunk.delta == "Unfinished sentence")));
+            assert_eq!(
+                events.len(),
+                if expected.is_some() { 2 } else { 3 },
+                "{events:?}"
+            );
+            match (expected, events.last()) {
+                (None, Some(Ok(StreamEvent::Final))) => {
+                    assert!(
+                        matches!(
+                            &events[1],
+                            Ok(StreamEvent::Usage(usage)) if usage.output_tokens == Some(expected_output)
+                        ),
+                        "{events:?}"
+                    );
+                }
+                (Some((reason, eligible)), Some(Err(StreamError::AnthropicIncomplete(error)))) => {
+                    assert_eq!(error.reason, reason);
+                    assert_eq!(error.recovery_eligible, eligible);
+                    let usage = error.usage.as_ref().unwrap();
+                    assert_eq!(usage.input_tokens, Some(12));
+                    assert_eq!(usage.output_tokens, Some(expected_output));
+                    assert_eq!(usage.cached_input_tokens, Some(4));
+                    assert_eq!(usage.cache_creation_input_tokens, Some(2));
+                }
+                other => panic!("unexpected terminal event: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn native_output_limit_requires_content_evidence_and_priceable_usage() {
+        let missing: NativeChatResponse =
+            serde_json::from_str(r#"{"stop_reason":"max_tokens"}"#).unwrap();
+        let empty: NativeChatResponse =
+            serde_json::from_str(r#"{"stop_reason":"max_tokens","content":[]}"#).unwrap();
+        assert!(
+            !AnthropicModelProvider::check_output_limit(&missing, false)
+                .unwrap_err()
+                .recovery_eligible
+        );
+        assert!(
+            AnthropicModelProvider::check_output_limit(&empty, false)
+                .unwrap_err()
+                .recovery_eligible
+        );
+        assert!(
+            serde_json::from_str::<NativeChatResponse>(
+                r#"{"stop_reason":"max_tokens","content":null}"#
+            )
+            .is_err()
+        );
+        // The established strict decoder still rejects a malformed usage
+        // value before interpretation; independent JSON repair is out of scope.
+        assert!(
+            serde_json::from_str::<NativeChatResponse>(
+                r#"{"stop_reason":"max_tokens","content":[],"usage":{"output_tokens":-1}}"#
+            )
+            .is_err()
+        );
+
+        let response: NativeChatResponse = serde_json::from_value(serde_json::json!({
+            "stop_reason": "max_tokens", "content": [],
+            "usage": {"input_tokens": u64::MAX, "cache_read_input_tokens": 1, "output_tokens": 0}
+        }))
+        .unwrap();
+        let error = AnthropicModelProvider::check_output_limit(&response, false).unwrap_err();
+        let usage = error.output_limit_usage().unwrap();
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.output_tokens, Some(0));
+        assert_eq!(usage.cached_input_tokens, Some(1));
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_waits_for_the_stop_event_boundary() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        const HEAD: &str = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":4,\"cache_creation_input_tokens\":2}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        );
+        const STOP: &str = "data: {\"type\":\"message_stop\"}\n";
+        for (label, name, suffix, crlf, eof, eligible) in [
+            (
+                "named open",
+                "event: message_stop\n",
+                "\n",
+                false,
+                false,
+                true,
+            ),
+            ("unnamed CRLF", "", ": keepalive\n \n\n", true, false, true),
+            (
+                "duplicate",
+                "event: message_stop\n",
+                STOP,
+                false,
+                false,
+                false,
+            ),
+            ("bare data", "", "data\n\n", false, false, false),
+            ("empty data", "", "data:\n\n", false, false, false),
+            ("compact data", "", "data:{}\n\n", false, false, false),
+            ("later frame", "", "\ndata: {}\n\n", false, false, true),
+            (
+                "whitespace before data",
+                "",
+                " \ndata: {}\n\n",
+                false,
+                false,
+                false,
+            ),
+            (
+                "second name before data",
+                "event: message_stop\n",
+                "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                false,
+                false,
+                false,
+            ),
+            ("EOF", "event: message_stop\n", "", false, true, false),
+        ] {
+            let encode = |s: &str| {
+                if crlf {
+                    s.replace('\n', "\r\n")
+                } else {
+                    s.to_owned()
+                }
+            };
+            let (writer, reader) = tokio::io::duplex(4096);
+            let mut writer = Some(writer);
+            writer
+                .as_mut()
+                .unwrap()
+                .write_all(encode(&[HEAD, name, STOP].concat()).as_bytes())
+                .await
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let mut parse = Box::pin(AnthropicModelProvider::parse_anthropic_sse_from_reader(
+                BufReader::new(reader),
+                &tx,
+                "model-a",
+            ));
+            assert!(
+                poll_fn(|cx| Poll::Ready(parse.as_mut().poll(cx).is_pending())).await,
+                "{label}"
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            writer
+                .as_mut()
+                .unwrap()
+                .write_all(encode(suffix).as_bytes())
+                .await
+                .unwrap();
+            if eof {
+                drop(writer.take());
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(1), parse)
+                .await
+                .expect(label);
+            // The positive controls must settle while the transport is still open.
+            drop(writer);
+            drop(tx);
+            let Some(Err(StreamError::AnthropicIncomplete(error))) = rx.recv().await else {
+                panic!("{label}: expected only the retained cap");
+            };
+            assert_eq!(
+                error.reason,
+                AnthropicIncompleteReason::OutputLimit,
+                "{label}"
+            );
+            assert_eq!(error.recovery_eligible, eligible, "{label}");
+            let usage = error.output_limit_usage().unwrap();
+            assert_eq!(
+                (
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                    usage.cache_creation_input_tokens
+                ),
+                (Some(12), Some(3), Some(4), Some(2)),
+                "{label}",
+            );
+            assert!(rx.recv().await.is_none(), "{label}");
+        }
+
+        let wire = [HEAD, STOP].concat();
+        let transport = futures_util::stream::iter([
+            Ok(wire.as_bytes()),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        AnthropicModelProvider::parse_anthropic_sse_from_reader(
+            tokio_util::io::StreamReader::new(transport),
+            &tx,
+            "model-a",
+        )
+        .await;
+        drop(tx);
+        let Some(Err(StreamError::AnthropicIncomplete(error))) = rx.recv().await else {
+            panic!("reader failure: expected only the retained cap");
+        };
+        assert_eq!(error.reason, AnthropicIncompleteReason::OutputLimit);
+        assert!(!error.recovery_eligible);
+        let usage = error.output_limit_usage().unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cached_input_tokens,
+                usage.cache_creation_input_tokens
+            ),
+            (Some(12), Some(3), Some(4), Some(2)),
+        );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_later_bad_reason_does_not_erase_cumulative_usage() {
+        use crate::dispatch::accounting::AttemptLease;
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome};
+
+        let scope = AccountedChatScope::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let frames = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":4,\"cache_creation_input_tokens\":2}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":42},\"usage\":{\"output_tokens\":7}}\n\n",
+        );
+        scope
+            .scope(async {
+                let lease =
+                    AttemptLease::begin("anthropic.primary".into(), "model-a".into()).unwrap();
+                let observer = lease.poll_scope(NativeIncompleteObserver::current).unwrap();
+                AnthropicModelProvider::read_anthropic_sse(
+                    frames.as_bytes(),
+                    &tx,
+                    "model-a",
+                    Some(observer),
+                    false,
+                )
+                .await;
+            })
+            .await;
+        drop(tx);
+        let Some(Err(StreamError::AnthropicIncomplete(error))) = rx.recv().await else {
+            panic!("expected the retained cap, with no successful events");
+        };
+        assert_eq!(error.reason, AnthropicIncompleteReason::OutputLimit);
+        assert!(!error.recovery_eligible);
+        assert_eq!(error.output_limit_usage().unwrap().output_tokens, Some(7));
+        assert!(rx.recv().await.is_none());
+        let report = scope.take_abandoned_anthropic_incomplete();
+        assert!(matches!(
+            report.as_slice(),
+            [attempt] if matches!(attempt.outcome(),
+                AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(12) && usage.output_tokens == Some(7)
+                    && usage.cached_input_tokens == Some(4)
+                    && usage.cache_creation_input_tokens == Some(2))
+        ));
+        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_keeps_compact_data_out_of_refusal_admission() {
+        let spaced = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":8}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":null}},\"usage\":{\"output_tokens\":0}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        for (body, expect_refusal) in [
+            (spaced.to_owned(), true),
+            (spaced.replace("data: ", "data:"), false),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            AnthropicModelProvider::parse_anthropic_sse_from_reader(body.as_bytes(), &tx, "m")
+                .await;
+            drop(tx);
+            let mut saw_refusal = false;
+            while let Some(event) = rx.recv().await {
+                saw_refusal |= matches!(event, Err(StreamError::ModelRefusal(_)));
+                assert!(expect_refusal || !matches!(event, Ok(StreamEvent::Usage(_))));
+            }
+            assert_eq!(saw_refusal, expect_refusal);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_is_observed_on_exact_attempt_before_delivery() {
+        use crate::dispatch::accounting::AttemptLease;
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome};
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        for (usage, input) in [
+            (
+                r#""input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1"#,
+                Some(12),
+            ),
+            (r#""output_tokens":1"#, None),
+            (
+                r#""input_tokens":18446744073709551615,"cache_read_input_tokens":1"#,
+                None,
+            ),
+        ] {
+            let scope = AccountedChatScope::new();
+            scope.scope(async {
+                let first = AttemptLease::begin("anthropic.primary".into(), "model-a".into()).unwrap();
+                let observer = first.poll_scope(NativeIncompleteObserver::current).unwrap();
+                let other = AttemptLease::begin("other.provider".into(), "model-b".into()).unwrap();
+                let (mut writer, reader) = tokio::io::duplex(4096);
+                let frames = format!(
+                    "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{{{usage}}}}}}}\n\n{}",
+                    concat!(
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":0}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n",
+                    ),
+                );
+                writer.write_all(frames.as_bytes()).await.unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                let mut parser = Box::pin(AnthropicModelProvider::read_anthropic_sse(
+                    BufReader::new(reader), &tx, "model-a", Some(observer), false,
+                ));
+                // The cap is observed and the stop data has arrived, but the
+                // envelope is still open. No event has reached a consumer.
+                let awaiting_stop = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(parser.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(awaiting_stop);
+                assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+                drop(parser);
+                drop(first);
+                drop(other);
+            }).await;
+
+            let report = scope.take_abandoned_anthropic_incomplete();
+            let [attempt] = report.as_slice() else {
+                panic!("only the native attempt was observed: {report:?}");
+            };
+            assert_eq!(
+                (attempt.provider_ref(), attempt.model()),
+                ("anthropic.primary", "model-a")
+            );
+            match (input, attempt.outcome()) {
+                (
+                    Some(input),
+                    AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage),
+                    },
+                ) => {
+                    assert_eq!(usage.input_tokens, Some(input));
+                    assert_eq!(usage.output_tokens, Some(0));
+                    assert_eq!(usage.cached_input_tokens, Some(4));
+                    assert_eq!(usage.cache_creation_input_tokens, Some(2));
+                }
+                (None, AttemptUsageOutcome::Invalid { observed, .. }) => {
+                    assert_eq!(observed.input_tokens, None);
+                    assert_eq!(observed.output_tokens, Some(0));
+                }
+                other => panic!("unexpected measurement: {other:?}"),
+            }
+            assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn chat_with_system_detects_refusal() {
         let body = serde_json::json!({
             "content": [],
@@ -10116,6 +11602,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
                 budget_tokens: 10_000,
                 display: None,
@@ -10407,6 +11894,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -10446,6 +11934,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -10504,6 +11993,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let request = ProviderChatRequest {
             messages: messages.as_slice(),
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream =
@@ -10548,6 +12038,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     ProviderChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "claude-sonnet-4-6",
@@ -10574,6 +12065,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                         ProviderChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "claude-sonnet-4-6",
@@ -10747,6 +12239,8 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                 kind: "enabled",
                 budget_tokens: Some(1_024),
                 display: Some(ThinkingDisplay::Updates),
+                block_binding: None,
+                implicit: false,
             }),
             fallbacks: None,
             output_config: None,
@@ -10760,6 +12254,8 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                 kind: "enabled",
                 budget_tokens: Some(1_024),
                 display: None,
+                block_binding: None,
+                implicit: false,
             }),
             ..request
         };
@@ -11011,6 +12507,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             ProviderChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: Some(NativeThinkingParams {
                     budget_tokens: 2_048,
                     display: Some(ThinkingDisplay::Updates),
@@ -11073,6 +12570,8 @@ data: {\"type\":\"message_stop\"}\n\n";
                 kind: "adaptive",
                 budget_tokens: None,
                 display: Some(ThinkingDisplay::Updates),
+                block_binding: None,
+                implicit: false,
             }),
             fallbacks: None,
             output_config: None,
@@ -11242,6 +12741,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 crate::traits::ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "claude-test",
@@ -11405,6 +12905,697 @@ data: {\"type\":\"message_stop\"}\n\n";
             changed,
             vec![0, 2, 4],
             "the fifth image must rewrite only the three oldest image messages"
+        );
+    }
+
+    // ----- thinking.block_binding (drop_block) -------------------------
+
+    fn adaptive_thinking_params(
+        display: Option<ThinkingDisplay>,
+    ) -> zeroclaw_api::model_provider::NativeThinkingParams {
+        zeroclaw_api::model_provider::NativeThinkingParams {
+            budget_tokens: 1_024,
+            display,
+        }
+    }
+
+    #[test]
+    fn adaptive_thinking_sends_drop_block_to_the_anthropic_api() {
+        let provider = AnthropicModelProvider::builder("test").build();
+        let (_, config, _) = provider.resolve_thinking(
+            Some(adaptive_thinking_params(None)),
+            None,
+            "claude-opus-5-5",
+        );
+        let config = config.expect("adaptive thinking config");
+        assert_eq!(
+            serde_json::to_value(&config).expect("serialize")["block_binding"],
+            serde_json::json!({"prefix_mismatch_behavior": "drop_block"})
+        );
+        assert_eq!(
+            thinking_binding_betas(Some(&config)),
+            &[ANTHROPIC_THINKING_BINDING_BETA]
+        );
+    }
+
+    #[test]
+    fn custom_uri_leaves_block_binding_out() {
+        let provider = AnthropicModelProvider::builder("test")
+            .base_url("https://anthropic-proxy.example")
+            .build();
+        let (_, config, _) = provider.resolve_thinking(
+            Some(adaptive_thinking_params(None)),
+            None,
+            "claude-opus-5-5",
+        );
+        let config = config.expect("adaptive thinking config");
+        assert!(
+            serde_json::to_value(&config)
+                .expect("serialize")
+                .get("block_binding")
+                .is_none(),
+            "a custom uri must keep the pre-beta body"
+        );
+        assert!(thinking_binding_betas(Some(&config)).is_empty());
+    }
+
+    #[test]
+    fn default_base_url_spelled_out_still_counts_as_the_anthropic_api() {
+        let provider = AnthropicModelProvider::builder("test")
+            .base_url("https://api.anthropic.com/")
+            .build();
+        let (_, config, _) = provider.resolve_thinking(
+            Some(adaptive_thinking_params(None)),
+            None,
+            "claude-fable-5-1",
+        );
+        assert!(
+            config
+                .expect("adaptive thinking config")
+                .block_binding
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn budget_thinking_never_sends_block_binding() {
+        // The API accepts `block_binding` only with `thinking.type: "adaptive"`.
+        let provider = AnthropicModelProvider::builder("test").build();
+        let (_, config, _) = provider.resolve_thinking(
+            Some(adaptive_thinking_params(None)),
+            None,
+            "claude-sonnet-4-6",
+        );
+        let config = config.expect("budget thinking config");
+        assert_eq!(config.kind, "enabled");
+        assert!(config.block_binding.is_none());
+        assert!(thinking_binding_betas(Some(&config)).is_empty());
+        assert!(thinking_binding_betas(None).is_empty());
+    }
+
+    type CapturedRequests =
+        std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, serde_json::Value)>>>;
+
+    /// Mock `/v1/messages` that records each request's `anthropic-beta` header
+    /// and body, and answers JSON or SSE depending on the request's `stream`.
+    async fn spawn_capturing_messages_server(
+        json_body: serde_json::Value,
+        sse_body: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        CapturedRequests,
+    ) {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, header},
+            response::{IntoResponse, Response},
+            routing::post,
+        };
+        use tokio::net::TcpListener;
+
+        let captured: CapturedRequests = std::sync::Arc::default();
+        let sink = captured.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(
+                move |headers: HeaderMap, Json(req): Json<serde_json::Value>| {
+                    let sink = sink.clone();
+                    let json_body = json_body.clone();
+                    async move {
+                        let beta = headers
+                            .get("anthropic-beta")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let streaming = req.get("stream").and_then(|v| v.as_bool()) == Some(true);
+                        sink.lock().expect("capture lock").push((beta, req));
+                        if streaming {
+                            Response::builder()
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(axum::body::Body::from(sse_body))
+                                .expect("sse response")
+                        } else {
+                            Json(json_body).into_response()
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        (addr, handle, captured)
+    }
+
+    fn binding_test_provider(addr: std::net::SocketAddr, binding: bool) -> AnthropicModelProvider {
+        AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&format!("http://{addr}"))
+            .thinking_block_binding(binding)
+            .build()
+    }
+
+    fn json_reply_with_drops() -> serde_json::Value {
+        serde_json::json!({
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "model": "claude-opus-5-5",
+            "usage": {"input_tokens": 10, "output_tokens": 1},
+            "input_transformations": [
+                {"type": "thinking_dropped", "path": "messages.1.content.0", "reason": "prefix_binding_mismatch"},
+                {"type": "some_future_entry", "reason": "unknown_to_us"}
+            ]
+        })
+    }
+
+    const SSE_REPLY_WITH_DROPS: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10},\"input_transformations\":[{\"type\":\"thinking_dropped\",\"path\":\"messages.1.content.0\",\"reason\":\"prefix_binding_mismatch\"}]}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+    fn assert_binding_sent(captured: &CapturedRequests) {
+        let requests = captured.lock().expect("capture lock");
+        assert_eq!(requests.len(), 1, "exactly one request expected");
+        let (beta, body) = &requests[0];
+        assert!(
+            beta.as_deref()
+                .is_some_and(|b| b.split(',').any(|v| v == ANTHROPIC_THINKING_BINDING_BETA)),
+            "the binding beta must ride with the field: {beta:?}"
+        );
+        assert_eq!(
+            body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            serde_json::json!("drop_block")
+        );
+        assert_eq!(body["thinking"]["type"], serde_json::json!("adaptive"));
+    }
+
+    #[tokio::test]
+    async fn bridge_profile_effort_maps_each_level_without_rewriting_the_request() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = binding_test_provider(addr, false);
+        let messages = [
+            ChatMessage::system("stable prefix"),
+            ChatMessage::user("hello"),
+        ];
+        let mut request = ProviderChatRequest::new(&messages);
+
+        for (level, effort) in [
+            (ThinkingLevel::Off, "low"),
+            (ThinkingLevel::Minimal, "low"),
+            (ThinkingLevel::Low, "low"),
+            (ThinkingLevel::Medium, "medium"),
+            (ThinkingLevel::High, "high"),
+            (ThinkingLevel::Max, "max"),
+        ] {
+            request.thinking_level = Some(level);
+            crate::dispatch::scope_profile_effort(
+                true,
+                provider.chat(request, "claude-opus-5-5", Some(0.7)),
+            )
+            .await
+            .unwrap();
+            let stream = crate::dispatch::scope_profile_effort(true, async {
+                provider.stream_chat(
+                    request,
+                    "claude-opus-5-5",
+                    Some(0.7),
+                    StreamOptions {
+                        enabled: true,
+                        count_tokens: false,
+                    },
+                )
+            })
+            .await;
+            assert!(
+                stream
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .all(|event| event.is_ok())
+            );
+            let bodies = std::mem::take(&mut *captured.lock().unwrap());
+            assert_eq!(bodies.len(), 2);
+            for (_, body) in &bodies {
+                assert_eq!(body["output_config"]["effort"], effort);
+                assert_eq!(body["temperature"], 0.7);
+                assert!(body.get("thinking").is_none());
+                assert!(body["system"].to_string().contains("stable prefix"));
+            }
+            assert!(bodies[0].1.get("stream").is_none());
+            assert_eq!(bodies[1].1["stream"], true);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_profile_effort_preserves_unsupported_and_server_fallback_requests() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = AnthropicModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .base_url(&format!("http://{addr}"))
+            .server_fallback_models(vec!["claude-opus-4-8".into()])
+            .build();
+        let messages = [ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            thinking_level: Some(ThinkingLevel::Max),
+            ..ProviderChatRequest::new(&messages)
+        };
+        crate::dispatch::scope_profile_effort(
+            true,
+            provider.chat(request, "claude-sonnet-5-5", None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            captured.lock().unwrap()[0].1["fallbacks"][0]["model"],
+            "claude-opus-4-8"
+        );
+
+        let legacy = binding_test_provider(addr, false);
+        let legacy_request = request.with_thinking(adaptive_thinking_params(None));
+        crate::dispatch::scope_profile_effort(
+            true,
+            legacy.chat(legacy_request, "claude-sonnet-4-6", Some(0.7)),
+        )
+        .await
+        .unwrap();
+        let bodies = captured.lock().unwrap();
+        assert!(
+            bodies
+                .iter()
+                .all(|(_, body)| body.get("output_config").is_none())
+        );
+        assert_eq!(bodies[1].1["thinking"]["type"], "enabled");
+        assert_eq!(bodies[1].1["temperature"], 1.0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn chat_sends_drop_block_with_its_beta_and_reads_drops() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = binding_test_provider(addr, true);
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            messages: messages.as_slice(),
+            tools: None,
+            thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
+        };
+        let result = provider.chat(request, "claude-opus-5-5", None).await;
+        server.abort();
+        assert_eq!(result.expect("chat succeeds").text.as_deref(), Some("ok"));
+        assert_binding_sent(&captured);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_sends_drop_block_on_both_thinking_paths() {
+        // Without `display` the provider sends thinking non-streaming to keep
+        // signed blocks intact; with it, the request streams. Both carry the field.
+        for display in [None, Some(ThinkingDisplay::Updates)] {
+            let (addr, server, captured) =
+                spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS)
+                    .await;
+            let provider = binding_test_provider(addr, true);
+            let messages = vec![ChatMessage::user("hello")];
+            let request = ProviderChatRequest {
+                messages: messages.as_slice(),
+                tools: None,
+                thinking: Some(adaptive_thinking_params(display)),
+                thinking_level: None,
+            };
+            let events: Vec<_> = provider
+                .stream_chat(
+                    request,
+                    "claude-opus-5-5",
+                    None,
+                    StreamOptions {
+                        enabled: true,
+                        count_tokens: false,
+                    },
+                )
+                .collect()
+                .await;
+            server.abort();
+            assert!(
+                events.iter().all(Result::is_ok),
+                "stream must not error (display {display:?})"
+            );
+            assert_binding_sent(&captured);
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_without_binding_keeps_the_pre_beta_wire_format() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = binding_test_provider(addr, false);
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            messages: messages.as_slice(),
+            tools: None,
+            thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
+        };
+        provider
+            .chat(request, "claude-opus-5-5", None)
+            .await
+            .expect("chat succeeds");
+        server.abort();
+        let requests = captured.lock().expect("capture lock");
+        let (beta, body) = &requests[0];
+        assert!(beta.is_none(), "no beta header without the field: {beta:?}");
+        assert!(body["thinking"].get("block_binding").is_none());
+    }
+
+    #[test]
+    fn preserved_thinking_covers_the_listed_models_and_no_earlier_ones() {
+        for model in [
+            "claude-fable-5-2",
+            "claude-fable-5-2-fast",
+            "claude-mythos-5-2",
+            "claude-fable-5-1",
+            "claude-mythos-5-1",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "us.anthropic.claude-sonnet-5-5-v1:0",
+        ] {
+            assert!(anthropic_has_preserved_thinking(model), "{model}");
+        }
+        for model in [
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-fable-5",
+            "claude-mythos-5",
+            "claude-mythos-preview",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-haiku-4-5",
+            "some-other-model",
+        ] {
+            assert!(!anthropic_has_preserved_thinking(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn models_with_preserved_thinking_get_drop_block_without_a_thinking_config() {
+        let provider = AnthropicModelProvider::builder("test").build();
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-1",
+            "claude-fable-5-2-fast",
+            "claude-mythos-5-2",
+        ] {
+            let (temperature, config, _) = provider.resolve_thinking(None, Some(0.7), model);
+            let config = config.unwrap_or_else(|| panic!("{model} has preserved thinking"));
+            assert!(config.implicit, "{model}");
+            assert_eq!(
+                serde_json::to_value(&config).expect("serialize"),
+                serde_json::json!({
+                    "type": "adaptive",
+                    "block_binding": {"prefix_mismatch_behavior": "drop_block"}
+                }),
+                "{model}"
+            );
+            assert_eq!(temperature, Some(0.7), "{model}: no forced temperature");
+        }
+    }
+
+    #[test]
+    fn models_without_preserved_thinking_keep_no_thinking_config() {
+        // The 5.0 models think when `thinking` is omitted but run no prefix
+        // check, so they have nothing to bind and keep the omitted field.
+        let provider = AnthropicModelProvider::builder("test").build();
+        for model in [
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-fable-5",
+            "claude-mythos-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-sonnet-4-6",
+            "claude-mythos-preview",
+            "some-other-model",
+        ] {
+            let (_, config, _) = provider.resolve_thinking(None, Some(0.7), model);
+            assert!(config.is_none(), "{model} must keep its request unchanged");
+        }
+        let proxied = AnthropicModelProvider::builder("test")
+            .base_url("https://anthropic-proxy.example")
+            .build();
+        let (_, config, _) = proxied.resolve_thinking(None, Some(0.7), "claude-opus-5-5");
+        assert!(config.is_none(), "a custom uri keeps the pre-beta body");
+    }
+
+    #[tokio::test]
+    async fn chat_without_thinking_config_still_binds_a_model_with_preserved_thinking() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = binding_test_provider(addr, true);
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            messages: messages.as_slice(),
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        provider
+            .chat(request, "claude-opus-5-5", None)
+            .await
+            .expect("chat succeeds");
+        server.abort();
+        assert_binding_sent(&captured);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_without_thinking_config_still_streams_and_binds() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = binding_test_provider(addr, true);
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            messages: messages.as_slice(),
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let events: Vec<_> = provider
+            .stream_chat(
+                request,
+                "claude-sonnet-5-5",
+                None,
+                StreamOptions {
+                    enabled: true,
+                    count_tokens: false,
+                },
+            )
+            .collect()
+            .await;
+        server.abort();
+        assert!(events.iter().all(Result::is_ok), "stream must not error");
+        assert_binding_sent(&captured);
+        let requests = captured.lock().expect("capture lock");
+        assert_eq!(
+            requests[0].1["stream"],
+            serde_json::json!(true),
+            "no native thinking was asked for, so the request must still stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_to_a_model_without_preserved_thinking_is_unchanged() {
+        for model in ["claude-opus-4-8", "claude-opus-5"] {
+            let (addr, server, captured) =
+                spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS)
+                    .await;
+            let provider = binding_test_provider(addr, true);
+            let messages = vec![ChatMessage::user("hello")];
+            let request = ProviderChatRequest {
+                messages: messages.as_slice(),
+                tools: None,
+                thinking: None,
+                thinking_level: None,
+            };
+            provider
+                .chat(request, model, None)
+                .await
+                .expect("chat succeeds");
+            server.abort();
+            let requests = captured.lock().expect("capture lock");
+            let (beta, body) = &requests[0];
+            assert!(beta.is_none(), "{model}: no beta header: {beta:?}");
+            assert!(
+                body.get("thinking").is_none(),
+                "{model}: no thinking field: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_thinking_to_opus_4_8_keeps_plain_adaptive_and_no_beta() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = binding_test_provider(addr, true);
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            messages: messages.as_slice(),
+            tools: None,
+            thinking: Some(adaptive_thinking_params(None)),
+            thinking_level: None,
+        };
+        provider
+            .chat(request, "claude-opus-4-8", None)
+            .await
+            .expect("chat succeeds");
+        server.abort();
+        let requests = captured.lock().expect("capture lock");
+        let (beta, body) = &requests[0];
+        assert!(beta.is_none(), "no beta header: {beta:?}");
+        assert_eq!(body["thinking"], serde_json::json!({"type": "adaptive"}));
+    }
+
+    #[tokio::test]
+    async fn server_fallbacks_keep_their_request_shape_without_a_thinking_config() {
+        let (addr, server, captured) =
+            spawn_capturing_messages_server(json_reply_with_drops(), SSE_REPLY_WITH_DROPS).await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&format!("http://{addr}"))
+            .thinking_block_binding(true)
+            .server_fallback_models(vec!["claude-opus-4-8".to_string()])
+            .build();
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            messages: messages.as_slice(),
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        provider
+            .chat(request, "claude-opus-5-5", None)
+            .await
+            .expect("chat succeeds");
+        server.abort();
+        let requests = captured.lock().expect("capture lock");
+        let (beta, body) = &requests[0];
+        assert_eq!(
+            body["fallbacks"],
+            serde_json::json!([{"model": "claude-opus-4-8"}])
+        );
+        assert!(
+            body.get("thinking").is_none(),
+            "fallback requests stay unbound: {body}"
+        );
+        assert_eq!(beta.as_deref(), Some(ANTHROPIC_SERVER_FALLBACK_BETA));
+    }
+
+    #[tokio::test]
+    async fn refusal_with_dropped_blocks_still_maps_to_the_refusal_error() {
+        let body = serde_json::json!({
+            "content": [],
+            "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": "cyber"},
+            "model": "claude-opus-5-5",
+            "usage": {"input_tokens": 412, "output_tokens": 0},
+            "input_transformations": [
+                {"type": "thinking_dropped", "path": "messages.1.content.0", "reason": "prefix_binding_mismatch"}
+            ]
+        });
+        let (addr, server, _captured) =
+            spawn_capturing_messages_server(body, SSE_REPLY_WITH_DROPS).await;
+        let provider = binding_test_provider(addr, true);
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            messages: messages.as_slice(),
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let result = provider.chat(request, "claude-opus-5-5", None).await;
+        server.abort();
+        let err = result.expect_err("a refusal must surface as an error");
+        assert!(err.downcast_ref::<AnthropicRefusalError>().is_some());
+    }
+
+    #[tokio::test]
+    async fn streaming_http_client_reuses_keepalive_connection_across_requests() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                zeroclaw_spawn::spawn!(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = AnthropicModelProvider::builder("anthropic.pool")
+            .credential(Some("sk-ant-test"))
+            .build();
+        let url = format!("http://{addr}/v1/messages");
+
+        // Under plain `cargo test`, parallel tests running on their own Tokio
+        // runtimes share the process-global proxy client cache and may evict
+        // this runtime's entry mid-loop. Repeat a few short trials and require
+        // at least one single-connection trial — a per-call client can never
+        // achieve 1 connection across 3 requests.
+        let mut reused_single_conn = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .streaming_http_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                reused_single_conn = true;
+                break;
+            }
+        }
+        server.abort();
+        assert!(
+            reused_single_conn,
+            "consecutive streaming_http_client() calls must reuse a pooled TCP connection"
         );
     }
 }

@@ -394,7 +394,8 @@ impl Drop for StartupReadinessAttempt {
 mod registry;
 pub use registry::{DaemonInboundAuthority, DaemonRegistry, GatewayReloadControls};
 
-const STATUS_FLUSH_SECONDS: u64 = 5;
+/// Interval between writes to the daemon state file.
+pub const STATUS_FLUSH_SECONDS: u64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonExit {
@@ -723,6 +724,8 @@ pub async fn run_with_authority(
     DaemonExit,
     Option<crate::live_config_authority::ConfigOwnershipGuard>,
 )> {
+    crate::install_default_ports();
+
     let config = live_config_authority.snapshot_config();
     let initial_backoff = config.reliability.channel_initial_backoff_secs.max(1);
     let max_backoff = config
@@ -819,6 +822,7 @@ pub async fn run_with_authority(
         )?,
     );
 
+    let mut gateway_sessions = None;
     // In-process RPC seam for the supervised gateway. Created before the
     // gateway starts and bound once this generation's RPC context exists;
     // the gateway's connect waits for that bind.
@@ -854,7 +858,28 @@ pub async fn run_with_authority(
             }
         };
 
+    // Reconcile device-refresh metadata before either server can publish a
+    // provider change. Standalone gateways never reach this call. A missing
+    // ledger is not an error: there is no grant to retire, and this does not
+    // create one.
+    inbound_auth
+        .attach_device_refresh(
+            &config,
+            config.wss.enabled && registry.has_wss_start() && cert_audit.is_some(),
+        )
+        .map_err(|error| {
+            anyhow::Error::msg(format!(
+                "device refresh grants could not be reconciled with the accepted provider policy: {error:#}"
+            ))
+        })?;
+
     if let Some(gateway_start) = registry.take_gateway_start() {
+        // RPC deletion and every supervised gateway restart use the same
+        // queue/cancellation authority for this daemon generation. Reload
+        // constructs a new handle together with the new RPC context.
+        let gateway_coordination =
+            zeroclaw_infra::gateway_session::GatewaySessionCoordination::for_gateway();
+        gateway_sessions = Some(gateway_coordination.clone());
         gateway_required = true;
         let gateway_cfg = config.clone();
         let gateway_authority = DaemonInboundAuthority {
@@ -895,6 +920,7 @@ pub async fn run_with_authority(
                 let start = gateway_start.clone();
                 let live_config_authority = gateway_live_config_authority.clone();
                 let authority = gateway_authority.clone();
+                let session_coordination = gateway_coordination.clone();
                 let (readiness_attempt, readiness_reporter) =
                     StartupReadinessAttempt::gateway(gateway_readiness_tx.clone());
                 let readiness_reporter = gateway_start_hook_reporter(
@@ -913,6 +939,7 @@ pub async fn run_with_authority(
                         Some(reload_controls),
                         Some(tui_reg),
                         Some(authority),
+                        Some(session_coordination),
                         readiness_reporter,
                     )
                     .await
@@ -1109,6 +1136,7 @@ pub async fn run_with_authority(
         let rpc_auth = std::sync::Arc::clone(&inbound_auth);
 
         Some(std::sync::Arc::new(RpcContext {
+            gateway_sessions: gateway_sessions.clone(),
             #[cfg(test)]
             config_commit_pause: None,
             config: live_config_authority.live_handle(),
@@ -1139,6 +1167,7 @@ pub async fn run_with_authority(
             ),
             tui_registry,
             acp_session_store,
+            expect_both_session_stores: true,
             sop_engine,
             sop_audit,
             sop_driver_handles,
@@ -2010,7 +2039,7 @@ static HEARTBEAT_MCP_REGISTRY_TEST_HOOK: std::sync::Mutex<Option<HeartbeatMcpReg
 /// registry hook. The hook itself is process-global, so a
 /// test that installs the hook, runs assertions, and then resets
 /// cannot safely interleave with another test doing the same: a
-/// concurrent `reset_heartbeat_mcp_registry_test_hook` would clear
+/// concurrent hook reset (the guard's `Drop`) would clear
 /// the hook before the first test observes it, and a concurrent
 /// `set_heartbeat_mcp_registry_test_hook` from another test would
 /// swap in a hook whose counter Arc belongs to the other test. To
@@ -2535,7 +2564,7 @@ async fn run_heartbeat_worker(
                     } else {
                         continue;
                     };
-                    let delivery_fut = crate::cron::scheduler::deliver_announcement(
+                    let delivery_fut = crate::announcement::deliver_announcement(
                         &dm_config, &channel, &target, None, &alert,
                     );
                     match tokio::time::timeout(Duration::from_secs(30), delivery_fut).await {
@@ -2810,7 +2839,7 @@ async fn run_heartbeat_worker(
                             while end > 0 && !output.is_char_boundary(end) {
                                 end -= 1;
                             }
-                            &output[..end]
+                            output.get(..end).unwrap_or_default()
                         } else {
                             &output
                         };
@@ -2849,7 +2878,7 @@ async fn run_heartbeat_worker(
                     {
                         let delivery_result = tokio::time::timeout(
                             Duration::from_secs(30),
-                            crate::cron::scheduler::deliver_announcement(
+                            crate::announcement::deliver_announcement(
                                 &config,
                                 channel,
                                 target,
@@ -3123,7 +3152,7 @@ fn load_heartbeat_session_context(config: &Config) -> Option<String> {
                 .take_while(|&i| i <= 500)
                 .last()
                 .unwrap_or(0);
-            format!("{}…", &msg.content[..truncate_at])
+            format!("{}…", msg.content.get(..truncate_at).unwrap_or_default())
         } else {
             msg.content.clone()
         };
@@ -3372,6 +3401,7 @@ mod tests {
                   reload_controls,
                   _tui_reg,
                   _auth,
+                  _gateway_sessions,
                   _ready| {
                 let released = released_for_gateway.clone();
                 Box::pin(async move {
@@ -3601,7 +3631,16 @@ mod tests {
             })
         }));
         registry.register_gateway(Box::new(
-            move |_host, _port, _config, _authority, _events, controls, _tui, _pairing, _ready| {
+            move |_host,
+                  _port,
+                  _config,
+                  _authority,
+                  _events,
+                  controls,
+                  _tui,
+                  _pairing,
+                  _gateway_sessions,
+                  _ready| {
                 let reload_rx = reload_rx.lock().take().unwrap();
                 Box::pin(async move {
                     reload_rx.await.unwrap();
@@ -4472,9 +4511,12 @@ mod tests {
                 api_base_url: zeroclaw_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
                 stream_mode: zeroclaw_config::schema::StreamMode::default(),
                 draft_update_interval_ms: 1000,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4485,6 +4527,8 @@ mod tests {
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
         assert!(has_supervised_channels(&config));
@@ -4734,27 +4778,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_delivery_rejects_voice_duplex_target() {
-        // review: voice_duplex has a configured table and a WebSocket
-        // event protocol but no Channel::send outbound path, so a heartbeat
-        // target pointing at it must be rejected like the other input-only
-        // transports rather than falling through to the dotted-ref error.
-        let mut config = Config::default();
-        config.heartbeat.target = Some("voice_duplex".into());
-        config.heartbeat.to = Some("ops".into());
-        config
-            .channels
-            .voice_duplex
-            .insert("default".to_string(), Default::default());
-
-        let err = resolve_heartbeat_delivery(&config).unwrap_err();
-        assert!(
-            err.to_string().contains("input-only channel"),
-            "expected input-only rejection, got: {err}"
-        );
-    }
-
-    #[test]
     fn resolve_delivery_requires_channel_configuration() {
         let mut config = Config::default();
         config.heartbeat.target = Some("telegram".into());
@@ -4779,9 +4802,12 @@ mod tests {
                 api_base_url: zeroclaw_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
                 stream_mode: zeroclaw_config::schema::StreamMode::default(),
                 draft_update_interval_ms: 1000,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4792,6 +4818,8 @@ mod tests {
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
 
@@ -4812,9 +4840,12 @@ mod tests {
                 api_base_url: zeroclaw_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
                 stream_mode: zeroclaw_config::schema::StreamMode::default(),
                 draft_update_interval_ms: 1000,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4825,6 +4856,8 @@ mod tests {
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
         // Inbound peer authorization lives in peer_groups in V3.
@@ -4869,8 +4902,11 @@ mod tests {
                 api_base_url: zeroclaw_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
                 stream_mode: zeroclaw_config::schema::StreamMode::default(),
                 draft_update_interval_ms: 1000,
+                stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 ack_reactions: None,
                 proxy_url: None,
@@ -4882,6 +4918,8 @@ mod tests {
                 debounce_ms: None,
                 per_user_session: true,
                 passive_group_context: false,
+
+                rich_messages: false,
             },
         );
         config.peer_groups.insert(
@@ -4946,6 +4984,95 @@ mod tests {
 
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    async fn gateway_session_coordination_is_shared_across_restart_and_fresh_on_reload() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let _broadcast_guard = hold_broadcast_hooks().await;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let mut previous: Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination> =
+            None;
+        for _ in 0..2 {
+            let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::unbounded_channel();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let mut registry = DaemonRegistry::new();
+            registry.register_gateway(Box::new(
+                move |_, _, _, _, _, reload, _, _, coordination, _| {
+                    let gateway_tx = gateway_tx.clone();
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        gateway_tx
+                            .send((
+                                coordination.expect("supervised gateway coordination"),
+                                reload.expect("supervised reload controls"),
+                            ))
+                            .unwrap();
+                        if attempt == 0 {
+                            anyhow::bail!("injected supervised gateway restart");
+                        }
+                        std::future::pending::<Result<()>>().await
+                    })
+                },
+            ));
+            registry.register_socket(Box::new(move |ctx, cancel, _, _| {
+                let rpc_tx = rpc_tx.clone();
+                Box::pin(async move {
+                    rpc_tx
+                        .send(
+                            ctx.gateway_sessions
+                                .clone()
+                                .expect("RPC shares gateway coordination"),
+                        )
+                        .unwrap();
+                    cancel.cancelled().await;
+                    Ok(())
+                })
+            }));
+            let (exit, current) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
+                tokio::join!(
+                    async {
+                        // Preserve startup errors instead of masking them with
+                        // a closed observation channel in the sibling future.
+                        run(
+                            config.clone(),
+                            "127.0.0.1".into(),
+                            0,
+                            registry,
+                            false,
+                            false,
+                        )
+                        .await
+                        .expect("coordination fixture daemon must start and reload")
+                    },
+                    async {
+                        let (first, _) = gateway_rx.recv().await.unwrap();
+                        let rpc = rpc_rx.recv().await.unwrap();
+                        let (second, reload) = gateway_rx.recv().await.unwrap();
+                        assert!(Arc::ptr_eq(first.queue(), second.queue()));
+                        assert!(Arc::ptr_eq(first.cancellations(), second.cancellations()));
+                        assert!(Arc::ptr_eq(first.queue(), rpc.queue()));
+                        assert!(Arc::ptr_eq(first.cancellations(), rpc.cancellations()));
+                        reload.send(true).unwrap();
+                        first
+                    }
+                )
+            })
+            .await
+            .expect("supervised restart and reload must complete");
+            assert_eq!(exit, DaemonExit::Reload);
+            if let Some(old) = previous {
+                assert!(!Arc::ptr_eq(old.queue(), current.queue()));
+                assert!(!Arc::ptr_eq(old.cancellations(), current.cancellations()));
+            }
+            previous = Some(current);
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
     async fn registry_gateway_starter_can_trigger_daemon_reload() {
         let _broadcast_guard = hold_broadcast_hooks().await;
         let tmp = TempDir::new().unwrap();
@@ -4963,6 +5090,7 @@ mod tests {
                   reload_controls,
                   tui_registry,
                   _pairing,
+                  _gateway_sessions,
                   _ready_tx| {
                 let seen_tx = seen_tx.clone();
                 Box::pin(async move {
@@ -5048,6 +5176,7 @@ mod tests {
                   reload_controls,
                   _tui_registry,
                   _pairing,
+                  _gateway_sessions,
                   _ready_tx| {
                 let signalled_tx = signalled_tx.clone();
                 Box::pin(async move {
@@ -5349,7 +5478,16 @@ mod tests {
             })
         }));
         registry.register_gateway(Box::new(
-            move |_host, _port, _config, _authority, _events, controls, _tui, _pairing, _ready| {
+            move |_host,
+                  _port,
+                  _config,
+                  _authority,
+                  _events,
+                  controls,
+                  _tui,
+                  _pairing,
+                  _gateway_sessions,
+                  _ready| {
                 let reload_sent = reload_sent.clone();
                 let session_ready = session_ready.clone();
                 Box::pin(async move {
@@ -5475,6 +5613,7 @@ mod tests {
                   reload_controls,
                   _tui_reg,
                   _pairing,
+                  _gateway_sessions,
                   _ready_tx| {
                 Box::pin(async move {
                     let reload_tx = reload_controls
@@ -6913,6 +7052,7 @@ mod tests {
             pinned_resources: vec![],
             tls_ca_cert_path: None,
             max_response_bytes: None,
+            ..Default::default()
         });
         let agent_alias = "ops".to_string();
         config.mcp_bundles.insert(
@@ -7714,6 +7854,7 @@ mod tests {
                   reload_controls,
                   _tui_reg,
                   _pairing,
+                  _gateway_sessions,
                   _ready_tx| {
                 let accepted = accepted.clone();
                 Box::pin(async move {
@@ -7943,6 +8084,7 @@ mod tests {
                           _reload,
                           _tui,
                           _pairing,
+                          _gateway_sessions,
                           readiness| {
                         received.store(if readiness.is_some() { 2 } else { 1 }, Ordering::SeqCst);
                         Box::pin(std::future::pending::<Result<()>>())
@@ -8009,6 +8151,7 @@ mod tests {
                       _reload,
                       _tui,
                       authority,
+                      _gateway_sessions,
                       _ready| {
                     *handed.lock().unwrap() = authority.map(|_| _live_config_authority.clone());
                     Box::pin(std::future::pending::<Result<()>>())
@@ -8049,6 +8192,329 @@ mod tests {
         assert!(
             !zeroclaw_providers::pricing::live_pricing_enabled(),
             "a write to the shared live configuration must reach the refresher without a reload"
+        );
+    }
+
+    fn test_oidc_provider_config(
+        issuer: &str,
+        client_id: &str,
+    ) -> zeroclaw_config::schema::OidcConfig {
+        zeroclaw_config::schema::OidcConfig {
+            issuer: issuer.to_string(),
+            audience: "zeroclaw".to_string(),
+            client_id: client_id.to_string(),
+            client_secret: Some("s3cret".to_string()),
+            validation: zeroclaw_config::schema::OidcValidation::Introspection,
+            claim_path: "groups".to_string(),
+            profile_map: std::collections::HashMap::from([(
+                "ops".to_string(),
+                "operator".to_string(),
+            )]),
+            interactive_clients: vec![client_id.to_string()],
+            device_refresh: true,
+            ..zeroclaw_config::schema::OidcConfig::default()
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn device_refresh_reconciles_before_transports_start_and_only_claims_refresher_when_wss_enabled()
+     {
+        use crate::security::auth_provider::{
+            GrantBinding, GrantRefresher, PendingGrant, enrollment::ClientAuthentication,
+        };
+        use crate::security::cert_ledger::{
+            CertLedger, CertStatus, LedgerEntry, RefreshProviderBinding,
+        };
+        use std::sync::Arc;
+
+        let _broadcast_guard = hold_broadcast_hooks().await;
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            test_oidc_provider_config("https://idp-b.example", "client-b"),
+        );
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let old_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-a.example".to_string(),
+            client_id: "client-a".to_string(),
+        };
+        {
+            let ledger = CertLedger::open(&config.data_dir, None).unwrap();
+            ledger
+                .reconcile_refresh_provider_bindings(std::slice::from_ref(&old_binding))
+                .unwrap();
+            let old_incarnation = ledger
+                .lookup_refresh_provider_binding(&old_binding)
+                .unwrap()
+                .expect("old incarnation exists");
+            let store =
+                zeroclaw_config::secrets::SecretStore::new(&config.install_root_dir(), true);
+            let sealed = PendingGrant::new(
+                GrantBinding {
+                    alias: "corp".to_string(),
+                    issuer: old_binding.issuer.clone(),
+                    client_id: old_binding.client_id.clone(),
+                    principal: zeroclaw_api::principal::PrincipalId::for_oidc(
+                        "https://idp-a.example",
+                        "alice",
+                    ),
+                },
+                ClientAuthentication::ClientSecretBasic,
+                "rt-old".to_string(),
+                old_incarnation,
+            )
+            .seal(&store)
+            .unwrap();
+            ledger
+                .record_issued_with_refresh_grant(
+                    &LedgerEntry {
+                        device_id: "dev_1".to_string(),
+                        fingerprint: "fp_1".to_string(),
+                        not_before: now - 60,
+                        not_after: now + 3600,
+                        status: CertStatus::Active,
+                        token_hash: String::new(),
+                        actor: "oidc:https://idp-a.example:alice".to_string(),
+                        issued_at: now,
+                    },
+                    &sealed,
+                )
+                .unwrap();
+            ledger.mark_delivered("fp_1").unwrap();
+        }
+
+        // Case 1: WSS disabled (even with a registered WSS starter, matching src/main.rs).
+        // Startup reconciles the changed provider binding BEFORE starting gateway/RPC,
+        // retires the old grant, and does NOT claim the refresher lock.
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let seen_tx = Arc::new(std::sync::Mutex::new(Some(seen_tx)));
+        let (reload_tx, reload_rx) = tokio::sync::oneshot::channel();
+        let reload_rx = Arc::new(parking_lot::Mutex::new(Some(reload_rx)));
+        let mut registry = DaemonRegistry::new();
+        registry.register_wss(Box::new(|_ctx, cancel, _clients| {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Ok(())
+            })
+        }));
+        registry.register_gateway(Box::new(
+            move |_host,
+                  _port,
+                  _cfg,
+                  _live,
+                  _ev,
+                  controls,
+                  _tui,
+                  authority,
+                  _gateway_sessions,
+                  _ready| {
+                let seen_tx = seen_tx.lock().unwrap().take();
+                let reload_rx = reload_rx.lock().take();
+                Box::pin(async move {
+                    let inbound = authority
+                        .expect("supervised daemon passes inbound authority")
+                        .inbound_auth;
+                    if let Some(tx) = seen_tx {
+                        let _ = tx.send(inbound);
+                    }
+                    if let Some(rx) = reload_rx {
+                        let _ = rx.await;
+                    }
+                    controls.unwrap().reload_tx.send(true).unwrap();
+                    std::future::pending::<Result<()>>().await
+                })
+            },
+        ));
+
+        let mut local_only_cfg = config.clone();
+        local_only_cfg.wss.enabled = false;
+        let daemon = zeroclaw_spawn::spawn!(run(
+            local_only_cfg,
+            "127.0.0.1".to_string(),
+            0,
+            registry,
+            false,
+            false,
+        ));
+        let inbound = tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            inbound.device_refresher().unwrap().is_none(),
+            "daemon with WSS disabled must not serve device refresh"
+        );
+        let probe = Arc::new(
+            CertLedger::open_existing_for_refresh(&config.data_dir)
+                .unwrap()
+                .expect("ledger exists"),
+        );
+        assert!(
+            probe.refresh_grant("corp", "dev_1").unwrap().is_none(),
+            "old binding grant must be retired before transports start"
+        );
+        let new_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-b.example".to_string(),
+            client_id: "client-b".to_string(),
+        };
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&new_binding)
+                .unwrap()
+                .is_some(),
+            "startup must record the accepted binding before transports start"
+        );
+        let probe_store = Arc::new(zeroclaw_config::secrets::SecretStore::new(
+            &config.install_root_dir(),
+            true,
+        ));
+        let external_refresher = GrantRefresher::new(Arc::clone(&probe), Arc::clone(&probe_store))
+            .expect("daemon with WSS disabled must not claim the refresher lock");
+        drop(external_refresher);
+        drop(probe);
+        drop(inbound);
+        reload_tx.send(()).unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(5), daemon)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit, DaemonExit::Reload);
+
+        // Case 2: WSS enabled + audit logger available -> daemon claims the single refresher
+        // before handing inbound_auth to gateway/RPC.
+        let (seen_tx2, seen_rx2) = tokio::sync::oneshot::channel();
+        let seen_tx2 = Arc::new(std::sync::Mutex::new(Some(seen_tx2)));
+        let (reload_tx2, reload_rx2) = tokio::sync::oneshot::channel();
+        let reload_rx2 = Arc::new(parking_lot::Mutex::new(Some(reload_rx2)));
+        let mut registry2 = DaemonRegistry::new();
+        registry2.register_wss(Box::new(|_ctx, cancel, _clients| {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Ok(())
+            })
+        }));
+        registry2.register_gateway(Box::new(
+            move |_host,
+                  _port,
+                  _cfg,
+                  _live,
+                  _ev,
+                  controls,
+                  _tui,
+                  authority,
+                  _gateway_sessions,
+                  _ready| {
+                let seen_tx2 = seen_tx2.lock().unwrap().take();
+                let reload_rx2 = reload_rx2.lock().take();
+                Box::pin(async move {
+                    let inbound = authority
+                        .expect("supervised daemon passes inbound authority")
+                        .inbound_auth;
+                    if let Some(tx) = seen_tx2 {
+                        let _ = tx.send(inbound);
+                    }
+                    if let Some(rx) = reload_rx2 {
+                        let _ = rx.await;
+                    }
+                    controls.unwrap().reload_tx.send(true).unwrap();
+                    std::future::pending::<Result<()>>().await
+                })
+            },
+        ));
+        let mut wss_cfg = config.clone();
+        wss_cfg.wss.enabled = true;
+        let daemon2 = zeroclaw_spawn::spawn!(run(
+            wss_cfg,
+            "127.0.0.1".to_string(),
+            0,
+            registry2,
+            false,
+            false,
+        ));
+        let inbound2 = tokio::time::timeout(Duration::from_secs(5), seen_rx2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            inbound2.device_refresher().unwrap().is_some(),
+            "daemon serving audited WSS must acquire a refresher"
+        );
+        let probe2 = Arc::new(
+            CertLedger::open_existing_for_refresh(&config.data_dir)
+                .unwrap()
+                .expect("ledger exists"),
+        );
+        assert!(
+            GrantRefresher::new(probe2, probe_store).is_err(),
+            "daemon serving WSS must hold the exclusive refresher lock before transports start"
+        );
+        drop(inbound2);
+        reload_tx2.send(()).unwrap();
+        let exit2 = tokio::time::timeout(Duration::from_secs(5), daemon2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit2, DaemonExit::Reload);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn device_refresh_reconciliation_failure_stops_daemon_before_starting_transports() {
+        use std::sync::Arc;
+        let _broadcast_guard = hold_broadcast_hooks().await;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        std::fs::create_dir_all(config.data_dir.join("tls")).unwrap();
+        std::fs::write(
+            config.data_dir.join("tls").join("ledger.db"),
+            b"corrupt ledger",
+        )
+        .unwrap();
+
+        let gateway_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gateway_started_flag = Arc::clone(&gateway_started);
+        let mut registry = DaemonRegistry::new();
+        registry.register_gateway(Box::new(
+            move |_host,
+                  _port,
+                  _cfg,
+                  _live,
+                  _ev,
+                  _controls,
+                  _tui,
+                  _authority,
+                  _gateway_sessions,
+                  _ready| {
+                gateway_started_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(std::future::pending::<Result<()>>())
+            },
+        ));
+
+        let err = run(config, "127.0.0.1".to_string(), 0, registry, false, false)
+            .await
+            .expect_err("corrupt existing ledger must stop daemon startup");
+        assert!(
+            format!("{err:#}").contains("reconcil"),
+            "startup error should explain reconciliation failure, got: {err:#}"
+        );
+        assert!(
+            !gateway_started.load(std::sync::atomic::Ordering::SeqCst),
+            "transports must not start when refresh reconciliation fails"
         );
     }
 }
