@@ -1968,13 +1968,13 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
         Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
-            zeroclaw_tools::managed_browser::scope(Box::pin(run_tool_call_loop_impl(
+            zeroclaw_tools::managed_browser::scope(run_tool_call_loop_impl(
                 p,
                 Some(subject),
                 reported_usage,
                 repetition_guard,
                 bridge_profile_effort,
-            ))),
+            )),
         ))),
     ))
 }
@@ -1987,13 +1987,13 @@ pub(crate) fn run_tool_call_loop_with_guard<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
         Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
-            zeroclaw_tools::managed_browser::scope(Box::pin(run_tool_call_loop_impl(
+            zeroclaw_tools::managed_browser::scope(run_tool_call_loop_impl(
                 p,
                 None,
                 None,
                 repetition_guard,
                 false,
-            ))),
+            )),
         ))),
     ))
 }
@@ -2003,9 +2003,9 @@ pub fn run_tool_call_loop(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
         Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
-            zeroclaw_tools::managed_browser::scope(Box::pin(run_tool_call_loop_impl(
+            zeroclaw_tools::managed_browser::scope(run_tool_call_loop_impl(
                 p, None, None, None, false,
-            ))),
+            )),
         ))),
     ))
 }
