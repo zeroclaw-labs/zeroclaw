@@ -1277,18 +1277,19 @@ mod tests {
             ("mcp.servers", "server"),
             ("plugins.entries", "plugin"),
             ("plugins.entries.plugin.tls_profiles", "profile"),
+            ("a2a.client.peers", "peer"),
         ] {
             assert_eq!(
                 natural_keys(&config, path),
                 Some(vec![expected.to_string()])
             );
         }
-        assert_eq!(natural_keys(&config, "a2a.client.peers"), None);
+        assert_eq!(natural_keys(&config, "a2a_client.peers"), None);
         assert_eq!(
-            config.get_map_keys("a2a_client.peers"),
+            config.get_map_keys("a2a.client.peers"),
             Some(vec!["peer".to_string()])
         );
-        assert_eq!(config.get_map_keys("a2a.client.peers"), None);
+        assert_eq!(config.get_map_keys("a2a_client.peers"), None);
         let sections: BTreeSet<_> = Config::map_key_sections()
             .into_iter()
             .filter(|section| section.kind == MapKeyKind::List && section.natural_key.is_some())
@@ -1297,7 +1298,7 @@ mod tests {
         assert_eq!(
             sections,
             BTreeSet::from([
-                "a2a_client.peers",
+                "a2a.client.peers",
                 "embedding_routes",
                 "mcp.servers",
                 "model_routes",
