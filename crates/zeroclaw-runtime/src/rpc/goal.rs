@@ -1127,6 +1127,7 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         &mut settled_attempts,
