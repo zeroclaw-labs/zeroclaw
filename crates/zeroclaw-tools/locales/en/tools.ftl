@@ -24,6 +24,8 @@ tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI fo
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
+
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.
 tool-channel-room-param-action = Room-management action to perform.
 tool-channel-room-param-channel = Active channel key such as 'matrix.default'.
@@ -182,6 +184,7 @@ tool-memory-forget = Remove a memory by key. Use to delete outdated facts or sen
 
 tool-memory-purge = Delete all memories in a namespace or session and report how many were deleted. If you supply both, the tool purges the namespace first. Those memories stay deleted even if the session purge fails. This operation cannot be undone.
 tool-memory-purge-namespace = Purged { $count } memories from namespace '{ $namespace }'
+tool-memory-purge-session = Purged { $count } memories from session '{ $session_id }'
 tool-memory-purge-error-session = Failed to purge session: { $error }
 
 tool-memory-recall = Search long-term memory for relevant facts, preferences, or context. Returns scored results ranked by relevance. Omit the query or pass bare * to return recent memories.

@@ -8,6 +8,7 @@ use crate::traits::{
     ModelProvider, ProviderCapabilities, StreamChunk, StreamError, StreamEvent, StreamOptions,
     StreamResult, TokenUsage, ToolCall as ProviderToolCall,
 };
+use anyhow::Context;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::stream;
@@ -1509,31 +1510,48 @@ struct ResponsesSseFrames {
 }
 
 impl ResponsesSseFrames {
-    fn next<'a>(&mut self, input: &'a str) -> Option<&'a str> {
-        while let Some(delta) = input[self.scanned..].find(['\r', '\n']) {
+    fn next<'a>(&mut self, input: &'a str) -> anyhow::Result<Option<&'a str>> {
+        loop {
+            let unscanned = input
+                .get(self.scanned..)
+                .context("Invalid OpenAI Codex SSE scan offset")?;
+            let Some(delta) = unscanned.find(['\r', '\n']) else {
+                self.scanned = input.len();
+                return Ok(None);
+            };
             let line_end = self.scanned + delta;
             let blank = line_end == self.line_start;
-            let ending = &input[line_end..];
+            let ending = unscanned
+                .get(delta..)
+                .context("Invalid OpenAI Codex SSE line boundary")?;
             if !blank && ending == "\r" {
                 // The next chunk may finish a CRLF, not start a blank line.
                 self.scanned = line_end;
-                return None;
+                return Ok(None);
             }
             let next_line = line_end + if ending.starts_with("\r\n") { 2 } else { 1 };
+            let frame = if blank {
+                Some(
+                    input
+                        .get(self.frame_start..line_end)
+                        .context("Invalid OpenAI Codex SSE frame range")?,
+                )
+            } else {
+                None
+            };
             self.scanned = next_line;
             self.line_start = next_line;
-            if blank {
-                let frame = &input[self.frame_start..line_end];
+            if frame.is_some() {
                 self.frame_start = next_line;
-                return Some(frame);
+                return Ok(frame);
             }
         }
-        self.scanned = input.len();
-        None
     }
 
-    fn remaining<'a>(&self, input: &'a str) -> &'a str {
-        &input[self.frame_start..]
+    fn remaining<'a>(&self, input: &'a str) -> anyhow::Result<&'a str> {
+        input
+            .get(self.frame_start..)
+            .context("Invalid OpenAI Codex SSE frame offset")
     }
 }
 
@@ -1568,7 +1586,7 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
         let decoded = append_utf8_stream_chunk(&mut body, &mut pending_utf8, &bytes);
         if observe {
             let content = body.strip_prefix('\u{feff}').unwrap_or(&body);
-            while let Some(frame) = frames.next(content) {
+            while let Some(frame) = frames.next(content)? {
                 // Unquoted data fields distinguish SSE from JSON; ignored
                 // fields before the first event need not look like SSE.
                 if sse.is_some() || has_sse_data_field(frame) {
@@ -1616,7 +1634,7 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
         if sse.as_ref().is_some_and(|state| !state.saw_completion)
             || (sse.is_none()
                 && (looks_like_responses_sse(content)
-                    || has_sse_data_field(frames.remaining(content))))
+                    || has_sse_data_field(frames.remaining(content)?)))
         {
             anyhow::bail!("OpenAI Codex response ended without a complete SSE terminal event");
         }
@@ -3282,21 +3300,38 @@ mod tests {
     #[test]
     fn sse_frame_cursor_does_not_treat_split_crlf_as_blank_line() {
         let mut frames = ResponsesSseFrames::default();
-        let prefix = "{extension}: ignored\r\ndata: {}";
+        let prefix = "{extension}: café\r\ndata: {}";
         let mut input = format!("{prefix}\r");
-        assert_eq!(frames.next(&input), None);
+        assert_eq!(frames.next(&input).unwrap(), None);
         input.push('\n');
-        assert_eq!(frames.next(&input), None);
+        assert_eq!(frames.next(&input).unwrap(), None);
         input.push('\r');
         assert_eq!(
-            frames.next(&input),
-            Some("{extension}: ignored\r\ndata: {}\r\n")
+            frames.next(&input).unwrap(),
+            Some("{extension}: café\r\ndata: {}\r\n")
         );
         input.push_str("\ndata: {}\r\r");
-        assert_eq!(frames.next(&input), Some(""));
-        assert_eq!(frames.next(&input), Some("data: {}\r"));
-        assert_eq!(frames.next(&input), None);
-        assert!(frames.remaining(&input).is_empty());
+        assert_eq!(frames.next(&input).unwrap(), Some(""));
+        assert_eq!(frames.next(&input).unwrap(), Some("data: {}\r"));
+        assert_eq!(frames.next(&input).unwrap(), None);
+        assert!(frames.remaining(&input).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sse_frame_cursor_rejects_invalid_offsets() {
+        let mut frames = ResponsesSseFrames {
+            scanned: 1,
+            ..Default::default()
+        };
+        assert!(frames.next("é").is_err());
+
+        let mut frames = ResponsesSseFrames {
+            frame_start: 1,
+            line_start: 2,
+            scanned: 2,
+        };
+        assert!(frames.next("é\n").is_err());
+        assert!(frames.remaining("é").is_err());
     }
 
     #[tokio::test]

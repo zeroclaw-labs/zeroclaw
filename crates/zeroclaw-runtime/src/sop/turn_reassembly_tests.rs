@@ -1802,12 +1802,6 @@ async fn goal_settlement_live_sop_refusal_stops_same_and_reassembled_steps_and_q
 /// A config with one step agent, `stepper`, whose configured provider
 /// endpoint is unroutable: a step that fell back to config-backed sources
 /// could not reach a provider.
-
-// ── Cross-agent steps inside a turn built from supplied capabilities ──
-
-/// A config with one step agent, `stepper`, whose configured provider
-/// endpoint is unroutable: a step that fell back to config-backed sources
-/// could not reach a provider.
 fn stepper_config(root: &std::path::Path) -> zeroclaw_config::schema::Config {
     use zeroclaw_config::schema::{
         AliasedAgentConfig, Config, ModelProviderConfig, OllamaModelProviderConfig,
