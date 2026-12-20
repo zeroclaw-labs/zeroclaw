@@ -1761,6 +1761,7 @@ mod tests {
                                     ChatRequest {
                                         messages: &messages,
                                         tools: None,
+                                        thinking_level: None,
                                         thinking: None,
                                     },
                                     "ignored",
@@ -1778,6 +1779,7 @@ mod tests {
                                     ChatRequest {
                                         messages: &messages,
                                         tools: None,
+                                        thinking_level: None,
                                         thinking: None,
                                     },
                                     "ignored",
@@ -1852,6 +1854,7 @@ mod tests {
                                 ChatRequest {
                                     messages: &messages,
                                     tools: None,
+                                    thinking_level: None,
                                     thinking: None,
                                 },
                                 "ignored",
@@ -1870,6 +1873,7 @@ mod tests {
                                     ChatRequest {
                                         messages: &messages,
                                         tools: None,
+                                        thinking_level: None,
                                         thinking: None,
                                     },
                                     "ignored",
@@ -1985,6 +1989,7 @@ mod tests {
                                         ChatRequest {
                                             messages: &messages,
                                             tools: None,
+                                            thinking_level: None,
                                             thinking: None,
                                         },
                                         "ignored",
@@ -2003,6 +2008,7 @@ mod tests {
                                             ChatRequest {
                                                 messages: &messages,
                                                 tools: None,
+                                                thinking_level: None,
                                                 thinking: None,
                                             },
                                             "ignored",
@@ -2095,6 +2101,7 @@ mod tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             "ignored",
@@ -2111,6 +2118,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "ignored",
@@ -2129,6 +2137,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "ignored",
@@ -2144,6 +2153,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "ignored",
@@ -2312,6 +2322,7 @@ mod tests {
         let request = || ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let scope = AccountedChatScope::new();
@@ -2637,6 +2648,7 @@ mod tests {
                                 ChatRequest {
                                     messages: &messages,
                                     tools: None,
+                                    thinking_level: None,
                                     thinking: None,
                                 },
                                 "model",
@@ -2652,6 +2664,7 @@ mod tests {
                                 ChatRequest {
                                     messages: &messages,
                                     tools: None,
+                                    thinking_level: None,
                                     thinking: None,
                                 },
                                 "model",
@@ -2775,6 +2788,7 @@ mod tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             "model-a",
@@ -2869,6 +2883,7 @@ mod tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             "model",
@@ -2946,6 +2961,7 @@ mod tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             "model",
