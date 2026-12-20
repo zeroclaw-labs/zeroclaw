@@ -12,6 +12,10 @@ use zeroclaw_api::platform::is_android;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::ShellTarget;
 
+// Standalone MIT-licensed parser, copied from
+// https://github.com/Mattbusel/throng/blob/9714afbaeda2af2664eabe7be4f477238c3b626e/integrations/rust/throng_counts.rs
+mod throng_counts;
+
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
@@ -421,7 +425,6 @@ pub async fn run_shell_command(
 
 /// Runner counts for SOP bindings. Never infer command success from output.
 fn test_summary(command: &str, stdout: &str, stderr: &str) -> Option<serde_json::Value> {
-    use throng_engine::detect::{parse_jest_counts, parse_pytest_counts, strip_ansi};
     if command.contains([';', '|', '&', '\n', '`', '$']) {
         return None;
     }
@@ -432,54 +435,7 @@ fn test_summary(command: &str, stdout: &str, stderr: &str) -> Option<serde_json:
         "npx" | "pnpm" | "yarn" | "bunx" => words.next()?,
         name => name,
     };
-    if !matches!(runner, "pytest" | "jest" | "vitest" | "cargo test") {
-        return None;
-    }
-    let parse = |stream: &str| {
-        let plain = strip_ansi(stream);
-        // Each Cargo target emits its own libtest summary. Sum those with
-        // checked arithmetic. JS and pytest emit one final suite summary.
-        if runner == "cargo test" {
-            let mut total = throng_engine::rust::TestCounts::default();
-            let mut found = false;
-            for line in plain
-                .lines()
-                .filter(|line| line.trim_start().starts_with("test result: "))
-            {
-                if !line.contains(" passed;") || !line.contains(" failed;") {
-                    return None;
-                }
-                let c = throng_engine::rust::parse_test_counts(line)?;
-                total.passed = total.passed.checked_add(c.passed)?;
-                total.failed = total.failed.checked_add(c.failed)?;
-                total.ignored = total.ignored.checked_add(c.ignored)?;
-                total.filtered = total.filtered.checked_add(c.filtered)?;
-                found = true;
-            }
-            return found.then_some(total);
-        }
-        plain.lines().rev().find_map(|line| {
-            // Bound the number and size of fields before summing untrusted
-            // output in the parser's u32 counters.
-            if line.len() > 512
-                || line
-                    .as_bytes()
-                    .windows(8)
-                    .any(|w| w.iter().all(u8::is_ascii_digit))
-            {
-                return None;
-            }
-            if runner == "pytest" {
-                parse_pytest_counts(line)
-            } else {
-                parse_jest_counts(line)
-            }
-        })
-    };
-    let counts = match (parse(stdout), parse(stderr)) {
-        (Some(c), None) | (None, Some(c)) => c,
-        _ => return None,
-    };
+    let counts = throng_counts::parse_counts(runner, stdout, stderr)?;
     Some(json!({"test_summary": {
         "runner": runner, "passed": counts.passed, "failed": counts.failed,
         "ignored": counts.ignored, "filtered": counts.filtered,
@@ -923,6 +879,9 @@ mod tests {
             .is_none()
         );
         assert!(test_summary("cargo build", &log, "").is_none());
+        let overflow = log.replace("2 passed", "4294967296 passed");
+        assert!(test_summary("cargo test", &overflow, "").is_none());
+        assert!(test_summary("cargo test", &overflow, one).is_none());
     }
 
     #[test]
