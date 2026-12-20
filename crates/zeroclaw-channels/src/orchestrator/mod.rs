@@ -1849,6 +1849,9 @@ fn conversation_history_key_in_scope(
     {
         return matrix_thread_history_key(msg, channel_scope, root);
     }
+    if msg.channel == "zulip" {
+        return zulip_history_key(msg, channel_scope);
+    }
     let thread_scope = match msg.thread_ts.as_deref() {
         // Matrix thread_ts is a delivery anchor, not a topic boundary: root
         // and follow-ups share one sender+room session unless the alias opted
@@ -1896,6 +1899,30 @@ fn matrix_thread_history_key(
     );
     let digest = hex::encode(Sha256::digest(identity.as_bytes()));
     sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
+}
+
+/// History key for a Zulip conversation.
+///
+/// A Zulip topic is free text carried in `reply_target`
+/// (`stream:<id>:<topic>`), and sanitizing maps its punctuation to `_`, so
+/// topics `deploy/v1` and `deploy_v1` would share one transcript. Like
+/// [`matrix_thread_history_key`], this hashes the length-prefixed raw
+/// components; delivery keeps using the raw `reply_target`.
+fn zulip_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let target = &msg.reply_target;
+    let sender = match msg.conversation_scope {
+        zeroclaw_api::channel::ChannelConversationScope::Sender => msg.sender.as_str(),
+        zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => "",
+    };
+    let identity = format!(
+        "{}:{channel_scope}:{}:{target}:{}:{sender}",
+        channel_scope.len(),
+        target.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_conv_{digest}"))
 }
 
 /// History key with every channel's default thread semantics. Runtime paths
@@ -45721,6 +45748,25 @@ api_key = "other-key"
             sent.iter().any(|m| m.contains("done for message_id=m2")),
             "/stop in thread A must leave thread B running: {sent:?}"
         );
+    }
+
+    #[test]
+    fn zulip_topics_that_sanitize_alike_keep_separate_history() {
+        let msg = |topic: &str, sender: &str| zeroclaw_api::channel::ChannelMessage {
+            id: "zulip_1".into(),
+            sender: sender.into(),
+            reply_target: format!("stream:5:{topic}"),
+            content: "hi".into(),
+            channel: "zulip".into(),
+            channel_alias: Some("work".into()),
+            timestamp: 1,
+            ..Default::default()
+        };
+        let key = conversation_history_key(&msg("deploy/v1", "10"));
+        assert_ne!(key, conversation_history_key(&msg("deploy_v1", "10")));
+        assert_ne!(key, conversation_history_key(&msg("deploy/v1", "11")));
+        assert_eq!(key, conversation_history_key(&msg("deploy/v1", "10")));
+        assert!(key.starts_with("zulip_work_conv_"), "{key}");
     }
 
     #[test]
