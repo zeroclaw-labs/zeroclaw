@@ -5482,6 +5482,7 @@ async fn route_matrix_goal_fixture_control(
             msg: message,
             dispatch_ownership: ModelPickerDispatchOwnership::hold(&delivery_message_id),
             delivery_message_id,
+            ingress_receipt: None,
             registration: None,
             pending_work,
         }),
