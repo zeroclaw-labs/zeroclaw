@@ -1781,6 +1781,7 @@ jobs:
         run: |
           cargo test --locked -p zeroclaw-tools --features task-ssh-broker --lib task_ssh_broker::tests
           cargo check --locked -p zeroclaw-tools --features task-ssh-broker --bin zeroclaw-ssh-task
+          cargo clippy --locked -p zeroclaw-tools --features task-ssh-broker --lib --bin zeroclaw-ssh-task -- -D warnings
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
