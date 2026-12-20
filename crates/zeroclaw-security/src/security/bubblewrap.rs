@@ -8,24 +8,137 @@ use zeroclaw_config::platform::resolve_executable;
 
 const CAPABILITY_DROPS: &[&str] = &["CAP_SYS_ADMIN", "CAP_SYS_PTRACE"];
 
+/// Read-only system paths a wrapped command needs to resolve its own
+/// interpreter and the account it runs as.
+///
+/// Each is bound only when it exists, because availability is decided by
+/// building this very bind set: a host without `/usr/local` or without a
+/// loader cache would otherwise make `bwrap` die on "Can't find source path",
+/// report the backend unavailable, and leave `auto` with no sandbox on exactly
+/// the hosts this backend was added for. `/usr`, `/dev`, `/proc` and `/tmp`
+/// stay mandatory — a system missing those has no namespace to offer.
+///
+/// `/etc/ld.so.cache` belongs here with the interpreter: a binary linked
+/// against a library registered through `/etc/ld.so.conf.d` cannot be resolved
+/// without it, and the file is an index of paths rather than a credential.
+///
+/// The `/etc` entries are listed one by one on purpose. `/etc` as a whole is
+/// never bound: it carries every service's credentials, and Landlock next door
+/// refuses even `/etc/pki` wholesale because `/etc/pki/tls/private` holds
+/// server private keys. The namespace also unshares the network, so the TLS
+/// trust store and `resolv.conf` would buy nothing here. What a local command
+/// does need is user and group lookup, the NSS configuration that drives it,
+/// the alternatives symlink farm its interpreter may be reached through, and
+/// the local timezone.
+const SYSTEM_READ_ONLY_PATHS: &[&str] = &[
+    "/usr/local",
+    "/bin",
+    "/sbin",
+    "/lib64",
+    "/lib",
+    "/etc/ld.so.cache",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/nsswitch.conf",
+    "/etc/alternatives",
+    "/etc/localtime",
+];
+
+const WRITE_ONLY_ROOTS_UNSUPPORTED: &str = "bubblewrap cannot express write-only roots: every bind flag grants read access, so allowed_roots_write_only has no faithful translation";
+
 #[derive(Debug, Clone, Copy, Default)]
 struct BubblewrapHardeningSupport {
     cap_drop: bool,
 }
 
-/// Bubblewrap sandbox backend
-#[derive(Debug, Clone, Copy, Default)]
-pub struct BubblewrapSandbox;
+/// Bubblewrap sandbox backend.
+///
+/// Deliberately not `Default`: `with_roots` is the only constructor, and a
+/// default-built backend would be exactly the state this type exists to
+/// prevent — no workspace bound, the write-only refusal skipped and the
+/// namespace never probed.
+#[derive(Debug, Clone)]
+pub struct BubblewrapSandbox {
+    workspace_dir: Option<PathBuf>,
+    allowed_roots: Vec<PathBuf>,
+    allowed_roots_read_only: Vec<PathBuf>,
+}
 
 impl BubblewrapSandbox {
-    pub fn new() -> std::io::Result<Self> {
-        let sandbox = Self;
-        sandbox.version_launcher()?;
+    /// Create a bubblewrap sandbox bound to the workspace plus the extra
+    /// allowed-roots tiers from `SecurityPolicy`. The mount namespace starts
+    /// out with system roots only, so a directory the application layer
+    /// permits stays invisible inside unless it is bound here.
+    ///
+    /// `allowed_roots_write_only` has no faithful translation: `--bind` grants
+    /// read and write together and bubblewrap has no write-only bind. Binding
+    /// such a root read-write would hand out the read access the policy
+    /// withheld, so the backend refuses the whole configuration instead and
+    /// auto-selection moves on with the reason named.
+    pub fn with_roots(
+        workspace_dir: Option<PathBuf>,
+        allowed_roots: Vec<PathBuf>,
+        allowed_roots_read_only: Vec<PathBuf>,
+        allowed_roots_write_only: Vec<PathBuf>,
+    ) -> std::io::Result<Self> {
+        if !allowed_roots_write_only.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                WRITE_ONLY_ROOTS_UNSUPPORTED,
+            ));
+        }
+
+        let sandbox = Self {
+            workspace_dir,
+            allowed_roots,
+            allowed_roots_read_only,
+        };
+        sandbox.probe_namespace()?;
         Ok(sandbox)
     }
 
-    pub fn probe() -> std::io::Result<Self> {
-        Self::new()
+    /// Decide availability by entering the namespace execution will enter.
+    /// The launcher's version is never asked: `bwrap --version` answers on
+    /// hosts that forbid unprivileged user namespaces, and on those hosts
+    /// every wrapped command then fails on `--unshare-all` — availability has
+    /// to be decided by the same wrapping that execution depends on. A missing
+    /// launcher is still reported as `NotFound`, from resolution rather than
+    /// from a run.
+    fn probe_namespace(&self) -> std::io::Result<()> {
+        let launcher = Self::resolve_launcher()?;
+        let support = Self::detect_hardening_support(&launcher);
+        let probe_program = resolve_executable(OsStr::new("true")).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("Bubblewrap namespace could not be probed: {error}"),
+            )
+        })?;
+
+        let mut probe = Command::new(&probe_program);
+        self.wrap_invocation(
+            &mut probe,
+            support,
+            &launcher,
+            &[OsString::from(probe_program.as_os_str())],
+        )?;
+
+        let output = probe.output().map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("Bubblewrap namespace could not be created: {error}"),
+            )
+        })?;
+        if !output.status.success() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Bubblewrap cannot create a sandbox on this host: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+
+        Ok(())
     }
 
     fn resolve_launcher() -> std::io::Result<PathBuf> {
@@ -35,33 +148,6 @@ impl BubblewrapSandbox {
                 format!("Bubblewrap launcher could not be resolved: {error}"),
             )
         })
-    }
-
-    fn version_launcher(&self) -> std::io::Result<PathBuf> {
-        let launcher = Self::resolve_launcher()?;
-        let output = Command::new(&launcher)
-            .arg("--version")
-            .output()
-            .map_err(|error| {
-                std::io::Error::new(
-                    error.kind(),
-                    format!(
-                        "Bubblewrap launcher at {} could not be probed: {error}",
-                        launcher.display()
-                    ),
-                )
-            })?;
-        if !output.status.success() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!(
-                    "Bubblewrap launcher at {} is unavailable",
-                    launcher.display()
-                ),
-            ));
-        }
-
-        Ok(launcher)
     }
 
     fn detect_hardening_support(launcher: &std::path::Path) -> BubblewrapHardeningSupport {
@@ -83,7 +169,20 @@ impl BubblewrapSandbox {
 
     #[cfg(test)]
     fn for_test() -> Self {
-        Self
+        Self::for_test_with_roots(None, Vec::new(), Vec::new())
+    }
+
+    #[cfg(test)]
+    fn for_test_with_roots(
+        workspace_dir: Option<PathBuf>,
+        allowed_roots: Vec<PathBuf>,
+        allowed_roots_read_only: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            workspace_dir,
+            allowed_roots,
+            allowed_roots_read_only,
+        }
     }
 
     fn support_from_help(stdout: &str, stderr: &str) -> BubblewrapHardeningSupport {
@@ -140,6 +239,69 @@ impl BubblewrapSandbox {
         self.wrap_invocation(cmd, support, launcher, &invocation)
     }
 
+    /// bwrap applies mounts in argument order, so a mount at an ancestor path
+    /// hides whatever is already mounted beneath it. Ordering every root
+    /// parent-first leaves the most specific rule in force, whichever tier it
+    /// came from: a read-only `/srv` no longer swallows a writable
+    /// `/srv/agent/ws`, and a read-only `/srv/secret` still wins inside a
+    /// writable `/srv`.
+    ///
+    /// An extra root that does not exist is skipped rather than bound, the way
+    /// Landlock skips it. One stale entry in a shared policy must not make the
+    /// whole namespace refuse to start and leave the daemon with no sandbox at
+    /// all. The workspace is never skipped: a missing workspace is a failure
+    /// worth hearing about.
+    fn ordered_root_binds(&self) -> Vec<(&'static str, PathBuf)> {
+        let mut binds: Vec<(&'static str, PathBuf)> = self
+            .workspace_dir
+            .iter()
+            .map(|root| ("--bind", root.clone()))
+            .chain(
+                self.allowed_roots
+                    .iter()
+                    .filter(|root| Self::extra_root_exists(root))
+                    .map(|root| ("--bind", root.clone())),
+            )
+            .chain(
+                self.allowed_roots_read_only
+                    .iter()
+                    .filter(|root| !self.is_writable_root(root))
+                    .filter(|root| Self::extra_root_exists(root))
+                    .map(|root| ("--ro-bind", root.clone())),
+            )
+            .collect();
+        binds.sort_by_key(|(_, root)| root.components().count());
+        binds
+    }
+
+    /// A path named by both tiers is contradictory configuration, and ordering
+    /// alone cannot settle it: equal depths keep their chain position, so the
+    /// read-only entry would land last and mount the workspace read-only —
+    /// every write then failing with EROFS and no explanation. The written
+    /// grant wins, since the policy named it explicitly and the agent cannot
+    /// work in a workspace it may not write.
+    fn is_writable_root(&self, root: &Path) -> bool {
+        self.workspace_dir.as_deref() == Some(root) || self.allowed_roots.iter().any(|w| w == root)
+    }
+
+    fn extra_root_exists(root: &Path) -> bool {
+        if root.exists() {
+            return true;
+        }
+
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "backend": "bubblewrap",
+                    "root": root.display().to_string(),
+                })
+            ),
+            "bubblewrap skips an allowed root that does not exist"
+        );
+        false
+    }
+
     fn wrap_invocation(
         &self,
         cmd: &mut Command,
@@ -147,20 +309,19 @@ impl BubblewrapSandbox {
         launcher: &Path,
         invocation: &[OsString],
     ) -> std::io::Result<()> {
+        // Only a directory the caller has already chosen is selected, and it is
+        // never replaced by a guess. bwrap keeps the inherited working
+        // directory when that path exists inside the namespace and falls back
+        // to `/` when it does not — measured on Astra 1.8.7 — so binding the
+        // roots is what puts a command in the right place, including for a
+        // caller that sets its directory after wrapping. Substituting the
+        // workspace here would override such a caller's choice instead.
+        let current_dir = cmd.get_current_dir().map(Path::to_path_buf);
         let mut bwrap_cmd = Command::new(launcher);
         bwrap_cmd.args([
             "--ro-bind",
             "/usr",
             "/usr",
-            "--ro-bind",
-            "/usr/local",
-            "/usr/local",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--ro-bind",
-            "/sbin",
-            "/sbin",
             "--dev",
             "/dev",
             "--proc",
@@ -172,10 +333,26 @@ impl BubblewrapSandbox {
             "--die-with-parent",
         ]);
         Self::append_capability_drops(&mut bwrap_cmd, support);
-        for lib_dir in &["/lib64", "/lib"] {
-            if std::path::Path::new(lib_dir).exists() {
-                bwrap_cmd.args(["--ro-bind", lib_dir, lib_dir]);
+        for system_path in SYSTEM_READ_ONLY_PATHS {
+            if std::path::Path::new(system_path).exists() {
+                bwrap_cmd.args(["--ro-bind", system_path, system_path]);
             }
+        }
+        for (flag, root) in self.ordered_root_binds() {
+            bwrap_cmd.arg(flag).arg(&root).arg(&root);
+        }
+
+        // The caller's working directory is selected, never bound: binding it
+        // would grant a root the policy never allowed. A directory outside the
+        // bound roots therefore makes bubblewrap refuse out loud, instead of
+        // leaving the command to run somewhere it did not ask for.
+        //
+        // Only the namespace's directory is selected. Setting the launcher's
+        // own working directory too would resolve a relative path twice and
+        // turn a directory the daemon cannot enter into an opaque spawn error
+        // instead of bubblewrap's own diagnostic.
+        if let Some(current_dir) = current_dir {
+            bwrap_cmd.arg("--chdir").arg(&current_dir);
         }
         bwrap_cmd.args(invocation);
 
@@ -203,7 +380,7 @@ impl Sandbox for BubblewrapSandbox {
     }
 
     fn is_available(&self) -> bool {
-        self.version_launcher().is_ok()
+        self.probe_namespace().is_ok()
     }
 
     fn name(&self) -> &str {
@@ -216,7 +393,7 @@ impl Sandbox for BubblewrapSandbox {
 
     fn coding_cli_unsupported_reason(&self) -> Option<&'static str> {
         Some(
-            "bubblewrap sandbox does not bind the validated workspace or select the validated working directory inside the namespace",
+            "bubblewrap sandbox unshares the network, so a coding CLI cannot reach the model endpoint it drives",
         )
     }
 }
@@ -234,7 +411,7 @@ mod tests {
                 Ok(PathBuf::from("/usr/bin/env"))
             })
             .unwrap();
-        BubblewrapSandbox
+        BubblewrapSandbox::for_test()
             .wrap_invocation(
                 &mut cmd,
                 BubblewrapHardeningSupport::default(),
@@ -285,16 +462,13 @@ mod tests {
         std::fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
         let launcher = launcher.canonicalize().unwrap();
-        let sandbox = BubblewrapSandbox;
-        assert!(
-            Command::new(&launcher)
-                .arg("--version")
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        let support = BubblewrapSandbox::detect_hardening_support(&launcher);
+        let sandbox = BubblewrapSandbox::for_test();
+        // The fixture is never executed: a sibling test's spawn can inherit
+        // this file's write handle across a fork, and exec then fails with
+        // ETXTBSY until that child is gone. The claim under test is the
+        // launcher's identity in the wrapped command, which needs no run at
+        // all — `detect_hardening_support` is covered by its own test.
+        let support = BubblewrapHardeningSupport::default();
         let mut command = Command::new("echo");
         sandbox
             .wrap_command_with_launcher(&mut command, support, &launcher)
@@ -382,8 +556,294 @@ mod tests {
             .coding_cli_unsupported_reason()
             .expect("bubblewrap sandbox must fail closed for coding CLIs");
 
-        assert!(reason.contains("workspace"));
-        assert!(reason.contains("working directory"));
+        assert!(reason.contains("network"));
+        assert!(reason.contains("model endpoint"));
+    }
+
+    /// The namespace carries system roots only, so a workspace that is not
+    /// bound is simply absent inside: `pwd` answers `/` and the agent's own
+    /// files are gone. Binding it is what makes the fallback usable at all,
+    /// and it is also what lets bwrap keep an inherited working directory
+    /// instead of dropping to `/`.
+    ///
+    /// No directory is selected for a command that has not chosen one: a
+    /// caller that sets its working directory after wrapping would otherwise
+    /// have that choice overridden by a `--chdir` it cannot undo.
+    #[test]
+    fn bubblewrap_binds_the_workspace_without_selecting_it_for_a_caller() {
+        let workspace = PathBuf::from("/srv/agent/workspace");
+        let sandbox =
+            BubblewrapSandbox::for_test_with_roots(Some(workspace.clone()), Vec::new(), Vec::new());
+        let mut cmd = Command::new("echo");
+        sandbox
+            .wrap_command_with_support(&mut cmd, BubblewrapHardeningSupport::default())
+            .unwrap();
+
+        let args = args(&cmd);
+        let workspace = workspace.to_string_lossy().to_string();
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--bind", &workspace, &workspace]),
+            "the validated workspace must be bound read-write: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--chdir"),
+            "a command that chose no directory must not have one chosen for it: {args:?}"
+        );
+    }
+
+    /// `allowed_roots` and `allowed_roots_read_only` are separate tiers in the
+    /// policy, and the namespace has to keep them apart too.
+    ///
+    /// The roots are real directories: an extra root that does not exist is
+    /// skipped on purpose, so paths invented for the test would measure the
+    /// host's directory layout instead of the tiers.
+    #[test]
+    fn bubblewrap_binds_extra_roots_by_tier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read_write = tmp.path().join("rw");
+        let read_only = tmp.path().join("ro");
+        std::fs::create_dir(&read_write).unwrap();
+        std::fs::create_dir(&read_only).unwrap();
+        let sandbox = BubblewrapSandbox::for_test_with_roots(
+            None,
+            vec![read_write.clone()],
+            vec![read_only.clone()],
+        );
+        let mut cmd = Command::new("echo");
+        sandbox
+            .wrap_command_with_support(&mut cmd, BubblewrapHardeningSupport::default())
+            .unwrap();
+
+        let args = args(&cmd);
+        let read_write = read_write.to_string_lossy().to_string();
+        let read_only = read_only.to_string_lossy().to_string();
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--bind", &read_write, &read_write]),
+            "a read-write root must be bound read-write: {args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--ro-bind", &read_only, &read_only]),
+            "a read-only root must be bound read-only: {args:?}"
+        );
+        assert!(
+            !args
+                .windows(3)
+                .any(|window| window == ["--bind", &read_only, &read_only]),
+            "a read-only root must never be bound read-write: {args:?}"
+        );
+    }
+
+    /// Every bubblewrap bind grants read access, so a write-only root cannot
+    /// be honoured. Binding it read-write would hand out the read access the
+    /// policy withheld, so the configuration is refused and auto-selection is
+    /// told why.
+    #[test]
+    fn bubblewrap_refuses_write_only_roots() {
+        let error = BubblewrapSandbox::with_roots(
+            None,
+            Vec::new(),
+            Vec::new(),
+            vec![PathBuf::from("/srv/shared/wo")],
+        )
+        .expect_err("write-only roots have no bubblewrap translation");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            error.to_string().contains("allowed_roots_write_only"),
+            "the refusal must name the tier it cannot express: {error}"
+        );
+    }
+
+    /// Replacing the command must not lose the directory it was told to run
+    /// in — firejail keeps that guarantee next door by restoring the host-side
+    /// working directory. Bubblewrap keeps it by selecting the directory
+    /// inside the namespace instead, and deliberately leaves the launcher's
+    /// own working directory alone: setting both would resolve a relative path
+    /// twice and bury bubblewrap's diagnostic under a spawn error.
+    #[test]
+    fn bubblewrap_wrap_command_selects_the_callers_directory_inside_the_namespace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let sandbox = BubblewrapSandbox::for_test_with_roots(
+            Some(workspace),
+            vec![elsewhere.clone()],
+            vec![],
+        );
+        let mut cmd = Command::new("echo");
+        cmd.current_dir(&elsewhere).arg("test");
+        sandbox
+            .wrap_command_with_support(&mut cmd, BubblewrapHardeningSupport::default())
+            .unwrap();
+
+        assert_eq!(
+            cmd.get_current_dir(),
+            None,
+            "the launcher's own working directory must be left alone"
+        );
+        let elsewhere = elsewhere.to_string_lossy().to_string();
+        assert!(
+            args(&cmd)
+                .windows(2)
+                .any(|window| window == ["--chdir", &elsewhere]),
+            "the caller's working directory must be selected inside the namespace"
+        );
+    }
+
+    /// `/etc` as a whole carries every service's credentials, including the
+    /// private keys Landlock refuses to cover. Only the named entries may be
+    /// bound.
+    #[test]
+    fn bubblewrap_binds_named_system_files_but_never_all_of_etc() {
+        let sandbox = BubblewrapSandbox::for_test();
+        let mut cmd = Command::new("echo");
+        sandbox
+            .wrap_command_with_support(&mut cmd, BubblewrapHardeningSupport::default())
+            .unwrap();
+
+        let args = args(&cmd);
+        assert!(
+            !args
+                .windows(3)
+                .any(|window| window == ["--ro-bind", "/etc", "/etc"]),
+            "the whole of /etc must never be bound: {args:?}"
+        );
+        assert!(
+            !SYSTEM_READ_ONLY_PATHS.contains(&"/etc"),
+            "the whole of /etc must never be a system path"
+        );
+        if Path::new("/etc/passwd").exists() {
+            assert!(
+                args.windows(3)
+                    .any(|window| window == ["--ro-bind", "/etc/passwd", "/etc/passwd"]),
+                "account lookup must still work inside the namespace: {args:?}"
+            );
+        }
+    }
+
+    /// Availability is decided by building this very bind set, so a path that
+    /// does not exist must never appear in it: `bwrap` would die on "Can't
+    /// find source path" and the backend would report itself unavailable on a
+    /// host where it works fine.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_binds_nothing_that_does_not_exist() {
+        let sandbox = BubblewrapSandbox::for_test();
+        let mut cmd = Command::new("echo");
+        sandbox
+            .wrap_command_with_support(&mut cmd, BubblewrapHardeningSupport::default())
+            .unwrap();
+
+        let args = args(&cmd);
+        for window in args.windows(3) {
+            if window[0] == "--ro-bind" || window[0] == "--bind" {
+                assert!(
+                    Path::new(&window[1]).exists(),
+                    "{} is bound but does not exist: {args:?}",
+                    window[1]
+                );
+            }
+        }
+    }
+
+    /// A path named by both tiers is contradictory configuration. Ordering
+    /// cannot settle it, since equal depths keep their chain position and the
+    /// read-only entry would land last and mount the workspace read-only.
+    #[test]
+    fn bubblewrap_keeps_a_root_named_by_both_tiers_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().to_path_buf();
+        let sandbox = BubblewrapSandbox::for_test_with_roots(
+            Some(shared.clone()),
+            Vec::new(),
+            vec![shared.clone()],
+        );
+        let mut cmd = Command::new("echo");
+        sandbox
+            .wrap_command_with_support(&mut cmd, BubblewrapHardeningSupport::default())
+            .unwrap();
+
+        let args = args(&cmd);
+        let shared = shared.to_string_lossy().to_string();
+        assert!(
+            !args
+                .windows(3)
+                .any(|window| window == ["--ro-bind", &shared, &shared]),
+            "the workspace must not also be bound read-only: {args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--bind", &shared, &shared]),
+            "the written grant must survive: {args:?}"
+        );
+    }
+
+    fn bind_position(args: &[String], flag: &str, path: &Path) -> usize {
+        let path = path.to_string_lossy().to_string();
+        args.windows(3)
+            .position(|window| window == [flag, &path, &path])
+            .unwrap_or_else(|| panic!("{flag} {path} is missing from {args:?}"))
+    }
+
+    /// bwrap applies mounts in argument order, so a read-only ancestor listed
+    /// after the workspace mounts over it and leaves the agent's own directory
+    /// read-only. "Read the tree, write the workspace" is exactly that shape,
+    /// and every write would fail with EROFS and no explanation.
+    #[test]
+    fn bubblewrap_binds_roots_parent_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read_only_ancestor = tmp.path().to_path_buf();
+        let workspace = read_only_ancestor.join("agent/ws");
+        let sandbox = BubblewrapSandbox::for_test_with_roots(
+            Some(workspace.clone()),
+            Vec::new(),
+            vec![read_only_ancestor.clone()],
+        );
+        let mut cmd = Command::new("echo");
+        sandbox
+            .wrap_command_with_support(&mut cmd, BubblewrapHardeningSupport::default())
+            .unwrap();
+
+        let args = args(&cmd);
+        assert!(
+            bind_position(&args, "--ro-bind", &read_only_ancestor)
+                < bind_position(&args, "--bind", &workspace),
+            "the read-only ancestor must be bound before the workspace it contains: {args:?}"
+        );
+    }
+
+    /// One stale entry in a shared policy must not make the whole namespace
+    /// refuse to start, which would leave `auto` with no sandbox at all on the
+    /// very hosts this backend exists for. Landlock skips an absent root the
+    /// same way.
+    #[test]
+    fn bubblewrap_skips_an_allowed_root_that_does_not_exist() {
+        let present = tempfile::tempdir().unwrap();
+        let absent = present.path().join("gone");
+        let sandbox = BubblewrapSandbox::for_test_with_roots(
+            None,
+            vec![present.path().to_path_buf(), absent.clone()],
+            Vec::new(),
+        );
+        let mut cmd = Command::new("echo");
+        sandbox
+            .wrap_command_with_support(&mut cmd, BubblewrapHardeningSupport::default())
+            .unwrap();
+
+        let args = args(&cmd);
+        let absent = absent.to_string_lossy().to_string();
+        assert!(
+            !args.iter().any(|arg| arg == &absent),
+            "an absent allowed root must not be bound: {args:?}"
+        );
+        // Panics with the full argument list if the surviving root was dropped
+        // along with the absent one.
+        bind_position(&args, "--bind", present.path());
     }
 
     #[test]
