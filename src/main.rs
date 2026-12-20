@@ -11614,6 +11614,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                           reload_controls,
                           tui_registry,
                           daemon_authority,
+                          gateway_sessions,
                           ready_tx| {
                         let canvas_store = canvas_store_for_gateway.clone();
                         let sop_engine = sop_e.clone();
@@ -11633,7 +11634,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 plugin_webhooks,
                                 authority,
                                 sop_driver_handles,
-                            );
+                            )
+                            .with_session_coordination(gateway_sessions);
                             let supervision = match dashboard_ingress {
                                 Some(ingress) => supervision.with_dashboard_ingress(ingress),
                                 None => supervision,
