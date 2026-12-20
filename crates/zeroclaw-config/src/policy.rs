@@ -547,27 +547,118 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
 }
 
 /// Default forbidden paths for Windows platforms.
+///
+/// System roots come from the environment (`SYSTEMROOT`, `ProgramFiles`, …)
+/// with English `C:\…` fallbacks so relocated installs stay covered. Secret
+/// trees that Unix defaults protect via `~/.gnupg` / `~/.config` are named
+/// under `%APPDATA%` / `%LOCALAPPDATA%` (or `~/AppData/…` when those vars are
+/// unset). The Unix `~/.gnupg` / `~/.config` spellings are retained as well so
+/// a Windows operator who still keeps credentials there does not lose those
+/// default denies when `workspace_only = false`.
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn windows_default_forbidden_paths_with(
+    getenv: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+
+    let push_unique = |paths: &mut Vec<String>, value: String| {
+        if !value.is_empty()
+            && !paths
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&value))
+        {
+            paths.push(value);
+        }
+    };
+
+    let env_or = |key: &str, fallback: &str| -> String {
+        getenv(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+
+    let system_root = env_or("SYSTEMROOT", r"C:\Windows");
+    push_unique(&mut paths, system_root.clone());
+    push_unique(&mut paths, format!(r"{system_root}\System32"));
+
+    for (key, fallback) in [
+        ("ProgramFiles", r"C:\Program Files"),
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ("ProgramW6432", r"C:\Program Files"),
+        ("ProgramData", r"C:\ProgramData"),
+    ] {
+        push_unique(&mut paths, env_or(key, fallback));
+    }
+    // ARM64 native Program Files directory when present.
+    if let Some(arm) = getenv("ProgramFiles(Arm)") {
+        let trimmed = arm.trim();
+        if !trimmed.is_empty() {
+            push_unique(&mut paths, trimmed.to_string());
+        }
+    } else {
+        push_unique(&mut paths, r"C:\Program Files (Arm)".into());
+    }
+
+    // Portable Unix-style homes that also exist under the Windows user profile.
+    // Keep ~/.gnupg and ~/.config: operators may still store credentials there
+    // (WSL/Git Bash layouts, relocated tools) even when AppData roots are set.
+    for homeish in [
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.config",
+        "~/.zshenv",
+        "~/.zprofile",
+        "~/.zshrc",
+        "~/.zlogin",
+        "~/.bash_profile",
+        "~/.bashrc",
+        "~/.bash_login",
+        "~/.profile",
+    ] {
+        push_unique(&mut paths, homeish.into());
+    }
+
+    let appdata = getenv("APPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let local = getenv("LOCALAPPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let appdata_base = appdata
+        .clone()
+        .unwrap_or_else(|| r"~/AppData/Roaming".into());
+    let local_base = local.clone().unwrap_or_else(|| r"~/AppData/Local".into());
+
+    for sub in [
+        "gnupg",
+        r"GitHub CLI",
+        r"Microsoft\Protect",
+        r"Microsoft\Credentials",
+    ] {
+        push_unique(&mut paths, format!(r"{appdata_base}\{sub}"));
+    }
+    // Broad config root equivalent to Unix `~/.config`.
+    push_unique(&mut paths, appdata_base);
+
+    for sub in [
+        r"Microsoft\Credentials",
+        r"Google\Chrome\User Data",
+        r"Microsoft\Edge\User Data",
+    ] {
+        push_unique(&mut paths, format!(r"{local_base}\{sub}"));
+    }
+    push_unique(&mut paths, local_base);
+
+    paths
+}
+
+/// Default forbidden paths for Windows platforms.
 #[cfg(target_os = "windows")]
 pub(crate) fn default_forbidden_paths() -> Vec<String> {
-    vec![
-        "C:\\Windows".into(),
-        "C:\\Windows\\System32".into(),
-        "C:\\Program Files".into(),
-        "C:\\Program Files (x86)".into(),
-        "C:\\ProgramData".into(),
-        "~/.ssh".into(),
-        "~/.gnupg".into(),
-        "~/.aws".into(),
-        "~/.config".into(),
-        "~/.zshenv".into(),
-        "~/.zprofile".into(),
-        "~/.zshrc".into(),
-        "~/.zlogin".into(),
-        "~/.bash_profile".into(),
-        "~/.bashrc".into(),
-        "~/.bash_login".into(),
-        "~/.profile".into(),
-    ]
+    windows_default_forbidden_paths_with(&|key| std::env::var(key).ok())
 }
 
 fn roots_contain(roots: &[PathBuf], expanded: &Path) -> bool {
@@ -4340,6 +4431,29 @@ fn split_powershell_pipeline_syntax(command: &str) -> Option<Vec<String>> {
                     segments.push(segment.to_string());
                     current.clear();
                 }
+                // PowerShell also ends a token at vertical tab, form feed, NEL,
+                // and every Unicode space, line, or paragraph separator, and it
+                // reads U+2018-U+201B as single quotes and U+201C-U+201E as
+                // double quotes. This grammar and the checks after it only know
+                // ASCII spaces, tabs, and quotes, so they would disagree with
+                // PowerShell about where a token starts. Fail closed.
+                ch if ch.is_whitespace() || ('\u{2018}'..='\u{201e}').contains(&ch) => {
+                    return None;
+                }
+                // `@` starts splatting, an array subexpression, a hashtable, or
+                // a here-string only where PowerShell starts a token: at the
+                // start of an argument, after a `-Name:` parameter, after a `,`
+                // array separator, or after a `$name.member` read. Inside a bare
+                // argument it is literal text (`user@example.com`); a following
+                // `(`, `{`, or quote is still rejected by its own arm or the
+                // mixed-token check.
+                '@' if token_has_bare
+                    && !token_body.ends_with([',', ':'])
+                    && !token_body.contains('$') =>
+                {
+                    token_body.push(ch);
+                    current.push(ch);
+                }
                 // These characters introduce expressions, statements,
                 // redirection, splatting, or alternate invocation forms.
                 ';' | '\r' | '\n' | '&' | '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' | '@' => {
@@ -7829,6 +7943,112 @@ mod tests {
         assert!(split_powershell_pipeline_syntax("cat \"env:path\"").is_some());
         assert!(split_powershell_pipeline_syntax("cat 'env:path'").is_some());
         assert!(split_powershell_pipeline_syntax("cat \"my file.txt\"").is_some());
+    }
+
+    #[test]
+    fn powershell_grammar_accepts_at_sign_inside_a_bare_argument() {
+        // PowerShell treats `@` as splatting, an array subexpression, a
+        // hashtable, or a here-string only where a token starts. Inside a bare
+        // argument it is ordinary text, so an email address or a `user@host`
+        // target reaches the native command unchanged.
+        for command in [
+            "himalaya message compose --to user@example.com --body test",
+            "git log --author=dev@example.com",
+            "ssh deploy@build-host uptime",
+            "echo a@b@c",
+            "echo -to=@literal",
+        ] {
+            assert!(
+                split_powershell_pipeline_syntax(command).is_some(),
+                "a mid-argument `@` is literal text: {command}"
+            );
+        }
+
+        // Where PowerShell starts a new token at `@`, the grammar still fails
+        // closed: at the start of an argument or command, after a `-Name:`
+        // parameter, and after the `,` array separator.
+        for command in [
+            "echo @args",
+            "@args",
+            "echo hi | @args",
+            "echo @'",
+            "echo -InputObject:@args",
+            "echo a,@args",
+            "echo @(Get-Item env:path)",
+            "echo @{a=1}",
+            "echo a@(Get-Item env:path)",
+            "echo a@{a=1}",
+            "echo a@\"x\"",
+            // PowerShell ends a token at these whitespace characters and at a
+            // typographic quote, and after a `$name.member` read, so the `@`
+            // that follows starts a splat.
+            "ls\u{a0}@HOME",
+            "ls\u{b}@HOME",
+            "ls\u{c}@HOME",
+            "ls\u{3000}@HOME",
+            "ls \u{2018}x\u{2019}@HOME",
+            "echo $a.b@HOME",
+        ] {
+            assert_eq!(
+                split_powershell_pipeline_syntax(command),
+                None,
+                "`@` that starts a PowerShell token must be rejected: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_treats_powershell_email_argument_like_any_other_argument() {
+        // An allowlisted command that takes an email address must reach the
+        // same gates as the command without it, not fail the allowlist.
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            allowed_commands: vec!["himalaya".into()],
+            require_approval_for_medium_risk: true,
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+        let plain = "himalaya message compose --body test";
+        let with_email = "himalaya message compose --to user@example.com --body test";
+
+        for approved in [false, true] {
+            let expected =
+                p.validate_command_execution_for_shell(plain, approved, ShellDialect::PowerShell);
+            let actual = p.validate_command_execution_for_shell(
+                with_email,
+                approved,
+                ShellDialect::PowerShell,
+            );
+            assert_eq!(actual, expected, "approved={approved}");
+            if let Err(error) = actual {
+                assert!(
+                    !error.contains("not allowed by security policy"),
+                    "an email address argument must not fail the allowlist: {error}"
+                );
+            }
+        }
+        assert!(
+            p.validate_command_execution_for_shell(with_email, true, ShellDialect::PowerShell)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_blocks_powershell_splat_after_unicode_whitespace() {
+        // PowerShell splits `ls<U+00A0>@HOME` into `ls` and the splat `@HOME`.
+        // The default policy must refuse it rather than see one bare argument.
+        let p = default_policy();
+        for approved in [false, true] {
+            let denied = p.validate_command_execution_for_shell(
+                "ls\u{a0}@HOME",
+                approved,
+                ShellDialect::PowerShell,
+            );
+            assert!(
+                denied.is_err(),
+                "a splat after U+00A0 must be refused, approved={approved}, got {denied:?}"
+            );
+        }
     }
 
     #[test]
@@ -12631,22 +12851,40 @@ mod tests {
         }
         #[cfg(target_os = "windows")]
         {
+            let system_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            let program_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
             for dir in [
-                "C:\\Windows",
-                "C:\\Windows\\System32",
-                "C:\\Program Files",
-                "C:\\ProgramData",
+                system_root.clone(),
+                format!(r"{system_root}\System32"),
+                program_files,
+                program_data,
             ] {
                 assert!(
-                    p.forbidden_paths.iter().any(|f| f == dir),
+                    p.forbidden_paths
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&dir)),
                     "Default forbidden_paths must include {dir} on Windows"
                 );
                 assert!(
-                    !p.is_path_allowed(dir),
+                    !p.is_path_allowed(&dir),
                     "System dir should be blocked: {dir}"
                 );
             }
+            for dot in &["~/.ssh", "~/.aws", "~/.gnupg", "~/.config"] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == *dot),
+                    "Default forbidden_paths must include {dot}"
+                );
+                assert!(
+                    !p.is_path_allowed(dot),
+                    "Sensitive dotfile dir should be blocked: {dot}"
+                );
+            }
         }
+        #[cfg(not(target_os = "windows"))]
         for dot in &["~/.ssh", "~/.gnupg", "~/.aws"] {
             assert!(
                 p.forbidden_paths.iter().any(|f| f == dot),
@@ -12665,6 +12903,7 @@ mod tests {
             workspace_only: false,
             ..SecurityPolicy::default()
         };
+        #[cfg(not(target_os = "windows"))]
         for path in [
             "~/.ssh/id_rsa",
             "~/.gnupg/secring.gpg",
@@ -12675,6 +12914,32 @@ mod tests {
                 !p.is_path_allowed(path),
                 "Sensitive dotfile should be blocked: {path}"
             );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for path in [
+                "~/.ssh/id_rsa",
+                "~/.aws/credentials",
+                "~/.gnupg/secring.gpg",
+                "~/.config/secrets",
+            ] {
+                assert!(
+                    !p.is_path_allowed(path),
+                    "Sensitive dotfile should be blocked: {path}"
+                );
+            }
+            let appdata = std::env::var("APPDATA").unwrap_or_else(|_| r"~/AppData/Roaming".into());
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"~/AppData/Local".into());
+            for path in [
+                format!(r"{appdata}\gnupg\secring.gpg"),
+                format!(r"{appdata}\secrets.toml"),
+                format!(r"{local}\Microsoft\Credentials\cred"),
+            ] {
+                assert!(
+                    !p.is_path_allowed(&path),
+                    "Sensitive profile path should be blocked: {path}"
+                );
+            }
         }
     }
 
@@ -12763,22 +13028,42 @@ mod tests {
         }
         #[cfg(target_os = "windows")]
         {
+            // Prefer env-derived roots (relocated installs); English C:\… fallbacks
+            // still appear when the corresponding variable is unset.
+            let system_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            let program_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
             for dir in [
-                "C:\\Windows",
-                "C:\\Windows\\System32",
-                "C:\\Program Files",
-                "C:\\ProgramData",
+                system_root.clone(),
+                format!(r"{system_root}\System32"),
+                program_files,
+                program_data,
             ] {
                 assert!(
-                    p.forbidden_paths.iter().any(|f| f == dir),
+                    p.forbidden_paths
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&dir)),
                     "Default forbidden_paths must include {dir} on Windows"
                 );
             }
-        }
-        for dot in &["~/.ssh", "~/.gnupg", "~/.aws", "~/.config"] {
+            // The %APPDATA% / %LOCALAPPDATA% trees are added alongside the Unix
+            // spellings; ~/.gnupg and ~/.config stay protected on Windows too.
+            for dot in &["~/.ssh", "~/.gnupg", "~/.aws", "~/.config"] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == *dot),
+                    "Default forbidden_paths must include {dot}"
+                );
+            }
             assert!(
-                p.forbidden_paths.iter().any(|f| f == dot),
-                "Default forbidden_paths must include {dot}"
+                p.forbidden_paths.iter().any(|f| {
+                    f.ends_with(r"\gnupg")
+                        || f.ends_with("/gnupg")
+                        || f.ends_with(r"\Roaming\gnupg")
+                }),
+                "Windows defaults must forbid a gnupg profile tree, got {:?}",
+                p.forbidden_paths
             );
         }
     }
@@ -14361,6 +14646,68 @@ mod tests {
         );
         assert_eq!(attached_short_option_value("-f"), None);
         assert_eq!(attached_short_option_value("--long"), None);
+    }
+
+    #[test]
+    fn windows_default_forbidden_paths_cover_relocated_system_and_profile_secrets() {
+        let paths = windows_default_forbidden_paths_with(&|key| match key {
+            "SYSTEMROOT" => Some(r"D:\Win".into()),
+            "ProgramFiles" => Some(r"E:\Apps".into()),
+            "ProgramFiles(x86)" => Some(r"E:\Apps (x86)".into()),
+            "ProgramW6432" => Some(r"E:\Apps".into()),
+            "ProgramData" => Some(r"E:\ProgramData".into()),
+            "ProgramFiles(Arm)" => Some(r"E:\Apps (Arm)".into()),
+            "APPDATA" => Some(r"D:\Users\alice\AppData\Roaming".into()),
+            "LOCALAPPDATA" => Some(r"D:\Users\alice\AppData\Local".into()),
+            _ => None,
+        });
+
+        for expected in [
+            r"D:\Win",
+            r"D:\Win\System32",
+            r"E:\Apps",
+            r"E:\Apps (x86)",
+            r"E:\ProgramData",
+            r"E:\Apps (Arm)",
+            r"D:\Users\alice\AppData\Roaming\gnupg",
+            r"D:\Users\alice\AppData\Roaming\GitHub CLI",
+            r"D:\Users\alice\AppData\Roaming\Microsoft\Protect",
+            r"D:\Users\alice\AppData\Roaming\Microsoft\Credentials",
+            r"D:\Users\alice\AppData\Local\Microsoft\Credentials",
+            r"D:\Users\alice\AppData\Local\Google\Chrome\User Data",
+            r"D:\Users\alice\AppData\Local\Microsoft\Edge\User Data",
+            r"D:\Users\alice\AppData\Roaming",
+            r"D:\Users\alice\AppData\Local",
+            "~/.ssh",
+            "~/.aws",
+            "~/.gnupg",
+            "~/.config",
+        ] {
+            assert!(
+                paths.iter().any(|p| p == expected),
+                "missing {expected:?} in {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_default_forbidden_paths_fall_back_when_profile_env_missing() {
+        let paths = windows_default_forbidden_paths_with(&|_| None);
+        assert!(paths.iter().any(|p| p == r"C:\Windows"));
+        assert!(paths.iter().any(|p| p == r"C:\Windows\System32"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files (x86)"));
+        assert!(paths.iter().any(|p| p == r"C:\ProgramData"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files (Arm)"));
+        // format!(r"{base}\{sub}") with base "~/AppData/Roaming" yields a mixed separator.
+        assert!(
+            paths.iter().any(|p| p == r"~/AppData/Roaming\gnupg"),
+            "expected ~/AppData/Roaming\\gnupg fallback, got {paths:?}"
+        );
+        assert!(paths.iter().any(|p| p == "~/AppData/Roaming"));
+        assert!(paths.iter().any(|p| p == "~/AppData/Local"));
+        assert!(paths.iter().any(|p| p == "~/.gnupg"));
+        assert!(paths.iter().any(|p| p == "~/.config"));
     }
 
     // ── is_file_read_pattern_allowed ────────────────────────────────
