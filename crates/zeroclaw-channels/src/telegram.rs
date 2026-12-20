@@ -20256,7 +20256,7 @@ mod tests {
     /// for a route that can never apply: `revoke` observes the reclaimed
     /// registration as `AlreadyApplied`, and the closed queue downgrades
     /// the answer to `unavailable` with the picker cohort restored.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     #[expect(
         clippy::await_holding_lock,
         reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"

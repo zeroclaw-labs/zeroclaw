@@ -48,7 +48,7 @@ pub(crate) struct CollectedResults {
 /// truncate, append receipts, and build the per-call and XML result forms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_tool_results(
-    ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
+    ordered_results: &[Option<(String, Option<String>, ToolExecutionOutcome)>],
     executed_calls: &[Option<ParsedToolCall>],
     history: &mut Vec<ChatMessage>,
     loop_detector: &mut LoopDetector,
@@ -71,9 +71,9 @@ pub(crate) fn collect_tool_results(
     // Use enumerate *before* filter_map so result_index stays aligned with
     // tool_calls even when some ordered_results entries are None.
     for (result_index, (tool_name, tool_call_id, outcome)) in ordered_results
-        .into_iter()
+        .iter()
         .enumerate()
-        .filter_map(|(i, opt)| opt.map(|v| (i, v)))
+        .filter_map(|(i, opt)| opt.as_ref().map(|v| (i, v)))
     {
         if !terminal_question
             && let Some(call) = executed_calls.get(result_index).and_then(Option::as_ref)
@@ -191,7 +191,7 @@ pub(crate) fn collect_tool_results(
             }
         }
         individual_results.push(ToolRoundResult {
-            tool_call_id,
+            tool_call_id: tool_call_id.clone(),
             output: result_output.clone(),
             attachments,
         });
@@ -329,7 +329,7 @@ mod tests {
             )));
         }
         let collected = collect_tool_results(
-            ordered,
+            &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut history,
             &mut detector,
@@ -452,7 +452,7 @@ mod tests {
                 outcome(output, success),
             ))];
             let collected = collect_tool_results(
-                ordered,
+                &ordered,
                 &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
                 &mut history,
                 &mut detector,
@@ -503,7 +503,7 @@ mod tests {
         }];
         let ordered = vec![Some(("shell".to_string(), None, outcome(&output, true)))];
         let collected = collect_tool_results(
-            ordered,
+            &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut history,
             &mut detector,
@@ -548,7 +548,7 @@ mod tests {
             ordered.push(Some(("shell".to_string(), None, outcome("same", true))));
         }
         let collected = collect_tool_results(
-            ordered,
+            &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut history,
             &mut detector,
@@ -579,7 +579,7 @@ mod tests {
                 tool_call_id: Some(format!("call-{i}")),
             })
             .collect();
-        let ordered = tool_calls
+        let ordered: Vec<_> = tool_calls
             .iter()
             .zip(0..)
             .map(|(call, i)| {
@@ -591,7 +591,7 @@ mod tests {
             })
             .collect();
         let collected = collect_tool_results(
-            ordered,
+            &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut history,
             &mut detector,
@@ -647,11 +647,11 @@ mod tests {
                 tool_call_id: None,
             })
             .collect();
-        let outcomes = (0..4)
+        let outcomes: Vec<_> = (0..4)
             .map(|_| Some(("shell".into(), None, outcome("connection refused", false))))
             .collect();
         let collected = collect_tool_results(
-            outcomes,
+            &outcomes,
             &calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut Vec::new(),
             &mut LoopDetector::new(Default::default()),
@@ -679,11 +679,11 @@ mod tests {
                 tool_call_id: None,
             })
             .collect();
-        let outcomes = (0..8)
+        let outcomes: Vec<_> = (0..8)
             .map(|_| Some(("shell".into(), None, outcome("(no output)", true))))
             .collect();
         let collected = collect_tool_results(
-            outcomes,
+            &outcomes,
             &calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut Vec::new(),
             &mut LoopDetector::new(Default::default()),
@@ -709,12 +709,12 @@ mod tests {
             arguments: serde_json::json!({"path":"same"}),
             tool_call_id: None,
         };
-        let ordered = (0..4)
+        let ordered: Vec<_> = (0..4)
             .map(|_| Some(("file_read".into(), None, outcome("same", true))))
             .collect();
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let collected = collect_tool_results(
-            ordered,
+            &ordered,
             &[Some(call.clone()), None, None, None],
             &mut Vec::new(),
             &mut detector,
