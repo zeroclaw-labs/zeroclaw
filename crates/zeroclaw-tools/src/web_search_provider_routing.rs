@@ -67,6 +67,7 @@ mod tests {
     const KEENABLE_PROVIDER: &str = "keenable";
     const FIRECRAWL_PROVIDER: &str = "firecrawl";
     const AUTOM_PROVIDER: &str = "autom";
+    const SOFYA_PROVIDER: &str = "sofya";
 
     #[test]
     fn resolve_aliases_to_duckduckgo() {
@@ -199,11 +200,49 @@ mod tests {
     }
 
     #[test]
+    fn resolve_aliases_to_specstream() {
+        let specstream_aliases = [
+            "specstream",
+            "SpecStream",
+            "specstream-search",
+            "specstream_search",
+        ];
+        for alias in specstream_aliases {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::SpecStream);
+            assert_eq!(resolved.canonical_provider, "specstream");
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
     fn resolve_aliases_to_autom() {
         for alias in ["autom", "autom-dev", "autom_dev", " Autom "] {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::Autom);
             assert_eq!(resolved.canonical_provider, AUTOM_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_sofya() {
+        let sofya_aliases = ["sofya", "sofya-search", "sofya_search"];
+        for alias in sofya_aliases {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::Sofya);
+            assert_eq!(resolved.canonical_provider, SOFYA_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_perplexity() {
+        let perplexity_aliases = ["perplexity", "perplexity-search", "perplexity_search"];
+        for alias in perplexity_aliases {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::Perplexity);
+            assert_eq!(resolved.canonical_provider, "perplexity");
             assert!(!resolved.used_fallback);
         }
     }
