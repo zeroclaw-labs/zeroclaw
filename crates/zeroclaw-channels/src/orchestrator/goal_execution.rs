@@ -8345,6 +8345,34 @@ mod tests {
         assert_eq!(carried_user.content, objective);
     }
 
+    // Ordinary Matrix ingress classifies replies before the worker turn.
+    // Keep that tool-free request out of the fixtures' worker scripts.
+    fn matrix_fixture_reply_intent(
+        request: &ChatRequest<'_>,
+    ) -> Option<zeroclaw_providers::ChatResponse> {
+        if request.tools.is_some() {
+            return None;
+        }
+        let [system, user] = request.messages else {
+            return None;
+        };
+        (system.role == "system"
+            && user.role == "user"
+            && user
+                .content
+                .starts_with("Decide whether the assistant should send any visible reply"))
+        .then(|| zeroclaw_providers::ChatResponse {
+            text: Some("REPLY".into()),
+            tool_calls: Vec::new(),
+            usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                ..Default::default()
+            }),
+            reasoning_content: None,
+        })
+    }
+
     /// The same tool script drives both the ordinary ingress and Goal host.
     struct GoalPolicyProvider {
         requests: Mutex<Vec<Vec<ChatMessage>>>,
@@ -8388,6 +8416,9 @@ mod tests {
             _model: &str,
             _temperature: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             let mut requests = self.requests.lock().unwrap();
             requests.push(request.messages.to_vec());
             let round = requests.len();
@@ -9102,6 +9133,9 @@ mod tests {
             _: &str,
             temperature: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             self.0.lock().unwrap().push(GoalThinkingRequest {
                 system: request.messages[0].content.clone(),
                 temperature,
@@ -9736,6 +9770,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             let mut requests = self.requests.lock().unwrap();
             requests.push(request.messages.to_vec());
             let call = requests.len();
@@ -10309,26 +10346,8 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
-            // The ordinary host now checks reply intent through structured
-            // chat. The classifier must not consume the turn's switch call.
-            if request.tools.is_none()
-                && request.messages.last().is_some_and(|message| {
-                    message.role == "user"
-                        && message.content.starts_with(
-                            "Decide whether the assistant should send any visible reply",
-                        )
-                })
-            {
-                return Ok(zeroclaw_providers::ChatResponse {
-                    text: Some("REPLY".into()),
-                    tool_calls: Vec::new(),
-                    usage: Some(zeroclaw_api::model_provider::TokenUsage {
-                        input_tokens: Some(1),
-                        output_tokens: Some(1),
-                        ..Default::default()
-                    }),
-                    reasoning_content: None,
-                });
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
             }
             assert_eq!(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
             Ok(zeroclaw_providers::ChatResponse {
@@ -10394,6 +10413,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             assert_eq!(
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
                 0
@@ -13789,6 +13811,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             let specs = request
                 .tools
                 .unwrap_or_default()
