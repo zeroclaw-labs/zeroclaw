@@ -1507,37 +1507,52 @@ pub struct AgentRunOverrides {
 /// A bound history can end with a message nobody has answered yet: context a
 /// surface recorded without replying, or a turn still in progress. The run's
 /// message is then joined to it, as the surface itself joins consecutive user
-/// messages, so the request never carries two user messages in a row.
+/// messages, so the request never carries two user messages in a row. The
+/// joined text is returned beside the transcript so [`own_turn_history`] can
+/// keep it out of what the run itself did.
 fn single_shot_history(
     system_prompt: &str,
     bound_history: Option<Vec<ChatMessage>>,
     message: &str,
-) -> Vec<ChatMessage> {
+) -> (Vec<ChatMessage>, Option<String>) {
     let mut history = vec![ChatMessage::system(system_prompt)];
     let Some(bound_history) = bound_history else {
         history.push(ChatMessage::user(message));
-        return history;
+        return (history, None);
     };
     history.extend(bound_history.into_iter().filter(|m| m.role != "system"));
     crate::agent::history_pruner::remove_orphaned_tool_messages(&mut history);
+    let mut joined_onto = None;
     match history.last_mut() {
         Some(unanswered) if unanswered.role == "user" => {
-            unanswered.content.push_str("\n\n");
+            joined_onto = Some(unanswered.content.clone());
+            unanswered.content.push_str(JOINED_MESSAGE_SEPARATOR);
             unanswered.content.push_str(message);
         }
         _ => history.push(ChatMessage::user(message)),
     }
-    history
+    (history, joined_onto)
 }
+
+/// What [`single_shot_history`] puts between an unanswered bound message and
+/// the run's own message when it joins them.
+const JOINED_MESSAGE_SEPARATOR: &str = "\n\n";
 
 /// The part of a single-shot transcript that the run itself produced: the
 /// system prompt, then everything from the run's own message on. An unbound
 /// run's transcript is all its own. When the run's message can no longer be
 /// found, nothing but the system prompt is attributed to it.
+///
+/// `joined_onto` is the unanswered bound message [`single_shot_history`]
+/// joined the run's message to. That text belongs to an earlier turn, so it is
+/// cut out of the run's first message, keeping anything the turn itself put
+/// in front (the memory block). If the joined text can no longer be found,
+/// the run's first message is cut down to the run's own message.
 fn own_turn_history<'a>(
     history: &'a [ChatMessage],
     bound: bool,
     message: &str,
+    joined_onto: Option<&str>,
 ) -> std::borrow::Cow<'a, [ChatMessage]> {
     if !bound {
         return std::borrow::Cow::Borrowed(history);
@@ -1547,11 +1562,21 @@ fn own_turn_history<'a>(
         .take_while(|m| m.role == "system")
         .cloned()
         .collect();
+    let first_run_message = own.len();
     if let Some(start) = history
         .iter()
         .rposition(|m| m.role == "user" && m.content.contains(message))
     {
         own.extend_from_slice(&history[start..]);
+        if let (Some(earlier), Some(row)) = (joined_onto, own.get_mut(first_run_message)) {
+            let joined = format!("{earlier}{JOINED_MESSAGE_SEPARATOR}{message}");
+            if let Some(at) = row.content.rfind(&joined) {
+                let earlier_len = earlier.len() + JOINED_MESSAGE_SEPARATOR.len();
+                row.content.replace_range(at..at + earlier_len, "");
+            } else if let Some(at) = row.content.rfind(message) {
+                row.content = row.content.split_off(at);
+            }
+        }
     }
     std::borrow::Cow::Owned(own)
 }
@@ -2513,7 +2538,8 @@ pub async fn run_with_capability_source(
             };
 
             let bound_run = bound_history.is_some();
-            let mut history = single_shot_history(&system_prompt, bound_history, &enriched);
+            let (mut history, joined_onto) =
+                single_shot_history(&system_prompt, bound_history, &enriched);
             let execution_tree_budget = ExecutionTreeBudget::current()
                 .map(|budget| budget.child())
                 .or_else(|| {
@@ -2723,7 +2749,8 @@ pub async fn run_with_capability_source(
             // Post-run skill work looks at what this run did. In a bound run
             // the conversation ahead of the run's own message belongs to
             // other turns and must not be attributed to this one.
-            let own_history = own_turn_history(&history, bound_run, &enriched);
+            let own_history =
+                own_turn_history(&history, bound_run, &enriched, joined_onto.as_deref());
 
             // After successful multi-step execution, attempt autonomous skill creation.
             // Skills are native work: a supplied-only registry never writes them.
@@ -4598,7 +4625,8 @@ mod tests {
 
     #[test]
     fn unbound_single_shot_history_is_system_then_message() {
-        let history = single_shot_history("sys", None, "run");
+        let (history, joined_onto) = single_shot_history("sys", None, "run");
+        assert_eq!(joined_onto, None);
         assert_eq!(
             roles_and_contents(&history),
             vec![
@@ -4615,7 +4643,7 @@ mod tests {
             ChatMessage::user("remind me at five"),
             ChatMessage::assistant("Scheduled."),
         ];
-        let history = single_shot_history("sys", Some(bound), "run");
+        let (history, _) = single_shot_history("sys", Some(bound), "run");
         assert_eq!(
             roles_and_contents(&history),
             vec![
@@ -4634,7 +4662,7 @@ mod tests {
             ChatMessage::assistant("Scheduled."),
             ChatMessage::user("someone said something nobody answered"),
         ];
-        let history = single_shot_history("sys", Some(bound), "run");
+        let (history, _) = single_shot_history("sys", Some(bound), "run");
         assert_eq!(
             roles_and_contents(&history),
             vec![
@@ -4659,7 +4687,7 @@ mod tests {
             bound.push(ChatMessage::user(format!("q{i}")));
             bound.push(ChatMessage::assistant(format!("a{i}")));
         }
-        let history = single_shot_history("sys", Some(bound), "run");
+        let (history, _) = single_shot_history("sys", Some(bound), "run");
         assert_eq!(history.len(), 22);
         assert_eq!(history[1].content, "q0");
         assert_eq!(history.last().map(|m| m.content.as_str()), Some("run"));
@@ -4675,7 +4703,7 @@ mod tests {
             ChatMessage::assistant("Reminder: call Sam."),
         ];
 
-        let own = own_turn_history(&history, true, "[cron:job-1 reminder] Remind me");
+        let own = own_turn_history(&history, true, "[cron:job-1 reminder] Remind me", None);
         assert_eq!(
             roles_and_contents(&own),
             vec![
@@ -4689,15 +4717,54 @@ mod tests {
         );
 
         // An unbound run's transcript is all its own.
-        let unbound = own_turn_history(&history, false, "[cron:job-1 reminder] Remind me");
+        let unbound = own_turn_history(&history, false, "[cron:job-1 reminder] Remind me", None);
         assert_eq!(unbound.len(), history.len());
 
         // The run's message is gone: nothing is attributed to the run.
-        let lost = own_turn_history(&history, true, "a message that is not there");
+        let lost = own_turn_history(&history, true, "a message that is not there", None);
         assert_eq!(
             roles_and_contents(&lost),
             vec![("system".to_string(), "sys".to_string())]
         );
+    }
+
+    /// A run joined onto an unanswered bound message: the model sees one user
+    /// message, but post-turn skill work sees only the run's own text, with
+    /// what the turn put in front of it (the memory block) kept.
+    #[test]
+    fn a_joined_run_keeps_its_own_message_boundary_for_post_turn_work() {
+        let bound = vec![
+            ChatMessage::user("remind me at five"),
+            ChatMessage::assistant("Scheduled."),
+            ChatMessage::user("an earlier message nobody answered"),
+        ];
+        let run = "[cron:job-1 reminder] Remind me";
+        let (mut history, joined_onto) = single_shot_history("sys", Some(bound), run);
+        assert_eq!(
+            joined_onto.as_deref(),
+            Some("an earlier message nobody answered")
+        );
+        // The turn engine puts the memory block in front of the user message
+        // it answers, and the model replies.
+        let last = history.len() - 1;
+        history[last].content = format!("[memory context]\n{}", history[last].content);
+        history.push(ChatMessage::assistant("Reminder: call Sam."));
+
+        let own = own_turn_history(&history, true, run, joined_onto.as_deref());
+        assert_eq!(
+            roles_and_contents(&own),
+            vec![
+                ("system".to_string(), "sys".to_string()),
+                ("user".to_string(), format!("[memory context]\n{run}")),
+                ("assistant".to_string(), "Reminder: call Sam.".to_string()),
+            ]
+        );
+
+        // If the joined text can no longer be found, only the run's own
+        // message is attributed to it.
+        history[last].content = format!("reworded earlier text\n\n{run}");
+        let own = own_turn_history(&history, true, run, joined_onto.as_deref());
+        assert_eq!(own[1].content, run);
     }
 
     #[test]
