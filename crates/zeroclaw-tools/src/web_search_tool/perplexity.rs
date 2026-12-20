@@ -188,6 +188,7 @@ impl WebSearchTool {
             .post(url)
             .bearer_auth(&api_key)
             .header("Accept", "application/json")
+            .header("X-Pplx-Integration", "zeroclaw")
             .json(&body)
             .send()
             .await
