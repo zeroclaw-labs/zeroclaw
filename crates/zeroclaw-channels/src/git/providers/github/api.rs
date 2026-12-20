@@ -245,30 +245,19 @@ impl GithubApi {
     ) -> Result<Vec<RepoRef>, GitChannelError> {
         #[derive(serde::Deserialize)]
         struct Page {
-            total_count: u64,
             repositories: Vec<GhRepo>,
         }
         let url = format!("{}/installation/repositories?per_page=100", self.base);
-        let page: Page = self
-            .execute(
+        // shortcut: shares get_paged's MAX_PAGES_PER_POLL cap (2000 repos), raise if an installation outgrows it.
+        let repos = self
+            .get_paged(
                 "GET /installation/repositories",
-                self.request(reqwest::Method::GET, url, token),
+                url,
+                token,
+                |page: Page| page.repositories,
             )
             .await?;
-        if page.total_count as usize > page.repositories.len() {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
-                        "total": page.total_count,
-                        "polled": page.repositories.len(),
-                    })),
-                "installation has more than 100 repositories; only the first page is polled — \
-                 set `repos` explicitly to choose"
-            );
-        }
-        Ok(page
-            .repositories
+        Ok(repos
             .iter()
             .filter_map(|r| RepoRef::parse(&r.full_name))
             .collect())

@@ -22,7 +22,7 @@ const PERSIST_CALLS: &[&str] = &[
 const ISOLATION_MARKERS: &[&str] = &["config_path", "ZEROCLAW_CONFIG_DIR", "set_var(\"HOME\""];
 
 /// True if `path` sits under a `tests` directory component of this crate
-/// (e.g. `tests/foo.rs`, `crates/x/tests/y.rs`). Classification is done by
+/// (e.g. `tests/foo.rs`, `crates/<crate>/tests/<file>.rs`). Classification is done by
 /// path component, not by the rendered separator: `Path::display()` uses
 /// backslashes on Windows, so a `contains("/tests/")` check on the rendered
 /// string silently never matches there. Panics on paths outside the crate

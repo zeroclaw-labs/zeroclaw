@@ -131,7 +131,8 @@ impl FileUploadTool {
         while end > 0 && !body.is_char_boundary(end) {
             end -= 1;
         }
-        format!("{}... [truncated]", &body[..end])
+        let head = body.split_at_checked(end).map_or("", |(head, _)| head);
+        format!("{head}... [truncated]")
     }
 }
 
@@ -239,7 +240,7 @@ impl Tool for FileUploadTool {
             }
         };
 
-        if !self.security.is_resolved_path_allowed(&resolved_path) {
+        if !self.security.is_resolved_path_readable(&resolved_path) {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),

@@ -474,7 +474,9 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
             let delivery = build_delivery(&delivery);
             if prompt {
                 let duration = parse_delay(&delay)?;
-                let at = chrono::Utc::now() + duration;
+                let Some(at) = chrono::Utc::now().checked_add_signed(duration) else {
+                    bail!("delay '{}' is too large", delay.trim());
+                };
                 let schedule = Schedule::At { at };
                 let job = add_agent_job(
                     config,
@@ -552,16 +554,6 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
         } => {
             require_configured_agent(config, &agent_alias)?;
             let delivery_requested = delivery.any_set();
-            if expression.is_none()
-                && tz.is_none()
-                && command.is_none()
-                && name.is_none()
-                && allowed_tools.is_empty()
-                && uses_memory.is_none()
-                && !delivery_requested
-            {
-                bail!("{}", get_required_cli_string("cli-cron-update-no-field"));
-            }
 
             let existing = if expression.is_some()
                 || tz.is_some()
@@ -633,10 +625,23 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
                 ..CronJobPatch::default()
             };
 
-            let job = update_shell_job_with_approval(config, &agent_alias, &id, patch, false)?;
+            // `--agent` is the operator's reassignment: it becomes the job's
+            // owner. Naming the current owner leaves ownership untouched, so
+            // same-owner edits of declarative jobs still work.
+            let job = update_shell_job_with_approval_reassigning(
+                config,
+                &agent_alias,
+                &id,
+                patch,
+                false,
+            )?;
             println!(
                 "{}",
                 get_required_cli_string_with_args("cli-cron-updated", &[("id", &job.id)])
+            );
+            println!(
+                "{}",
+                get_required_cli_string_with_args("cli-cron-agent", &[("v", &job.agent_alias)])
             );
             println!(
                 "{}",
@@ -723,6 +728,103 @@ mod tests {
         config
     }
 
+    fn add_second_agent(config: &mut Config, alias: &str) {
+        config.agents.insert(
+            alias.to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "openrouter.test-agent".into(),
+                risk_profile: "test-agent".into(),
+                runtime_profile: "test-agent".into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn cli_update(id: &str, agent: &str, name: Option<&str>) -> crate::CronCommands {
+        crate::CronCommands::Update {
+            id: id.to_string(),
+            agent_alias: agent.to_string(),
+            expression: None,
+            tz: None,
+            command: None,
+            name: name.map(str::to_string),
+            allowed_tools: vec![],
+            uses_memory: None,
+            delivery: crate::CronDeliveryArgs::default(),
+        }
+    }
+
+    /// Seed a declarative shell job owned by `test-agent` through the real
+    /// config sync path.
+    fn seed_declarative_job(config: &mut Config, id: &str) {
+        config
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .cron_jobs
+            .push(id.to_string());
+        let decls = std::collections::HashMap::from([(
+            id.to_string(),
+            zeroclaw_config::schema::CronJobDecl {
+                name: Some("decl".into()),
+                job_type: "shell".into(),
+                schedule: zeroclaw_config::schema::CronScheduleDecl::Cron {
+                    expr: "0 2 * * *".into(),
+                    tz: None,
+                },
+                command: Some("echo backup".into()),
+                ..Default::default()
+            },
+        )]);
+        sync_declarative_jobs(config, &decls).unwrap();
+        assert_eq!(get_job(config, id).unwrap().source, "declarative");
+    }
+
+    #[test]
+    fn cli_update_agent_reassigns_imperative_job() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        add_second_agent(&mut config, "secretary");
+        let job = add_job(&config, "test-agent", "*/5 * * * *", "echo ok").unwrap();
+
+        handle_command(cli_update(&job.id, "secretary", None), &config).unwrap();
+        assert_eq!(get_job(&config, &job.id).unwrap().agent_alias, "secretary");
+    }
+
+    #[test]
+    fn cli_update_same_owner_edits_declarative_job() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_declarative_job(&mut config, "nightly-backup");
+
+        handle_command(
+            cli_update("nightly-backup", "test-agent", Some("renamed")),
+            &config,
+        )
+        .unwrap();
+        let stored = get_job(&config, "nightly-backup").unwrap();
+        assert_eq!(stored.agent_alias, "test-agent");
+        assert_eq!(stored.name.as_deref(), Some("renamed"));
+    }
+
+    #[test]
+    fn cli_update_rejects_declarative_owner_transfer() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_declarative_job(&mut config, "nightly-backup");
+        add_second_agent(&mut config, "secretary");
+
+        let err = handle_command(
+            cli_update("nightly-backup", "secretary", Some("renamed")),
+            &config,
+        )
+        .expect_err("declarative owner is config-owned");
+        assert!(err.to_string().contains("cron_jobs"), "{err}");
+        let stored = get_job(&config, "nightly-backup").unwrap();
+        assert_eq!(stored.agent_alias, "test-agent");
+        assert_eq!(stored.name.as_deref(), Some("decl"));
+    }
+
     #[test]
     fn cli_add_at_rejects_timestamp_without_explicit_offset_with_actionable_error() {
         let tmp = TempDir::new().unwrap();
@@ -749,6 +851,66 @@ mod tests {
         );
         assert!(message.contains("2026-05-18T09:00:00Z"));
         assert!(message.contains("2026-05-18T09:00:00-04:00"));
+    }
+
+    #[test]
+    fn cli_once_prompt_with_a_delay_past_the_calendar_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        // 100,000,000 days parses, but now + 273,785 years is past chrono's
+        // last representable date.
+        let error = handle_command(
+            crate::CronCommands::Once {
+                delay: "100000000d".into(),
+                agent_alias: "test-agent".into(),
+                prompt: true,
+                allowed_tools: vec![],
+                uses_memory: None,
+                delivery: crate::CronDeliveryArgs::default(),
+                command: "say hi".into(),
+            },
+            &config,
+        )
+        .expect_err("a fire time past the calendar must be rejected");
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error {error}"
+        );
+        assert!(list_jobs(&config).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cli_once_with_a_fire_time_the_store_could_not_read_back_is_an_error() {
+        use chrono::TimeZone;
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        // The store's RFC 3339 text reads back up to the end of year 9999.
+        // Whole days rounded up land on 1 or 2 January 10000.
+        let first_unreadable = chrono::Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap();
+        let days = (first_unreadable - chrono::Utc::now()).num_days() + 1;
+
+        for prompt in [true, false] {
+            let error = handle_command(
+                crate::CronCommands::Once {
+                    delay: format!("{days}d"),
+                    agent_alias: "test-agent".into(),
+                    prompt,
+                    allowed_tools: vec![],
+                    uses_memory: None,
+                    delivery: crate::CronDeliveryArgs::default(),
+                    command: "echo hi".into(),
+                },
+                &config,
+            )
+            .expect_err("a fire time the store cannot read back must be rejected");
+            assert!(
+                error.to_string().contains("too large"),
+                "prompt={prompt}: unexpected error {error}"
+            );
+        }
+        assert!(list_jobs(&config).unwrap().is_empty());
     }
 
     #[test]

@@ -3,9 +3,9 @@ use std::sync::Arc;
 use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{List, ListItem, ListState, Paragraph},
 };
 use tokio::task::JoinHandle;
 
@@ -155,13 +155,7 @@ impl Doctor {
     }
 
     fn draw_summary(&mut self, frame: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(
-                format!(" {} ", crate::i18n::t("zc-doctor-title")),
-                theme::title_style(),
-            ))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
+        let block = theme::panel_block(&crate::i18n::t("zc-doctor-title"));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -196,11 +190,15 @@ impl Doctor {
         let indices = self.visible_indices();
         self.clamp_selection(indices.len());
 
+        let title =
+            crate::i18n::t_args("zc-doctor-list-title", &[("filter", &self.filter.label())]);
+        let block = theme::drawer_block(&title);
+        let row_width = usize::from(block.inner(area).width);
         let items: Vec<ListItem> = indices
             .iter()
             .filter_map(|idx| self.result.as_ref()?.results.get(*idx))
             .map(|entry| {
-                let line = Line::from(vec![
+                let mut line = Line::from(vec![
                     Span::styled(
                         format!("{:<4}", severity_label(entry.severity)),
                         severity_style(entry.severity).add_modifier(Modifier::BOLD),
@@ -208,33 +206,27 @@ impl Doctor {
                     Span::raw(" "),
                     Span::styled(entry.category.clone(), theme::title_style()),
                     Span::raw("  "),
-                    Span::styled(truncate_first_line(&entry.message, 96), theme::body_style()),
                 ]);
+                let message = entry.message.lines().next().unwrap_or_default();
+                line.push_span(Span::styled(
+                    crate::widgets::truncate_to_width(
+                        message,
+                        row_width.saturating_sub(line.width()),
+                    ),
+                    theme::body_style(),
+                ));
                 ListItem::new(line)
             })
             .collect();
 
-        let title =
-            crate::i18n::t_args("zc-doctor-list-title", &[("filter", &self.filter.label())]);
         let list = List::new(items)
-            .block(
-                Block::default()
-                    .title(Span::styled(format!(" {title} "), theme::title_style()))
-                    .borders(Borders::ALL)
-                    .border_style(theme::dim_style()),
-            )
-            .highlight_style(theme::selected_style());
-        frame.render_stateful_widget(list, area, &mut self.list_state);
+            .block(block)
+            .highlight_style(theme::selected_bg_style());
+        crate::widgets::render_panel_list(frame, list, area, &mut self.list_state);
     }
 
-    fn draw_detail(&self, frame: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(
-                format!(" {} ", crate::i18n::t("zc-doctor-detail-title")),
-                theme::title_style(),
-            ))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
+    fn draw_detail(&mut self, frame: &mut ratatui::Frame, area: Rect) {
+        let block = theme::panel_block(&crate::i18n::t("zc-doctor-detail-title"));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -293,10 +285,7 @@ impl Doctor {
             out
         };
 
-        let para = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((self.detail_scroll, 0));
-        frame.render_widget(para, inner);
+        crate::widgets::render_scrolled_lines(frame, inner, lines, &mut self.detail_scroll);
     }
 
     pub(crate) async fn handle_key(&mut self, key: KeyEvent) -> bool {
@@ -354,7 +343,8 @@ impl Doctor {
                 self.cycle_filter_next();
             }
             MouseEventKind::Down(MouseButton::Left) if in_list => {
-                if let Some(idx) = mouse::list_click_index(
+                if let Some(idx) = mouse::panel_list_click_index(
+                    col,
                     row,
                     self.last_list_area,
                     self.list_state.offset(),
@@ -527,18 +517,9 @@ fn severity_label(severity: DoctorSeverity) -> &'static str {
 
 fn severity_style(severity: DoctorSeverity) -> Style {
     match severity {
-        DoctorSeverity::Ok => Style::default().fg(Color::Rgb(80, 220, 120)),
-        DoctorSeverity::Warn => Style::default().fg(Color::Rgb(255, 220, 80)),
-        DoctorSeverity::Error => Style::default().fg(Color::Rgb(255, 100, 80)),
-    }
-}
-
-fn truncate_first_line(s: &str, max: usize) -> String {
-    let first = s.lines().next().unwrap_or("");
-    if first.chars().count() <= max {
-        first.to_string()
-    } else {
-        format!("{}...", first.chars().take(max).collect::<String>())
+        DoctorSeverity::Ok => theme::status_ready_style(),
+        DoctorSeverity::Warn => theme::warn_style(),
+        DoctorSeverity::Error => theme::status_error_style(),
     }
 }
 
