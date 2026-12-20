@@ -812,7 +812,7 @@ pub(crate) async fn settle_provider_attempts(
     Ok(())
 }
 
-fn settle_ordinary_provider_attempts(
+pub(crate) fn settle_ordinary_provider_attempts(
     attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
     accepted_attempt: Option<usize>,
 ) {

@@ -17729,6 +17729,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub gmail_push: HashMap<String, crate::scattered_types::GmailPushConfig>,
+    /// XMPP client instances, compatible with Prosody (`[channels.xmpp.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub xmpp: HashMap<String, XmppConfig>,
     /// Lark channel instances (`[channels.lark.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17999,6 +18003,13 @@ impl ChannelsConfig {
                 configured: !self.gmail_push.is_empty(),
             },
             ChannelInfo {
+                kind: "xmpp",
+                config_key: "xmpp",
+                name: "XMPP",
+                desc: "XMPP / Prosody over TLS",
+                configured: !self.xmpp.is_empty(),
+            },
+            ChannelInfo {
                 kind: "lark",
                 config_key: "lark",
                 name: "Lark",
@@ -18197,6 +18208,7 @@ impl ChannelsConfig {
             "webhook" => excluded!(webhook),
             "imessage" => excluded!(imessage),
             "matrix" => excluded!(matrix),
+            "xmpp" => excluded!(xmpp),
             "signal" => excluded!(signal),
             "whatsapp" => excluded!(whatsapp),
             "linq" => excluded!(linq),
@@ -18247,6 +18259,7 @@ impl ChannelsConfig {
             || self.nextcloud_talk.values().any(|c| c.enabled)
             || self.email.values().any(|c| c.enabled)
             || self.gmail_push.values().any(|c| c.enabled)
+            || self.xmpp.values().any(|c| c.enabled)
             || self.lark.values().any(|c| c.enabled)
             || self.line.values().any(|c| c.enabled)
             || self.dingtalk.values().any(|c| c.enabled)
@@ -18276,7 +18289,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 33] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -18291,6 +18304,7 @@ impl ChannelsConfig {
             ("nextcloud_talk", !self.nextcloud_talk.is_empty(), true),
             ("email", !self.email.is_empty(), true),
             ("gmail_push", !self.gmail_push.is_empty(), true),
+            ("xmpp", !self.xmpp.is_empty(), true),
             ("lark", !self.lark.is_empty(), true),
             ("line", !self.line.is_empty(), true),
             ("dingtalk", !self.dingtalk.is_empty(), true),
@@ -18387,6 +18401,7 @@ impl Default for ChannelsConfig {
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
+            xmpp: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -21438,6 +21453,102 @@ fn default_amqp_sender_label() -> String {
 
 fn default_amqp_durable_ack() -> bool {
     true
+}
+
+/// Encrypted client-to-server XMPP transport. Plaintext is never supported.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum XmppProtocol {
+    /// TLS starts immediately on the configured TCP port (normally 5223).
+    #[default]
+    DirectTls,
+    /// Require STARTTLS before authentication (normally port 5222).
+    Starttls,
+}
+
+/// XMPP direct text chat. Authorization is owned by peer_groups.external_peers
+/// and ignore, not duplicated in a transport-specific allowed_users list.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.xmpp"]
+#[serde(default)]
+pub struct XmppConfig {
+    /// Enable the listener only after configuring credentials, peers and agent binding.
+    #[tab(Connection)]
+    pub enabled: bool,
+    /// Bare account JID, for example bot@example.org. This domain is the TLS
+    /// service identity; it need not equal the TCP connection hostname.
+    #[tab(Connection)]
+    pub username: String,
+    /// TCP hostname of the XMPP service, without a scheme or URL path.
+    #[tab(Connection)]
+    pub server: String,
+    /// TCP port. Default 5223; set 443 only when the server offers XMPP there.
+    #[tab(Connection)]
+    pub port: u16,
+    /// Encrypted transport: Direct TLS or mandatory STARTTLS. No insecure fallback.
+    #[tab(Connection)]
+    pub protocol: XmppProtocol,
+    /// Account password. For LDAP-backed Prosody this is the account's AD password.
+    /// Stored through the encrypted secret store; never returned to the WebUI.
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[tab(Connection)]
+    pub password: String,
+    /// Resource identifying this client. Use a different resource for other clients.
+    #[tab(Advanced)]
+    pub resource: String,
+    /// Maximum direct-message body in characters. Larger messages are ignored.
+    #[tab(Advanced)]
+    pub max_message_chars: usize,
+    /// Deadline for connection, TLS and authentication in seconds.
+    #[tab(Advanced)]
+    pub connect_timeout_secs: u64,
+    /// Require OMEMO for both inbound and outbound text. No plaintext fallback.
+    /// Uses native Linux legacy OMEMO and manually trusted device fingerprints below.
+    #[tab(Advanced)]
+    pub omemo_enabled: bool,
+    /// Trusted devices as "bare-jid Curve25519-fingerprint" entries (64 hex
+    /// characters, optionally grouped with spaces). Empty denies all
+    /// encrypted senders/devices. Confirm fingerprints out of band before adding.
+    /// Supports the legacy OMEMO namespace used by Conversations/Gajim; not omemo:2.
+    #[tab(Advanced)]
+    pub omemo_trusted_devices: Vec<String>,
+    /// Tools excluded for turns received through this channel instance.
+    #[tab(Advanced)]
+    pub excluded_tools: Vec<String>,
+}
+
+impl Default for XmppConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            username: String::new(),
+            server: String::new(),
+            port: 5223,
+            protocol: XmppProtocol::DirectTls,
+            password: String::new(),
+            resource: "zeroclaw".into(),
+            max_message_chars: 16000,
+            connect_timeout_secs: 30,
+            omemo_enabled: false,
+            omemo_trusted_devices: Vec::new(),
+            excluded_tools: Vec::new(),
+        }
+    }
+}
+
+impl ChannelConfig for XmppConfig {
+    fn name() -> &'static str {
+        "XMPP"
+    }
+    fn desc() -> &'static str {
+        "XMPP / Prosody over TLS"
+    }
 }
 
 /// How ZeroClaw receives events from Feishu / Lark.
@@ -27181,6 +27292,64 @@ impl Config {
         // enabled channel built with an empty credential never connects and
         // its per-channel supervisor restarts it forever (crashloop), so
         // reject at config-load time instead.
+        for (alias, xmpp) in &self.channels.xmpp {
+            if !xmpp.enabled {
+                continue;
+            }
+            let enabled_path = format!("channels.xmpp.{alias}.enabled");
+            for (field, value) in [
+                ("username", &xmpp.username),
+                ("server", &xmpp.server),
+                ("password", &xmpp.password),
+                ("resource", &xmpp.resource),
+            ] {
+                validate_required_field(
+                    &format!("channels.xmpp.{alias}.{field}"),
+                    &enabled_path,
+                    true,
+                    value,
+                )?;
+            }
+            anyhow::ensure!(
+                xmpp.username.contains('@')
+                    && !xmpp.username.contains('/')
+                    && !xmpp.username.chars().any(char::is_whitespace),
+                "XMPP username must be a bare account JID"
+            );
+            anyhow::ensure!(
+                !xmpp.server.contains('/') && !xmpp.server.chars().any(char::is_whitespace),
+                "XMPP server must be a hostname, not a URL"
+            );
+            anyhow::ensure!(
+                xmpp.port > 0
+                    && (1..=120).contains(&xmpp.connect_timeout_secs)
+                    && (1..=64000).contains(&xmpp.max_message_chars),
+                "XMPP port, timeout or message limit is invalid"
+            );
+            anyhow::ensure!(
+                !xmpp.resource.contains('/') && !xmpp.resource.chars().any(char::is_control),
+                "XMPP resource is invalid"
+            );
+            if xmpp.omemo_enabled {
+                for pin in &xmpp.omemo_trusted_devices {
+                    let mut parts = pin.split_whitespace();
+                    let account = parts.next().unwrap_or_default();
+                    let fingerprint: String = parts.collect();
+                    let fingerprint = fingerprint
+                        .strip_prefix("05")
+                        .filter(|_| fingerprint.len() == 66)
+                        .unwrap_or(&fingerprint);
+                    anyhow::ensure!(
+                        account.contains('@')
+                            && !account.contains('/')
+                            && fingerprint.len() == 64
+                            && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "XMPP trusted devices must contain a bare JID and a 64-hex-character fingerprint"
+                    );
+                }
+            }
+        }
+
         for (alias, sig) in &self.channels.signal {
             pass.helper(
                 sig.validate_required(alias),
@@ -29599,7 +29768,7 @@ impl Config {
     /// a file gets exactly one create and must then reload or use
     /// `force_save()`; `force_save()` is the explicit overwrite path.
     pub async fn save(&self) -> Result<()> {
-        self.save_impl(false, &[]).await.map(|_| ())
+        self.save_impl(false, &[], |_, _| Ok(())).await.map(|_| ())
     }
 
     /// Same as `save()`, but skips the loaded-provenance guard. Only for
@@ -29611,12 +29780,15 @@ impl Config {
     /// A bare filename such as `config.toml` is refused if its runtime-resolved
     /// destination already exists.
     pub async fn force_save(&self) -> Result<()> {
-        self.save_impl(true, &[]).await.map(|_| ())
+        self.save_impl(true, &[], |_, _| Ok(())).await.map(|_| ())
     }
 
-    /// `annotations` are comments to write with the save; see
-    /// [`Self::save_dirty_with_comments`].
-    async fn save_impl(&self, force: bool, annotations: &[(String, String)]) -> Result<PathBuf> {
+    async fn save_impl(
+        &self,
+        force: bool,
+        annotations: &[(String, String)],
+        validate: impl FnOnce(Option<&str>, &str) -> Result<()>,
+    ) -> Result<PathBuf> {
         // Encrypt secrets before serialization
         let mut config_to_save = self.clone();
         // Stamp the current schema version on every write. The in-memory
@@ -29793,6 +29965,7 @@ impl Config {
         // post-processor runs.
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
+        validate(target_exists.then_some(existing.as_str()), &toml_str)?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_retirements_saved(&retired);
         // Report the path actually written so `save_dirty`'s create
@@ -29825,6 +29998,24 @@ impl Config {
         &mut self,
         annotations: &[(String, String)],
     ) -> Result<()> {
+        self.save_dirty_with_validation(annotations, |_, _| Ok(()))
+            .await
+    }
+
+    /// Incremental save with a caller's validation of the actual persisted
+    /// documents. The callback receives the original file (or `None` for a
+    /// new file) and the final TOML after env/secret masking, encryption and
+    /// dirty-path merging, including any comment annotations. It runs before the atomic writer creates a temp
+    /// file or backup. Refusal leaves the file and dirty set unchanged.
+    ///
+    /// This uses the same materialization as `save_dirty`, including its
+    /// missing-file full-save fallback; it does not preview and rebuild the
+    /// candidate. An empty dirty set does not invoke the callback.
+    pub async fn save_dirty_with_validation(
+        &mut self,
+        annotations: &[(String, String)],
+        validate: impl FnOnce(Option<&str>, &str) -> Result<()>,
+    ) -> Result<()> {
         if self.dirty_paths.is_empty() {
             return crate::comment_writer::apply_comments(&self.config_path, annotations)
                 .await
@@ -29833,7 +30024,7 @@ impl Config {
 
         let config_path = self.resolve_config_path_for_save().await?;
         if !config_path.exists() {
-            return match self.save_impl(false, annotations).await {
+            return match self.save_impl(false, annotations, validate).await {
                 Ok(written) => {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
@@ -29852,6 +30043,9 @@ impl Config {
             )
         })?;
         let mut migrated = Vec::new();
+        // The file as it stood, kept for `validate` when the structural
+        // migration below replaces `existing` with its rewrite.
+        let mut original = None;
         if prepare_on_disk_config_for_save(&config_path, &existing).await?
             == OnDiskConfig::NeedsStructuralMigration
         {
@@ -29865,7 +30059,7 @@ impl Config {
             if let Some((rewritten, notices)) =
                 crate::migration::migrate_file_with_notices(&existing)?
             {
-                existing = rewritten;
+                original = Some(std::mem::replace(&mut existing, rewritten));
                 migrated = notices;
             }
         }
@@ -29969,6 +30163,7 @@ impl Config {
 
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
+        validate(Some(original.as_deref().unwrap_or(&existing)), &toml_str)?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
@@ -39304,6 +39499,7 @@ auto_save = true
                 nextcloud_talk: HashMap::new(),
                 email: HashMap::new(),
                 gmail_push: HashMap::new(),
+                xmpp: HashMap::new(),
                 lark: HashMap::new(),
                 line: HashMap::new(),
                 dingtalk: HashMap::new(),
@@ -40464,6 +40660,66 @@ default_temperature = 0.7
         );
 
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn save_dirty_with_validation_checks_the_exact_masked_and_merged_document() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("config.toml");
+        let original = format!(
+            "schema_version = {}\n[users.me]\nuid = 1000\n[users.bob]\nuid = 3000\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        let mut config: Config = toml::from_str(&original).unwrap();
+        config.config_path = path.clone();
+        config.users.get_mut("me").unwrap().uid = Some(2000);
+        config
+            .pre_override_snapshots
+            .insert("users.me.uid".into(), "1000".into());
+        config.set_prop_persistent("users.me.uid", "2000").unwrap();
+        config.set_prop_persistent("gateway.port", "43112").unwrap();
+
+        // The writer merges only dirty paths into the current file. A
+        // validation of the staged Config would see the stale bob uid and
+        // the effective me uid; neither is what this save will persist.
+        let existing = original.replace("3000", "5000") + "\n# preserved disk comment\n";
+        fs::write(&path, &existing).await.unwrap();
+        let annotations = [("gateway.port".to_string(), "updated port".to_string())];
+        let mut checked = String::new();
+        let error = config
+            .save_dirty_with_validation(&annotations, |before, candidate| {
+                assert_eq!(before, Some(existing.as_str()));
+                let saved: Config = toml::from_str(candidate).unwrap();
+                assert_eq!(saved.users["me"].uid, Some(1000));
+                assert_eq!(saved.users["bob"].uid, Some(5000));
+                assert_eq!(saved.gateway.port, 43112);
+                assert!(candidate.contains("# preserved disk comment"));
+                assert!(candidate.contains("# updated port"));
+                checked = candidate.to_owned();
+                anyhow::bail!("test validation refusal")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "test validation refusal");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), existing);
+        assert!(!path.with_extension("toml.bak").exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(config.dirty_paths.len(), 2);
+
+        config
+            .save_dirty_with_validation(&annotations, |_, candidate| {
+                assert_eq!(candidate, checked);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), checked);
+        assert!(config.dirty_paths.is_empty());
+        assert_eq!(
+            config.users["me"].uid,
+            Some(2000),
+            "saving does not change the effective config"
+        );
     }
 
     #[tokio::test]
@@ -42301,6 +42557,7 @@ access_token = "tok"
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
+            xmpp: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -42972,6 +43229,7 @@ allowed_numbers = ["+1", "+2"]
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
+            xmpp: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -53065,6 +53323,39 @@ channel = "notion"
         );
     }
 
+    /// An incremental save hands its validation the file as it stood on
+    /// disk, not the structural migration's rewrite that the save edits.
+    #[test]
+    async fn save_dirty_with_validation_sees_a_v2_file_as_it_stood() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, V2_FILE_WITH_STRUCTURAL_INPUTS).unwrap();
+        let mut config = crate::migration::migrate_to_current(V2_FILE_WITH_STRUCTURAL_INPUTS)
+            .expect("the V2 file loads, migrated in memory");
+        config.config_path = config_path.clone();
+        config.mark_dirty("observability.backend");
+
+        let mut seen = None;
+        config
+            .save_dirty_with_validation(&[], |before, candidate| {
+                seen = Some((before.map(str::to_owned), candidate.to_owned()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (before, candidate) = seen.expect("an incremental save validates");
+        assert_eq!(before.as_deref(), Some(V2_FILE_WITH_STRUCTURAL_INPUTS));
+        assert_eq!(candidate, std::fs::read_to_string(&config_path).unwrap());
+        assert_eq!(
+            crate::migration::migrate_to_current(&candidate)
+                .expect("the candidate reloads")
+                .schema_version,
+            crate::migration::CURRENT_SCHEMA_VERSION,
+            "the candidate is the migrated rewrite; got:\n{candidate}"
+        );
+    }
+
     /// Older files with channel allowlists and no `[peer_groups]` of the
     /// current shape: the load derives the groups through the migration chain
     /// and the daemon leaves the file as it is. The V2 file also holds a group
@@ -54728,6 +55019,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
         let email = crate::scattered_types::EmailConfig::default().prop_fields();
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
+        assert_description(&email, ".html_image_domains", "reduced to its alt text");
         assert_description(&email, ".quote_original", "quotes the message it answers");
 
         let model_provider = ModelProviderConfig::default().prop_fields();
@@ -63251,6 +63543,43 @@ model_provider = \"ollama.default\"
             channels
                 .excluded_tools_for("no-such-channel", None)
                 .is_none()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn xmpp_excluded_tools_follow_current_instance_policy() {
+        let mut channels = ChannelsConfig::default();
+        channels.xmpp.insert(
+            "restricted".into(),
+            XmppConfig {
+                excluded_tools: vec!["shell".into()],
+                ..Default::default()
+            },
+        );
+        channels
+            .xmpp
+            .insert("ordinary".into(), XmppConfig::default());
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("restricted")),
+            Some(vec!["shell".into()])
+        );
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("ordinary")),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", None),
+            Some(vec!["shell".into()])
+        );
+        channels
+            .xmpp
+            .get_mut("restricted")
+            .unwrap()
+            .excluded_tools
+            .clear();
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("restricted")),
+            Some(Vec::new())
         );
     }
 

@@ -719,6 +719,22 @@ fn memory_embeddings_use_provider(
             .any(|route| route.model_provider.trim() == model_provider_ref)
 }
 
+/// Shared by the RPC writer and CLI replay check so they agree on which
+/// secret values the daemon will accept.
+pub fn secret_write_refusal(
+    info: Option<&zeroclaw_config::traits::PropFieldInfo>,
+    prop: &str,
+    value: &str,
+) -> Option<String> {
+    if info.is_some_and(|info| info.is_secret || info.derived_from_secret)
+        || Config::prop_is_secret(prop)
+    {
+        zeroclaw_config::helpers::secret_api_write_refusal(prop, value)
+    } else {
+        None
+    }
+}
+
 fn rename_error_to_rpc(
     path: &str,
     from: &str,
@@ -10867,8 +10883,8 @@ impl RpcDispatcher {
     }
 
     /// Upper bound on entries in one `config/set-many` batch. See
-    /// [`Self::handle_config_set_many`] for why the bound exists.
-    const CONFIG_SET_MANY_MAX_ENTRIES: usize = 256;
+    /// `handle_config_set_many` for why the bound exists.
+    pub const CONFIG_SET_MANY_MAX_ENTRIES: usize = 256;
 
     /// `config/set-many`: stage an ordered batch of `config/set` entries on
     /// one working copy and commit it with a single `save_and_publish_config`,
@@ -11062,14 +11078,7 @@ impl RpcDispatcher {
         // masked display value back when no real edit happened, and
         // letting that through silently clobbers the live secret with
         // the literal masked string.
-        let is_secret_prop = info
-            .as_ref()
-            .is_some_and(|i| i.is_secret || i.derived_from_secret)
-            || Config::prop_is_secret(prop);
-        if is_secret_prop
-            && let Some(refusal) =
-                zeroclaw_config::helpers::secret_api_write_refusal(prop, &value_str)
-        {
+        if let Some(refusal) = secret_write_refusal(info.as_ref(), prop, &value_str) {
             return Err(rpc_err(INVALID_PARAMS, refusal));
         }
         config
@@ -16248,6 +16257,61 @@ mod tests {
             .expect("restorable ACP session must rehydrate");
         let agent = recovered.lock().await;
         assert_local_session_channels(&agent);
+    }
+
+    /// `config/set` refuses a placeholder only for a secret: a prop whose
+    /// field info marks it secret or derived from a secret, or whose path
+    /// names a secret. A real value always goes through.
+    #[test]
+    fn refuses_secret_placeholder_only_for_a_secret() {
+        use super::secret_write_refusal;
+        use zeroclaw_config::traits::MASKED_SECRET;
+
+        let fields = zeroclaw_config::schema::Config::default().prop_fields();
+        let secret = fields
+            .iter()
+            .find(|field| field.is_secret)
+            .expect("the default config has a secret field");
+        let plain = fields
+            .iter()
+            .find(|field| field.name == "gateway.host")
+            .expect("gateway.host is a field");
+        let mut derived = plain.clone();
+        derived.derived_from_secret = true;
+        let placeholders = [MASKED_SECRET, "****", "[****, ****]", ""];
+
+        for (info, prop, what) in [
+            (Some(secret), secret.name.as_str(), "a field marked secret"),
+            (
+                Some(&derived),
+                "gateway.host",
+                "a field derived from a secret",
+            ),
+            (
+                None,
+                "providers.models.openrouter.default.api_key",
+                "a path that names a secret",
+            ),
+        ] {
+            for placeholder in placeholders {
+                assert!(
+                    secret_write_refusal(info, prop, placeholder).is_some(),
+                    "{what} refuses {placeholder:?}"
+                );
+            }
+            assert!(
+                secret_write_refusal(info, prop, "rotated").is_none(),
+                "{what} takes a real value"
+            );
+        }
+        for info in [Some(plain), None] {
+            for value in placeholders.into_iter().chain(["127.0.0.1"]) {
+                assert!(
+                    secret_write_refusal(info, "gateway.host", value).is_none(),
+                    "a plain field takes {value:?}"
+                );
+            }
+        }
     }
 
     /// A Code-pane ACP session whose live incarnation was dropped by a failed
