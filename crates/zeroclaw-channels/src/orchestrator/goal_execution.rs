@@ -8050,6 +8050,9 @@ mod tests {
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             assert!(
                 request.tools.is_none(),
                 "fixture must use prompt-guided tools"
@@ -8822,10 +8825,13 @@ mod tests {
 
         async fn chat(
             &self,
-            _: ChatRequest<'_>,
+            request: ChatRequest<'_>,
             _: &str,
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.primary && call == 0 {
                 bail!("503 service unavailable");
