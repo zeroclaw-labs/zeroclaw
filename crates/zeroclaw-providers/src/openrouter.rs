@@ -283,7 +283,9 @@ impl OpenRouterBuilder {
             extra_body: self.extra_body,
             tool_result_image_policy: self.tool_result_image_policy,
             #[cfg(test)]
-            test_base_url: self.test_base_url,
+            test_base_url: self
+                .test_base_url
+                .or_else(|| tests::FACTORY_URL.try_with(Clone::clone).ok()),
         }
     }
 }
@@ -1317,6 +1319,10 @@ impl ::zeroclaw_api::attribution::Attributable for OpenRouterModelProvider {
 
 #[cfg(test)]
 mod tests {
+    // Scope the loopback endpoint to one synchronous factory call. Other
+    // tests and production builds keep the fixed OpenRouter endpoint.
+    tokio::task_local! { pub(super) static FACTORY_URL: String; }
+
     use super::*;
     use crate::traits::{ChatMessage, ModelProvider};
 
@@ -1361,6 +1367,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -1402,6 +1409,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -1482,6 +1490,7 @@ data: [DONE]
         let request = crate::traits::ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream = provider.stream_chat(
@@ -1520,7 +1529,7 @@ data: [DONE]
     #[tokio::test]
     async fn streaming_client_times_out_when_response_body_is_silent() {
         use futures_util::StreamExt as _;
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
@@ -1535,6 +1544,14 @@ data: [DONE]
                 .accept()
                 .await
                 .expect("accept OpenRouter idle-timeout test request");
+            let mut request_head = Vec::new();
+            while !request_head.ends_with(b"\r\n\r\n") {
+                assert!(
+                    request_head.len() < 8192,
+                    "fixture request head exceeds limit"
+                );
+                request_head.push(socket.read_u8().await.expect("read fixture request head"));
+            }
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n7\r\ninitial\r\n",
@@ -1695,6 +1712,7 @@ data: [DONE]
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -1819,6 +1837,7 @@ data: [DONE]
                         messages: &history,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test/model",
                     Some(0.0),
@@ -1828,6 +1847,27 @@ data: [DONE]
             assert_eq!(
                 native_body, body,
                 "history and native chat must agree on the wire"
+            );
+            use crate::factory::FamilyProviderFactory;
+            let options = crate::ModelProviderRuntimeOptions {
+                tool_result_image_policy: policy,
+                ..Default::default()
+            };
+            let config = zeroclaw_config::schema::OpenRouterModelProviderConfig::default();
+            let configured = FACTORY_URL.sync_scope(base.clone(), || {
+                config.create_provider("test", Some("test-key"), None, &options)
+            })?;
+            let tools = [
+                json!({"type": "function", "function": {"name": "preview", "parameters": {"type": "object"}}}),
+            ];
+            let result = configured
+                .chat_with_tools(&history, &tools, "test/model", Some(0.0))
+                .await?;
+            let sent: Value = serde_json::from_str(result.text.as_deref().expect("echo"))?;
+            assert_eq!(sent["tools"][0]["function"]["name"], "preview");
+            assert_eq!(
+                sent["messages"], body["messages"],
+                "factory and chat_with_tools must preserve the configured image policy"
             );
             assert_eq!(body["model"], "test/model");
             assert_eq!(body["max_tokens"], 64);
@@ -2759,6 +2799,7 @@ data: [DONE]
             ChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "anthropic/claude-haiku-4-5",

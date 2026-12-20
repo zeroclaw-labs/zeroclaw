@@ -442,9 +442,18 @@ fn create_doctor_model_provider(
     );
 
     match provider_name.split_once('.') {
-        Some((family, alias)) => zeroclaw_providers::create_model_provider_for_alias(
-            config, family, alias, api_key, &options,
-        ),
+        Some((family, alias)) => {
+            // Pass the alias's `uri` as the runtime does, so the key-prefix
+            // guard treats an operator-set endpoint as custom.
+            let api_url = config
+                .providers
+                .models
+                .find(family, alias)
+                .and_then(|entry| entry.uri.as_deref());
+            zeroclaw_providers::create_model_provider_for_alias_with_url(
+                config, family, alias, api_key, api_url, &options,
+            )
+        }
         None => {
             zeroclaw_providers::create_model_provider_with_options(provider_name, api_key, &options)
         }
@@ -1288,7 +1297,7 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
     // TTS provider api_key presence. Unlike the model_provider check above,
     // a missing key on `openai`, `elevenlabs`, or `google` is not "may rely
     // on env vars or model_provider defaults" — `OpenAiTtsProvider::new` and
-    // its siblings (`crates/zeroclaw-channels/src/tts.rs`) bail on a
+    // its siblings (`crates/zeroclaw-providers/src/tts.rs`) bail on a
     // missing/blank `api_key` before the entry is ever registered, so the
     // provider silently drops out of `[providers.tts.*]` entirely.
     // `edge` and `piper` have no key gate and are never checked here.
@@ -1320,7 +1329,7 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
     // Transcription provider api_key presence — same shape as the TTS check
     // above. `groq`, `openai`, `deepgram`, `assemblyai`, and `google` all
     // gate registration on `api_key` in
-    // `crates/zeroclaw-channels/src/transcription.rs`. `local_whisper` has
+    // `crates/zeroclaw-providers/src/transcription.rs`. `local_whisper` has
     // no api_key concept (its optional `bearer_token` is a different field)
     // and is never checked here.
     {
@@ -1333,7 +1342,8 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
                 TranscriptionProviderEntry::Deepgram(c) => c.base.api_key.as_deref(),
                 TranscriptionProviderEntry::AssemblyAi(c) => c.base.api_key.as_deref(),
                 TranscriptionProviderEntry::Google(c) => c.base.api_key.as_deref(),
-                TranscriptionProviderEntry::LocalWhisper(_) => continue,
+                TranscriptionProviderEntry::LocalWhisper(_)
+                | TranscriptionProviderEntry::Custom(_) => continue,
             };
             let label = format!("providers.transcription.{family}.{alias}");
             if api_key.map(str::trim).is_some_and(|k| !k.is_empty()) {
@@ -2385,6 +2395,7 @@ mod tests {
             zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
                 model: None,
                 uri: "http://localhost:8001/inference".to_string(),
+                stream_uri: None,
                 bearer_token: None,
                 language: None,
                 max_audio_bytes: 25 * 1024 * 1024,
@@ -2641,6 +2652,24 @@ mod tests {
 
         if let Err(error) = create_doctor_model_provider(&config, "custom.local") {
             panic!("doctor model probe should build custom providers from alias config: {error}");
+        }
+    }
+
+    #[test]
+    fn doctor_model_provider_treats_alias_uri_as_custom_endpoint() {
+        // An Anthropic-compatible endpoint whose key does not look like an
+        // Anthropic key (e.g. MiniMax) must not trip the key-prefix guard.
+        let mut config = Config::default();
+        let profile = config
+            .providers
+            .models
+            .ensure("anthropic", "minimax")
+            .expect("known model_provider type");
+        profile.api_key = Some("sk-cp-redacted-test-key".to_string());
+        profile.uri = Some("https://anthropic-compatible.example.test/anthropic".to_string());
+
+        if let Err(error) = create_doctor_model_provider(&config, "anthropic.minimax") {
+            panic!("doctor model probe should honor the alias uri: {error}");
         }
     }
 
@@ -3795,7 +3824,7 @@ mod tests {
     fn diagnose_flags_web_dist_dir_with_tilde() {
         // Asserts the localized Fluent message resolves and inlines the path +
         // the tilde reason — the diagnostic now goes through Fluent per
-        // AGENTS.mdRound 3).
+        // AGENTS.md "User-Facing Text".
         let mut config = Config::default();
         config.gateway.web_dist_dir = Some("~/web-dist".to_string());
 
