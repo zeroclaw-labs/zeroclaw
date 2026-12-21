@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendMessage};
@@ -153,8 +153,8 @@ pub fn forward_inbound_to_listener(alias: &str, msg: ChannelMessage) -> Result<(
 /// stale success must stop counting.
 const POLL_HEALTH_STALE_AFTER: Duration = Duration::from_secs(120);
 
-/// Message handles retained for de-duplication. Each poll re-reads an overlap
-/// window, so recently delivered messages come back and are dropped here.
+/// Recent handles for webhook retries. Polling also tracks its full overlap
+/// because a single burst can exceed this cache.
 const SEEN_HANDLE_CAP: usize = 2048;
 
 /// The list API's maximum page size.
@@ -167,7 +167,7 @@ const POLL_MAX_PAGES: usize = 10;
 
 /// Each poll re-reads this far behind the cursor. `date_sent` is the closest
 /// field to the `created_at` the filter uses and Sendblue's clock is not ours;
-/// the overlap absorbs both, and `claim_unseen` drops the repeats.
+/// the overlap absorbs both, and the poll cursor drops the repeats.
 const POLL_OVERLAP: Duration = Duration::from_secs(60);
 
 /// The offset is relative to a fixed query window. Moving its lower bound
@@ -177,6 +177,10 @@ struct PollCursor {
     watermark: chrono::DateTime<chrono::Utc>,
     since: chrono::DateTime<chrono::Utc>,
     offset: usize,
+    // The API filters on creation time, so date_sent cannot safely expire
+    // handles. Keep them until a complete scan no longer returns them.
+    previous_handles: HashSet<String>,
+    current_handles: HashSet<String>,
 }
 
 impl PollCursor {
@@ -185,7 +189,26 @@ impl PollCursor {
             watermark,
             since: watermark - chrono::Duration::from_std(POLL_OVERLAP).unwrap_or_default(),
             offset: 0,
+            previous_handles: HashSet::new(),
+            current_handles: HashSet::new(),
         }
+    }
+
+    fn claim_handle(&mut self, id: &str) -> bool {
+        // Move a repeat forward so it stays suppressed across further scans
+        // without storing two copies of every handle in a large overlap.
+        if let Some(handle) = self.previous_handles.take(id) {
+            self.current_handles.insert(handle);
+            return false;
+        }
+        self.current_handles.insert(id.to_owned())
+    }
+
+    fn finish_window(&mut self, newest: chrono::DateTime<chrono::Utc>) {
+        *self = Self {
+            previous_handles: std::mem::take(&mut self.current_handles),
+            ..Self::new(newest)
+        };
     }
 }
 
@@ -492,9 +515,11 @@ impl SendblueChannel {
                 {
                     newest = newest.max(sent_at.with_timezone(&chrono::Utc));
                 }
-                accepted.extend(self.claim_unseen(self.parse_webhook_payload(payload)));
+                accepted.extend(self.parse_webhook_payload(payload));
             }
 
+            accepted.retain(|msg| cursor.claim_handle(&msg.id));
+            let accepted = self.claim_unseen(accepted);
             self.spawn_read_receipts(&accepted);
             for msg in accepted {
                 if tx.send(msg).await.is_err() {
@@ -502,7 +527,7 @@ impl SendblueChannel {
                 }
             }
             if page.len() < POLL_PAGE_LIMIT {
-                *cursor = PollCursor::new(newest);
+                cursor.finish_window(newest);
                 break;
             }
             cursor.watermark = newest;
@@ -1543,14 +1568,20 @@ mod tests {
         let _http = HTTP_TEST_LOCK.lock().await;
         let server = wiremock::MockServer::start().await;
         let start = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 3);
-        // More than a full poll fits in the overlap, including a tie at the
-        // page boundary. The next window also includes one new arrival.
+        // This burst exceeds both one poll and the recent-handle cache.
+        // Two further windows revisit it, with one new arrival in the first.
         let cap = POLL_PAGE_LIMIT * POLL_MAX_PAGES;
+        let burst_len = SEEN_HANDLE_CAP + 1;
         let burst = start + chrono::Duration::seconds(1);
-        let mut records: Vec<_> = (0..=cap).map(|i| page_record(i, burst)).collect();
-        records.push(page_record(cap + 1, burst + chrono::Duration::seconds(1)));
+        let later = burst + chrono::Duration::seconds(1);
+        let mut records: Vec<_> = (0..burst_len).map(|i| page_record(i, burst)).collect();
+        records.push(page_record(burst_len, later));
         let overlap = chrono::Duration::from_std(POLL_OVERLAP).unwrap();
-        for (since, count) in [(start - overlap, cap + 1), (burst - overlap, cap + 2)] {
+        for (since, count) in [
+            (start - overlap, burst_len),
+            (burst - overlap, records.len()),
+            (later - overlap, records.len()),
+        ] {
             for (index, page) in records[..count].chunks(POLL_PAGE_LIMIT).enumerate() {
                 Mock::given(method("GET"))
                     .and(path("/v2/messages"))
@@ -1574,23 +1605,27 @@ mod tests {
         }
 
         let channel = allowed_channel().with_api_base(server.uri());
-        let (tx, mut rx) = tokio::sync::mpsc::channel(cap + 2);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(records.len());
         let mut cursor = PollCursor::new(start);
 
-        assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
-        let expected: Vec<String> = (0..cap).map(|i| format!("message {i}")).collect();
-        assert_eq!(drain(&mut rx), expected, "one poll's budget, oldest first");
-        assert_eq!(cursor.watermark, burst);
+        for first in (0..=burst_len).step_by(cap) {
+            assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
+            let expected: Vec<_> = (first..(first + cap).min(burst_len))
+                .map(|i| format!("message {i}"))
+                .collect();
+            assert_eq!(drain(&mut rx), expected, "one poll's budget, oldest first");
+            assert_eq!(cursor.watermark, burst);
+        }
 
-        assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
-        assert_eq!(drain(&mut rx), vec![format!("message {cap}")]);
-
-        // A full poll of duplicates must still advance to the new arrival.
-        assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
-        assert!(drain(&mut rx).is_empty());
-        assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
-        assert_eq!(drain(&mut rx), vec![format!("message {}", cap + 1)]);
-        assert_eq!(cursor.watermark, burst + chrono::Duration::seconds(1));
+        for expected in [vec![format!("message {burst_len}")], vec![]] {
+            let mut delivered = Vec::new();
+            for _ in 0..=records.len() / cap {
+                assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
+                delivered.extend(drain(&mut rx));
+            }
+            assert_eq!(delivered, expected);
+            assert_eq!(cursor.watermark, later);
+        }
     }
 
     #[tokio::test]
