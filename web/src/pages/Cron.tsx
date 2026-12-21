@@ -749,7 +749,7 @@ export default function Cron() {
               </div>
               <div>
                 <label className="block text-[11px] font-medium mb-1.5 uppercase tracking-wider text-pc-text-faint">
-                  {t(canEditSchedule ? 'cron.schedule_required' : 'cron.schedule')}
+                  {t('cron.schedule_required')}
                   {canEditSchedule && <span className="text-status-error"> *</span>}
                 </label>
                 {canEditSchedule ? (

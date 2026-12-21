@@ -667,7 +667,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'cron.no_configured_agents': "no configured agents",
     'cron.pause_resume_unsupported_error': "This daemon build can’t pause/resume jobs from the web yet — the cron API accepted the request but ignored the enabled change. Update the gateway (add `enabled` to CronPatchBody) and reload to enable it.",
     'cron.run_history': "Run history",
-    'cron.schedule_placeholder': "e.g. 0 0 * * * (cron expression)",
     'cron.select_channel': "select a channel...",
     'cron.show_recent_runs': "Show this job's recent runs",
     'cron.timezone_placeholder': "e.g. America/New_York",
