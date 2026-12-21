@@ -22,10 +22,12 @@
 //! Design: `docs/msteams-channel-design.md`.
 
 pub mod activity;
+pub mod admission;
 pub mod auth;
 pub mod conversation;
 
 use activity::Activity;
+use admission::AcceptedActivities;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use axum::{
@@ -272,6 +274,7 @@ pub struct MsTeamsChannel {
     /// sends or a proxied deployment authenticates nothing.
     auth_http: auth::HttpClientResolver,
     conversations: Arc<ConversationStore>,
+    accepted: Arc<AcceptedActivities>,
     bot_identity: Arc<OnceLock<BotIdentity>>,
     listener_ready: Arc<AtomicBool>,
     connector: tokio::sync::RwLock<Option<ConnectorHandle>>,
@@ -296,6 +299,7 @@ impl MsTeamsChannel {
             ),
             auth_http,
             conversations: Arc::new(ConversationStore::default()),
+            accepted: Arc::new(AcceptedActivities::default()),
             bot_identity: Arc::new(OnceLock::new()),
             listener_ready: Arc::new(AtomicBool::new(false)),
             connector: tokio::sync::RwLock::new(None),
@@ -661,6 +665,7 @@ impl MsTeamsChannel {
             peer_resolver: self.peer_resolver.clone(),
             validator: self.validator.clone(),
             conversations: self.conversations.clone(),
+            accepted: self.accepted.clone(),
             bot_identity: self.bot_identity.clone(),
             counter: AtomicU64::new(0),
         });
@@ -677,6 +682,7 @@ struct ListenerState {
     peer_resolver: PeerResolver,
     validator: Arc<auth::JwtValidator>,
     conversations: Arc<ConversationStore>,
+    accepted: Arc<AcceptedActivities>,
     bot_identity: Arc<OnceLock<BotIdentity>>,
     counter: AtomicU64,
 }
@@ -932,7 +938,32 @@ async fn process_activity(
         )
     };
 
+    // Admit each delivered activity once. A redelivery after a lost
+    // acknowledgement carries the same id; it is acknowledged, not queued,
+    // so it cannot start a second turn. Activities without an id cannot be
+    // told apart and are queued as before.
+    let reservation = activity
+        .id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| (base_id.to_string(), id.to_string()));
+    if let Some((conversation_id, activity_id)) = &reservation
+        && !state.accepted.reserve(conversation_id, activity_id)
+    {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"activity_id": activity_id})),
+            "acknowledging repeated Teams activity without queuing it again"
+        );
+        return StatusCode::OK;
+    }
+
     if state.tx.send(msg).await.is_err() {
+        if let Some((conversation_id, activity_id)) = &reservation {
+            state.accepted.release(conversation_id, activity_id);
+        }
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     StatusCode::OK
@@ -1636,6 +1667,62 @@ mod tests {
             );
             assert!(rx.try_recv().is_err(), "admitted with peers {peers:?}");
         }
+    }
+
+    /// Teams redelivers an activity whose acknowledgement it lost, under the
+    /// same id. The repeat is acknowledged but must not start a second turn.
+    #[tokio::test]
+    async fn a_redelivered_activity_is_queued_once() {
+        let auth_server = MockServer::start().await;
+        mock_jwks(&auth_server).await;
+        let ch = channel_with(test_config(), vec!["*".to_string()], &auth_server);
+        let (url, mut rx) = spawn_listener(&ch).await;
+        let token = mint_service_token();
+
+        let activity = personal_activity("run the report");
+        assert_eq!(post_activity(&url, &token, &activity).await, 200);
+        assert_eq!(post_activity(&url, &token, &activity).await, 200);
+
+        assert_eq!(rx.recv().await.unwrap().id, "1712345");
+        assert!(rx.try_recv().is_err(), "the redelivery was queued again");
+    }
+
+    #[tokio::test]
+    async fn an_activity_id_seen_in_another_conversation_is_still_queued() {
+        let auth_server = MockServer::start().await;
+        mock_jwks(&auth_server).await;
+        let ch = channel_with(test_config(), vec!["*".to_string()], &auth_server);
+        let (url, mut rx) = spawn_listener(&ch).await;
+        let token = mint_service_token();
+
+        let first = personal_activity("hi");
+        let mut second = personal_activity("hi");
+        second["conversation"]["id"] = serde_json::json!("a:2conv");
+        assert_eq!(post_activity(&url, &token, &first).await, 200);
+        assert_eq!(post_activity(&url, &token, &second).await, 200);
+
+        assert_eq!(rx.recv().await.unwrap().reply_target, "a:1conv");
+        assert_eq!(rx.recv().await.unwrap().reply_target, "a:2conv");
+    }
+
+    /// A delivery that never reached the queue was answered 503, so Teams
+    /// sends it again. That redelivery must be admitted, not mistaken for a
+    /// repeat of a turn that never started.
+    #[tokio::test]
+    async fn a_delivery_that_failed_to_enqueue_is_admitted_when_redelivered() {
+        let auth_server = MockServer::start().await;
+        mock_jwks(&auth_server).await;
+        let ch = channel_with(test_config(), vec!["*".to_string()], &auth_server);
+        let token = mint_service_token();
+        let activity = personal_activity("hi");
+
+        let (closed_url, closed_rx) = spawn_listener(&ch).await;
+        drop(closed_rx);
+        assert_eq!(post_activity(&closed_url, &token, &activity).await, 503);
+
+        let (url, mut rx) = spawn_listener(&ch).await;
+        assert_eq!(post_activity(&url, &token, &activity).await, 200);
+        assert_eq!(rx.recv().await.unwrap().id, "1712345");
     }
 
     #[tokio::test]
