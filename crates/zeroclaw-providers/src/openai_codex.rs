@@ -1515,7 +1515,7 @@ impl OpenAiCodexModelProvider {
         match budget {
             Some(_) => crate::bounded::client(
                 Client::builder()
-                    .read_timeout(std::time::Duration::from_secs(300))
+                    .read_timeout(self.stream_idle_bound().duration())
                     .connect_timeout(std::time::Duration::from_secs(10)),
                 Some("model_provider.openai"),
             ),

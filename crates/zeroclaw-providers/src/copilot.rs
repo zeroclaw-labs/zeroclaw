@@ -487,7 +487,7 @@ impl CopilotModelProvider {
         };
 
         let client = match budget {
-            Some(_) => crate::bounded::timeout_client("model_provider.copilot", 120)?,
+            Some(_) => crate::bounded::timeout_client("model_provider.copilot", self.timeout_secs)?,
             None => self.http_client(),
         };
         let mut req = client

@@ -428,7 +428,10 @@ impl AzureOpenAiModelProvider {
         let mut previous_error = None;
         loop {
             let client = match budget {
-                Some(_) => crate::bounded::timeout_client("model_provider.azure_openai", 120)?,
+                Some(_) => crate::bounded::timeout_client(
+                    "model_provider.azure_openai",
+                    self.timeout_secs,
+                )?,
                 None => self.http_client(),
             };
             let request_builder = client
