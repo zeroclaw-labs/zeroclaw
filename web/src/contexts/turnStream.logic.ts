@@ -51,6 +51,24 @@ export type CompletionOutcome =
   | { kind: 'diagnostic' }
   | { kind: 'skip' };
 
+/**
+ * The text the live (in-flight) bubble should show for the accumulated stream.
+ *
+ * Some models send a bare "\n\n" as the content of a tool-call-only segment.
+ * The committed bubble trims that when `done` arrives, but the live bubble
+ * renders the raw stream with `whitespace-pre-wrap`, so the same whitespace
+ * shows as blank lines — and, when there is no prose at all, a tall empty
+ * bubble for every tool call. Edge whitespace is never meaningful in the
+ * preview; blank lines inside a segment are kept.
+ */
+export function visibleStreamText(content: string): string {
+  // Drop leading blank lines but keep indentation, and drop trailing
+  // whitespace, which is never meaningful in the preview. A provider that
+  // streams CRLF edges sends `"\r\n"`, so both characters are stripped —
+  // matching the runtime normalizer, which trims `['\n', '\r']`.
+  return content.replace(/^[\r\n]+/, '').replace(/\s+$/, '');
+}
+
 /** Classify a finished turn from its accumulated state and the terminal frame.
  *  Pure: the whole reasoning-only / empty / tool-only decision lives here. */
 export function classifyCompletion(
@@ -129,12 +147,16 @@ export function reduceTurnFrame(
 }
 
 /**
- * Whether an `error` frame ends the running turn. Two codes refuse only the
+ * Whether an `error` frame ends the running turn. Some codes refuse only the
  * request that caused them, so the turn keeps streaming: `CAPABILITY_MISSING`
  * (a message sent mid-turn, or an SOP approval answer, on a gateway that
- * serves chat through the core) and `INVALID_JSON` (a malformed client frame).
- * Every other error code ends it.
+ * serves chat through the core), `INVALID_JSON` (a malformed client frame),
+ * `APPROVAL_ACTION_UNAVAILABLE` (an unacknowledged approval action), and
+ * `STEERING_QUEUE_FULL` / `STEERING_CLOSED` (a mid-turn steering message
+ * the running turn could not queue). Every other error code ends it.
  */
 export function errorEndsTurn(code: string | undefined): boolean {
-  return code !== 'CAPABILITY_MISSING' && code !== 'INVALID_JSON';
+  return code !== 'CAPABILITY_MISSING' && code !== 'INVALID_JSON'
+    && code !== 'APPROVAL_ACTION_UNAVAILABLE'
+    && code !== 'STEERING_QUEUE_FULL' && code !== 'STEERING_CLOSED';
 }
