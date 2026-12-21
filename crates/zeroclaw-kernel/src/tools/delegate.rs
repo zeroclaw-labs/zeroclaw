@@ -2112,16 +2112,17 @@ impl DelegateTool {
         )
     }
 
-    /// Resolve max delegation depth from the named runtime profile (default: 3).
+    /// Resolve max delegation depth from the named runtime profile (default:
+    /// [`zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH`]).
     fn resolve_max_depth(&self, runtime_profile: &str) -> u32 {
         if runtime_profile.is_empty() {
-            return 3;
+            return zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH;
         }
         self.runtime_profiles
             .get(runtime_profile)
             .map(|p| p.max_delegation_depth)
             .filter(|&d| d > 0)
-            .unwrap_or(3)
+            .unwrap_or(zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH)
     }
 
     fn resolve_max_depth_from_config(&self, config: Option<&Config>, runtime_profile: &str) -> u32 {
@@ -2133,7 +2134,7 @@ impl DelegateTool {
             .get(runtime_profile)
             .map(|profile| profile.max_delegation_depth)
             .filter(|depth| *depth > 0)
-            .unwrap_or(3)
+            .unwrap_or(zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH)
     }
 
     /// The binding delegation-depth ceiling for this tool's owner.
@@ -2163,7 +2164,7 @@ impl DelegateTool {
                 .runtime_profile_for_agent(&self.caller_alias)
                 .map(|profile| profile.max_delegation_depth)
                 .filter(|&cap| cap > 0)
-                .unwrap_or(3);
+                .unwrap_or(zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH);
         }
         self.resolve_max_depth_from_config(config, target_runtime_profile)
     }
@@ -2297,15 +2298,16 @@ impl DelegateTool {
         )
     }
 
-    /// Resolve agentic mode flag from the named runtime profile (default: false).
+    /// Resolve agentic mode flag from the named runtime profile (default:
+    /// [`zeroclaw_config::runtime_defaults::AGENTIC`]).
     fn resolve_agentic(&self, runtime_profile: &str) -> bool {
         if runtime_profile.is_empty() {
-            return false;
+            return zeroclaw_config::runtime_defaults::AGENTIC;
         }
         self.runtime_profiles
             .get(runtime_profile)
             .map(|p| p.agentic)
-            .unwrap_or(false)
+            .unwrap_or(zeroclaw_config::runtime_defaults::AGENTIC)
     }
 
     fn resolve_agentic_from_config(&self, config: Option<&Config>, runtime_profile: &str) -> bool {
@@ -2316,7 +2318,7 @@ impl DelegateTool {
                     .runtime_profiles
                     .get(runtime_profile)
                     .map(|profile| profile.agentic)
-                    .unwrap_or(false)
+                    .unwrap_or(zeroclaw_config::runtime_defaults::AGENTIC)
             },
         )
     }

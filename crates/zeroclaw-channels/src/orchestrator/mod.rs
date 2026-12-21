@@ -251,9 +251,10 @@ type HistoryCrumbMap = Arc<Mutex<lru::LruCache<String, bool>>>;
 type PendingNewSessionSet = Arc<Mutex<HashSet<String>>>;
 /// Maximum conversation senders kept in memory (LRU eviction beyond this).
 const MAX_CONVERSATION_SENDERS: usize = 1000;
-/// Maximum history messages to keep per sender. Shared with the gateway's
-/// direct webhook ingress so durable transcripts trim identically across the
-/// orchestrated and gateway-direct paths.
+/// Fixed cap on a sender's history hydrated from the durable store at
+/// startup. Independent of the runtime profile's `max_history_messages`.
+/// Shared with the gateway's direct webhook ingress so durable transcripts
+/// trim identically across the orchestrated and gateway-direct paths.
 pub const MAX_CHANNEL_HISTORY: usize = 50;
 const CURRENT_DATE_HEADING: &str = "## Current Date\n\n";
 const LEGACY_CURRENT_DATE_TIME_HEADING: &str = "## Current Date & Time\n\n";
@@ -4704,14 +4705,14 @@ fn reconcile_breadcrumb_flag_with_cache(ctx: &ChannelRuntimeContext, sender_key:
     false
 }
 
-/// The user-configured max_history_messages, falling back to
-/// MAX_CHANNEL_HISTORY when the config value is 0 or absent.
+/// The user-configured max_history_messages, falling back to the runtime
+/// default when the config value is 0.
 fn channel_history_cap(ctx: &ChannelRuntimeContext) -> usize {
     let configured = ctx.agent_cfg.resolved.max_history_messages;
     if configured > 0 {
         configured
     } else {
-        MAX_CHANNEL_HISTORY
+        zeroclaw_config::runtime_defaults::MAX_HISTORY_MESSAGES
     }
 }
 
