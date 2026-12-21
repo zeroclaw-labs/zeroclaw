@@ -81,6 +81,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "channel.lark",
     "channel.matrix",
     "channel.mattermost",
+    "channel.zulip",
     "channel.nextcloud_talk",
     "channel.qq",
     "channel.signal",
@@ -342,6 +343,18 @@ pub struct Config {
     #[nested]
     #[group = "Agent"]
     pub pacing: PacingConfig,
+
+    /// Operator policy for approving mutations to persistent session prompts.
+    /// Default: `required`. A risk-profile override may replace the global
+    /// value with either `required` or `disabled`; agents cannot select this
+    /// policy for themselves.
+    /// `disabled` is unsuitable where untrusted model or user input can create
+    /// attachments without the operator accepting that risk. Ordinary
+    /// auto-approval or full autonomy may then permit persistent writes without
+    /// an operator seeing the proposed content.
+    #[serde(default)]
+    #[group = "Agent"]
+    pub session_prompt_approval: SessionPromptApproval,
 
     /// Skills loading and community repository behavior (`[skills]`).
     #[serde(default)]
@@ -5074,6 +5087,20 @@ impl Config {
             return None;
         }
         self.risk_profiles.get(profile_alias)
+    }
+
+    /// Resolve the operator-selected session-prompt approval policy for an
+    /// agent. A profile override is deliberately narrower than the global
+    /// setting and cannot be chosen by the model during a turn.
+    #[must_use]
+    pub fn session_prompt_approval_for_agent(
+        &self,
+        agent_alias: Option<&str>,
+    ) -> SessionPromptApproval {
+        agent_alias
+            .and_then(|alias| self.risk_profile_for_agent(alias))
+            .and_then(|profile| profile.session_prompt_approval)
+            .unwrap_or(self.session_prompt_approval)
     }
 
     /// Resolve the delegate targets `caller_alias` may reach:
@@ -10154,7 +10181,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "perplexity" (requires API key), or "deepseek" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), or "deepseek" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -10226,6 +10253,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub sofya_api_key: Option<String>,
+    /// SearchApi API key (required if search_provider is `"searchapi"`). Obtain at <https://www.searchapi.io>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub searchapi_api_key: Option<String>,
     /// Perplexity Search API key (required if search_provider is `"perplexity"`). Obtain at <https://console.perplexity.ai>.
     #[serde(default)]
     #[secret]
@@ -10285,6 +10318,7 @@ impl Default for WebSearchConfig {
             autom_api_key: None,
             autom_engine: None,
             sofya_api_key: None,
+            searchapi_api_key: None,
             perplexity_api_key: None,
             deepseek_api_key: None,
             searxng_instance_url: None,
@@ -16267,6 +16301,15 @@ pub struct RiskProfileConfig {
     pub auto_approve: Vec<String>,
     /// Tools that always require approval in this profile.
     pub always_ask: Vec<String>,
+    /// Override the global persistent-session-prompt approval policy for
+    /// agents assigned to this profile. Omitted means inherit the global
+    /// `session_prompt_approval` setting.
+    /// `disabled` is unsuitable where untrusted model or user input can create
+    /// attachments without the operator accepting that risk. Ordinary
+    /// auto-approval or full autonomy may then permit persistent writes without
+    /// an operator seeing the proposed content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_prompt_approval: Option<SessionPromptApproval>,
     /// Extra directory roots the agent may access.
     #[serde(alias = "allowed_path", alias = "allowed_paths")]
     pub allowed_roots: Vec<String>,
@@ -16357,6 +16400,7 @@ impl Default for RiskProfileConfig {
             shell_env_passthrough: vec![],
             auto_approve: default_auto_approve(),
             always_ask: default_always_ask(),
+            session_prompt_approval: None,
             allowed_roots: Vec::new(),
             delegation_policy: DelegationPolicy::default(),
             approval_route: None,
@@ -16370,6 +16414,25 @@ impl Default for RiskProfileConfig {
             sandbox_image: None,
         }
     }
+}
+
+/// Whether each persistent-session-prompt mutation requires a one-time,
+/// content-bound operator approval. The default is deliberately fail-closed.
+/// `disabled` is unsuitable where untrusted model or user input can create
+/// attachments without the operator accepting that risk. Ordinary auto-approval
+/// or full autonomy may then permit persistent writes without an operator seeing
+/// the proposed content.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum SessionPromptApproval {
+    /// Require one exact operator approval for every set or delete operation.
+    #[default]
+    Required,
+    /// Disable only the special session-prompt gate; ordinary tool policy remains active.
+    Disabled,
 }
 
 /// Named runtime/LLM execution profile (`[runtime_profiles.<alias>]`).
@@ -16883,7 +16946,9 @@ pub struct SchedulerConfig {
     /// Maximum number of persisted scheduled tasks per polling cycle.
     #[serde(default = "default_scheduler_max_tasks")]
     pub max_tasks: usize,
-    /// Maximum tasks executed in parallel within a single polling cycle.
+    /// Maximum jobs the scheduler runs at once. The limit holds across
+    /// polling cycles: polling continues while jobs run, and a cycle starts
+    /// due jobs only in free slots, so one long job holds one slot.
     #[serde(default = "default_scheduler_max_concurrent")]
     pub max_concurrent: usize,
     /// Run all overdue jobs at scheduler startup. Default: `true`.
@@ -17708,6 +17773,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub mattermost: HashMap<String, MattermostConfig>,
+    /// Zulip bot channel instances (`[channels.zulip.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub zulip: HashMap<String, ZulipConfig>,
     /// Webhook channel instances (`[channels.webhook.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17744,6 +17813,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub gmail_push: HashMap<String, crate::scattered_types::GmailPushConfig>,
+    /// XMPP client instances, compatible with Prosody (`[channels.xmpp.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub xmpp: HashMap<String, XmppConfig>,
     /// Lark channel instances (`[channels.lark.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17889,6 +17962,10 @@ pub struct ChannelsConfig {
     /// SQLite provides FTS5 search, metadata tracking, and TTL cleanup.
     #[serde(default = "default_session_backend")]
     pub session_backend: String,
+    /// Enable session-scoped persistent prompt attachments. Requires the SQLite
+    /// session backend. Default: `false`.
+    #[serde(default = "default_false")]
+    pub session_prompts_enabled: bool,
     /// Auto-archive stale sessions older than this many hours. `0` disables. Default: `0`.
     #[serde(default)]
     pub session_ttl_hours: u32,
@@ -17949,6 +18026,13 @@ impl ChannelsConfig {
                 name: "Mattermost",
                 desc: "connect to your bot",
                 configured: !self.mattermost.is_empty(),
+            },
+            ChannelInfo {
+                kind: "zulip",
+                config_key: "zulip",
+                name: "Zulip",
+                desc: "connect your bot",
+                configured: !self.zulip.is_empty(),
             },
             ChannelInfo {
                 kind: "imessage",
@@ -18012,6 +18096,13 @@ impl ChannelsConfig {
                 name: "Gmail Push",
                 desc: "Gmail Pub/Sub push notifications",
                 configured: !self.gmail_push.is_empty(),
+            },
+            ChannelInfo {
+                kind: "xmpp",
+                config_key: "xmpp",
+                name: "XMPP",
+                desc: "XMPP / Prosody over TLS",
+                configured: !self.xmpp.is_empty(),
             },
             ChannelInfo {
                 kind: "lark",
@@ -18209,9 +18300,11 @@ impl ChannelsConfig {
             "discord" => excluded!(discord),
             "slack" => excluded!(slack),
             "mattermost" => excluded!(mattermost),
+            "zulip" => excluded!(zulip),
             "webhook" => excluded!(webhook),
             "imessage" => excluded!(imessage),
             "matrix" => excluded!(matrix),
+            "xmpp" => excluded!(xmpp),
             "signal" => excluded!(signal),
             "whatsapp" => excluded!(whatsapp),
             "linq" => excluded!(linq),
@@ -18253,6 +18346,7 @@ impl ChannelsConfig {
             || self.discord.values().any(|c| c.enabled)
             || self.slack.values().any(|c| c.enabled)
             || self.mattermost.values().any(|c| c.enabled)
+            || self.zulip.values().any(|c| c.enabled)
             || self.webhook.values().any(|c| c.enabled)
             || self.imessage.values().any(|c| c.enabled)
             || self.matrix.values().any(|c| c.enabled)
@@ -18262,6 +18356,7 @@ impl ChannelsConfig {
             || self.nextcloud_talk.values().any(|c| c.enabled)
             || self.email.values().any(|c| c.enabled)
             || self.gmail_push.values().any(|c| c.enabled)
+            || self.xmpp.values().any(|c| c.enabled)
             || self.lark.values().any(|c| c.enabled)
             || self.line.values().any(|c| c.enabled)
             || self.dingtalk.values().any(|c| c.enabled)
@@ -18291,12 +18386,13 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 33] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
             ("slack", !self.slack.is_empty(), true),
             ("mattermost", !self.mattermost.is_empty(), true),
+            ("zulip", !self.zulip.is_empty(), true),
             ("webhook", !self.webhook.is_empty(), true),
             ("imessage", !self.imessage.is_empty(), true),
             ("matrix", !self.matrix.is_empty(), true),
@@ -18306,6 +18402,7 @@ impl ChannelsConfig {
             ("nextcloud_talk", !self.nextcloud_talk.is_empty(), true),
             ("email", !self.email.is_empty(), true),
             ("gmail_push", !self.gmail_push.is_empty(), true),
+            ("xmpp", !self.xmpp.is_empty(), true),
             ("lark", !self.lark.is_empty(), true),
             ("line", !self.line.is_empty(), true),
             ("dingtalk", !self.dingtalk.is_empty(), true),
@@ -18393,6 +18490,7 @@ impl Default for ChannelsConfig {
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
             matrix: HashMap::new(),
@@ -18402,6 +18500,7 @@ impl Default for ChannelsConfig {
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
+            xmpp: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -18433,6 +18532,7 @@ impl Default for ChannelsConfig {
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
+            session_prompts_enabled: false,
             session_ttl_hours: 0,
             debounce_ms: 0,
             restricted_channels_allow_detached_work: false,
@@ -19668,6 +19768,104 @@ impl ChannelConfig for MattermostConfig {
     }
 }
 
+/// Zulip bot channel configuration.
+///
+/// `Default` is implemented below rather than derived, for the same reason as
+/// [`MattermostConfig`]: a derived `approval_timeout_secs` of `0` would deny
+/// every approval.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.zulip"]
+pub struct ZulipConfig {
+    /// Whether this channel is active. The runtime only loads channels whose
+    /// `enabled = true`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub enabled: bool,
+    /// Zulip server URL (e.g. `"https://zulip.example.com"`).
+    #[tab(Connection)]
+    #[serde(default)]
+    pub site: String,
+    /// Bot email (Settings → Bots).
+    #[tab(Connection)]
+    #[serde(default)]
+    pub email: String,
+    /// Bot API key.
+    #[secret]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default)]
+    pub api_key: String,
+    /// PEM file with an extra root CA to trust for `site`, for servers behind
+    /// a private certificate authority. Added to the built-in web PKI roots.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub tls_ca_cert_path: Option<String>,
+    /// Numeric stream IDs to listen on. Empty = every stream the bot is
+    /// subscribed to.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub stream_ids: Vec<String>,
+    /// In streams, respond only when mentioned. DMs always bypass this filter.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub mention_only: Option<bool>,
+    /// Whether this alias answers direct messages (default true). Set false when
+    /// several aliases share one bot, each bound to its own streams.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub dm_enabled: Option<bool>,
+    /// Per-channel proxy URL; overrides the global `[proxy]` setting.
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Tools excluded from this channel's tool spec.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+    /// Per-(channel, recipient) outbound pacing floor in seconds.
+    #[serde(default)]
+    pub reply_min_interval_secs: u64,
+    /// Per-(channel, recipient) outbound pacing queue depth.
+    #[serde(default)]
+    pub reply_queue_depth_max: u16,
+    /// Seconds to wait for operator approval before auto-denying.
+    #[tab(Behavior)]
+    #[serde(default = "default_channel_approval_timeout_secs")]
+    pub approval_timeout_secs: u64,
+}
+
+impl Default for ZulipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            site: String::new(),
+            email: String::new(),
+            api_key: String::new(),
+            tls_ca_cert_path: None,
+            stream_ids: Vec::new(),
+            mention_only: None,
+            dm_enabled: None,
+            proxy_url: None,
+            excluded_tools: Vec::new(),
+            reply_min_interval_secs: 0,
+            reply_queue_depth_max: 0,
+            approval_timeout_secs: default_channel_approval_timeout_secs(),
+        }
+    }
+}
+
+impl ChannelConfig for ZulipConfig {
+    fn name() -> &'static str {
+        "Zulip"
+    }
+    fn desc() -> &'static str {
+        "connect your bot"
+    }
+}
+
 /// Webhook channel configuration.
 ///
 /// Receives messages via HTTP POST and sends replies to a configurable outbound URL.
@@ -20531,6 +20729,7 @@ impl_reply_pacing!(
     DiscordConfig,
     SlackConfig,
     MattermostConfig,
+    ZulipConfig,
     WebhookConfig,
     IMessageConfig,
     MatrixConfig,
@@ -21453,6 +21652,102 @@ fn default_amqp_sender_label() -> String {
 
 fn default_amqp_durable_ack() -> bool {
     true
+}
+
+/// Encrypted client-to-server XMPP transport. Plaintext is never supported.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum XmppProtocol {
+    /// TLS starts immediately on the configured TCP port (normally 5223).
+    #[default]
+    DirectTls,
+    /// Require STARTTLS before authentication (normally port 5222).
+    Starttls,
+}
+
+/// XMPP direct text chat. Authorization is owned by peer_groups.external_peers
+/// and ignore, not duplicated in a transport-specific allowed_users list.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.xmpp"]
+#[serde(default)]
+pub struct XmppConfig {
+    /// Enable the listener only after configuring credentials, peers and agent binding.
+    #[tab(Connection)]
+    pub enabled: bool,
+    /// Bare account JID, for example bot@example.org. This domain is the TLS
+    /// service identity; it need not equal the TCP connection hostname.
+    #[tab(Connection)]
+    pub username: String,
+    /// TCP hostname of the XMPP service, without a scheme or URL path.
+    #[tab(Connection)]
+    pub server: String,
+    /// TCP port. Default 5223; set 443 only when the server offers XMPP there.
+    #[tab(Connection)]
+    pub port: u16,
+    /// Encrypted transport: Direct TLS or mandatory STARTTLS. No insecure fallback.
+    #[tab(Connection)]
+    pub protocol: XmppProtocol,
+    /// Account password. For LDAP-backed Prosody this is the account's AD password.
+    /// Stored through the encrypted secret store; never returned to the WebUI.
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[tab(Connection)]
+    pub password: String,
+    /// Resource identifying this client. Use a different resource for other clients.
+    #[tab(Advanced)]
+    pub resource: String,
+    /// Maximum direct-message body in characters. Larger messages are ignored.
+    #[tab(Advanced)]
+    pub max_message_chars: usize,
+    /// Deadline for connection, TLS and authentication in seconds.
+    #[tab(Advanced)]
+    pub connect_timeout_secs: u64,
+    /// Require OMEMO for both inbound and outbound text. No plaintext fallback.
+    /// Uses native Linux legacy OMEMO and manually trusted device fingerprints below.
+    #[tab(Advanced)]
+    pub omemo_enabled: bool,
+    /// Trusted devices as "bare-jid Curve25519-fingerprint" entries (64 hex
+    /// characters, optionally grouped with spaces). Empty denies all
+    /// encrypted senders/devices. Confirm fingerprints out of band before adding.
+    /// Supports the legacy OMEMO namespace used by Conversations/Gajim; not omemo:2.
+    #[tab(Advanced)]
+    pub omemo_trusted_devices: Vec<String>,
+    /// Tools excluded for turns received through this channel instance.
+    #[tab(Advanced)]
+    pub excluded_tools: Vec<String>,
+}
+
+impl Default for XmppConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            username: String::new(),
+            server: String::new(),
+            port: 5223,
+            protocol: XmppProtocol::DirectTls,
+            password: String::new(),
+            resource: "zeroclaw".into(),
+            max_message_chars: 16000,
+            connect_timeout_secs: 30,
+            omemo_enabled: false,
+            omemo_trusted_devices: Vec::new(),
+            excluded_tools: Vec::new(),
+        }
+    }
+}
+
+impl ChannelConfig for XmppConfig {
+    fn name() -> &'static str {
+        "XMPP"
+    }
+    fn desc() -> &'static str {
+        "XMPP / Prosody over TLS"
+    }
 }
 
 /// How ZeroClaw receives events from Feishu / Lark.
@@ -23459,6 +23754,7 @@ impl Default for Config {
             scheduler: SchedulerConfig::default(),
             eval: crate::scattered_types::EvalHarnessConfig::default(),
             pacing: PacingConfig::default(),
+            session_prompt_approval: SessionPromptApproval::default(),
             skills: SkillsConfig::default(),
             pipeline: PipelineConfig::default(),
             heartbeat: HeartbeatConfig::default(),
@@ -26659,6 +26955,7 @@ impl Config {
             .chain(rows("discord", &c.discord))
             .chain(rows("slack", &c.slack))
             .chain(rows("mattermost", &c.mattermost))
+            .chain(rows("zulip", &c.zulip))
             .chain(rows("webhook", &c.webhook))
             .chain(rows("imessage", &c.imessage))
             .chain(rows("matrix", &c.matrix))
@@ -26819,6 +27116,17 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         validate_memory_rerank_config(&self.memory)?;
         self.cost.rates.validate()?;
+
+        if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
+            anyhow::bail!(
+                "channels.session_prompts_enabled requires channels.session_backend = \"sqlite\""
+            );
+        }
+        if self.channels.session_prompts_enabled && !self.channels.session_persistence {
+            anyhow::bail!(
+                "channels.session_prompts_enabled requires channels.session_persistence = true"
+            );
+        }
 
         for (family, alias, provider) in self.providers.transcription.compatible_endpoints() {
             if provider
@@ -27138,6 +27446,64 @@ impl Config {
         // enabled channel built with an empty credential never connects and
         // its per-channel supervisor restarts it forever (crashloop), so
         // reject at config-load time instead.
+        for (alias, xmpp) in &self.channels.xmpp {
+            if !xmpp.enabled {
+                continue;
+            }
+            let enabled_path = format!("channels.xmpp.{alias}.enabled");
+            for (field, value) in [
+                ("username", &xmpp.username),
+                ("server", &xmpp.server),
+                ("password", &xmpp.password),
+                ("resource", &xmpp.resource),
+            ] {
+                validate_required_field(
+                    &format!("channels.xmpp.{alias}.{field}"),
+                    &enabled_path,
+                    true,
+                    value,
+                )?;
+            }
+            anyhow::ensure!(
+                xmpp.username.contains('@')
+                    && !xmpp.username.contains('/')
+                    && !xmpp.username.chars().any(char::is_whitespace),
+                "XMPP username must be a bare account JID"
+            );
+            anyhow::ensure!(
+                !xmpp.server.contains('/') && !xmpp.server.chars().any(char::is_whitespace),
+                "XMPP server must be a hostname, not a URL"
+            );
+            anyhow::ensure!(
+                xmpp.port > 0
+                    && (1..=120).contains(&xmpp.connect_timeout_secs)
+                    && (1..=64000).contains(&xmpp.max_message_chars),
+                "XMPP port, timeout or message limit is invalid"
+            );
+            anyhow::ensure!(
+                !xmpp.resource.contains('/') && !xmpp.resource.chars().any(char::is_control),
+                "XMPP resource is invalid"
+            );
+            if xmpp.omemo_enabled {
+                for pin in &xmpp.omemo_trusted_devices {
+                    let mut parts = pin.split_whitespace();
+                    let account = parts.next().unwrap_or_default();
+                    let fingerprint: String = parts.collect();
+                    let fingerprint = fingerprint
+                        .strip_prefix("05")
+                        .filter(|_| fingerprint.len() == 66)
+                        .unwrap_or(&fingerprint);
+                    anyhow::ensure!(
+                        account.contains('@')
+                            && !account.contains('/')
+                            && fingerprint.len() == 64
+                            && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "XMPP trusted devices must contain a bare JID and a 64-hex-character fingerprint"
+                    );
+                }
+            }
+        }
+
         for (alias, sig) in &self.channels.signal {
             sig.validate_required(alias)?;
         }
@@ -29261,7 +29627,7 @@ impl Config {
     /// a file gets exactly one create and must then reload or use
     /// `force_save()`; `force_save()` is the explicit overwrite path.
     pub async fn save(&self) -> Result<()> {
-        self.save_impl(false, &[]).await.map(|_| ())
+        self.save_impl(false, &[], |_, _| Ok(())).await.map(|_| ())
     }
 
     /// Same as `save()`, but skips the loaded-provenance guard. Only for
@@ -29273,12 +29639,15 @@ impl Config {
     /// A bare filename such as `config.toml` is refused if its runtime-resolved
     /// destination already exists.
     pub async fn force_save(&self) -> Result<()> {
-        self.save_impl(true, &[]).await.map(|_| ())
+        self.save_impl(true, &[], |_, _| Ok(())).await.map(|_| ())
     }
 
-    /// `annotations` are comments to write with the save; see
-    /// [`Self::save_dirty_with_comments`].
-    async fn save_impl(&self, force: bool, annotations: &[(String, String)]) -> Result<PathBuf> {
+    async fn save_impl(
+        &self,
+        force: bool,
+        annotations: &[(String, String)],
+        validate: impl FnOnce(Option<&str>, &str) -> Result<()>,
+    ) -> Result<PathBuf> {
         // Encrypt secrets before serialization
         let mut config_to_save = self.clone();
         // Stamp the current schema version on every write. The in-memory
@@ -29455,6 +29824,7 @@ impl Config {
         // post-processor runs.
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
+        validate(target_exists.then_some(existing.as_str()), &toml_str)?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_retirements_saved(&retired);
         // Report the path actually written so `save_dirty`'s create
@@ -29487,6 +29857,24 @@ impl Config {
         &mut self,
         annotations: &[(String, String)],
     ) -> Result<()> {
+        self.save_dirty_with_validation(annotations, |_, _| Ok(()))
+            .await
+    }
+
+    /// Incremental save with a caller's validation of the actual persisted
+    /// documents. The callback receives the original file (or `None` for a
+    /// new file) and the final TOML after env/secret masking, encryption and
+    /// dirty-path merging, including any comment annotations. It runs before the atomic writer creates a temp
+    /// file or backup. Refusal leaves the file and dirty set unchanged.
+    ///
+    /// This uses the same materialization as `save_dirty`, including its
+    /// missing-file full-save fallback; it does not preview and rebuild the
+    /// candidate. An empty dirty set does not invoke the callback.
+    pub async fn save_dirty_with_validation(
+        &mut self,
+        annotations: &[(String, String)],
+        validate: impl FnOnce(Option<&str>, &str) -> Result<()>,
+    ) -> Result<()> {
         if self.dirty_paths.is_empty() {
             return crate::comment_writer::apply_comments(&self.config_path, annotations)
                 .await
@@ -29495,7 +29883,7 @@ impl Config {
 
         let config_path = self.resolve_config_path_for_save().await?;
         if !config_path.exists() {
-            return match self.save_impl(false, annotations).await {
+            return match self.save_impl(false, annotations, validate).await {
                 Ok(written) => {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
@@ -29514,6 +29902,9 @@ impl Config {
             )
         })?;
         let mut migrated = Vec::new();
+        // The file as it stood, kept for `validate` when the structural
+        // migration below replaces `existing` with its rewrite.
+        let mut original = None;
         if prepare_on_disk_config_for_save(&config_path, &existing).await?
             == OnDiskConfig::NeedsStructuralMigration
         {
@@ -29527,7 +29918,7 @@ impl Config {
             if let Some((rewritten, notices)) =
                 crate::migration::migrate_file_with_notices(&existing)?
             {
-                existing = rewritten;
+                original = Some(std::mem::replace(&mut existing, rewritten));
                 migrated = notices;
             }
         }
@@ -29631,6 +30022,7 @@ impl Config {
 
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
+        validate(Some(original.as_deref().unwrap_or(&existing)), &toml_str)?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
@@ -36283,6 +36675,7 @@ enabled = true
             "default",
             "",
             "sofya",
+            "searchapi",
         ] {
             config.web_search.search_provider = name.into();
             config
@@ -38844,6 +39237,7 @@ auto_save = true
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
+            session_prompt_approval: SessionPromptApproval::Required,
             providers: {
                 let mut p = crate::providers::Providers::default();
                 p.models.openrouter.insert(
@@ -38957,6 +39351,7 @@ auto_save = true
                 discord: HashMap::new(),
                 slack: HashMap::new(),
                 mattermost: HashMap::new(),
+                zulip: HashMap::new(),
                 webhook: HashMap::new(),
                 imessage: HashMap::new(),
                 matrix: HashMap::new(),
@@ -38966,6 +39361,7 @@ auto_save = true
                 nextcloud_talk: HashMap::new(),
                 email: HashMap::new(),
                 gmail_push: HashMap::new(),
+                xmpp: HashMap::new(),
                 lark: HashMap::new(),
                 line: HashMap::new(),
                 dingtalk: HashMap::new(),
@@ -38997,6 +39393,7 @@ auto_save = true
                 provider_fallback_footer: ProviderFallbackFooter::default(),
                 session_persistence: true,
                 session_backend: default_session_backend(),
+                session_prompts_enabled: false,
                 session_ttl_hours: 0,
                 debounce_ms: 0,
                 restricted_channels_allow_detached_work: false,
@@ -39225,6 +39622,32 @@ auto_approve = ["my_custom_tool", "another_tool"]
     async fn default_auto_approve_includes_tool_search() {
         let defaults = default_auto_approve();
         assert!(defaults.contains(&"tool_search".to_string()));
+    }
+
+    #[test]
+    async fn session_prompt_approval_defaults_to_required_and_honors_profile_override() {
+        let raw = r#"
+session_prompt_approval = "required"
+
+[agents.architect]
+risk_profile = "trusted"
+
+[risk_profiles.trusted]
+session_prompt_approval = "disabled"
+"#;
+        let parsed = parse_test_config(raw);
+        assert_eq!(
+            parsed.session_prompt_approval,
+            SessionPromptApproval::Required
+        );
+        assert_eq!(
+            parsed.session_prompt_approval_for_agent(Some("architect")),
+            SessionPromptApproval::Disabled
+        );
+        assert_eq!(
+            parsed.session_prompt_approval_for_agent(Some("unknown")),
+            SessionPromptApproval::Required
+        );
     }
 
     /// Security guard: the full `browser` automation tool drives a real
@@ -40128,6 +40551,66 @@ default_temperature = 0.7
     }
 
     #[tokio::test]
+    async fn save_dirty_with_validation_checks_the_exact_masked_and_merged_document() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("config.toml");
+        let original = format!(
+            "schema_version = {}\n[users.me]\nuid = 1000\n[users.bob]\nuid = 3000\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        let mut config: Config = toml::from_str(&original).unwrap();
+        config.config_path = path.clone();
+        config.users.get_mut("me").unwrap().uid = Some(2000);
+        config
+            .pre_override_snapshots
+            .insert("users.me.uid".into(), "1000".into());
+        config.set_prop_persistent("users.me.uid", "2000").unwrap();
+        config.set_prop_persistent("gateway.port", "43112").unwrap();
+
+        // The writer merges only dirty paths into the current file. A
+        // validation of the staged Config would see the stale bob uid and
+        // the effective me uid; neither is what this save will persist.
+        let existing = original.replace("3000", "5000") + "\n# preserved disk comment\n";
+        fs::write(&path, &existing).await.unwrap();
+        let annotations = [("gateway.port".to_string(), "updated port".to_string())];
+        let mut checked = String::new();
+        let error = config
+            .save_dirty_with_validation(&annotations, |before, candidate| {
+                assert_eq!(before, Some(existing.as_str()));
+                let saved: Config = toml::from_str(candidate).unwrap();
+                assert_eq!(saved.users["me"].uid, Some(1000));
+                assert_eq!(saved.users["bob"].uid, Some(5000));
+                assert_eq!(saved.gateway.port, 43112);
+                assert!(candidate.contains("# preserved disk comment"));
+                assert!(candidate.contains("# updated port"));
+                checked = candidate.to_owned();
+                anyhow::bail!("test validation refusal")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "test validation refusal");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), existing);
+        assert!(!path.with_extension("toml.bak").exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(config.dirty_paths.len(), 2);
+
+        config
+            .save_dirty_with_validation(&annotations, |_, candidate| {
+                assert_eq!(candidate, checked);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), checked);
+        assert!(config.dirty_paths.is_empty());
+        assert_eq!(
+            config.users["me"].uid,
+            Some(2000),
+            "saving does not change the effective config"
+        );
+    }
+
+    #[tokio::test]
     async fn backup_directory_sync_failure_propagates_before_replacing_config() {
         let dir = std::env::temp_dir().join(format!(
             "zeroclaw_test_backup_dir_sync_fail_{}",
@@ -40576,6 +41059,7 @@ default_temperature = 0.7
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
+            session_prompt_approval: SessionPromptApproval::Required,
             providers,
             model_routes: Vec::new(),
             embedding_routes: Vec::new(),
@@ -41565,6 +42049,7 @@ access_token = "tok"
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::from([(
                 "default".to_string(),
@@ -41612,6 +42097,7 @@ access_token = "tok"
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
+            xmpp: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -41643,6 +42129,7 @@ access_token = "tok"
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
+            session_prompts_enabled: false,
             session_ttl_hours: 0,
             debounce_ms: 0,
             restricted_channels_allow_detached_work: false,
@@ -42244,6 +42731,7 @@ allowed_numbers = ["+1", "+2"]
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
             matrix: HashMap::new(),
@@ -42283,6 +42771,7 @@ allowed_numbers = ["+1", "+2"]
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
+            xmpp: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -42314,6 +42803,7 @@ allowed_numbers = ["+1", "+2"]
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
+            session_prompts_enabled: false,
             session_ttl_hours: 0,
             debounce_ms: 0,
             restricted_channels_allow_detached_work: false,
@@ -42330,6 +42820,35 @@ allowed_numbers = ["+1", "+2"]
     async fn channels_default_has_no_whatsapp() {
         let c = ChannelsConfig::default();
         assert!(c.whatsapp.is_empty());
+    }
+
+    #[test]
+    async fn session_prompts_are_disabled_by_default() {
+        assert!(!ChannelsConfig::default().session_prompts_enabled);
+    }
+
+    #[test]
+    async fn validate_rejects_session_prompts_with_jsonl_backend() {
+        for backend in ["jsonl", "SQLite", "unsupported"] {
+            let mut config = Config::default();
+            config.channels.session_prompts_enabled = true;
+            config.channels.session_backend = backend.to_string();
+
+            let error = config.validate().expect_err("only SQLite must be accepted");
+            assert!(error.to_string().contains("session_prompts_enabled"));
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_session_prompts_without_session_persistence() {
+        let mut config = Config::default();
+        config.channels.session_prompts_enabled = true;
+        config.channels.session_persistence = false;
+
+        let error = config
+            .validate()
+            .expect_err("disabled session persistence must be rejected");
+        assert!(error.to_string().contains("session_persistence"));
     }
 
     #[test]
@@ -52376,6 +52895,39 @@ channel = "notion"
         );
     }
 
+    /// An incremental save hands its validation the file as it stood on
+    /// disk, not the structural migration's rewrite that the save edits.
+    #[test]
+    async fn save_dirty_with_validation_sees_a_v2_file_as_it_stood() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, V2_FILE_WITH_STRUCTURAL_INPUTS).unwrap();
+        let mut config = crate::migration::migrate_to_current(V2_FILE_WITH_STRUCTURAL_INPUTS)
+            .expect("the V2 file loads, migrated in memory");
+        config.config_path = config_path.clone();
+        config.mark_dirty("observability.backend");
+
+        let mut seen = None;
+        config
+            .save_dirty_with_validation(&[], |before, candidate| {
+                seen = Some((before.map(str::to_owned), candidate.to_owned()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (before, candidate) = seen.expect("an incremental save validates");
+        assert_eq!(before.as_deref(), Some(V2_FILE_WITH_STRUCTURAL_INPUTS));
+        assert_eq!(candidate, std::fs::read_to_string(&config_path).unwrap());
+        assert_eq!(
+            crate::migration::migrate_to_current(&candidate)
+                .expect("the candidate reloads")
+                .schema_version,
+            crate::migration::CURRENT_SCHEMA_VERSION,
+            "the candidate is the migrated rewrite; got:\n{candidate}"
+        );
+    }
+
     /// Older files with channel allowlists and no `[peer_groups]` of the
     /// current shape: the load derives the groups through the migration chain
     /// and the daemon leaves the file as it is. The V2 file also holds a group
@@ -54039,6 +54591,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
         let email = crate::scattered_types::EmailConfig::default().prop_fields();
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
+        assert_description(&email, ".html_image_domains", "reduced to its alt text");
         assert_description(&email, ".quote_original", "quotes the message it answers");
 
         let model_provider = ModelProviderConfig::default().prop_fields();
@@ -62552,6 +63105,43 @@ model_provider = \"ollama.default\"
             channels
                 .excluded_tools_for("no-such-channel", None)
                 .is_none()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn xmpp_excluded_tools_follow_current_instance_policy() {
+        let mut channels = ChannelsConfig::default();
+        channels.xmpp.insert(
+            "restricted".into(),
+            XmppConfig {
+                excluded_tools: vec!["shell".into()],
+                ..Default::default()
+            },
+        );
+        channels
+            .xmpp
+            .insert("ordinary".into(), XmppConfig::default());
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("restricted")),
+            Some(vec!["shell".into()])
+        );
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("ordinary")),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", None),
+            Some(vec!["shell".into()])
+        );
+        channels
+            .xmpp
+            .get_mut("restricted")
+            .unwrap()
+            .excluded_tools
+            .clear();
+        assert_eq!(
+            channels.excluded_tools_for("xmpp", Some("restricted")),
+            Some(Vec::new())
         );
     }
 

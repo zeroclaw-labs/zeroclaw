@@ -674,25 +674,24 @@ pub const NO_OWNER_MESSAGE: &str = "Cron job has no single owning agent; exactly
                                            enabled [agents.<x>].cron_jobs list must claim it";
 
 pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
-    due_jobs_inner(config, now, false)
+    due_jobs_inner(config, now, false, Some(config.scheduler.max_tasks.max(1)))
 }
 
-/// Scheduler selection filters stale declarations before consuming the poll
-/// quota. Public inspection keeps returning rows regardless of reconciliation.
+/// Scheduler selection filters stale declarations and returns all candidates;
+/// the poll loop limits starts after admission, not before it.
 pub(crate) fn due_jobs_for_execution(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
-    due_jobs_inner(config, now, true)
+    due_jobs_inner(config, now, true, None)
 }
 
 fn due_jobs_inner(
     config: &Config,
     now: DateTime<Utc>,
     require_matching_config: bool,
+    limit: Option<usize>,
 ) -> Result<Vec<CronJob>> {
-    let lim = config.scheduler.max_tasks.max(1);
     let Some(jobs) = with_read_connection(config, |conn| {
-        // Fetch all eligible rows without a SQL LIMIT: orphan filtering
-        // happens in Rust, and max_tasks is applied after filtering so
-        // that stale declarative rows cannot consume the live quota.
+        // Fetch all eligible rows without a SQL LIMIT: ownership and
+        // declaration filtering happen before any caller-imposed quota.
         let mut stmt = conn.prepare(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
@@ -773,7 +772,10 @@ fn due_jobs_inner(
         return Ok(Vec::new());
     };
 
-    Ok(jobs.into_iter().take(lim).collect())
+    Ok(match limit {
+        Some(limit) => jobs.into_iter().take(limit).collect(),
+        None => jobs,
+    })
 }
 
 /// Every overdue row, including rows with no single owner, because the two

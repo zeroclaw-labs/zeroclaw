@@ -41,6 +41,13 @@ fn current_tool_loop_session_key() -> Option<String> {
     TOOL_LOOP_SESSION_KEY.try_with(Clone::clone).ok().flatten()
 }
 
+fn current_tool_loop_session_id() -> Option<String> {
+    zeroclaw_api::TOOL_LOOP_SESSION_ID
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+}
+
 fn invalid_semantic_completion_error(agent_name: &str) -> String {
     crate::agent::turn::outcome::semantic_empty_terminal_completion_message(Some(agent_name))
 }
@@ -59,11 +66,22 @@ fn delegate_failure_error(agent_name: &str, error: &anyhow::Error) -> String {
         .unwrap_or_else(|| format!("Agent '{agent_name}' failed: {error}"))
 }
 
-async fn scope_delegate_session_key<F>(session_key: Option<String>, future: F) -> F::Output
+// Detached delegates do not inherit task locals. Carry both identities because
+// the storage key can include an RPC namespace absent from the shell session ID.
+async fn scope_delegate_session_context<F>(
+    session_key: Option<String>,
+    session_id: Option<String>,
+    future: F,
+) -> F::Output
 where
     F: std::future::Future,
 {
-    TOOL_LOOP_SESSION_KEY.scope(session_key, future).await
+    TOOL_LOOP_SESSION_KEY
+        .scope(
+            session_key,
+            zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(session_id, future),
+        )
+        .await
 }
 
 /// Run `inner` under the delegate target's cost-tracking task-locals so the
@@ -4001,6 +4019,7 @@ impl DelegateTool {
         let principal_scope = Arc::clone(&self.principal_scope);
         let unrestricted_tools = self.unrestricted_tools.for_child();
         let parent_session_key = current_tool_loop_session_key();
+        let parent_session_id = current_tool_loop_session_id();
         let parent_native_level = zeroclaw_api::current_native_thinking_level();
         // Receipt continuity for detached work: capture the launching turn's
         // generator so the background sub-loop signs with the same key. The
@@ -4057,8 +4076,9 @@ impl DelegateTool {
         let worker = zeroclaw_spawn::spawn!(
             TOOL_LOOP_THREAD_ID.scope(
                 parent_thread_id,
-                scope_delegate_session_key(
+                scope_delegate_session_context(
                     parent_session_key,
+                    parent_session_id,
                     crate::security::channel_restriction::with_inherited_channel_tool_restriction(
                         parent_channel_restriction,
                         crate::ports::sop::with_inherited_step_scope(
@@ -4362,6 +4382,7 @@ impl DelegateTool {
             .ok()
             .flatten();
         let parent_session_key = current_tool_loop_session_key();
+        let parent_session_id = current_tool_loop_session_id();
         let parent_native_level = zeroclaw_api::current_native_thinking_level();
         let parent_budget = ExecutionTreeBudget::current();
         // Captured once here and restored inside every worker: each fan-out
@@ -4428,6 +4449,7 @@ impl DelegateTool {
             // verbatim rather than extending it.
             let originator_chain = self.originator_chain.clone();
             let session_key = parent_session_key.clone();
+            let session_id = parent_session_id.clone();
             let inherited_budget = parent_budget.clone();
             let thread_scope = parent_thread_id.clone();
             let step_scope = parent_step_scope.clone();
@@ -4496,48 +4518,42 @@ impl DelegateTool {
                         progress: None,
                     };
                     let agent_name_for_return = agent_name.clone();
-                    // Boxed so the parent-events scope holds only a pointer. Inline,
-                    // the worker chain overflowed a 2 MiB debug test stack in a nested
-                    // fan-out (cancelling_the_root_turn_stops_every_parallel_worker).
-                    let result = crate::agent::tool_execution::scope_parent_turn_events(
-                        parent_turn_events,
-                        Box::pin(ExecutionTreeBudget::scope_optional(
-                            inherited_budget,
-                            TOOL_LOOP_THREAD_ID.scope(
-                                thread_scope,
-                                crate::security::channel_restriction::with_inherited_channel_tool_restriction(
-                                    channel_restriction,
-                                    crate::ports::sop::with_inherited_step_scope(
-                                        step_scope,
-                                        scope_delegate_session_key(session_key, async move {
-                                            crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
-                                                .scope(receipt_scope, async move {
-                                                    let worker: std::pin::Pin<
-                                                        Box<
-                                                            dyn std::future::Future<
-                                                                    Output = anyhow::Result<ToolResult>,
-                                                                > + Send
-                                                                + '_,
-                                                        >,
-                                                    > = Box::pin(
-                                                        inner.execute_sync_with_target_admission(
-                                                            &agent_name,
-                                                            &prompt,
-                                                            &args_clone,
-                                                            DelegateAdmission::Required,
-                                                            target_execution_admission,
-                                                        ),
-                                                    );
-                                                    zeroclaw_api::NATIVE_THINKING_LEVEL
-                                                        .scope(parent_native_level, worker)
-                                                        .await
-                                                })
-                                                .await
-                                        }),
-                                    ),
+                    let work = crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT.scope(
+                        receipt_scope,
+                        async move {
+                            // Erase the worker type so the spawn's Send proof does not
+                            // recurse through every layer of the delegated loop (E0275).
+                            let worker: std::pin::Pin<
+                                Box<dyn std::future::Future<Output = anyhow::Result<ToolResult>> + Send + '_>,
+                            > = Box::pin(inner.execute_sync_with_target_admission(
+                                &agent_name,
+                                &prompt,
+                                &args_clone,
+                                DelegateAdmission::Required,
+                                target_execution_admission,
+                            ));
+                            zeroclaw_api::NATIVE_THINKING_LEVEL
+                                .scope(parent_native_level, worker)
+                                .await
+                        },
+                    );
+                    let execution = ExecutionTreeBudget::scope_optional(
+                        inherited_budget,
+                        TOOL_LOOP_THREAD_ID.scope(
+                            thread_scope,
+                            crate::security::channel_restriction::with_inherited_channel_tool_restriction(
+                                channel_restriction,
+                                crate::ports::sop::with_inherited_step_scope(
+                                    step_scope,
+                                    scope_delegate_session_context(session_key, session_id, work),
                                 ),
                             ),
-                        )),
+                        ),
+                    );
+                    // Keep the nested worker's scoped future off the stack.
+                    let result = crate::agent::tool_execution::scope_parent_turn_events(
+                        parent_turn_events,
+                        Box::pin(execution),
                     )
                     .await;
                     (agent_name_for_return, result)
@@ -6055,8 +6071,12 @@ impl DelegateTool {
             parent_turn_events.map(super::delegate_activity::one_level_deeper),
             execution,
         );
+        // The child loop owns its transcript and cannot use the parent's attachments.
+        let delegated_turn = crate::agent::turn::without_attachment_protocol_prompts(
+            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, Box::pin(execution)),
+        );
         let execution =
-            ExecutionTreeBudget::scope_optional(execution_tree_budget, Box::pin(execution));
+            ExecutionTreeBudget::scope_optional(execution_tree_budget, Box::pin(delegated_turn));
         // The delegate's loop has its own history; the caller's breadcrumb
         // context must not reach it or its provider. Boxed as a trait object
         // so callers prove `Send` here once instead of through every layer.
@@ -11750,6 +11770,47 @@ mod tests {
         assert!(result.output.contains("tool count matched: 1"));
     }
 
+    // Foreground delegates run inline but own their transcript: the parent's
+    // attachment-bearing transport variants must not replace the child's prompt.
+    #[tokio::test]
+    async fn agentic_delegate_never_inherits_attachment_protocol_prompts() {
+        let config = agentic_agent_config();
+        let tool = DelegateTool::new(HashMap::new(), None, test_security())
+            .with_runtime_profiles(agentic_runtime_profiles(10))
+            .with_risk_profiles(agentic_risk_profiles(Vec::new()))
+            .with_parent_tools(Arc::new(RwLock::new(Vec::new())));
+        let provider = ThinkingRecordingModelProvider::default();
+        let parent = "PARENT_SYSTEM_MARKER\n\n## Session Prompts\n- id: \"task\"; content: \"DELEGATE_CANARY\"\n";
+        let result = crate::agent::turn::scope_tool_protocol_prompts(
+            Arc::new(
+                crate::agent::turn::ToolProtocolPrompts::with_required_prompts(
+                    parent.into(),
+                    parent.into(),
+                ),
+            ),
+            tool.execute_agentic(
+                "agentic",
+                &config,
+                "openrouter",
+                "model-test",
+                &provider,
+                "run",
+                Some(0.2),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert!(result.output.contains("delegate complete"));
+        let prompt = provider
+            .request()
+            .system_prompt
+            .expect("child system prompt");
+        assert!(!prompt.contains("DELEGATE_CANARY"));
+        assert!(!prompt.contains("PARENT_SYSTEM_MARKER"));
+        assert!(!prompt.is_empty());
+    }
+
     /// Returns the same `echo_tool` call twice in one response, then a final
     /// answer once tool results arrive, recording every tool message it sees.
     struct DuplicateEchoCallsModelProvider {
@@ -12008,10 +12069,17 @@ mod tests {
         .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(CountingEchoTool {
             executions: Arc::clone(&executions),
         })])));
+        // The rooted target policy creates the agent workspace under the
+        // config's install root, so keep it out of the real `$HOME/.zeroclaw`.
+        let root_dir = TempDir::new().unwrap();
         if rooted {
             use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
 
-            let mut root_config = Config::default();
+            let mut root_config = Config {
+                data_dir: root_dir.path().join("data"),
+                config_path: root_dir.path().join("config.toml"),
+                ..Config::default()
+            };
             root_config.risk_profiles.insert(
                 "caller_profile".to_string(),
                 RiskProfileConfig {
@@ -14732,22 +14800,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delegate_spawn_helper_forwards_session_key() {
+    async fn delegate_spawn_helper_forwards_storage_key_and_caller_session_id() {
         let seen = TOOL_LOOP_SESSION_KEY
-            .scope(Some("channel_session".to_string()), async {
-                let session_key = current_tool_loop_session_key();
-                zeroclaw_spawn::spawn!(async move {
-                    scope_delegate_session_key(session_key, async {
-                        current_tool_loop_session_key()
-                    })
-                    .await
-                })
-                .await
-                .unwrap()
-            })
+            .scope(
+                Some("rpc_channel_session".to_string()),
+                zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
+                    Some("channel_session".to_string()),
+                    async {
+                        let session_key = current_tool_loop_session_key();
+                        let session_id = current_tool_loop_session_id();
+                        zeroclaw_spawn::spawn!(async move {
+                            scope_delegate_session_context(session_key, session_id, async {
+                                (
+                                    current_tool_loop_session_key(),
+                                    current_tool_loop_session_id(),
+                                )
+                            })
+                            .await
+                        })
+                        .await
+                        .unwrap()
+                    },
+                ),
+            )
             .await;
 
-        assert_eq!(seen.as_deref(), Some("channel_session"));
+        assert_eq!(seen.0.as_deref(), Some("rpc_channel_session"));
+        assert_eq!(seen.1.as_deref(), Some("channel_session"));
     }
 
     #[tokio::test]
@@ -17630,8 +17709,15 @@ mod tests {
             AliasedAgentConfig, RiskProfileConfig, RuntimeProfileConfig,
         };
 
+        // Resolving the caller and target policies creates their workspaces
+        // under the config's install root; keep them out of `$HOME/.zeroclaw`.
+        let tmp = TempDir::new().unwrap();
         let build = |caller_cost: u32, target_cost: u32| {
-            let mut config = Config::default();
+            let mut config = Config {
+                data_dir: tmp.path().join("data"),
+                config_path: tmp.path().join("config.toml"),
+                ..Config::default()
+            };
             for (profile, cost) in [
                 ("caller_profile", caller_cost),
                 ("target_profile", target_cost),
@@ -21854,10 +21940,17 @@ command = "rm independent-delegate-marker"
     /// Build a config where `caller` (`broad` profile) can delegate, but
     /// `target` is a different-profile peer that is not in the explicit
     /// delegate roster. This exercises the reachable-set rejection path.
-    fn config_with_narrowed_target() -> Arc<zeroclaw_config::schema::Config> {
+    /// The config is rooted in the returned `TempDir` so resolving agent
+    /// policies creates workspaces there, not in the real `$HOME/.zeroclaw`.
+    fn config_with_narrowed_target() -> (Arc<zeroclaw_config::schema::Config>, TempDir) {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
         use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
-        let mut config = Config::default();
+        let temp_dir = TempDir::new().expect("temporary delegate fixture directory");
+        let mut config = Config {
+            data_dir: temp_dir.path().join("data"),
+            config_path: temp_dir.path().join("config.toml"),
+            ..Config::default()
+        };
         config.risk_profiles.insert(
             "broad".to_string(),
             RiskProfileConfig {
@@ -21891,7 +21984,7 @@ command = "rm independent-delegate-marker"
                 ..AliasedAgentConfig::default()
             },
         );
-        Arc::new(config)
+        (Arc::new(config), temp_dir)
     }
 
     #[tokio::test]
@@ -21900,7 +21993,7 @@ command = "rm independent-delegate-marker"
         // the target is on a narrower profile, but it is not listed in the
         // caller's delegates roster and is not a same-profile peer, so the
         // reachability gate must refuse.
-        let config = config_with_narrowed_target();
+        let (config, _fixture_dir) = config_with_narrowed_target();
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
         let mut delegate_agents = HashMap::new();
