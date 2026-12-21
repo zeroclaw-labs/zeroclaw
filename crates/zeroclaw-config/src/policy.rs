@@ -2019,6 +2019,26 @@ fn split_unquoted_segments_with_heredocs(
 /// command. Either guess is a bypass, so the command is refused.
 struct UnreadableHeredoc;
 
+/// Remediation hint appended to allowlist refusals for compound commands
+/// (unquoted `&&`, `||`, `;`, or `|` chaining several commands). A lone `&`
+/// is not a splitter separator: it stays inside its segment, and such commands
+/// are refused by the background-chaining guard instead.
+fn compound_command_hint() -> String {
+    "reason: compound command; hint: one command per invocation - run them \
+     separately (e.g. 'git -C <path> <subcmd>' instead of 'cd <path> && git ...')"
+        .to_string()
+}
+
+/// Remediation hint for refusals caused by read-only autonomy: the command
+/// itself may be allowlisted, only the autonomy level forbids execution.
+const READ_ONLY_REFUSAL_HINT: &str =
+    "reason: read-only autonomy; hint: raise autonomy level or use a read tool";
+
+/// Remediation hint for PowerShell refusals of `.bat`/`.cmd` invocations,
+/// which policy blocks even when the file name matches the allowlist.
+const BATCH_FILE_REFUSAL_HINT: &str =
+    "reason: batch files are blocked by policy; hint: invoke the underlying tool directly";
+
 fn split_unquoted_segments(command: &str, shell: impl Into<ShellGrammar>) -> Vec<String> {
     split_unquoted_segments_checked(command, shell).unwrap_or_default()
 }
@@ -5113,15 +5133,19 @@ impl SecurityPolicy {
         }
 
         if !self.is_command_allowed_for_grammar(command, shell) {
-            return Err(format!("Command not allowed by security policy: {command}"));
+            let hint_suffix = self
+                .refusal_reason_hint(command, shell)
+                .map(|hint| format!(" | {hint}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "Command not allowed by security policy: {command}{hint_suffix}"
+            ));
         }
 
         let risk = self.command_risk_level_for_grammar(command, shell);
 
         if risk == CommandRiskLevel::High {
-            if self.block_high_risk_commands
-                && !self.is_command_explicitly_allowed_for_shell(command, shell)
-            {
+            if self.block_high_risk_commands {
                 return Err("Command blocked: high-risk command is disallowed by policy".into());
             }
             if self.autonomy == AutonomyLevel::Supervised && !approved {
@@ -5161,8 +5185,7 @@ impl SecurityPolicy {
 
     /// The named commands and paths in `allowed_commands`, without the
     /// wildcard. Exemptions that require an operator to have listed a command
-    /// explicitly (high-risk under `block_high_risk_commands`, explicit-path
-    /// confinement) consult only these.
+    /// explicitly (such as explicit-path confinement) consult only these.
     fn explicit_allowlist_commands(&self) -> impl Iterator<Item = &str> {
         self.allowlist_entries().filter_map(|entry| match entry {
             AllowlistEntry::Command(command) => Some(command),
@@ -5170,81 +5193,138 @@ impl SecurityPolicy {
         })
     }
 
-    fn is_command_explicitly_allowed_for_shell(&self, command: &str, shell: ShellGrammar) -> bool {
+    /// Explain an allowlist refusal with a classification and remediation
+    /// hint so the caller can correct course instead of retrying reworded
+    /// variants of the blocked command.
+    ///
+    /// Returns `None` when no confident classification applies (for example
+    /// when every segment base is allowlisted and the refusal came from
+    /// argument-safety rules instead).
+    fn refusal_reason_hint(&self, command: &str, shell: ShellGrammar) -> Option<String> {
         let dialect = shell.dialect;
+        if self.autonomy == AutonomyLevel::ReadOnly {
+            return Some(READ_ONLY_REFUSAL_HINT.to_string());
+        }
+
+        let unknown_base_hint = |base: &str| {
+            format!(
+                "reason: '{base}' is not in the allowed command list; \
+                 hint: use an allowed tool (file_read/glob_search/content_search) \
+                 or ask the operator to allowlist '{base}'"
+            )
+        };
+
         match dialect {
-            ShellDialect::PowerShell => {
-                let Some(segments) = split_powershell_pipeline_syntax(command) else {
-                    return false;
-                };
-                segments.iter().all(|segment| {
-                    let raw_executable =
-                        strip_wrapping_quotes(segment.split_whitespace().next().unwrap_or(""))
-                            .trim();
-                    let base_owned =
-                        command_basename_for_shell(raw_executable, dialect).to_ascii_lowercase();
-                    let base = strip_powershell_executable_suffix(&base_owned);
-                    !base.is_empty()
-                        && !is_powershell_batch_file(&base_owned)
-                        && self.explicit_allowlist_commands().any(|allowed| {
-                            is_powershell_allowlist_entry_match(
-                                AllowlistEntry::Command(allowed),
-                                raw_executable,
-                                base,
-                            )
-                        })
-                })
-            }
             ShellDialect::Posix | ShellDialect::WindowsCmd => {
-                self.is_command_explicitly_allowed(command, shell)
+                // `tee`, unsafe redirection, and command substitution refuse
+                // segments regardless of the allowlist, so running the parts
+                // separately does not remediate anything.
+                if command.contains('`')
+                    || contains_unquoted_shell_variable_expansion(command)
+                    || contains_unsafe_output_redirect_for_shell(command, dialect)
+                    || contains_unquoted_input_redirect(command, dialect)
+                    || command
+                        .split_whitespace()
+                        .any(|w| w == "tee" || w.ends_with("/tee"))
+                {
+                    return None;
+                }
+                let segments = split_unquoted_segments(command, shell);
+                if segments.len() > 1 {
+                    let mut hint = compound_command_hint();
+                    if let Some(base) = self.first_unknown_segment_base(&segments, shell) {
+                        hint.push_str(&format!("; note: '{base}' is not allowlisted"));
+                    }
+                    return Some(hint);
+                }
+                let base = self.first_unknown_segment_base(&segments, shell)?;
+                Some(unknown_base_hint(&base))
             }
-            ShellDialect::None => false,
+            ShellDialect::PowerShell => {
+                let segments = split_simple_powershell_pipeline(command)?;
+                let unknown_base = self.first_unknown_segment_base(&segments, shell);
+                if segments.len() > 1 {
+                    let mut hint = compound_command_hint();
+                    if let Some(base) = unknown_base {
+                        hint.push_str(&format!("; note: '{base}' is not allowlisted"));
+                    }
+                    return Some(hint);
+                }
+                let segment = segments.first()?;
+                let raw_executable =
+                    strip_wrapping_quotes(segment.split_whitespace().next().unwrap_or("")).trim();
+                let base_owned =
+                    command_basename_for_shell(raw_executable, ShellDialect::PowerShell)
+                        .to_ascii_lowercase();
+                if is_powershell_batch_file(&base_owned) {
+                    return Some(BATCH_FILE_REFUSAL_HINT.to_string());
+                }
+                Some(unknown_base_hint(&unknown_base?))
+            }
+            ShellDialect::None => None,
         }
     }
 
-    fn is_command_explicitly_allowed(&self, command: &str, shell: ShellGrammar) -> bool {
+    /// Return the base name of the first command segment whose executable is
+    /// not matched by any allowlist entry, reusing the same per-segment
+    /// normalization as the allowlist check.
+    fn first_unknown_segment_base(
+        &self,
+        segments: &[String],
+        shell: ShellGrammar,
+    ) -> Option<String> {
         let dialect = shell.dialect;
-        // A split that refuses a heredoc proves no command is listed.
-        let Ok(segments) = split_unquoted_segments_checked(command, shell) else {
-            return false;
-        };
-        for segment in &segments {
-            let normalized = normalized_shell_command(segment, dialect);
-            if normalized.has_ambiguous_redirection {
-                return false;
-            }
-            let words = normalized.words;
-            let executable = words.first().map(String::as_str).unwrap_or_default();
-            let base_cmd_owned =
-                command_basename_for_shell(executable, dialect).to_ascii_lowercase();
-            let base_cmd = strip_windows_exe_suffix_for_shell(&base_cmd_owned, dialect);
-
-            if base_cmd.is_empty() {
-                continue;
-            }
-
-            // The wildcard does not count as an explicit entry.
-            let explicitly_listed = self.explicit_allowlist_commands().any(|allowed| {
-                is_allowlist_entry_match(
-                    AllowlistEntry::Command(allowed),
-                    executable,
-                    base_cmd,
-                    dialect,
-                )
-            });
-
-            if !explicitly_listed {
-                return false;
+        for segment in segments {
+            match dialect {
+                ShellDialect::Posix | ShellDialect::WindowsCmd => {
+                    let normalized = normalized_shell_command(segment, dialect);
+                    let executable = normalized
+                        .words
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    let base_owned =
+                        command_basename_for_shell(executable, dialect).to_ascii_lowercase();
+                    let base = strip_windows_exe_suffix_for_shell(&base_owned, dialect);
+                    if base.is_empty() {
+                        continue;
+                    }
+                    if !self
+                        .allowlist_entries()
+                        .any(|entry| is_allowlist_entry_match(entry, executable, base, dialect))
+                    {
+                        return Some(base.to_string());
+                    }
+                }
+                ShellDialect::PowerShell => {
+                    let mut words = segment.split_whitespace();
+                    let raw_executable = strip_wrapping_quotes(words.next().unwrap_or("")).trim();
+                    // Variable and quoted-command executables are refused by the
+                    // bounded grammar, not the allowlist, so they must not be
+                    // named as unknown allowlist bases.
+                    if raw_executable.is_empty()
+                        || raw_executable.starts_with('$')
+                        || raw_executable.starts_with(['\'', '"'])
+                    {
+                        continue;
+                    }
+                    let base_owned =
+                        command_basename_for_shell(raw_executable, ShellDialect::PowerShell)
+                            .to_ascii_lowercase();
+                    let base = strip_powershell_executable_suffix(&base_owned);
+                    if base.is_empty() {
+                        continue;
+                    }
+                    if !self.allowlist_entries().any(|entry| {
+                        is_powershell_allowlist_entry_match(entry, raw_executable, base)
+                    }) {
+                        return Some(base.to_string());
+                    }
+                }
+                ShellDialect::None => return None,
             }
         }
-
-        // At least one real command must be present.
-        segments.iter().any(|s| {
-            normalized_shell_command(s.trim(), dialect)
-                .words
-                .first()
-                .is_some_and(|w| !w.is_empty())
-        })
+        None
     }
 
     // ── Layered Command Allowlist ──────────────────────────────────────────
@@ -7056,6 +7136,8 @@ mod tests {
             shell_env_passthrough: vec!["EDITOR".into(), "PAGER".into()],
             auto_approve: vec!["memory_recall".into()],
             always_ask: vec!["shell".into()],
+            approval_preview_chars: crate::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
+            session_prompt_approval: None,
             allowed_roots: vec!["/tmp/extra".into()],
             delegation_policy: crate::autonomy::DelegationPolicy::default(),
             approval_route: None,
@@ -8005,7 +8087,7 @@ mod tests {
             autonomy: AutonomyLevel::Supervised,
             allowed_commands: vec!["himalaya".into()],
             require_approval_for_medium_risk: true,
-            block_high_risk_commands: true,
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
         let plain = "himalaya message compose --body test";
@@ -8827,6 +8909,176 @@ mod tests {
         );
     }
 
+    #[test]
+    fn refusal_hint_explains_compound_commands() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for command in [
+            "cd /tmp && ls",
+            "frobnicator x | wc -l",
+            "cd /tmp; ls /var",
+            "cd /tmp || ls",
+        ] {
+            let err = p
+                .validate_command_execution(command, false)
+                .expect_err("compound commands must stay blocked");
+            assert!(
+                err.contains("Command not allowed by security policy"),
+                "{command}: {err}"
+            );
+            assert!(err.contains("compound"), "{command}: {err}");
+            assert!(err.contains("one command"), "{command}: {err}");
+        }
+    }
+
+    #[test]
+    fn refusal_hint_names_unknown_command() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("frobnicator -x", false)
+            .expect_err("unknown commands must stay blocked");
+        assert!(
+            err.contains("Command not allowed by security policy"),
+            "{err}"
+        );
+        assert!(err.contains("frobnicator"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_skipped_when_all_bases_allowlisted() {
+        // `git -c alias.zcprobe=... zcprobe` is refused by argument-safety
+        // rules, not the allowlist, so no misleading command name is hinted.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["git".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("git -c alias.zcprobe=x zcprobe", false)
+            .expect_err("unsafe git arguments must stay blocked");
+        assert!(
+            err.contains("Command not allowed by security policy"),
+            "{err}"
+        );
+        assert!(!err.contains("reason:"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_compound_names_unknown_segment() {
+        // `ls` is allowlisted, but the compound hint must still name the
+        // actually unknown segment instead of implying both parts only need
+        // to be run separately.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("ls && frobnicator", false)
+            .expect_err("compound commands with an unknown segment must stay blocked");
+        assert!(err.contains("compound"), "{err}");
+        assert!(err.contains("'frobnicator' is not allowlisted"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_skipped_for_early_safety_gates() {
+        // `tee`, unsafe redirection, and command substitution refuse segments
+        // regardless of the allowlist, so "run them separately" does not
+        // remediate anything and no hint is attached.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["echo".into(), "ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for command in [
+            "echo secret | tee /etc/crontab",
+            "ls > /tmp/evil && ls",
+            "ls && echo `whoami`",
+            "ls && echo $(whoami)",
+        ] {
+            let err = p
+                .validate_command_execution(command, false)
+                .expect_err("safety-gated commands must stay blocked");
+            assert!(
+                err.contains("Command not allowed by security policy"),
+                "{command}: {err}"
+            );
+            assert!(!err.contains("reason:"), "{command}: {err}");
+        }
+    }
+
+    #[test]
+    fn refusal_hint_read_only_autonomy() {
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("ls", false)
+            .expect_err("read-only autonomy must refuse even allowlisted commands");
+        assert!(err.contains("read-only autonomy"), "{err}");
+        assert!(err.contains("raise autonomy level"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_powershell_compound_and_unknown_base() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["Get-ChildItem".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution_for_shell(
+                "Get-ChildItem | frobnicate",
+                false,
+                ShellDialect::PowerShell,
+            )
+            .expect_err("compound PowerShell pipelines must stay blocked");
+        assert!(err.contains("compound"), "{err}");
+        assert!(err.contains("one command"), "{err}");
+        assert!(err.contains("'frobnicate' is not allowlisted"), "{err}");
+
+        let err = p
+            .validate_command_execution_for_shell("frobnicate -x", false, ShellDialect::PowerShell)
+            .expect_err("unknown PowerShell commands must stay blocked");
+        assert!(err.contains("frobnicate"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+
+        let err = p
+            .validate_command_execution_for_shell("deploy.bat", false, ShellDialect::PowerShell)
+            .expect_err("batch files must stay blocked");
+        assert!(err.contains("batch files are blocked by policy"), "{err}");
+        assert!(err.contains("underlying tool"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_windows_cmd_names_unknown_exe_base() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["dir".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution_for_shell(
+                "frobnicator.exe -x",
+                false,
+                ShellDialect::WindowsCmd,
+            )
+            .expect_err("unknown commands must stay blocked");
+        assert!(err.contains("frobnicator"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_single_quotes_remain_literal_executable_text() {
@@ -8870,9 +9122,8 @@ mod tests {
 
     #[test]
     fn validate_command_blocks_high_risk_via_wildcard() {
-        // Wildcard allows the command through is_command_allowed, but
-        // block_high_risk_commands still rejects it because "*" does not
-        // count as an explicit allowlist entry.
+        // The wildcard admits the command through is_command_allowed, but
+        // block_high_risk_commands still rejects it.
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Supervised,
             allowed_commands: vec!["*".into()],
@@ -8885,10 +9136,52 @@ mod tests {
     }
 
     #[test]
-    fn validate_command_allows_explicitly_listed_high_risk() {
-        // When a high-risk command is explicitly in allowed_commands, the
-        // block_high_risk_commands gate is bypassed — the operator has made
-        // a deliberate decision to permit it.
+    fn validate_command_blocks_explicitly_allowlisted_high_risk() {
+        // `RiskProfileConfig::block_high_risk_commands` is documented as
+        // "Block high-risk commands even when allowlisted", so a literal
+        // allowlist entry must not exempt a high-risk command from the hard
+        // block. `approved = true` models the `auto_approve` path, which must
+        // not turn the block into a silent execution.
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            allowed_commands: vec!["rm".into()],
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+
+        for approved in [false, true] {
+            let err = p
+                .validate_command_execution("rm -rf /tmp/zc-scratch", approved)
+                .expect_err("an explicit allowlist entry must not exempt a high-risk command");
+            assert!(
+                err.contains("high-risk command is disallowed"),
+                "expected the hard block, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_command_allows_ordinary_allowlisted_command_without_approval() {
+        // The allowlist still satisfies the ordinary path: a low-risk command
+        // that is explicitly listed runs with approved = false.
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            allowed_commands: vec!["ls".into()],
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+
+        let risk = p
+            .validate_command_execution("ls -la", false)
+            .expect("an allowlisted low-risk command must still run without approval");
+        assert_eq!(risk, CommandRiskLevel::Low);
+    }
+
+    #[test]
+    fn validate_command_blocks_explicitly_listed_high_risk() {
+        // The allowlist gate still admits curl, but the hard block runs on top
+        // of it: `block_high_risk_commands` is documented as "Block high-risk
+        // commands even when allowlisted".
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["curl".into()],
@@ -8896,12 +9189,15 @@ mod tests {
             ..SecurityPolicy::default()
         };
 
-        let result = p.validate_command_execution("curl https://api.example.com/data", true);
-        assert_eq!(result.unwrap(), CommandRiskLevel::High);
+        assert!(p.is_command_allowed("curl https://api.example.com/data"));
+        let err = p
+            .validate_command_execution("curl https://api.example.com/data", true)
+            .expect_err("an explicit allowlist entry must not exempt a high-risk command");
+        assert!(err.contains("high-risk command is disallowed"), "{err}");
     }
 
     #[test]
-    fn validate_command_allows_wget_when_explicitly_listed() {
+    fn validate_command_blocks_wget_when_explicitly_listed() {
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["wget".into()],
@@ -8909,14 +9205,15 @@ mod tests {
             ..SecurityPolicy::default()
         };
 
-        let result =
-            p.validate_command_execution("wget https://releases.example.com/v1.tar.gz", true);
-        assert_eq!(result.unwrap(), CommandRiskLevel::High);
+        let err = p
+            .validate_command_execution("wget https://releases.example.com/v1.tar.gz", true)
+            .expect_err("an explicit allowlist entry must not exempt a high-risk command");
+        assert!(err.contains("high-risk command is disallowed"), "{err}");
     }
 
     #[test]
     fn validate_command_blocks_non_listed_high_risk_when_another_is_allowed() {
-        // Allowing curl explicitly should not exempt wget.
+        // Allowing curl explicitly should not admit wget.
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["curl".into()],
@@ -8930,12 +9227,13 @@ mod tests {
     }
 
     #[test]
-    fn validate_command_explicit_rm_bypasses_high_risk_block() {
-        // Operator explicitly listed "rm" — they accept the risk.
+    fn validate_command_with_disabled_block_still_allows_explicitly_listed_high_risk() {
+        // `block_high_risk_commands = false` is the documented way to permit a
+        // high-risk command the operator has allowlisted.
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["rm".into()],
-            block_high_risk_commands: true,
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
 
@@ -8945,13 +9243,12 @@ mod tests {
 
     #[test]
     fn validate_command_high_risk_still_needs_approval_in_supervised() {
-        // Even when explicitly allowed, supervised mode still requires
-        // approval for high-risk commands (the approval gate is separate
-        // from the block gate).
+        // With the hard block off, supervised mode still requires approval for
+        // high-risk commands (the approval gate is separate from the block gate).
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Supervised,
             allowed_commands: vec!["curl".into()],
-            block_high_risk_commands: true,
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
 
@@ -8967,9 +9264,9 @@ mod tests {
     }
 
     #[test]
-    fn validate_command_pipe_needs_all_segments_explicitly_allowed() {
-        // When a pipeline contains a high-risk command, every segment
-        // must be explicitly allowed for the exemption to apply.
+    fn validate_command_blocks_pipe_with_high_risk_segment() {
+        // A high-risk segment stays blocked even when every segment of the
+        // pipeline is allowlisted.
         let p = SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             allowed_commands: vec!["curl".into(), "grep".into()],
@@ -8977,8 +9274,10 @@ mod tests {
             ..SecurityPolicy::default()
         };
 
-        let result = p.validate_command_execution("curl https://api.example.com | grep data", true);
-        assert_eq!(result.unwrap(), CommandRiskLevel::High);
+        let err = p
+            .validate_command_execution("curl https://api.example.com | grep data", true)
+            .expect_err("a high-risk pipeline segment must not be exempted by the allowlist");
+        assert!(err.contains("high-risk command is disallowed"), "{err}");
     }
 
     #[test]
@@ -10290,6 +10589,9 @@ mod tests {
             autonomy: AutonomyLevel::Full,
             workspace_dir: tp_ws(),
             allowed_commands: vec!["/usr/bin/antigravity".into()],
+            // Unknown executables are high risk by default, so turn the hard
+            // block off to isolate the exact-path allowlist match under test.
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
         assert!(
@@ -10332,7 +10634,9 @@ mod tests {
             autonomy: AutonomyLevel::Full,
             workspace_dir: tp_ws(),
             allowed_commands: vec!["/tmp/Safe/tool".into()],
-            block_high_risk_commands: true,
+            // Unknown executables are high risk by default; the hard block is
+            // off so this test isolates the allowlist path-match case rule.
+            block_high_risk_commands: false,
             ..SecurityPolicy::default()
         };
 

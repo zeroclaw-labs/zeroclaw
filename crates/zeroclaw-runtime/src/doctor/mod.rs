@@ -1209,7 +1209,14 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
             // Native Ollama services are credential-optional by declaration.
             // Keep this narrow: other local-family diagnostics retain their
             // established API-key warning behavior.
-            if !matches!(family, "ollama" | "hailo_ollama") {
+            let azure_identity = family == "azure"
+                && config
+                    .providers
+                    .models
+                    .azure
+                    .get(alias)
+                    .is_some_and(|azure| !azure.auth_method.is_api_key());
+            if !azure_identity && !matches!(family, "ollama" | "hailo_ollama") {
                 if entry.api_key.as_deref().is_some() {
                     items.push(DiagItem::ok(cat, format!("{label}: API key configured")));
                 } else {
@@ -2512,7 +2519,8 @@ mod tests {
     #[test]
     fn diagnose_surfaces_codex_cli_warnings_for_the_build() {
         use zeroclaw_config::opt_in_tools::OptInTool;
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.codex_cli.enabled = true;
         config.codex_cli.extra_args =
             vec!["--sandbox".to_string(), "danger-full-access".to_string()];
@@ -2675,7 +2683,8 @@ mod tests {
 
     #[tokio::test]
     async fn structured_run_includes_model_probe_results() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         let profile = config
             .providers
             .models
@@ -2914,7 +2923,8 @@ mod tests {
     async fn run_structured_with_timeout_preserves_prior_diagnostics() {
         use std::time::Duration;
 
-        let config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
 
         // A never-completing probe forces the timeout branch on every run.
         let (results, timed_out_phase) = run_structured_with_probe(
@@ -2982,7 +2992,8 @@ mod tests {
     async fn run_structured_with_timeout_under_deadline() {
         use std::time::Duration;
 
-        let config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
 
         // A probe that completes immediately with a real result — this proves
         // completed probe rows survive to the output, which the old
@@ -3825,7 +3836,8 @@ mod tests {
         // Asserts the localized Fluent message resolves and inlines the path +
         // the tilde reason — the diagnostic now goes through Fluent per
         // AGENTS.md "User-Facing Text".
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("~/web-dist".to_string());
 
         let expected_reason = crate::i18n::get_required_cli_string("cli-web-dist-dir-reason-tilde");
@@ -3848,7 +3860,8 @@ mod tests {
 
     #[test]
     fn diagnose_flags_web_dist_dir_with_env_var() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("$HOME/web-dist".to_string());
 
         let expected_reason =
@@ -3871,7 +3884,8 @@ mod tests {
 
     #[test]
     fn diagnose_accepts_literal_web_dist_dir() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("/srv/zeroclaw/web-dist".to_string());
 
         let results = diagnose(&config);

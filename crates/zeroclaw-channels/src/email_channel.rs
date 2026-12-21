@@ -6,10 +6,11 @@ use futures_util::TryStreamExt;
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
 use lettre::{Message, SmtpTransport, Transport};
 use mail_parser::{MessageParser, MimeHeaders};
-use pulldown_cmark::{Options, Parser, html};
-use rustls::{ClientConfig, RootCertStore};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd, html};
+use rustls::ClientConfig;
 use rustls_pki_types::DnsName;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -22,7 +23,7 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
-use zeroclaw_tools::email_imap::{ImapSession, TlsStreamTolerant};
+use zeroclaw_tools::email_imap::{ImapSession, TlsStreamTolerant, imap_root_store, tls_ca_certs};
 
 pub use zeroclaw_config::scattered_types::EmailConfig;
 
@@ -39,6 +40,11 @@ pub struct EmailChannel {
     /// Resolves inbound external peers from canonical state at message-time.
     /// No cache (see AGENTS.md "Single Source Of Truth").
     pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Resolves the hosts whose remote images the HTML part may keep
+    /// (`html_image_domains`) at send time, so a host removed from the live
+    /// config is refused from the next message on. Defaults to the list this
+    /// handle was built with, which suits a one-shot send.
+    html_image_domains: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     seen_messages: Arc<Mutex<HashSet<String>>>,
     /// Messages received since start, kept so a reply can quote the one it
     /// answers (`quote_original`). Bounded; the oldest is dropped first.
@@ -55,15 +61,28 @@ impl EmailChannel {
         alias: impl Into<String>,
         peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Self {
+        let built_image_domains = config.html_image_domains.clone();
         Self {
             config,
             alias: alias.into(),
             peer_resolver,
+            html_image_domains: Arc::new(move || built_image_domains.clone()),
             seen_messages: Arc::new(Mutex::new(HashSet::new())),
             recent_inbound: Arc::new(StdMutex::new(RecentInbound::default())),
             auth_service: None,
             workspace_dir: None,
         }
+    }
+
+    /// Resolve `html_image_domains` from canonical config at send time
+    /// instead of the copy taken at construction. Long-lived channels use
+    /// this; see AGENTS.md "Single Source Of Truth".
+    pub fn with_html_image_domains_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.html_image_domains = resolver;
+        self
     }
 
     pub fn with_workspace_dir(mut self, dir: PathBuf) -> Self {
@@ -297,11 +316,8 @@ impl EmailChannel {
         let tcp = TcpStream::connect(&addr).await?;
 
         // Establish TLS using rustls.
-        let certs = RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-        };
         let config = ClientConfig::builder()
-            .with_root_certificates(certs)
+            .with_root_certificates(imap_root_store(&self.config)?)
             .with_no_client_auth();
         let tls_connector: TlsConnector = Arc::new(config).into();
         let sni: DnsName = self.config.imap_host.clone().try_into()?;
@@ -917,19 +933,30 @@ impl EmailChannel {
     fn create_smtp_transport(&self) -> Result<SmtpTransport> {
         let host = non_blank_value(self.config.smtp_host.as_deref())
             .context("smtp_host is not configured for this email channel")?;
-        let creds = self.smtp_credentials();
-        let transport = if self.config.smtp_tls {
-            SmtpTransport::relay(host)?
-                .port(self.config.smtp_port)
-                .credentials(creds)
-                .build()
+        // Same TLS setup as `SmtpTransport::starttls_relay` / `relay`,
+        // plus the configured private CA roots.
+        let tls = if self.config.smtp_starttls {
+            Tls::Required(self.smtp_tls_parameters(host)?)
+        } else if self.config.smtp_tls {
+            Tls::Wrapper(self.smtp_tls_parameters(host)?)
         } else {
-            SmtpTransport::builder_dangerous(host)
-                .port(self.config.smtp_port)
-                .credentials(creds)
-                .build()
+            Tls::None
         };
-        Ok(transport)
+        Ok(SmtpTransport::builder_dangerous(host)
+            .port(self.config.smtp_port)
+            .tls(tls)
+            .credentials(self.smtp_credentials())
+            .build())
+    }
+
+    /// TLS parameters for SMTP: lettre's default roots plus the certificates
+    /// in `tls_ca_cert_path`.
+    fn smtp_tls_parameters(&self, host: &str) -> Result<TlsParameters> {
+        let mut builder = TlsParameters::builder(host.to_owned());
+        for cert in tls_ca_certs(&self.config)? {
+            builder = builder.add_root_certificate(Certificate::from_der(cert.to_vec())?);
+        }
+        Ok(builder.build()?)
     }
 
     fn remember_inbound(&self, msg_id: String, original: QuotedOriginal) {
@@ -983,8 +1010,12 @@ impl EmailChannel {
     /// The HTML body of an outbound message: the rendered agent text,
     /// followed by the quoted original when there is one. Only built when
     /// the channel sends an HTML part.
-    fn compose_html(body: &str, original: Option<&QuotedOriginal>) -> String {
-        let html_body = markdown_to_html(body);
+    fn compose_html(
+        body: &str,
+        original: Option<&QuotedOriginal>,
+        image_domains: &[String],
+    ) -> String {
+        let html_body = markdown_to_html(body, image_domains);
         let Some(original) = original else {
             return html_body;
         };
@@ -1000,7 +1031,7 @@ impl EmailChannel {
     fn compose_bodies(body: &str, original: Option<&QuotedOriginal>) -> (String, String) {
         (
             Self::compose_plain(body, original),
-            Self::compose_html(body, original),
+            Self::compose_html(body, original, &[]),
         )
     }
 
@@ -1058,7 +1089,8 @@ impl EmailChannel {
         let plain_body = Self::compose_plain(body, original.as_ref());
 
         let email = if self.config.html_body {
-            let html_body = Self::compose_html(body, original.as_ref());
+            let image_domains = (self.html_image_domains)();
+            let html_body = Self::compose_html(body, original.as_ref(), &image_domains);
             let alt = MultiPart::alternative()
                 .singlepart(SinglePart::plain(plain_body))
                 .singlepart(SinglePart::html(html_body));
@@ -1183,14 +1215,101 @@ impl ::zeroclaw_api::attribution::Attributable for EmailChannel {
     }
 }
 
-fn markdown_to_html(md: &str) -> String {
+/// Render the agent's Markdown as the HTML part of an outbound message.
+///
+/// Markdown lets raw HTML through, and the agent's text can be steered by the
+/// mail it answers, so the HTML part is built from Markdown structure only:
+/// - Raw inline HTML is dropped (the text between tags stays); `<br>` becomes
+///   a line break. A raw HTML block is shown as text, never as markup.
+/// - An image is kept only when its source is an inline attachment (`cid:`)
+///   or an `https` URL on `image_domains`; any other image is reduced to its
+///   alt text. A remote image is fetched by the reader's mail client, so an
+///   arbitrary one could carry data out in its URL.
+/// - A link is kept only for `http`, `https`, `mailto` and `tel`; any other
+///   target is reduced to the link text.
+fn markdown_to_html(md: &str, image_domains: &[String]) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
-    let parser = Parser::new_ext(md, options);
+    let mut dropping_image = false;
+    let mut dropped_links: Vec<bool> = Vec::new();
+    let events = Parser::new_ext(md, options).filter_map(|event| match event {
+        Event::InlineHtml(raw) if is_line_break_tag(&raw) => Some(Event::HardBreak),
+        Event::InlineHtml(_) => None,
+        Event::Html(raw) => Some(Event::Text(raw)),
+        Event::Start(Tag::Image { ref dest_url, .. }) => {
+            if image_source_allowed(dest_url, image_domains) {
+                Some(event)
+            } else {
+                dropping_image = true;
+                None
+            }
+        }
+        Event::End(TagEnd::Image) if dropping_image => {
+            dropping_image = false;
+            None
+        }
+        Event::Start(Tag::Link {
+            link_type,
+            ref dest_url,
+            ..
+        }) => {
+            // An email autolink carries the bare address; the writer adds `mailto:`.
+            let allowed = link_type == LinkType::Email || link_target_allowed(dest_url);
+            dropped_links.push(!allowed);
+            allowed.then_some(event)
+        }
+        Event::End(TagEnd::Link) => {
+            if dropped_links.pop().unwrap_or(false) {
+                None
+            } else {
+                Some(event)
+            }
+        }
+        other => Some(other),
+    });
     let mut html_output = String::new();
-    html::push_html(&mut html_output, parser);
+    html::push_html(&mut html_output, events);
     html_output
+}
+
+fn is_line_break_tag(raw: &str) -> bool {
+    let tag: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(tag.as_str(), "<br>" | "<br/>")
+}
+
+/// Whether an image source may appear in the HTML part: an inline attachment
+/// (`cid:`), or an `https` URL whose host is one of `domains` or below one.
+fn image_source_allowed(src: &str, domains: &[String]) -> bool {
+    let src = src.trim();
+    if src
+        .get(..4)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("cid:"))
+    {
+        return true;
+    }
+    let Ok(url) = url::Url::parse(src) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    domains.iter().any(|domain| {
+        let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+    })
+}
+
+fn link_target_allowed(target: &str) -> bool {
+    url::Url::parse(target.trim())
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto" | "tel"))
 }
 
 /// Longest readable message-id prefix kept in a saved file's name.
@@ -1716,6 +1835,257 @@ mod tests {
         assert!(config.smtp_tls);
     }
 
+    /// A one-connection TLS server for `localhost` whose certificate is
+    /// signed by a fresh private CA. Returns the CA's PEM file, the port, and
+    /// a handle that yields whether the TLS handshake succeeded. After the
+    /// handshake it sends `greeting`, reads one request and closes. With
+    /// `starttls`, it first negotiates the SMTP upgrade in plain text.
+    async fn spawn_private_ca_tls_server(
+        greeting: &'static [u8],
+        starttls: bool,
+    ) -> (tempfile::NamedTempFile, u16, tokio::task::JoinHandle<bool>) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(vec!["Email test CA".into()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let server_key = KeyPair::generate().unwrap();
+        let server_cert = CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&server_key, &ca_cert, &ca_key)
+            .unwrap();
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), ca_cert.pem()).unwrap();
+
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![server_cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = zeroclaw_spawn::spawn!(async move {
+            // Bounded so a client that never connects or stalls the
+            // handshake fails the test instead of hanging it.
+            let handshake = timeout(Duration::from_secs(10), async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tcp = if starttls {
+                    let mut stream = BufReader::new(tcp);
+                    let mut command = String::new();
+                    stream.write_all(b"220 smtp.test ESMTP\r\n").await.unwrap();
+                    stream.read_line(&mut command).await.unwrap();
+                    assert!(command.starts_with("EHLO "), "{command:?}");
+                    stream
+                        .write_all(b"250-smtp.test\r\n250 STARTTLS\r\n")
+                        .await
+                        .unwrap();
+                    command.clear();
+                    stream.read_line(&mut command).await.unwrap();
+                    assert_eq!(command, "STARTTLS\r\n");
+                    stream.write_all(b"220 ready for TLS\r\n").await.unwrap();
+                    stream.into_inner()
+                } else {
+                    tcp
+                };
+                acceptor.accept(tcp).await
+            })
+            .await
+            .expect("the client never connected or finished the TLS handshake");
+            let Ok(mut tls) = handshake else {
+                return false;
+            };
+            let _ = timeout(Duration::from_secs(5), tls.write_all(greeting)).await;
+            let mut buf = [0_u8; 1024];
+            let _ = timeout(Duration::from_secs(5), tls.read(&mut buf)).await;
+            true
+        });
+        (ca_file, port, server)
+    }
+
+    fn private_ca_config(port: u16, ca: Option<&tempfile::NamedTempFile>) -> EmailConfig {
+        EmailConfig {
+            imap_host: "localhost".to_string(),
+            imap_port: port,
+            smtp_host: Some("localhost".to_string()),
+            smtp_port: port,
+            smtp_tls: true,
+            tls_ca_cert_path: ca.map(|f| f.path().display().to_string()),
+            username: "user@example.invalid".to_string(),
+            password: "secret".to_string(),
+            from_address: Some("bot@example.invalid".to_string()),
+            ..EmailConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_imap_trusts_tls_ca_cert_path() {
+        for trust_ca in [false, true] {
+            let (ca, port, server) = spawn_private_ca_tls_server(b"* BYE test\r\n", false).await;
+            let channel = EmailChannel::new(
+                private_ca_config(port, trust_ca.then_some(&ca)),
+                "email_test_alias",
+                empty_resolver(),
+            );
+
+            // The session never opens (the server says BYE); the handshake is
+            // what is under test.
+            assert!(channel.connect_imap().await.is_err());
+            assert_eq!(server.await.unwrap(), trust_ca, "trust_ca = {trust_ca}");
+        }
+    }
+
+    // `send` drives lettre's blocking transport on the test thread, so the
+    // TLS server task needs a second worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_over_smtp_tls_trusts_tls_ca_cert_path() {
+        for starttls in [false, true] {
+            for trust_ca in [false, true] {
+                let (ca, port, server) =
+                    spawn_private_ca_tls_server(b"554 test server refuses\r\n", starttls).await;
+                let channel = EmailChannel::new(
+                    EmailConfig {
+                        smtp_tls: !starttls,
+                        smtp_starttls: starttls,
+                        ..private_ca_config(port, trust_ca.then_some(&ca))
+                    },
+                    "email_test_alias",
+                    empty_resolver(),
+                );
+
+                let result = channel
+                    .send(&SendMessage::new("hello", "peer@example.invalid"))
+                    .await;
+                assert!(result.is_err());
+                assert_eq!(
+                    server.await.unwrap(),
+                    trust_ca,
+                    "starttls = {starttls}, trust_ca = {trust_ca}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_tls_ca_cert_path_fails_the_connection() {
+        let channel = EmailChannel::new(
+            EmailConfig {
+                tls_ca_cert_path: Some("relative/ca.pem".to_string()),
+                ..private_ca_config(1, None)
+            },
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let err = channel
+            .send(&SendMessage::new("hello", "peer@example.invalid"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be absolute"), "{err}");
+    }
+
+    /// How long a fake test server waits for the client, per accept and per
+    /// socket read or write, before it gives up so a regression fails the
+    /// test instead of hanging it.
+    const TEST_SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Accepts one client within [`TEST_SERVER_TIMEOUT`] and bounds its
+    /// reads and writes by the same timeout. Panics if no client connects.
+    fn accept_test_client(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + TEST_SERVER_TIMEOUT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the client never connected to the test server"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("test server accept failed: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(TEST_SERVER_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TEST_SERVER_TIMEOUT)).unwrap();
+        stream
+    }
+
+    /// Runs `Channel::send` against a one-shot plain-text SMTP server that
+    /// offers STARTTLS but refuses it, and returns the send result and the
+    /// commands the client sent.
+    async fn send_to_refusing_starttls_server(
+        smtp_tls: bool,
+        smtp_starttls: bool,
+    ) -> (Result<()>, Vec<String>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let stream = accept_test_client(&listener);
+            let mut writer = stream.try_clone().unwrap();
+            let mut commands = Vec::new();
+            writer.write_all(b"220 smtp.test ESMTP\r\n").unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let verb = line.split(' ').next().unwrap_or("").to_ascii_uppercase();
+                commands.push(verb.clone());
+                let reply: &[u8] = match verb.as_str() {
+                    "EHLO" => b"250-smtp.test\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n",
+                    "STARTTLS" => b"454 TLS not available\r\n",
+                    _ => b"535 rejected by test server\r\n",
+                };
+                if writer.write_all(reply).is_err() || verb != "EHLO" {
+                    break;
+                }
+            }
+            commands
+        });
+
+        let channel = EmailChannel::new(
+            EmailConfig {
+                smtp_host: Some("127.0.0.1".to_string()),
+                smtp_port: port,
+                smtp_tls,
+                smtp_starttls,
+                username: "user@example.invalid".to_string(),
+                password: "secret".to_string(),
+                from_address: Some("bot@example.invalid".to_string()),
+                ..EmailConfig::default()
+            },
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let result = channel
+            .send(&SendMessage::new("hello", "peer@example.invalid"))
+            .await;
+        (result, server.join().unwrap())
+    }
+
+    #[tokio::test]
+    async fn send_with_smtp_starttls_upgrades_before_credentials() {
+        let (result, commands) = send_to_refusing_starttls_server(true, true).await;
+
+        assert!(result.is_err(), "a refused STARTTLS must fail the send");
+        assert_eq!(commands, ["EHLO", "STARTTLS"]);
+    }
+
+    #[tokio::test]
+    async fn send_without_tls_never_issues_starttls() {
+        let (_, commands) = send_to_refusing_starttls_server(false, false).await;
+
+        assert_eq!(commands.first().map(String::as_str), Some("EHLO"));
+        assert!(!commands.iter().any(|c| c == "STARTTLS"), "{commands:?}");
+    }
+
     #[test]
     fn default_idle_timeout_is_29_minutes() {
         assert_eq!(default_idle_timeout(), 1740);
@@ -1801,6 +2171,8 @@ mod tests {
             smtp_host: Some("smtp.example.com".to_string()),
             smtp_port: 465,
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             username: "user@example.com".to_string(),
             password: "pass123".to_string(),
             smtp_username: None,
@@ -1814,6 +2186,7 @@ mod tests {
             excluded_tools: vec![],
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         };
         assert_eq!(config.imap_host, "imap.example.com");
@@ -1832,6 +2205,8 @@ mod tests {
             smtp_host: Some("smtp.test.com".to_string()),
             smtp_port: 587,
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             username: "user@test.com".to_string(),
             password: "secret".to_string(),
             smtp_username: None,
@@ -1845,6 +2220,7 @@ mod tests {
             excluded_tools: vec![],
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         };
         let cloned = config.clone();
@@ -1862,6 +2238,8 @@ mod tests {
             smtp_host: Some("smtp.example.invalid".to_string()),
             smtp_port: 465,
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             username: "private-user@example.invalid".to_string(),
             password: "secret".to_string(),
             smtp_username: None,
@@ -1875,6 +2253,7 @@ mod tests {
             excluded_tools: vec![],
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         }
     }
@@ -2913,6 +3292,8 @@ mod tests {
             smtp_host: Some("smtp.example.com".to_string()),
             smtp_port: 587,
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             username: "user@example.com".to_string(),
             password: "password123".to_string(),
             smtp_username: None,
@@ -2926,6 +3307,7 @@ mod tests {
             html_body: true,
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         };
 
@@ -2951,6 +3333,7 @@ mod tests {
         assert_eq!(config.imap_port, 993); // default
         assert_eq!(config.smtp_port, 465); // default
         assert!(config.smtp_tls); // default
+        assert!(!config.smtp_starttls); // default
         assert_eq!(config.idle_timeout_secs, 1740); // default
         assert_eq!(config.default_subject, "Re: Message"); // default
     }
@@ -3095,6 +3478,139 @@ mod tests {
             "  smtp_pass  ".to_string(),
         );
         assert_eq!(creds, expected);
+    }
+
+    // -- outbound HTML safety --
+
+    fn html(md: &str) -> String {
+        markdown_to_html(md, &["oxfirst.example".to_string()])
+    }
+
+    #[test]
+    fn raw_inline_html_is_dropped_but_its_text_kept() {
+        let out = html("Hello <b>world</b> and <span style=\"x\">more</span>");
+        assert!(out.contains("Hello world and more"), "{out}");
+        assert!(!out.contains("<b>") && !out.contains("<span"), "{out}");
+    }
+
+    #[test]
+    fn a_br_tag_becomes_a_line_break() {
+        assert!(html("one<br>two").contains("one<br />"));
+        assert!(html("one<BR />two").contains("one<br />"));
+    }
+
+    #[test]
+    fn a_raw_html_block_is_shown_as_text() {
+        let out = html("<div onclick=\"x()\">hi</div>\n");
+        assert!(out.contains("&lt;div"), "{out}");
+        assert!(!out.contains("<div"), "{out}");
+    }
+
+    #[test]
+    fn a_remote_image_is_reduced_to_its_alt_text() {
+        for src in [
+            "https://attacker.invalid/p.png?d=secret",
+            "http://oxfirst.example/logo.png",
+            "https://evil-oxfirst.example/logo.png",
+            "https://oxfirst.example@attacker.invalid/logo.png",
+            "data:image/png;base64,AAAA",
+        ] {
+            let out = html(&format!("![the logo]({src})"));
+            assert!(!out.contains("<img"), "{src}: {out}");
+            assert!(out.contains("the logo"), "{src}: {out}");
+        }
+    }
+
+    #[test]
+    fn listed_and_inline_images_are_kept() {
+        for src in [
+            "https://oxfirst.example/logo.png",
+            "https://www.oxfirst.example/logo.png",
+            "cid:logo@example.invalid",
+        ] {
+            assert!(html(&format!("![logo]({src})")).contains("<img"), "{src}");
+        }
+        // No listed domains: only inline attachments.
+        assert!(!markdown_to_html("![l](https://oxfirst.example/l.png)", &[]).contains("<img"));
+    }
+
+    #[test]
+    fn unsafe_link_targets_keep_only_their_text() {
+        let out = html("[click](javascript:alert(1)) and [site](https://example.invalid)");
+        assert!(!out.contains("javascript"), "{out}");
+        assert!(out.contains("click"), "{out}");
+        assert!(out.contains("href=\"https://example.invalid\""), "{out}");
+    }
+
+    #[test]
+    fn email_autolinks_stay_clickable() {
+        let out = html("Write to <person@example.invalid>.");
+        assert!(
+            out.contains("href=\"mailto:person@example.invalid\""),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn tables_and_emphasis_still_render() {
+        let out = html("| a | b |\n|---|---|\n| 1 | 2 |\n\n**bold** ~~gone~~");
+        assert!(
+            out.contains("<table>") && out.contains("<strong>bold</strong>"),
+            "{out}"
+        );
+        assert!(out.contains("<del>gone</del>"), "{out}");
+    }
+
+    #[test]
+    fn the_sent_html_part_drops_a_remote_image() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let message = SendMessage::new(
+            "Report ![x](https://attacker.invalid/t.png?d=1)",
+            "user@example.invalid",
+        );
+        let email = channel.build_email_message(&message).unwrap();
+        let wire = String::from_utf8_lossy(&email.formatted()).into_owned();
+        // The plain part keeps the agent's text as written; a mail client
+        // fetches nothing from it. The HTML part must carry no image element.
+        assert!(wire.contains("text/html"), "{wire}");
+        assert!(!wire.contains("<img"), "{wire}");
+    }
+
+    #[test]
+    fn a_host_removed_from_live_config_loses_its_images_on_the_next_send() {
+        let live = Arc::new(StdMutex::new(vec!["oxfirst.example".to_string()]));
+        let resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let live = Arc::clone(&live);
+            Arc::new(move || live.lock().unwrap().clone())
+        };
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        )
+        .with_html_image_domains_resolver(resolver);
+        let message = SendMessage::new(
+            "Logo ![logo](https://oxfirst.example/logo.png)",
+            "user@example.invalid",
+        );
+        let wire = |channel: &EmailChannel| {
+            let email = channel.build_email_message(&message).unwrap();
+            String::from_utf8_lossy(&email.formatted()).into_owned()
+        };
+
+        assert!(
+            wire(&channel).contains("<img"),
+            "a listed host keeps its image"
+        );
+        live.lock().unwrap().clear();
+        assert!(
+            !wire(&channel).contains("<img"),
+            "the next send must read the list without the removed host"
+        );
     }
 
     /// Fake IMAP server over an in-memory stream. It answers LOGIN,
@@ -3252,7 +3768,7 @@ mod tests {
 
         let (plain, html) = EmailChannel::compose_bodies("Yes.", None);
         assert_eq!(plain, "Yes.");
-        assert_eq!(html, markdown_to_html("Yes."));
+        assert_eq!(html, markdown_to_html("Yes.", &[]));
     }
 
     #[test]
@@ -3440,6 +3956,7 @@ mod tests {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            unfurl: Default::default(),
         }
     }
 
