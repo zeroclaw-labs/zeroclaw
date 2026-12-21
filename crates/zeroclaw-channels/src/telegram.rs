@@ -194,7 +194,8 @@ fn classify_telegram_media_error(error: anyhow::Error, captioned: bool) -> anyho
     let message = format!("{error:#}");
     let parsed = message
         .find('{')
-        .and_then(|start| serde_json::from_str::<serde_json::Value>(&message[start..]).ok());
+        .and_then(|start| message.get(start..))
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok());
     if let Some(value) = parsed {
         let error_code = value.get("error_code").and_then(serde_json::Value::as_u64);
         let description = value
