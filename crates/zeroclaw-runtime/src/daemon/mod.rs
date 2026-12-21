@@ -1092,10 +1092,12 @@ pub async fn run_with_authority(
         } else {
             match zeroclaw_memory::create_memory_from_config(&config, None) {
                 Ok(mem) => Some(std::sync::Arc::from(mem)),
-                Err(_e) => {
+                Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{e}")})),
                         "RPC memory subsystem unavailable"
                     );
                     None
@@ -2499,6 +2501,29 @@ fn heartbeat_decision_turn<'a>(
     )
 }
 
+// The heartbeat period is completion-relative. Shifting every sleep would
+// lengthen the period, so consume the phase only after the first wake.
+async fn wait_for_heartbeat(minutes: u32, first_offset: &mut Option<Duration>) {
+    let interval = Duration::from_secs(u64::from(minutes) * 60);
+    if let Some(offset) = *first_offset {
+        let due = tokio::time::Instant::now() + interval;
+        tokio::time::sleep_until(due + offset).await;
+        *first_offset = None;
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "jitter_ms": offset.as_millis(),
+                    "elapsed_ms": due.elapsed().as_millis()
+                })
+            ),
+            "First daemon heartbeat dispatch"
+        );
+    } else {
+        tokio::time::sleep(interval).await;
+    }
+}
+
 async fn run_heartbeat_worker(
     config: Config,
     execution_capability: crate::live_config_authority::AgentExecutionCapability,
@@ -2565,7 +2590,12 @@ async fn run_heartbeat_worker(
                         continue;
                     };
                     let delivery_fut = crate::announcement::deliver_announcement(
-                        &dm_config, &channel, &target, None, &alert,
+                        &dm_config,
+                        &channel,
+                        &target,
+                        None,
+                        zeroclaw_api::channel::LinkUnfurl::default(),
+                        &alert,
                     );
                     match tokio::time::timeout(Duration::from_secs(30), delivery_fut).await {
                         Ok(Err(e)) => {
@@ -2600,9 +2630,11 @@ async fn run_heartbeat_worker(
 
     let base_interval = config.heartbeat.interval_minutes.max(1);
     let mut sleep_mins = base_interval;
+    let mut first_offset = (config.scheduler.jitter_secs != 0)
+        .then(|| crate::cron::scheduler::dispatch_offset(&config, &agent_alias, None));
 
     loop {
-        tokio::time::sleep(Duration::from_secs(u64::from(sleep_mins) * 60)).await;
+        wait_for_heartbeat(sleep_mins, &mut first_offset).await;
 
         // Update uptime
         {
@@ -2870,7 +2902,7 @@ async fn run_heartbeat_worker(
                             )
                             .with_outcome(::zeroclaw_log::EventOutcome::Success)
                             .with_attrs(::serde_json::json!({"task": task.text})),
-                            "Heartbeat task returned NO_REPLY sentinel — skipping delivery"
+                            "Heartbeat task returned a quiet acknowledgement — skipping delivery"
                         );
                     }
                     if let Some((channel, target)) = &delivery
@@ -2883,6 +2915,7 @@ async fn run_heartbeat_worker(
                                 channel,
                                 target,
                                 None,
+                                zeroclaw_api::channel::LinkUnfurl::default(),
                                 &announcement,
                             ),
                         )
@@ -3264,6 +3297,39 @@ mod tests {
     use zeroclaw_config::schema::MattermostListenMode;
 
     const DAEMON_DEADLOCK_GUARD: Duration = Duration::from_secs(30);
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_jitter_only_shifts_the_first_completed_sleep() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        let mut phase = Some(Duration::from_secs(7));
+        let start = tokio::time::Instant::now();
+        wait_for_heartbeat(1, &mut phase).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(67));
+        assert_eq!(phase, None);
+        wait_for_heartbeat(1, &mut phase).await;
+        wait_for_heartbeat(3, &mut phase).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(307));
+        let event = recv_log_event(&mut rx, "First daemon heartbeat dispatch").await;
+        assert_eq!(event["attributes"]["jitter_ms"], 7000);
+        assert_eq!(event["attributes"]["elapsed_ms"], 7000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_jitter_survives_cancelled_wait_and_zero_keeps_cadence() {
+        let mut phase = Some(Duration::from_secs(5));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(61), wait_for_heartbeat(1, &mut phase))
+                .await
+                .is_err()
+        );
+        assert_eq!(phase, Some(Duration::from_secs(5)));
+        let start = tokio::time::Instant::now();
+        wait_for_heartbeat(1, &mut None).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
 
     /// The reload drain must report the connections that were still unwinding
     /// when its budget expired, not silently declare the generation retired.
@@ -4529,6 +4595,7 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         assert!(has_supervised_channels(&config));
@@ -4820,6 +4887,7 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
 
@@ -4858,6 +4926,7 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         // Inbound peer authorization lives in peer_groups in V3.
@@ -4920,6 +4989,7 @@ mod tests {
                 passive_group_context: false,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         config.peer_groups.insert(
