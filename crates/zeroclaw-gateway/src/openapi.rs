@@ -112,11 +112,14 @@ pub fn build_spec() -> serde_json::Value {
             "OpenRouterCreditsResponse": schema_value::<crate::api::OpenRouterCreditsResponse>(),
             "InstalledPluginPackage": schema_value::<crate::api_plugins::InstalledPluginPackage>(),
             "AvailablePluginPackage": schema_value::<crate::api_plugins::AvailablePluginPackage>(),
+            "OriginAvailablePluginPackage": schema_value::<crate::api_plugins::OriginAvailablePluginPackage>(),
+            "OriginPluginCatalogEntry": schema_value::<crate::api_plugins::OriginPluginCatalogEntry>(),
+            "OriginPluginsResponse": schema_value::<crate::api_plugins::OriginPluginsResponse>(),
             "PluginCatalogEntry": schema_value::<crate::api_plugins::PluginCatalogEntry>(),
             "PluginCatalogIssueSource": schema_value::<crate::api_plugins::PluginCatalogIssueSource>(),
             "PluginCatalogIssueCode": schema_value::<crate::api_plugins::PluginCatalogIssueCode>(),
             "PluginCatalogIssue": schema_value::<crate::api_plugins::PluginCatalogIssue>(),
-            "PluginsResponse": schema_value::<crate::api_plugins::PluginsResponse>(),
+            "PluginsResponse": schema_value::<crate::api_plugins::OriginPluginsResponse>(),
         },
         "securitySchemes": {
             "bearerAuth": {
@@ -226,6 +229,91 @@ pub fn build_spec() -> serde_json::Value {
         "404": error_responses["404"].clone(),
     });
 
+    let http_credentials = serde_json::json!({
+        "get": {
+            "tags": ["config"],
+            "summary": "List scoped credential metadata",
+            "responses": {
+                "200": {
+                    "description": "Credential metadata. Secret values and references are omitted.",
+                    "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "required": ["encryption_enabled", "credentials", "unavailable_credentials"],
+                        "properties": {
+                            "encryption_enabled": {"type": "boolean"},
+                            "unavailable_credentials": {"type": "array", "items": {"type": "string"}, "description": "Aliases with unreadable records. Only deletion is available; no secret material or decoding error is returned."},
+                            "credentials": {"type": "array", "items": {
+                                "type": "object",
+                                "required": ["name", "origin", "kind", "http_use_allowed", "revision"],
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "origin": {"type": "string"},
+                                    "kind": {"type": "string"},
+                                    "http_use_allowed": {"type": "boolean"},
+                                    "revision": {"type": "string"},
+                                    "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", null]}
+                                }
+                            }}
+                        }
+                    }}}
+                },
+                "403": {"description": "Authenticated operator required"},
+                "503": {"description": "Credential catalog unavailable"}
+            }
+        },
+        "post": {
+            "tags": ["config"],
+            "summary": "Create, replace or remove a scoped credential or update its grant",
+            "description": "New aliases have no HTTP grant. Grant changes use a separate replace request with permissions.",
+            "requestBody": {
+                "required": true,
+                "content": {"application/json": {"schema": {
+                    "type": "object",
+                    "required": ["name", "operation"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "operation": {"type": "string", "enum": ["create", "replace", "delete"]},
+                        "credential": {
+                            "type": "object",
+                            "required": ["origin", "auth"],
+                            "properties": {
+                                "origin": {"type": "string"},
+                                "auth": {
+                                    "type": "object",
+                                    "required": ["kind"],
+                                    "properties": {
+                                        "kind": {"type": "string", "enum": ["api_key", "user_password"]},
+                                        "header": {"type": "string", "enum": ["bearer", "x_api_key"]},
+                                        "username": {"type": "string", "writeOnly": true},
+                                        "value": {"type": "string", "writeOnly": true},
+                                        "password": {"type": "string", "writeOnly": true}
+                                    }
+                                }
+                            }
+                        },
+                        "permissions": {
+                            "type": "object",
+                            "required": ["expected_revision", "http_use_allowed"],
+                            "properties": {
+                                "http_use_allowed": {"type": "boolean"},
+                                "expected_revision": {"type": "string"}
+                            }
+                        }
+                    }
+                }}}
+            },
+            "responses": {
+                "204": {"description": "Mutation saved"},
+                "400": {"description": "Invalid credential or grant"},
+                "403": {"description": "Authenticated operator required"},
+                "409": {"description": "Alias already exists on create, is absent on replace/delete, has a stale grant revision, or changed on disk. Reload daemon configuration before editing an externally changed alias"},
+                "412": {"description": "Initialized encryption required"},
+                "423": {"description": "Alias is controlled by a daemon environment override. Change or remove that override and restart the daemon; no mutation was saved"},
+                "422": {"description": "Existing credential record is unreadable; delete and recreate the alias before replacing it or changing its grant"},
+                "503": {"description": "Configuration commit admission is temporarily unavailable"}
+            }
+        }
+    });
     let paths = serde_json::json!({
         "/api/status": {
             "get": {
@@ -285,6 +373,7 @@ pub fn build_spec() -> serde_json::Value {
                 "responses": prop_get_responses,
             },
         },
+        "/api/config/http-credentials": http_credentials,
         "/api/config/plugin-tls-credentials": {
             "get": {
                 "tags": ["config"],
@@ -1108,6 +1197,35 @@ mod tests {
         assert!(
             csp.contains("https://cdn.jsdelivr.net"),
             "default layer must not clobber the handler-owned docs CSP: {csp}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "schema-export")]
+    fn scoped_credential_openapi_marks_secret_inputs_write_only() {
+        let spec = build_spec();
+        let path = &spec["paths"]["/api/config/http-credentials"];
+        assert!(path["get"]["responses"]["200"].is_object());
+        assert!(path["post"]["responses"]["204"].is_object());
+        assert!(path["post"]["responses"]["409"].is_object());
+        assert!(path["post"]["responses"]["422"].is_object());
+        assert!(path["post"]["responses"]["503"].is_object());
+        assert!(path["post"]["responses"]["404"].is_null());
+        assert_eq!(
+            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+                ["unavailable_credentials"]["items"]["type"],
+            "string"
+        );
+        let auth = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            ["credential"]["properties"]["auth"]["properties"];
+        for name in ["value", "password", "username"] {
+            assert_eq!(auth[name]["writeOnly"], true);
+        }
+        let permissions = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            ["permissions"];
+        assert_eq!(
+            permissions["required"],
+            serde_json::json!(["expected_revision", "http_use_allowed"])
         );
     }
 

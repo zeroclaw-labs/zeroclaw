@@ -8285,6 +8285,10 @@ mention_only = false
             "a compat spelling of `sandbox_policy.deny_read`, not a file key",
         ),
         (
+            "http_allowed",
+            "a legacy field inside encrypted ScopedHttpCredential JSON, not a TOML file key",
+        ),
+        (
             "model_provider",
             "`V1Config`'s spelling, in the legacy catalog",
         ),
