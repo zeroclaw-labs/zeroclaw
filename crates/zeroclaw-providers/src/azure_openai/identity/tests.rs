@@ -62,6 +62,33 @@ async fn managed_identity_uses_the_expected_app_service_and_imds_requests() -> R
 }
 
 #[tokio::test]
+async fn oversized_token_response_is_refused() -> Result<()> {
+    let server = MockServer::start().await;
+    let padding = "x".repeat(usize::try_from(MAX_TOKEN_RESPONSE_BYTES)?);
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "synthetic-token",
+            "expires_on": (Utc::now().timestamp() + 3600).to_string(),
+            "padding": padding,
+        })))
+        .mount(&server)
+        .await;
+
+    let error = managed_token(
+        &format!("{}/token", server.uri()),
+        "2018-02-01",
+        ("Metadata", HeaderValue::from_static("true")),
+        None,
+        MANAGED_TOKEN_TIMEOUT,
+    )
+    .await
+    .expect_err("a body past the cap is not a token response");
+    assert!(error.to_string().contains("Invalid Azure"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn managed_identity_retries_a_transient_status_and_refuses_redirects() -> Result<()> {
     let server = MockServer::start().await;
     let count = AtomicUsize::new(0);
@@ -249,7 +276,7 @@ async fn concurrent_requests_share_an_alias_refresh() -> Result<()> {
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let cache = TokenCache::new(Box::new(CountingSource(Arc::clone(&calls))));
+    let cache = TokenCache::new("test", Box::new(CountingSource(Arc::clone(&calls))));
     assert_eq!(cache.header().await?, "Bearer synthetic-token-1");
     assert_eq!(cache.header().await?, "Bearer synthetic-token-1");
     {
@@ -265,7 +292,7 @@ async fn concurrent_requests_share_an_alias_refresh() -> Result<()> {
         assert!(header.is_sensitive());
     }
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let second_alias = TokenCache::new(Box::new(CountingSource(Arc::clone(&calls))));
+    let second_alias = TokenCache::new("test", Box::new(CountingSource(Arc::clone(&calls))));
     assert_eq!(second_alias.header().await?, "Bearer synthetic-token-3");
     Ok(())
 }
@@ -295,7 +322,7 @@ async fn a_slow_refresh_does_not_block_callers_with_an_unexpired_token() -> Resu
         calls: AtomicUsize::new(0),
         gate: tokio::sync::Notify::new(),
     });
-    let cache = Arc::new(TokenCache::new(Box::new(Arc::clone(&source))));
+    let cache = Arc::new(TokenCache::new("test", Box::new(Arc::clone(&source))));
     assert_eq!(cache.header().await?, "Bearer synthetic-token-1");
     cache.cached().as_mut().unwrap().refresh_at = Utc::now().timestamp() - 1;
 
@@ -331,7 +358,7 @@ async fn invalidate_drops_only_the_rejected_token() -> Result<()> {
         }
     }
 
-    let cache = TokenCache::new(Box::new(CountingSource(AtomicUsize::new(0))));
+    let cache = TokenCache::new("test", Box::new(CountingSource(AtomicUsize::new(0))));
     let first = cache.header().await?;
     cache.invalidate(&first);
     let second = cache.header().await?;
@@ -358,7 +385,7 @@ async fn token_cache_backs_off_after_transient_refresh_failure_until_expiry() ->
         }
     }
 
-    let cache = TokenCache::new(Box::new(FailingRefresh(AtomicUsize::new(0))));
+    let cache = TokenCache::new("test", Box::new(FailingRefresh(AtomicUsize::new(0))));
     assert_eq!(cache.header().await?, "Bearer synthetic-token");
     cache.cached().as_mut().unwrap().refresh_at = Utc::now().timestamp() - 1;
     assert_eq!(cache.header().await?, "Bearer synthetic-token");

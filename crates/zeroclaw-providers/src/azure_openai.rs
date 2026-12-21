@@ -319,7 +319,7 @@ impl AzureOpenAiBuilder {
         managed_client_id: Option<&str>,
     ) -> Self {
         if let Some(source) = identity::Identity::for_alias(method, managed_client_id) {
-            self.auth = Auth::Identity(identity::TokenCache::new(Box::new(source)));
+            self.auth = Auth::Identity(identity::TokenCache::new(&self.alias, Box::new(source)));
         }
         self
     }
@@ -1654,7 +1654,7 @@ auth_method = "managed_identity"
                 None,
             ),
             (
-                Auth::Identity(identity::TokenCache::new(Box::new(TestTokenSource))),
+                Auth::Identity(identity::TokenCache::new("test", Box::new(TestTokenSource))),
                 None,
                 Some("Bearer synthetic-token"),
             ),
@@ -1762,9 +1762,10 @@ auth_method = "managed_identity"
             .resource_name("resource")
             .deployment_name("deployment")
             .build();
-        provider.auth = Auth::Identity(identity::TokenCache::new(Box::new(CountingSource(
-            AtomicUsize::new(0),
-        ))));
+        provider.auth = Auth::Identity(identity::TokenCache::new(
+            "test",
+            Box::new(CountingSource(AtomicUsize::new(0))),
+        ));
         provider.base_url.clone_from(&base_url);
 
         let plain = provider

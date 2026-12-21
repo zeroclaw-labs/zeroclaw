@@ -21,6 +21,8 @@ const SERVICE: &str = "model_provider.azure_openai";
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 const MANAGED_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH_RETRY_SECONDS: i64 = 5;
+// A token response is a few KB of JSON; a body past this is not one.
+const MAX_TOKEN_RESPONSE_BYTES: u64 = 256 * 1024;
 
 pub(super) struct AccessToken {
     header: HeaderValue,
@@ -60,6 +62,7 @@ pub(super) trait TokenSource: Send + Sync {
 }
 
 pub(super) struct TokenCache {
+    alias: String,
     source: Box<dyn TokenSource>,
     cached: StdMutex<Option<AccessToken>>,
     // One fetch at a time. Callers whose cached token has not expired never wait on it.
@@ -67,8 +70,9 @@ pub(super) struct TokenCache {
 }
 
 impl TokenCache {
-    pub(super) fn new(source: Box<dyn TokenSource>) -> Self {
+    pub(super) fn new(alias: &str, source: Box<dyn TokenSource>) -> Self {
         Self {
+            alias: alias.to_string(),
             source,
             cached: StdMutex::new(None),
             refresh: Mutex::new(()),
@@ -122,7 +126,8 @@ impl TokenCache {
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"alias": &self.alias})),
                         "Azure token refresh failed transiently, using cached token"
                     );
                     return Ok(token.header.clone());
@@ -458,14 +463,15 @@ async fn token_response<T: serde::de::DeserializeOwned>(
             Ok(_) => crate::reliable::ProviderHttpError::new(status, message).into(),
         });
     }
-    response.json().await.map_err(|error| {
-        if error.is_timeout() {
-            anyhow::Error::new(error.without_url())
-                .context(format!("Azure {source} token response timed out"))
-        } else {
-            anyhow::Error::msg(format!("Invalid Azure {source} token response"))
-        }
-    })
+    let invalid = || anyhow::Error::msg(format!("Invalid Azure {source} token response"));
+    let body = crate::compatible::read_body_capped(response, MAX_TOKEN_RESPONSE_BYTES)
+        .await
+        .map_err(|error| match error.downcast::<reqwest::Error>() {
+            Ok(error) if error.is_timeout() => anyhow::Error::new(error.without_url())
+                .context(format!("Azure {source} token response timed out")),
+            _ => invalid(),
+        })?;
+    serde_json::from_slice(&body).map_err(|_| invalid())
 }
 
 #[derive(Deserialize)]
