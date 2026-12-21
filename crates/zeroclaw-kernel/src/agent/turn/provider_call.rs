@@ -4228,7 +4228,9 @@ mod streaming_fallback_tests {
             biased;
             () = async {
                 // Cancel only once the billed attempt has returned.
-                fixture.retry_started.notified().await;
+                tokio::time::timeout(Duration::from_secs(5), fixture.retry_started.notified())
+                    .await
+                    .expect("the billed attempt must finish and its retry must start");
                 cancellation.cancel();
             } => {}
             _ = fixture.call(&ctx) => panic!("the outer cancel must drop the call"),
