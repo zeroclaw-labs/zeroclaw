@@ -5285,13 +5285,18 @@ mod tests {
     fn approval_prompt_renders_hostile_arguments_as_inert_text() {
         let hostile = concat!(
             "path: [Approve](https://example.com) ",
-            "<a href=\"https://example.com\">x</a> `boom` path: /tmp/report\u{202E}fdp.exe"
+            "<a href=\"https://example.com\">x</a> `boom` ",
+            "*bold* _italic_ ~strike~ path: /tmp/report\u{202E}fdp.exe"
         );
         let text = build_approval_prompt_text("abc123", "shell", hostile, None);
-        assert!(!text.contains("[Approve]"), "{text}");
-        assert!(!text.contains("<a"), "{text}");
-        assert!(text.contains("hxxps://example.com"), "{text}");
-        assert!(!text.contains('\u{202E}'), "{text}");
+        let outgoing = markdown_to_whatsapp(&text);
+        assert!(!outgoing.contains("[Approve]"), "{outgoing}");
+        assert!(!outgoing.contains("<a"), "{outgoing}");
+        assert!(outgoing.contains("hxxps://example.com"), "{outgoing}");
+        assert!(!outgoing.contains('\u{202E}'), "{outgoing}");
+        assert!(!outgoing.contains("*bold*"), "{outgoing}");
+        assert!(!outgoing.contains("_italic_"), "{outgoing}");
+        assert!(!outgoing.contains("~strike~"), "{outgoing}");
     }
 
     #[cfg(feature = "whatsapp-web")]

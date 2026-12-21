@@ -63,6 +63,23 @@ fn full_width(c: char) -> char {
     }
 }
 
+/// WhatsApp uses `*`, `_` and `~` as inline formatting markers, so plain-text
+/// approval arguments must not leave them active.
+fn full_width_plain(c: char) -> char {
+    match c {
+        '*' => '＊',
+        '_' => '＿',
+        '~' => '～',
+        other => full_width(other),
+    }
+}
+
+/// Raw characters per inline-code span. Bounded so channels with per-block
+/// limits (Slack's 3,000-character section, Discord's 2,000-character message,
+/// even after entity escaping) always split before wrapping and never inside a
+/// span.
+const INERT_CODE_LINE_MAX_CHARS: usize = 400;
+
 /// `text` with markup delimiters neutralized, links defanged, and invisible
 /// format characters removed, without adding code spans.
 #[cfg(any(
@@ -72,7 +89,7 @@ fn full_width(c: char) -> char {
     test
 ))]
 pub(crate) fn inert_plain(text: &str) -> String {
-    clean(text).chars().map(full_width).collect()
+    clean(text).chars().map(full_width_plain).collect()
 }
 
 /// `text` as inline code spans so a Markdown-style channel renders it as
@@ -86,13 +103,27 @@ pub(crate) fn inert_plain(text: &str) -> String {
     test
 ))]
 pub(crate) fn inert_code(text: &str) -> String {
-    clean(text)
-        .split('\n')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| format!("`{}`", line.chars().map(full_width).collect::<String>()))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines = Vec::new();
+    for line in clean(text).split('\n').map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        let mut span = String::new();
+        let mut span_len = 0;
+        for c in line.chars() {
+            if span_len == INERT_CODE_LINE_MAX_CHARS {
+                lines.push(format!("`{span}`"));
+                span.clear();
+                span_len = 0;
+            }
+            span.push(full_width(c));
+            span_len += 1;
+        }
+        if !span.is_empty() {
+            lines.push(format!("`{span}`"));
+        }
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -152,6 +183,30 @@ mod tests {
         assert_eq!(
             inert_plain("HTTP://a.example http://b.example xhttps://c"),
             "hxxp://a.example hxxp://b.example xhxxps://c"
+        );
+    }
+
+    #[test]
+    fn long_lines_split_before_wrapping() {
+        let line = "&".repeat(INERT_CODE_LINE_MAX_CHARS + 1);
+        let shown = inert_code(&line);
+        let spans: Vec<&str> = shown.lines().collect();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].chars().count(), INERT_CODE_LINE_MAX_CHARS + 2);
+        assert_eq!(spans[1], "`&`");
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.starts_with('`') && span.ends_with('`'))
+        );
+        assert_eq!(shown.matches('`').count(), 4);
+    }
+
+    #[test]
+    fn plain_text_neutralizes_whatsapp_formatting_markers() {
+        assert_eq!(
+            inert_plain("a *bold* _italic_ ~strike~ `mono`"),
+            "a ＊bold＊ ＿italic＿ ～strike～ ｀mono｀"
         );
     }
 
