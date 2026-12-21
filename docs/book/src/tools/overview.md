@@ -553,6 +553,11 @@ Grant changes require the revision returned by the list API; refresh after a
 conflict. Changing the origin or credential kind clears the grant. Delete remains
 available when the encryption key is missing, including for unreadable aliases.
 
+Authorization `Token` records require a binary supporting that scheme. Before
+rolling back to an older binary, revoke and delete Token aliases or explicitly
+replace them with a supported scheme. An older binary cannot interpret the Token
+record; retain a compatible encrypted configuration backup for rollback.
+
 Aliases controlled by `ZEROCLAW_http_request__scoped_credentials__<alias>` cannot
 be changed through the editor, including revocation, replacement and deletion.
 The API rejects these requests with 423 and the editor explains that no change

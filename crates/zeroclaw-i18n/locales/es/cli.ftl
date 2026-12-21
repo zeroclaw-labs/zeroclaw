@@ -1499,6 +1499,13 @@ tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent: model_hint desc
 tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent: model_hint elige el modelo del subagente, y el perfil de riesgo de este agente no le permite cambiar de modelo (model_switch); omítelo para ejecutar con el modelo propio de este agente.
 tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent: model_hint elige el modelo del subagente, y cambiar de modelo requiere aprobación para este agente (model_switch), que el lanzamiento de un subagente no puede conceder; omítelo para ejecutar con el modelo propio de este agente.
 
+cli-plugin-registry-command-unavailable = No hay un comando de instalación listo para copiar. Indica por separado la URL original del registro; el identificador no es una URL.
+cli-quickstart-plugins-load-check-command-unavailable = No se instaló {$name}: no se carga en este host: {$error}. No hay un comando de reintento listo para copiar.
+cli-plugin-command-unavailable = No hay un comando listo para copiar. Indica por separado los argumentos originales para el origen deseado.
+cli-plugin-displaced-command-unavailable = Una actualización interrumpida dejó a {$name} fuera de su ubicación. No hay un comando de recuperación listo para copiar.
+cli-plugin-not-installed-command-unavailable = {$name} no está instalado. No hay un comando de instalación listo para copiar.
+cli-plugin-interrupted-command-unavailable = No se pudo actualizar {$name}: {$error}. La versión anterior se conserva en {$preserved}. No hay un comando de recuperación listo para copiar.
+
 session-prompt-approval-description = Apruebe este cambio de instrucciones persistentes de la sesión una sola vez. Esta aprobación no se puede recordar.
 session-prompt-approval-domain = instrucciones de sesión de chat en SQLite
 session-prompt-approval-denied = No se ejecutó el cambio de instrucciones de la sesión: { $reason }
