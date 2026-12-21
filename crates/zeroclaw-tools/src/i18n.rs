@@ -141,11 +141,24 @@ fn format_ftl_message(
     }
 }
 
+/// The catalogue for `locale`, or for its language when the region has none
+/// ("fr-FR" → "fr"), as an OS usually reports the region and the catalogues
+/// are per language.
 fn load_ftl_from_disk(locale: &str) -> Option<String> {
-    let path = zeroclaw_config::schema::ftl_locale_dir(locale)
-        .ok()
-        .map(|d| d.join("tools.ftl"))?;
-    std::fs::read_to_string(path).ok()
+    catalogue_candidates(locale).into_iter().find_map(|code| {
+        let path = zeroclaw_config::schema::ftl_locale_dir(code)
+            .ok()?
+            .join("tools.ftl");
+        std::fs::read_to_string(path).ok()
+    })
+}
+
+fn catalogue_candidates(locale: &str) -> Vec<&str> {
+    let mut candidates = vec![locale];
+    if let Some((language, _)) = locale.split_once('-') {
+        candidates.push(language);
+    }
+    candidates
 }
 
 fn missing_tool_string(key: &str) -> String {
@@ -228,7 +241,10 @@ fn locale_from_table(table: toml::Table) -> Option<String> {
 }
 
 fn normalize_locale(raw: &str) -> String {
-    raw.split('.').next().unwrap_or(raw).replace('_', "-")
+    raw.split(['.', '@'])
+        .next()
+        .unwrap_or(raw)
+        .replace('_', "-")
 }
 
 #[cfg(test)]
@@ -262,6 +278,13 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_candidates_fall_back_from_region_to_language() {
+        assert_eq!(catalogue_candidates("fr-FR"), ["fr-FR", "fr"]);
+        assert_eq!(catalogue_candidates("zh-CN"), ["zh-CN", "zh"]);
+        assert_eq!(catalogue_candidates("ja"), ["ja"]);
+    }
+
+    #[test]
     fn pick_locale_returns_none_when_all_candidates_are_sentinels() {
         let candidates = ["C".to_string(), "POSIX".to_string(), "".to_string()];
         assert_eq!(pick_locale(candidates.into_iter()), None);
@@ -277,5 +300,47 @@ mod tests {
             &[("status", "404 Not Found")],
         );
         assert!(value.contains("404 Not Found"));
+    }
+
+    #[test]
+    fn model_routing_profile_errors_use_translation_and_english_fallback() {
+        let args = [("agent", "coder"), ("profile", "shared")];
+        for kind in ["risk", "runtime"] {
+            let cases = [
+                (
+                    format!("tool-model-routing-config-error-missing-{kind}-profile"),
+                    format!("agent `coder` references missing {kind} profile `shared`"),
+                ),
+                (
+                    format!("tool-model-routing-config-error-shared-{kind}-profile"),
+                    format!(
+                        "{kind} profile `shared` is shared by another agent; refusing an agent-scoped mutation"
+                    ),
+                ),
+                (
+                    format!("tool-model-routing-config-error-{kind}-profile-collision"),
+                    format!(
+                        "{kind} profile `shared` already exists; refusing to overwrite it while isolating agent `coder`"
+                    ),
+                ),
+            ];
+            for (key, english) in cases {
+                let mut sources = ToolFtlSources {
+                    locale: "fr".to_string(),
+                    disk: Some(format!(
+                        "{key} = Agent {{$agent}}, profil {{$profile}} : modification refusee."
+                    )),
+                };
+                assert_eq!(
+                    format_tool_string_with_args(&sources, &key, &args).as_deref(),
+                    Some("Agent coder, profil shared : modification refusee.")
+                );
+                sources.disk = Some("unrelated-key = Autre message".to_string());
+                assert_eq!(
+                    format_tool_string_with_args(&sources, &key, &args).as_deref(),
+                    Some(english.as_str())
+                );
+            }
+        }
     }
 }

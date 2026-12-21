@@ -1,5 +1,9 @@
 use super::AnthropicRefusalError;
 use super::ModelProvider;
+use super::dispatch::accounting::{
+    CapBranchResult, CapCursor, CapRecovery, CapRouteMismatch, CapRouteOwner, CapRouteStep,
+    cap_recovery_branch, cap_recovery_current, cap_route_stream, mark_cap_walk,
+};
 use super::dispatch::{
     AcceptedRoute, AccountedCallReport, ProviderDispatch, current_dispatch_billable_usage,
     mark_current_dispatch_composite, stream_as_dispatch_composite,
@@ -23,6 +27,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use zeroclaw_api::model_provider::AnthropicIncompleteError;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag, turn_stop};
 
 /// Info about a model_provider fallback that occurred during a request.
@@ -64,6 +70,32 @@ tokio::task_local! {
 
 tokio::task_local! {
     static STREAM_REFUSAL_RECOVERY: RefCell<Option<AnthropicRefusalError>>;
+}
+
+tokio::task_local! {
+    static PROVIDER_ATTEMPT_ALLOWLIST: Option<Arc<HashSet<String>>>;
+}
+
+/// Restrict physical provider attempts for one automatically routed turn.
+/// `None` preserves the existing unrestricted reliability behavior.
+pub async fn scope_provider_attempt_allowlist<F: std::future::Future>(
+    allowed: Option<Arc<HashSet<String>>>,
+    future: F,
+) -> F::Output {
+    PROVIDER_ATTEMPT_ALLOWLIST.scope(allowed, future).await
+}
+
+/// Return whether a physical provider reference is eligible in the current
+/// turn. Direct side routes (for example the configured vision provider) use
+/// this before dispatch so they cannot bypass Reliable's candidate filter.
+pub fn provider_ref_allowed_for_turn(provider_ref: &str) -> bool {
+    PROVIDER_ATTEMPT_ALLOWLIST
+        .try_with(|allowed| {
+            allowed
+                .as_ref()
+                .is_none_or(|candidates| candidates.contains(provider_ref))
+        })
+        .unwrap_or(true)
 }
 
 /// Seed a non-streaming recovery with the refusal that ended a pre-output
@@ -219,6 +251,40 @@ fn record_accepted_attempt(
     );
     let _ = RELIABLE_CALL_ACCOUNTING
         .try_with(|accounting| accounting.lock().accepted_route = Some(route));
+}
+
+fn record_cap_accepted(
+    actual: CapBranchResult,
+    origin: Option<&CapCursor>,
+    requested_provider: &str,
+    requested_model: &str,
+    diverged: bool,
+) {
+    let _ = RELIABLE_CALL_ACCOUNTING.try_with(|accounting| {
+        let mut accounting = accounting.lock();
+        if actual.delegated
+            && accounting.accepted_route.as_ref().is_some_and(|route| {
+                route.provider_ref() == actual.provider
+                    && route.model() == actual.model
+                    && route.fallback().is_some()
+            })
+        {
+            return;
+        }
+        let first = origin.map_or(requested_provider, |cursor| cursor.origin().0);
+        let fallback = diverged.then(|| ProviderFallbackAttribution {
+            fallback: ProviderFallbackInfo {
+                requested_provider: first.to_owned(),
+                requested_model: requested_model.to_owned(),
+                actual_provider: actual.provider.clone(),
+                actual_model: actual.model.clone(),
+            },
+            requested_candidate: first.to_owned(),
+            actual_candidate: actual.provider.clone(),
+        });
+        accounting.accepted_route =
+            Some(AcceptedRoute::new(actual.provider, actual.model, fallback));
+    });
 }
 
 fn has_reliable_call_accounting() -> bool {
@@ -390,11 +456,11 @@ fn record_provider_fallback(
 /// while the billed usage and a successful-rescue notice must still survive.
 fn remember_refusal(
     refusal_seen: &mut Option<AnthropicRefusalError>,
-    rejected_attempt_usage: &mut Option<TokenUsage>,
+    rejected_attempt_usage: &mut RejectedAttemptUsage,
     error: &anyhow::Error,
 ) {
     if let Some(refusal) = error.downcast_ref::<AnthropicRefusalError>() {
-        accumulate_usage(rejected_attempt_usage, refusal.usage.as_deref());
+        rejected_attempt_usage.record(refusal.usage.as_deref());
         if refusal_seen.is_none() {
             *refusal_seen = Some(refusal.clone());
         }
@@ -638,7 +704,9 @@ fn embedded_status_code(message: &str, accept: impl Fn(u16) -> bool) -> Option<u
             end += 1;
         }
         if is_status_shaped_run(bytes, start)
-            && let Ok(code) = message[start..start + 3].parse::<u16>()
+            && let Some(code) = message
+                .get(start..start + 3)
+                .and_then(|digits| digits.parse::<u16>().ok())
             && accept(code)
         {
             return Some(code);
@@ -812,6 +880,9 @@ pub fn is_tool_schema_error(err: &anyhow::Error) -> bool {
 }
 
 pub fn is_context_window_exceeded(err: &anyhow::Error) -> bool {
+    if crate::anthropic_incomplete_from_error(err).is_some() {
+        return false;
+    }
     if let Some(stop) = turn_stop(err)
         && stop.code == TurnStopCode::ContextOverflow
     {
@@ -823,6 +894,8 @@ pub fn is_context_window_exceeded(err: &anyhow::Error) -> bool {
         "context window of this model",
         "maximum context length",
         "context length exceeded",
+        // snake_case form used by local OpenAI-compatible servers.
+        "context_length_exceeded",
         "too many tokens",
         "token limit exceeded",
         "prompt is too long",
@@ -935,11 +1008,41 @@ fn is_non_retryable_rate_limit(err: &anyhow::Error) -> bool {
     false
 }
 
+/// Try to extract the time until a quota resets (in milliseconds) from an
+/// error body that states it. OpenAI Codex's `usage_limit_reached` 429 carries
+/// `"resets_in_seconds": <n>` (and `"resets_at": <unix seconds>`) for a rolling
+/// window that lasts hours; this is distinct from Retry-After, which asks for
+/// a short wait before retrying the same request.
+fn parse_stated_reset_ms(err: &anyhow::Error) -> Option<u64> {
+    let msg = err.to_string();
+    let number_after = |key: &str| -> Option<u64> {
+        let (_, rest) = msg.split_once(key)?;
+        let rest = rest.trim_start_matches(|c: char| c == '"' || c == ':' || c.is_whitespace());
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u64>().ok()
+    };
+    let ms = if let Some(secs) = number_after("\"resets_in_seconds\"") {
+        secs.saturating_mul(1000)
+    } else {
+        let resets_at = number_after("\"resets_at\"")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        resets_at.saturating_sub(now).saturating_mul(1000)
+    };
+    // A reset that is already due says nothing about how long to wait, so
+    // leave the choice to Retry-After or the default cooldown.
+    (ms > 0).then_some(ms)
+}
+
 /// Try to extract a Retry-After value (in milliseconds) from an error message.
 /// Looks for patterns like `Retry-After: 5` or `retry_after: 2.5` in the error string.
 fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
     let msg = err.to_string();
-    let lower = msg.to_lowercase();
+    // ASCII lowercasing keeps every byte offset of `msg`, so a position found
+    // in `lower` is a valid slice position in `msg`. The prefixes are ASCII.
+    let lower = msg.to_ascii_lowercase();
 
     // Look for "retry-after: <number>" or "retry_after: <number>"
     for prefix in &[
@@ -949,7 +1052,9 @@ fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
         "retry_after ",
     ] {
         if let Some(pos) = lower.find(prefix) {
-            let after = &msg[pos + prefix.len()..];
+            let Some(after) = msg.get(pos + prefix.len()..) else {
+                continue;
+            };
             let num_str: String = after
                 .trim()
                 .chars()
@@ -958,15 +1063,23 @@ fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
             if let Ok(secs) = num_str.parse::<f64>()
                 && secs.is_finite()
                 && secs >= 0.0
+                && let Ok(duration) = Duration::try_from_secs_f64(secs)
+                && let Ok(value) = u64::try_from(duration.as_millis())
             {
-                let millis = Duration::from_secs_f64(secs).as_millis();
-                if let Ok(value) = u64::try_from(millis) {
-                    return Some(value);
-                }
+                return Some(value);
             }
         }
     }
     None
+}
+
+/// The last four bytes of an API key, for a log line that names a key
+/// without printing it. A key is operator text and may hold multi-byte
+/// characters, so the tail starts at the next character boundary instead of
+/// inside a character: it can come out shorter than four bytes, never longer.
+fn api_key_tail(key: &str) -> &str {
+    let start = key.ceil_char_boundary(key.len().saturating_sub(4));
+    key.get(start..).unwrap_or_default()
 }
 
 fn failure_reason(rate_limited: bool, non_retryable: bool) -> &'static str {
@@ -1180,7 +1293,8 @@ fn sanitized_url_endpoint(mut url: reqwest::Url) -> String {
 
 fn endpoint_from_error_text(text: &str) -> Option<String> {
     let start = text.find("https://").or_else(|| text.find("http://"))?;
-    let raw = text[start..]
+    let raw = text
+        .get(start..)?
         .split(|c: char| c.is_whitespace() || matches!(c, ')' | ',' | ';' | '"'))
         .next()
         .unwrap_or("");
@@ -1229,18 +1343,20 @@ fn http_status_from_error_text(text: &str) -> Option<u16> {
     for marker in ["api error (", "http "] {
         let mut scanned_to = 0;
         let mut remainder = text;
-        while let Some(start) = remainder.find(marker) {
-            let marker_at = scanned_to + start;
+        while let Some((before, after)) = remainder.split_once(marker) {
+            let marker_at = scanned_to + before.len();
             let status_at = marker_at + marker.len();
             if is_status_shaped_run(bytes, status_at)
-                && let Ok(code) = text[status_at..status_at + 3].parse::<u16>()
+                && let Some(code) = text
+                    .get(status_at..status_at + 3)
+                    .and_then(|digits| digits.parse::<u16>().ok())
                 && (400..600).contains(&code)
                 && outermost.is_none_or(|(at, _)| marker_at < at)
             {
                 outermost = Some((marker_at, code));
             }
             scanned_to = status_at;
-            remainder = &remainder[start + marker.len()..];
+            remainder = after;
         }
     }
     outermost.map(|(_, code)| code)
@@ -1713,6 +1829,14 @@ pub(crate) fn terminal_error_usage(error: &anyhow::Error) -> Option<TokenUsage> 
     crate::rejected_attempt_usage_from_error(error).cloned()
 }
 
+pub(crate) fn rejected_usage_aggregate(
+    error: &anyhow::Error,
+) -> Option<&ReliableRejectedCompletionUsage> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ReliableRejectedCompletionUsage>())
+}
+
 /// A Reliable chat request exhausted its candidates after receiving rejected
 /// semantic completions. The provider-reported usage is retained so the turn
 /// loop can account for work that was billed even though no response was
@@ -1722,26 +1846,22 @@ pub struct ReliableRejectedCompletionUsage {
     pub usage: TokenUsage,
     failures: FailureEvents,
     terminal_cause: Option<anyhow::Error>,
+    // A later failure can replace the cap as terminal cause without removing
+    // this aggregate's native-cap provenance.
+    includes_native_limit: bool,
 }
 
 impl ReliableRejectedCompletionUsage {
-    fn new(usage: TokenUsage, failures: FailureEvents) -> Self {
-        Self {
-            usage,
-            failures,
-            terminal_cause: None,
-        }
-    }
-
-    fn with_terminal_cause(
-        usage: TokenUsage,
+    fn from_snapshot(
+        (usage, includes_native_limit): (TokenUsage, bool),
         failures: FailureEvents,
-        cause: anyhow::Error,
+        terminal_cause: Option<anyhow::Error>,
     ) -> Self {
         Self {
             usage,
             failures,
-            terminal_cause: Some(cause),
+            terminal_cause,
+            includes_native_limit,
         }
     }
 }
@@ -1786,83 +1906,59 @@ impl std::error::Error for ReliableSemanticEmptyCompletion {
     }
 }
 
-fn reliable_terminal_error(
+fn reliable_terminal_error_with_cause(
+    provider: Option<&str>,
     failures: FailureEvents,
-    rejected_attempt_usage: Option<TokenUsage>,
+    rejected_attempt_usage: RejectedAttemptUsage,
     final_cause_is_semantic_empty: bool,
+    final_cause: Option<anyhow::Error>,
 ) -> anyhow::Error {
-    let rejected_attempt_usage = rejected_attempt_usage.or_else(accounted_rejected_attempt_usage);
+    let rejected_attempt_usage = rejected_attempt_usage.terminal_usage();
     if final_cause_is_semantic_empty {
         let terminal_cause = zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion;
         return anyhow::Error::new(ReliableSemanticEmptyCompletion {
             failures: failures.clone(),
             rejected_usage: rejected_attempt_usage.map(|usage| {
-                ReliableRejectedCompletionUsage::with_terminal_cause(
+                ReliableRejectedCompletionUsage::from_snapshot(
                     usage,
                     failures,
-                    anyhow::Error::new(
+                    Some(anyhow::Error::new(
                         zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion,
-                    ),
+                    )),
                 )
             }),
             terminal_cause,
         });
     }
 
-    match rejected_attempt_usage {
-        Some(usage) => anyhow::Error::new(ReliableRejectedCompletionUsage::new(usage, failures)),
-        None => anyhow::Error::msg(failure_aggregate(&failures)),
-    }
-}
-
-fn reliable_terminal_error_with_cause(
-    provider: Option<&str>,
-    failures: FailureEvents,
-    rejected_attempt_usage: Option<TokenUsage>,
-    final_cause_is_semantic_empty: bool,
-    final_cause: Option<anyhow::Error>,
-) -> anyhow::Error {
-    let rejected_attempt_usage = rejected_attempt_usage.or_else(accounted_rejected_attempt_usage);
-    if !final_cause_is_semantic_empty && let Some(cause) = final_cause {
-        let terminal_failure = anyhow::Error::new(ReliableProviderTerminalFailure::with_cause(
+    let terminal_failure = if let Some(cause) = final_cause {
+        Some(ReliableProviderTerminalFailure::with_cause(
             provider,
             provider_error_diagnostic(&cause),
             failure_aggregate(&failures),
             cause,
-        ));
-        if let Some(usage) = rejected_attempt_usage {
-            return anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
-                usage,
-                failures,
-                terminal_failure,
-            ));
-        }
-        return terminal_failure;
-    }
-    if !final_cause_is_semantic_empty && let Some(diagnostic) = stream_recovery_failure_diagnostic()
-    {
-        let terminal_failure = anyhow::Error::new(
+        ))
+    } else {
+        stream_recovery_failure_diagnostic().map(|diagnostic| {
             ReliableProviderTerminalFailure::new(
                 ReliableProviderTerminalFailureKind::from_diagnostic_kind(diagnostic.kind),
                 diagnostic.endpoint,
                 failure_aggregate(&failures),
             )
-            .with_provider(provider.unwrap_or_default()),
-        );
-        if let Some(usage) = rejected_attempt_usage {
-            return anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
-                usage,
-                failures,
-                terminal_failure,
-            ));
-        }
-        return terminal_failure;
+            .with_provider(provider.unwrap_or_default())
+        })
     }
-    reliable_terminal_error(
-        failures,
-        rejected_attempt_usage,
-        final_cause_is_semantic_empty,
-    )
+    .map(anyhow::Error::new);
+    match rejected_attempt_usage {
+        Some(usage) => anyhow::Error::new(ReliableRejectedCompletionUsage::from_snapshot(
+            usage,
+            failures,
+            terminal_failure,
+        )),
+        None => {
+            terminal_failure.unwrap_or_else(|| anyhow::Error::msg(failure_aggregate(&failures)))
+        }
+    }
 }
 
 pub(crate) fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<&TokenUsage>) {
@@ -1884,13 +1980,106 @@ pub(crate) fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<&To
     }
 }
 
-fn combine_response_usage(response: &mut ChatResponse, prior_attempts: Option<TokenUsage>) {
-    let Some(prior_attempts) = prior_attempts else {
+fn accumulate_cache_creation(total: &mut Option<u64>, tokens: Option<u64>) {
+    if let Some(tokens) = tokens {
+        *total = Some(total.unwrap_or(0).saturating_add(tokens));
+    }
+}
+
+#[derive(Default)]
+struct RejectedAttemptUsage {
+    legacy: Option<TokenUsage>,
+    additional_cache_creation: Option<u64>,
+    includes_native_limit: bool,
+}
+
+impl RejectedAttemptUsage {
+    fn record(&mut self, usage: Option<&TokenUsage>) {
+        accumulate_usage(&mut self.legacy, usage);
+        accumulate_cache_creation(
+            &mut self.additional_cache_creation,
+            usage.and_then(|usage| usage.cache_creation_input_tokens),
+        );
+    }
+
+    fn into_usage(self) -> Option<TokenUsage> {
+        let mut usage = self.legacy?;
+        // Keep the legacy cap-free projection, including an existing streamed
+        // refusal seed. Native-limit ladders also retain later cache writes.
+        if self.includes_native_limit {
+            accumulate_cache_creation(
+                &mut usage.cache_creation_input_tokens,
+                self.additional_cache_creation,
+            );
+        }
+        Some(usage)
+    }
+
+    fn terminal_usage(self) -> Option<(TokenUsage, bool)> {
+        let includes_native_limit = self.includes_native_limit;
+        self.into_usage()
+            .map(|usage| (usage, includes_native_limit))
+            .or_else(|| accounted_rejected_attempt_usage().map(|usage| (usage, false)))
+    }
+}
+
+fn record_anthropic_incomplete_usage(
+    error: &anyhow::Error,
+    rejected: &mut RejectedAttemptUsage,
+) -> Option<bool> {
+    let incomplete = crate::anthropic_incomplete_from_error(error);
+    let is_limit = incomplete.is_some_and(|incomplete| {
+        incomplete.reason == zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit
+    });
+    if !has_reliable_call_accounting() {
+        let aggregate = rejected_usage_aggregate(error);
+        if let Some(aggregate) = aggregate.filter(|rejected| rejected.includes_native_limit) {
+            // Already-classified totals cover the whole inner ladder, even
+            // when its actual terminal cause is unrelated to the cap.
+            rejected.includes_native_limit = true;
+            rejected.record(Some(&aggregate.usage));
+        } else if is_limit {
+            rejected.includes_native_limit = true;
+            if let Some(usage) = crate::rejected_attempt_usage_from_error(error)
+                && usage
+                    .input_tokens
+                    .zip(usage.output_tokens)
+                    .is_some_and(|(i, o)| i.checked_add(o).is_some())
+            {
+                rejected.record(Some(usage));
+            }
+        }
+    }
+    incomplete.map(|incomplete| incomplete.recovery_eligible)
+}
+
+fn combine_response_usage(response: &mut ChatResponse, rejected: RejectedAttemptUsage) {
+    let include_creation = rejected.includes_native_limit;
+    let Some(prior_attempts) = rejected.into_usage() else {
         return;
     };
     let mut combined = Some(prior_attempts);
     accumulate_usage(&mut combined, response.usage.as_ref());
+    if include_creation && let (Some(total), Some(accepted)) = (&mut combined, &response.usage) {
+        accumulate_cache_creation(
+            &mut total.cache_creation_input_tokens,
+            accepted.cache_creation_input_tokens,
+        );
+    }
     response.usage = combined;
+}
+
+fn can_retry_after_context_trim(
+    attempt: u32,
+    retry_limit: u32,
+    prior_failure: Option<&anyhow::Error>,
+) -> bool {
+    // Do not take a final-iteration continue that would leave an earlier
+    // native cap as the terminal cause of the actual context failure.
+    attempt < retry_limit
+        || prior_failure
+            .and_then(crate::anthropic_incomplete_from_error)
+            .is_none()
 }
 
 enum ReliableModelProviderEntryProvider {
@@ -2030,6 +2219,7 @@ impl ReliableModelProviderEntry {
 pub struct ReliableModelProvider {
     /// `[providers.models.<family>.<alias>]` config-key alias.
     alias: String,
+    cap_route_owner: CapRouteOwner,
     model_providers: Vec<ReliableModelProviderEntry>,
     max_retries: u32,
     base_backoff_ms: u64,
@@ -2069,6 +2259,7 @@ impl ReliableModelProvider {
     ) -> Self {
         Self {
             alias: alias.to_string(),
+            cap_route_owner: CapRouteOwner::default(),
             model_providers,
             max_retries,
             base_backoff_ms: base_backoff_ms.max(50),
@@ -2159,8 +2350,37 @@ impl ReliableModelProvider {
             .filter(|provider| !provider.is_empty())
     }
 
+    fn provider_allowed_for_turn(entry: &ReliableModelProviderEntry) -> bool {
+        provider_ref_allowed_for_turn(entry.candidate_name())
+    }
+
+    fn eligible_provider_count(&self) -> usize {
+        self.model_providers
+            .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
+            .count()
+    }
+
+    fn log_provider_policy_skip(entry: &ReliableModelProviderEntry) {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                .with_attrs(::serde_json::json!({
+                    "model_provider": entry.candidate_name(),
+                    "reason": "effort_routing_policy",
+                })),
+            "Skipping model_provider outside the turn routing policy"
+        );
+    }
+
     /// Default cooldown after a retryable 429 when Retry-After is absent.
     const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10);
+
+    /// Upper bound on a cooldown taken from a quota's stated reset time.
+    /// Long enough for a rolling five-hour subscription window, short
+    /// enough that a wrong or stale value cannot sideline a provider for days.
+    const STATED_RESET_COOLDOWN_CAP: Duration = Duration::from_secs(6 * 60 * 60);
 
     /// Minimum wait between attempts after an overload when no Retry-After
     /// is parsed. Overload sheds typically outlast one round trip.
@@ -2185,7 +2405,7 @@ impl ReliableModelProvider {
     }
 
     fn provider_should_skip_for_cooldown(&self, entry: &ReliableModelProviderEntry) -> bool {
-        self.model_providers.len() > 1 && self.provider_cooldown_active(&entry.cooldown_key)
+        self.eligible_provider_count() > 1 && self.provider_cooldown_active(&entry.cooldown_key)
     }
 
     /// Admit an entry with its configured retry budget, except for the exact
@@ -2316,8 +2536,11 @@ impl ReliableModelProvider {
     }
 
     fn set_rate_limit_cooldown(&self, cooldown_key: &str, err: &anyhow::Error) -> Duration {
-        let cooldown = parse_retry_after_ms(err)
-            .map(|ms| Duration::from_millis(ms.min(60_000)))
+        // A quota that says when it resets is out until then: re-trying it on
+        // every call before that only adds a refused round trip and latency.
+        let cooldown = parse_stated_reset_ms(err)
+            .map(|ms| Duration::from_millis(ms).min(Self::STATED_RESET_COOLDOWN_CAP))
+            .or_else(|| parse_retry_after_ms(err).map(|ms| Duration::from_millis(ms.min(60_000))))
             .unwrap_or(Self::RATE_LIMIT_COOLDOWN);
 
         let mut cooldowns = self
@@ -2476,7 +2699,7 @@ impl ModelProvider for ReliableModelProvider {
         let models = self.model_chain(model);
         let mut failures = FailureEvents::default();
         let mut refusal_seen = None;
-        let mut rejected_attempt_usage = None;
+        let mut rejected_attempt_usage = RejectedAttemptUsage::default();
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
         let mut final_cause = None;
         let mut final_cause_provider = None;
@@ -2488,6 +2711,10 @@ impl ModelProvider for ReliableModelProvider {
         // retryable error, sleep with exponential backoff and retry.
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
+                if !Self::provider_allowed_for_turn(entry) {
+                    Self::log_provider_policy_skip(entry);
+                    continue;
+                }
                 if terminal_provider_keys.contains(&entry.cooldown_key) {
                     continue;
                 }
@@ -2586,6 +2813,30 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if let Some(recoverable) =
+                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
+                            {
+                                push_failure(
+                                    &mut failures,
+                                    attempt + 1,
+                                    self.max_retries + 1,
+                                    "anthropic_incomplete",
+                                    None,
+                                );
+                                if !recoverable {
+                                    return Err(reliable_terminal_error_with_cause(
+                                        Some(entry.candidate_name()),
+                                        failures,
+                                        rejected_attempt_usage,
+                                        false,
+                                        Some(e),
+                                    ));
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
+                                final_cause_is_semantic_empty = false;
+                                break;
+                            }
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
@@ -2664,7 +2915,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -2687,6 +2938,15 @@ impl ModelProvider for ReliableModelProvider {
                                 );
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
                                 }
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
@@ -2771,7 +3031,7 @@ impl ModelProvider for ReliableModelProvider {
         let models = self.model_chain(model);
         let mut failures = FailureEvents::default();
         let mut refusal_seen = None;
-        let mut rejected_attempt_usage = None;
+        let mut rejected_attempt_usage = RejectedAttemptUsage::default();
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
         let mut final_cause = None;
         let mut final_cause_provider = None;
@@ -2781,6 +3041,10 @@ impl ModelProvider for ReliableModelProvider {
 
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
+                if !Self::provider_allowed_for_turn(entry) {
+                    Self::log_provider_policy_skip(entry);
+                    continue;
+                }
                 if terminal_provider_keys.contains(&entry.cooldown_key) {
                     continue;
                 }
@@ -2879,6 +3143,30 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if let Some(recoverable) =
+                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
+                            {
+                                push_failure(
+                                    &mut failures,
+                                    attempt + 1,
+                                    self.max_retries + 1,
+                                    "anthropic_incomplete",
+                                    None,
+                                );
+                                if !recoverable {
+                                    return Err(reliable_terminal_error_with_cause(
+                                        Some(entry.candidate_name()),
+                                        failures,
+                                        rejected_attempt_usage,
+                                        false,
+                                        Some(e),
+                                    ));
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
+                                final_cause_is_semantic_empty = false;
+                                break;
+                            }
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
@@ -2909,6 +3197,11 @@ impl ModelProvider for ReliableModelProvider {
                             if is_context_window_exceeded(&e)
                                 && !is_non_retryable(&e)
                                 && !context_truncated
+                                && can_retry_after_context_trim(
+                                    attempt,
+                                    self.max_retries,
+                                    final_cause.as_ref(),
+                                )
                             {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
@@ -2974,7 +3267,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -2997,6 +3290,15 @@ impl ModelProvider for ReliableModelProvider {
                                 );
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
                                 }
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
@@ -3067,25 +3369,39 @@ impl ModelProvider for ReliableModelProvider {
         )))
     }
 
+    fn supports_single_tool_rounds(&self, model: &str) -> bool {
+        !self.model_providers.is_empty()
+            && self.model_chain(model).iter().all(|model| {
+                self.model_providers.iter().all(|entry| {
+                    entry
+                        .provider()
+                        .supports_single_tool_rounds(entry.served_model(model))
+                })
+            })
+    }
+
     fn capabilities(&self) -> crate::traits::ProviderCapabilities {
         let mut capabilities = self
             .model_providers
-            .first()
+            .iter()
+            .find(|entry| Self::provider_allowed_for_turn(entry))
             .map(|entry| entry.provider().capabilities())
             .unwrap_or_default();
         // A request may advance past the primary after a retryable failure.
         // Report vision only when every reachable provider can accept images;
         // otherwise the turn engine must select a dedicated vision route before
         // dispatch instead of admitting an image that a fallback could reject.
-        capabilities.vision = !self.model_providers.is_empty()
+        capabilities.vision = self.eligible_provider_count() > 0
             && self
                 .model_providers
                 .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
                 .all(|entry| entry.provider().supports_vision());
-        capabilities.native_tool_calling = !self.model_providers.is_empty()
+        capabilities.native_tool_calling = self.eligible_provider_count() > 0
             && self
                 .model_providers
                 .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
                 .all(|entry| entry.provider().supports_native_tools());
         capabilities
     }
@@ -3093,21 +3409,27 @@ impl ModelProvider for ReliableModelProvider {
     fn capabilities_for_model(&self, model: &str) -> crate::traits::ProviderCapabilities {
         let mut capabilities = self
             .model_providers
-            .first()
+            .iter()
+            .find(|entry| Self::provider_allowed_for_turn(entry))
             .map(|entry| entry.provider().capabilities_for_model(model))
             .unwrap_or_default();
-        capabilities.vision = !self.model_providers.is_empty()
+        capabilities.vision = self.eligible_provider_count() > 0
             && self
                 .model_providers
                 .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
                 .all(|entry| entry.provider().capabilities_for_model(model).vision);
-        capabilities.native_tool_calling = !self.model_providers.is_empty()
-            && self.model_providers.iter().all(|entry| {
-                entry
-                    .provider()
-                    .capabilities_for_model(model)
-                    .native_tool_calling
-            });
+        capabilities.native_tool_calling = self.eligible_provider_count() > 0
+            && self
+                .model_providers
+                .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
+                .all(|entry| {
+                    entry
+                        .provider()
+                        .capabilities_for_model(model)
+                        .native_tool_calling
+                });
         capabilities
     }
 
@@ -3120,6 +3442,7 @@ impl ModelProvider for ReliableModelProvider {
         // the primary's own limitation as a fallback's.
         self.model_providers
             .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
             .enumerate()
             .find(|(_, entry)| !entry.provider().capabilities_for_model(model).vision)
             .and_then(|(index, entry)| (index != 0).then(|| entry.candidate_name().to_string()))
@@ -3129,7 +3452,11 @@ impl ModelProvider for ReliableModelProvider {
         let mut has_native = false;
         let mut has_text_only = false;
 
-        for entry in &self.model_providers {
+        for entry in self
+            .model_providers
+            .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
+        {
             let provider = entry.provider();
             if provider.has_mixed_native_tool_support_for_model(model) {
                 return true;
@@ -3151,10 +3478,11 @@ impl ModelProvider for ReliableModelProvider {
         // The turn loop selects one tool protocol before Reliable chooses a
         // candidate. A native request is therefore safe only when every
         // candidate the request may reach accepts native tool specifications.
-        !self.model_providers.is_empty()
+        self.eligible_provider_count() > 0
             && self
                 .model_providers
                 .iter()
+                .filter(|entry| Self::provider_allowed_for_turn(entry))
                 .all(|entry| entry.provider().supports_native_tools())
     }
 
@@ -3177,14 +3505,18 @@ impl ModelProvider for ReliableModelProvider {
         let mut terminal_provider_keys = HashSet::new();
         let mut effective_messages = messages.to_vec();
         let mut context_truncated = false;
-        let mut rejected_attempt_usage = None;
+        let mut rejected_attempt_usage = RejectedAttemptUsage::default();
         let mut final_cause = None;
         let mut final_cause_provider = None;
 
-        let has_other_candidate = models.len().saturating_mul(self.model_providers.len()) > 1;
+        let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
 
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
+                if !Self::provider_allowed_for_turn(entry) {
+                    Self::log_provider_policy_skip(entry);
+                    continue;
+                }
                 let Some(retry_limit) =
                     self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
                 else {
@@ -3225,7 +3557,7 @@ impl ModelProvider for ReliableModelProvider {
                                 if let Some(usage) = resp.usage.clone()
                                     && !has_reliable_call_accounting()
                                 {
-                                    accumulate_usage(&mut rejected_attempt_usage, Some(&usage));
+                                    rejected_attempt_usage.record(Some(&usage));
                                 }
                                 if attempt < retry_limit {
                                     self.backoff_after_empty_completion(
@@ -3248,10 +3580,8 @@ impl ModelProvider for ReliableModelProvider {
                                 final_cause_is_semantic_empty = true;
                                 break;
                             }
-                            if let Some(usage) = rejected_attempt_usage.take()
-                                && !has_reliable_call_accounting()
-                            {
-                                combine_response_usage(&mut resp, Some(usage));
+                            if !has_reliable_call_accounting() {
+                                combine_response_usage(&mut resp, rejected_attempt_usage);
                             }
                             if attempt > 0
                                 || served_model != model
@@ -3300,6 +3630,30 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if let Some(recoverable) =
+                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
+                            {
+                                push_failure(
+                                    &mut failures,
+                                    attempt + 1,
+                                    retry_limit + 1,
+                                    "anthropic_incomplete",
+                                    None,
+                                );
+                                if !recoverable {
+                                    return Err(reliable_terminal_error_with_cause(
+                                        Some(entry.candidate_name()),
+                                        failures,
+                                        rejected_attempt_usage,
+                                        false,
+                                        Some(e),
+                                    ));
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
+                                final_cause_is_semantic_empty = false;
+                                break;
+                            }
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < retry_limit {
@@ -3328,6 +3682,11 @@ impl ModelProvider for ReliableModelProvider {
                             if is_context_window_exceeded(&e)
                                 && !is_non_retryable(&e)
                                 && !context_truncated
+                                && can_retry_after_context_trim(
+                                    attempt,
+                                    retry_limit,
+                                    final_cause.as_ref(),
+                                )
                             {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
@@ -3393,7 +3752,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -3416,6 +3775,15 @@ impl ModelProvider for ReliableModelProvider {
                                 );
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
                                 }
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
@@ -3492,31 +3860,109 @@ impl ModelProvider for ReliableModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    async fn chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
         let models = self.model_chain(model);
+        let cap_mode = cap_recovery_current();
+        let witnessed = match cap_mode.as_ref() {
+            Some(CapRecovery::Witnessed(cursor)) => Some(cursor),
+            _ => None,
+        };
+        let cap_selection = if let Some(cursor) = witnessed {
+            let Some(CapRouteStep::Reliable {
+                owner,
+                model_slot,
+                entry_index,
+                requested,
+                current,
+                served,
+                candidate,
+                sole,
+            }) = cursor.step()
+            else {
+                return Err(cursor.mismatch());
+            };
+            if !owner.matches(&self.cap_route_owner)
+                || requested != model
+                || models
+                    .get(*model_slot)
+                    .is_none_or(|actual| actual != current)
+                || self.model_providers.get(*entry_index).is_none_or(|entry| {
+                    entry.served_model(current) != served || entry.candidate_name() != candidate
+                })
+            {
+                return Err(cursor.mismatch());
+            }
+            let still_sole =
+                cursor.sole && *sole && models.len() == 1 && self.eligible_provider_count() == 1;
+            Some((
+                (*model_slot, *entry_index),
+                still_sole,
+                cursor.has_reliable_child(),
+            ))
+        } else {
+            None
+        };
+        if cap_mode.is_some() {
+            mark_cap_walk();
+        }
         let mut failures = FailureEvents::default();
-        let mut streamed_refusal = take_stream_refusal_recovery();
+        let mut streamed_refusal = cap_mode
+            .is_none()
+            .then(take_stream_refusal_recovery)
+            .flatten();
         let mut refusal_seen = streamed_refusal.clone();
-        let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
+        let mut final_cause_is_semantic_empty =
+            cap_mode.is_none() && stream_recovery_was_semantic_empty();
         let mut terminal_provider_keys = HashSet::new();
         let mut effective_messages = request.messages.to_vec();
         let mut context_truncated = false;
-        let mut rejected_attempt_usage = streamed_refusal
-            .as_ref()
-            .and_then(|refusal| refusal.usage.as_deref().cloned());
+        let mut rejected_attempt_usage = RejectedAttemptUsage {
+            legacy: streamed_refusal
+                .as_ref()
+                .and_then(|refusal| refusal.usage.as_deref().cloned()),
+            ..Default::default()
+        };
         // A streamed refusal is already a terminal typed failure for its
         // exact physical candidate. Retain it while skipping that candidate's
         // non-streaming replay; a later distinct failure deliberately
         // overwrites this cause below.
-        let mut final_cause = streamed_refusal.as_ref().cloned().map(anyhow::Error::new);
+        let mut final_cause = streamed_refusal
+            .as_ref()
+            .cloned()
+            .map(anyhow::Error::new)
+            .or_else(|| witnessed.map(|cursor| anyhow::Error::new(cursor.origin().1.clone())));
+        rejected_attempt_usage.includes_native_limit = final_cause
+            .as_ref()
+            .is_some_and(|cause| crate::anthropic_incomplete_from_error(cause).is_some());
         let mut final_cause_provider = streamed_refusal
             .as_ref()
-            .and_then(|refusal| refusal.attempted_candidate.clone());
+            .and_then(|refusal| refusal.attempted_candidate.clone())
+            .or_else(|| witnessed.map(|cursor| cursor.origin().0.to_owned()));
 
-        let has_other_candidate = models.len().saturating_mul(self.model_providers.len()) > 1;
+        let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
 
         for (model_slot, current_model) in models.iter().enumerate() {
             for (entry_index, entry) in self.model_providers.iter().enumerate() {
+                if !Self::provider_allowed_for_turn(entry) {
+                    Self::log_provider_policy_skip(entry);
+                    continue;
+                }
                 let skip_streamed_refusal = streamed_refusal.as_ref().is_some_and(|refusal| {
                     refusal.requested_model == *current_model
                         && model_slot == 0
@@ -3537,11 +3983,31 @@ impl ModelProvider for ReliableModelProvider {
                     streamed_refusal = None;
                     continue;
                 }
-                let Some(retry_limit) =
-                    self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
-                else {
-                    final_cause_provider = Some(entry.candidate_name().to_string());
-                    continue;
+                let key = (model_slot, entry_index);
+                let mut child_mode = cap_mode.as_ref().map(|_| CapRecovery::Fresh);
+                let retry_limit = if let Some((selected, sole, delegated)) = cap_selection {
+                    if key < selected || (key == selected && !sole && !delegated) {
+                        continue;
+                    }
+                    if key == selected {
+                        let Some(cursor) = witnessed else { continue };
+                        let mut child = cursor.clone().next();
+                        child.sole = sole;
+                        child_mode = Some(CapRecovery::Witnessed(child));
+                        if delegated { 0 } else { self.max_retries }
+                    } else {
+                        self.max_retries
+                    }
+                } else if cap_mode.is_some() {
+                    self.max_retries
+                } else {
+                    let Some(limit) =
+                        self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
+                    else {
+                        final_cause_provider = Some(entry.candidate_name().to_string());
+                        continue;
+                    };
+                    limit
                 };
                 if terminal_provider_keys.contains(&entry.cooldown_key) {
                     continue;
@@ -3563,25 +4029,48 @@ impl ModelProvider for ReliableModelProvider {
                     let req = ChatRequest {
                         messages: &effective_messages,
                         tools: request.tools,
+                        thinking_level: request.thinking_level,
                         thinking: request.thinking,
                     };
-                    match with_exact_dispatch_route(
-                        entry.cooldown_key.clone(),
-                        entry.served_model(current_model).to_string(),
-                        ProviderDispatch::from_ref(entry.provider()).chat(
-                            req,
-                            current_model,
-                            temperature,
+                    let dispatch_model = if matches!(child_mode, Some(CapRecovery::Witnessed(_))) {
+                        served_model
+                    } else {
+                        current_model
+                    };
+                    let (result, actual) = cap_recovery_branch(
+                        child_mode.clone(),
+                        with_exact_dispatch_route(
+                            entry.cooldown_key.clone(),
+                            served_model.to_string(),
+                            ProviderDispatch::from_ref(entry.provider())
+                                .chat_with_tool_round_policy(
+                                    req,
+                                    dispatch_model,
+                                    temperature,
+                                    policy,
+                                ),
                         ),
                     )
-                    .await
-                    {
+                    .await;
+                    if cap_mode.is_some() && actual.is_none() {
+                        if let Err(error) = result
+                            && error.downcast_ref::<CapRouteMismatch>().is_some()
+                        {
+                            return Err(error);
+                        }
+                        break;
+                    }
+                    let actual_provider = actual.as_ref().map_or_else(
+                        || entry.candidate_name(),
+                        |attempt| attempt.provider.as_str(),
+                    );
+                    match result {
                         Ok(mut resp) => {
                             if is_empty_completion(&resp) {
                                 if let Some(usage) = resp.usage.clone()
                                     && !has_reliable_call_accounting()
                                 {
-                                    accumulate_usage(&mut rejected_attempt_usage, Some(&usage));
+                                    rejected_attempt_usage.record(Some(&usage));
                                 }
                                 if attempt < retry_limit {
                                     self.backoff_after_empty_completion(
@@ -3604,10 +4093,23 @@ impl ModelProvider for ReliableModelProvider {
                                 final_cause_is_semantic_empty = true;
                                 break;
                             }
-                            if let Some(usage) = rejected_attempt_usage.take()
-                                && !has_reliable_call_accounting()
-                            {
-                                combine_response_usage(&mut resp, Some(usage));
+                            if !has_reliable_call_accounting() {
+                                combine_response_usage(&mut resp, rejected_attempt_usage);
+                            }
+                            if let Some(actual) = actual {
+                                let diverged = cap_selection.map_or(
+                                    model_slot != 0 || entry_index != 0,
+                                    |(selected, _, _)| key != selected,
+                                );
+                                record_refusal_rescue(&refusal_seen, model, &actual.model);
+                                record_cap_accepted(
+                                    actual,
+                                    witnessed,
+                                    self.configured_provider_identity().unwrap_or_default(),
+                                    model,
+                                    diverged,
+                                );
+                                return Ok(resp);
                             }
                             if attempt > 0
                                 || served_model != model
@@ -3656,7 +4158,41 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if e.downcast_ref::<CapRouteMismatch>().is_some() {
+                                return Err(e);
+                            }
+                            if let Some(recoverable) =
+                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
+                            {
+                                push_failure(
+                                    &mut failures,
+                                    attempt + 1,
+                                    retry_limit + 1,
+                                    "anthropic_incomplete",
+                                    None,
+                                );
+                                if !recoverable {
+                                    return Err(reliable_terminal_error_with_cause(
+                                        Some(actual_provider),
+                                        failures,
+                                        rejected_attempt_usage,
+                                        false,
+                                        Some(e),
+                                    ));
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(actual_provider.to_owned());
+                                final_cause_is_semantic_empty = false;
+                                break;
+                            }
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
+                            if actual.as_ref().is_some_and(|attempt| attempt.delegated) {
+                                final_cause_is_semantic_empty =
+                                    is_semantic_empty_completion_error(&e);
+                                final_cause_provider = Some(actual_provider.to_owned());
+                                final_cause = Some(e);
+                                break;
+                            }
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < retry_limit {
                                     self.backoff_after_empty_completion(
@@ -3684,6 +4220,12 @@ impl ModelProvider for ReliableModelProvider {
                             if is_context_window_exceeded(&e)
                                 && !is_non_retryable(&e)
                                 && !context_truncated
+                                && (cap_mode.is_none() || attempt < retry_limit)
+                                && can_retry_after_context_trim(
+                                    attempt,
+                                    retry_limit,
+                                    final_cause.as_ref(),
+                                )
                             {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
@@ -3749,7 +4291,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -3772,6 +4314,15 @@ impl ModelProvider for ReliableModelProvider {
                                 );
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
                                 }
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
@@ -3847,23 +4398,19 @@ impl ModelProvider for ReliableModelProvider {
     }
 
     fn supports_streaming(&self) -> bool {
-        // Aggregation stays any(): a streaming-capable fallback may serve a
-        // turn whose selected primary disclaims streaming, surfacing the
-        // standard fallback notice (runtime contract, verified by
-        // streamed_turn_surfaces_streaming_provider_fallback_notice). The
-        // audit's stream-into-disclaiming-route hazard is closed at the
-        // dispatch layer instead: RouterModelProvider never streams a
-        // resolved route that disclaims streaming, and the passthrough
-        // leaf's streaming builders never attach thinking params to the
-        // streamed wire (unverified SSE frames, no signed capture there).
+        // A streaming-capable fallback may serve a turn whose selected
+        // primary disclaims streaming, but effort routing narrows that set.
+        // Capability discovery and dispatch must inspect the same candidates.
         self.model_providers
             .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
             .any(|entry| entry.provider().supports_streaming())
     }
 
     fn supports_streaming_tool_events(&self) -> bool {
         self.model_providers
             .iter()
+            .filter(|entry| Self::provider_allowed_for_turn(entry))
             .any(|entry| entry.provider().supports_streaming_tool_events())
     }
 
@@ -3874,11 +4421,32 @@ impl ModelProvider for ReliableModelProvider {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            options,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+    }
+
+    fn stream_chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
         mark_current_dispatch_composite();
         commit_safeguard_fallback(None);
         let needs_tool_events = request.tools.is_some_and(|tools| !tools.is_empty());
 
         for (entry_index, entry) in self.model_providers.iter().enumerate() {
+            if !Self::provider_allowed_for_turn(entry) {
+                Self::log_provider_policy_skip(entry);
+                continue;
+            }
             let provider_name = entry.display_name.as_str();
             let model_provider = entry.provider();
             if !model_provider.supports_streaming() || !options.enabled {
@@ -3920,16 +4488,18 @@ impl ModelProvider for ReliableModelProvider {
             let req = ChatRequest {
                 messages: request.messages,
                 tools: request.tools,
+                thinking_level: request.thinking_level,
                 thinking: request.thinking,
             };
             let stream = stream_with_exact_dispatch_route(
                 entry.cooldown_key.clone(),
                 served_model.clone(),
-                ProviderDispatch::from_ref(model_provider).stream_chat(
+                ProviderDispatch::from_ref(model_provider).stream_chat_with_tool_round_policy(
                     req,
                     &served_model,
                     temperature,
                     options,
+                    policy,
                 ),
             );
             let stream = stream
@@ -3942,6 +4512,19 @@ impl ModelProvider for ReliableModelProvider {
                 })
                 .boxed();
             let stream = stream_with_recovery_identity(stream, 0, entry_index);
+            let stream = cap_route_stream(
+                CapRouteStep::Reliable {
+                    owner: self.cap_route_owner.clone(),
+                    model_slot: 0,
+                    entry_index,
+                    requested: model.to_owned(),
+                    current: current_model,
+                    served: served_model.clone(),
+                    candidate: entry.candidate_name().to_owned(),
+                    sole: self.model_chain(model).len() == 1 && self.eligible_provider_count() == 1,
+                },
+                stream,
+            );
             let accepted_route = AcceptedRoute::new(
                 entry.cooldown_key.clone(),
                 served_model.clone(),
@@ -3984,6 +4567,10 @@ impl ModelProvider for ReliableModelProvider {
         // Try each model_provider/model combination for streaming
         // For streaming, we use the first model_provider that supports it and has streaming enabled
         for (provider_index, entry) in self.model_providers.iter().enumerate() {
+            if !Self::provider_allowed_for_turn(entry) {
+                Self::log_provider_policy_skip(entry);
+                continue;
+            }
             let provider_name = entry.display_name.as_str();
             let model_provider = entry.provider();
             if !model_provider.supports_streaming() || !options.enabled {
@@ -4070,6 +4657,10 @@ impl ModelProvider for ReliableModelProvider {
         // Mirrors stream_chat_with_system but delegates to the underlying
         // model_provider's stream_chat_with_history, preserving the full conversation.
         for (provider_index, entry) in self.model_providers.iter().enumerate() {
+            if !Self::provider_allowed_for_turn(entry) {
+                Self::log_provider_policy_skip(entry);
+                continue;
+            }
             let provider_name = entry.display_name.as_str();
             let model_provider = entry.provider();
             if !model_provider.supports_streaming() || !options.enabled {
@@ -4167,6 +4758,158 @@ mod tests {
     use futures_util::StreamExt;
     use std::sync::Arc;
     use zeroclaw_api::tool::ToolSpec;
+
+    struct PolicyProbeProvider {
+        fail: bool,
+        stream_calls: Arc<AtomicUsize>,
+        chat_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for PolicyProbeProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                anyhow::bail!("provider unavailable");
+            }
+            Ok("cloud response".into())
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                stream::once(async { Err(StreamError::ModelProvider("stream unavailable".into())) })
+                    .boxed()
+            } else {
+                stream::iter(vec![Ok(StreamChunk::final_chunk())]).boxed()
+            }
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for PolicyProbeProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "PolicyProbeProvider"
+        }
+    }
+
+    fn effort_policy_probe_provider() -> (
+        ReliableModelProvider,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let local_stream = Arc::new(AtomicUsize::new(0));
+        let local_chat = Arc::new(AtomicUsize::new(0));
+        let cloud_stream = Arc::new(AtomicUsize::new(0));
+        let cloud_chat = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "effort",
+            vec![
+                (
+                    "ollama.local".into(),
+                    Box::new(PolicyProbeProvider {
+                        fail: true,
+                        stream_calls: Arc::clone(&local_stream),
+                        chat_calls: Arc::clone(&local_chat),
+                    }),
+                ),
+                (
+                    "openai.backup".into(),
+                    Box::new(PolicyProbeProvider {
+                        fail: false,
+                        stream_calls: Arc::clone(&cloud_stream),
+                        chat_calls: Arc::clone(&cloud_chat),
+                    }),
+                ),
+            ],
+            0,
+            1,
+        );
+        (provider, local_stream, local_chat, cloud_stream, cloud_chat)
+    }
+
+    #[tokio::test]
+    async fn effort_policy_blocks_cloud_fallback_and_stream_recovery() {
+        let (provider, local_stream, local_chat, cloud_stream, cloud_chat) =
+            effort_policy_probe_provider();
+        let allowed = Arc::new(HashSet::from(["ollama.local".to_string()]));
+        let messages = vec![ChatMessage::user("private prompt")];
+
+        scope_provider_attempt_allowlist(Some(allowed), async {
+            let mut stream = provider.stream_chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "local-model",
+                None,
+                StreamOptions::new(true),
+            );
+            assert!(stream.next().await.unwrap().is_err());
+            assert!(
+                provider
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking_level: None,
+                            thinking: None,
+                        },
+                        "local-model",
+                        None,
+                    )
+                    .await
+                    .is_err()
+            );
+        })
+        .await;
+
+        assert_eq!(local_stream.load(Ordering::SeqCst), 1);
+        assert_eq!(local_chat.load(Ordering::SeqCst), 1);
+        assert_eq!(cloud_stream.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            cloud_chat.load(Ordering::SeqCst),
+            0,
+            "a local decision must not disclose the prompt through fallback"
+        );
+
+        assert_eq!(
+            provider
+                .chat_with_system(None, "ordinary prompt", "local-model", None)
+                .await
+                .expect("unrestricted reliability still reaches fallback"),
+            "cloud response"
+        );
+        assert_eq!(cloud_chat.load(Ordering::SeqCst), 1);
+    }
 
     fn drain_captured_events(
         rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
@@ -4453,6 +5196,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "claude-primary",
@@ -5074,6 +5818,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let err = model_provider
@@ -5392,16 +6137,17 @@ mod tests {
     impl std::error::Error for TerminalProviderTypedError {}
 
     fn terminal_usage_error() -> anyhow::Error {
-        anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
-            TokenUsage {
+        anyhow::Error::new(ReliableRejectedCompletionUsage {
+            usage: TokenUsage {
                 input_tokens: Some(10),
                 output_tokens: Some(5),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
             },
-            FailureEvents::default(),
-            anyhow::Error::new(TerminalProviderTypedError),
-        ))
+            failures: FailureEvents::default(),
+            terminal_cause: Some(anyhow::Error::new(TerminalProviderTypedError)),
+            includes_native_limit: false,
+        })
     }
 
     struct ThinkOnlyThenTextMock {
@@ -5771,6 +6517,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -5802,6 +6549,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -5836,6 +6584,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -5911,6 +6660,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-model",
@@ -5968,6 +6718,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-model",
@@ -6036,6 +6787,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-model",
@@ -6092,6 +6844,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "model",
@@ -6150,6 +6903,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-first",
@@ -6159,6 +6913,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-second",
@@ -6216,6 +6971,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -6250,6 +7006,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",
@@ -6295,6 +7052,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",
@@ -6351,6 +7109,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -6415,6 +7174,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -6473,6 +7233,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -6529,6 +7290,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -6593,6 +7355,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -6635,6 +7398,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -6673,6 +7437,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -6948,6 +7713,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let err = model_provider
@@ -6974,6 +7740,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -7038,6 +7805,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -7118,6 +7886,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "test",
@@ -7198,6 +7967,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -7231,6 +8001,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -7383,6 +8154,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unsigned_thinking_rejection_is_not_retried() {
+        // The same history fails the same way on every attempt, streamed or not.
+        let message = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0.thinking.signature: Field required"}}"#;
+        assert!(is_non_retryable(&anyhow::Error::msg(format!(
+            "Anthropic API error (400 Bad Request): {message}"
+        ))));
+        assert!(is_non_retryable(&anyhow::Error::new(
+            StreamError::HttpStatus {
+                status: 400,
+                message: message.to_string(),
+            }
+        )));
+    }
+
+    #[test]
     fn non_retryable_detects_common_patterns() {
         assert!(is_non_retryable(&anyhow::Error::msg("400 Bad Request")));
         assert!(is_non_retryable(&anyhow::Error::msg("401 Unauthorized")));
@@ -7528,6 +8314,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -7646,6 +8433,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -7687,6 +8475,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -8062,7 +8851,7 @@ mod tests {
         let error = reliable_terminal_error_with_cause(
             Some("custom.truefoundry"),
             failures,
-            None,
+            RejectedAttemptUsage::default(),
             false,
             Some(anyhow::Error::msg(
                 "error sending request for url (http://127.0.0.1:11434/v1/chat/completions): \
@@ -8099,12 +8888,14 @@ mod tests {
         let error = reliable_terminal_error_with_cause(
             None,
             failures,
-            Some(TokenUsage {
-                input_tokens: Some(10),
-                output_tokens: Some(5),
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-            }),
+            RejectedAttemptUsage {
+                legacy: Some(TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    ..TokenUsage::default()
+                }),
+                ..RejectedAttemptUsage::default()
+            },
             false,
             Some(anyhow::Error::msg(
                 "compatible API error (503 Service Unavailable)",
@@ -8490,6 +9281,48 @@ mod tests {
     async fn auth_rotation_returns_none_when_empty() {
         let model_provider = ReliableModelProvider::new("test", vec![], 0, 1);
         assert!(model_provider.rotate_key().is_none());
+    }
+
+    #[test]
+    fn api_key_tail_never_starts_inside_a_character() {
+        assert_eq!(api_key_tail("key-abcd"), "abcd");
+        assert_eq!(api_key_tail("key-é12"), "é12");
+        assert_eq!(api_key_tail("key-🔑"), "🔑");
+        assert_eq!(api_key_tail("abc"), "abc");
+        assert_eq!(api_key_tail(""), "");
+        // The last four bytes start inside `日`, so only `本` is shown.
+        assert_eq!(api_key_tail("key-日本"), "本");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_key_rotation_note_survives_a_multibyte_key() {
+        use tracing_subscriber::util::SubscriberInitExt;
+        // The rotation note is only formatted when a subscriber takes WARN
+        // events, as the daemon's does.
+        let _subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .set_default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "p".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::clone(&calls),
+                    fail_until_attempt: 1,
+                    response: "ok",
+                    error: "429 Too Many Requests",
+                }) as Box<dyn ModelProvider>,
+            )],
+            0,
+            1,
+        )
+        // The last four bytes of this key start inside `日`.
+        .with_api_keys(vec!["key-日本".into()]);
+
+        let result = model_provider.simple_chat("hello", "test", Some(0.0)).await;
+        assert!(result.is_err(), "the only attempt was rate limited");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     // ── New tests: Retry-After parsing ──
@@ -8936,6 +9769,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_retry_after_survives_text_whose_lowercase_changes_length() {
+        // 'İ' is two bytes; its lowercase form is three, so an offset found in
+        // a Unicode-lowercased copy runs past the end of, or into the middle
+        // of a character in, the original message.
+        let err = anyhow::Error::msg(
+            "custom API error (429 Too Many Requests): İSTEK LİMİTİ aşıldı. Retry-After: 5",
+        );
+        assert_eq!(parse_retry_after_ms(&err), Some(5000));
+
+        let err = anyhow::Error::msg("custom API error (429 Too Many Requests): İretry-after:é");
+        assert_eq!(parse_retry_after_ms(&err), None);
+    }
+
+    #[test]
+    fn parse_retry_after_ignores_a_value_too_large_for_a_duration() {
+        let err = anyhow::Error::msg(
+            "custom API error (429 Too Many Requests): retry_after: 100000000000000000000",
+        );
+        assert_eq!(parse_retry_after_ms(&err), None);
+    }
+
+    #[test]
     fn rate_limited_false_for_generic_error() {
         let err = anyhow::Error::msg("Connection refused");
         assert!(
@@ -9028,6 +9883,157 @@ mod tests {
             !model_provider.provider_cooldown_active("primary"),
             "zero-length cooldown should expire and be removed on read"
         );
+    }
+
+    /// The 429 body OpenAI Codex returns when a subscription seat's rolling
+    /// window is used up, as the shared `api_error` renders it.
+    const CODEX_USAGE_LIMIT_429: &str = "OpenAI Codex API error (429 Too Many Requests): {\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"team\",\"limit_window_minutes\":300,\"resets_in_seconds\":7144}}";
+
+    #[test]
+    fn stated_reset_is_read_from_the_quota_body() {
+        let codex = anyhow::Error::msg(CODEX_USAGE_LIMIT_429);
+        assert_eq!(parse_stated_reset_ms(&codex), Some(7_144_000));
+
+        let in_ten_minutes = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let at = anyhow::Error::msg(format!(
+            "429 Too Many Requests: {{\"error\":{{\"resets_at\":{in_ten_minutes}}}}}"
+        ));
+        let ms = parse_stated_reset_ms(&at).unwrap();
+        assert!((595_000..=600_000).contains(&ms), "{ms}");
+
+        let plain = anyhow::Error::msg("429 Too Many Requests, Retry-After: 30");
+        assert_eq!(parse_stated_reset_ms(&plain), None);
+
+        let due_now = anyhow::Error::msg("429: {\"resets_in_seconds\":0}");
+        assert_eq!(parse_stated_reset_ms(&due_now), None);
+        let in_the_past = anyhow::Error::msg("429: {\"resets_at\":1000}");
+        assert_eq!(parse_stated_reset_ms(&in_the_past), None);
+    }
+
+    #[test]
+    fn a_stated_reset_sets_a_long_bounded_cooldown() {
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    fail_until_attempt: 0,
+                    response: "ok",
+                    error: "boom",
+                }),
+            )],
+            0,
+            1,
+        );
+
+        let codex = anyhow::Error::msg(CODEX_USAGE_LIMIT_429);
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &codex),
+            Duration::from_secs(7144)
+        );
+
+        let days = anyhow::Error::msg("429: {\"resets_in_seconds\":999999}");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &days),
+            ReliableModelProvider::STATED_RESET_COOLDOWN_CAP
+        );
+
+        // A reset already in the past leaves Retry-After in charge.
+        let stale = anyhow::Error::msg("429: {\"resets_at\":1000}, Retry-After: 30");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &stale),
+            Duration::from_secs(30)
+        );
+
+        // Retry-After keeps its own, shorter cap.
+        let retry_after = anyhow::Error::msg("429 Too Many Requests, Retry-After: 600");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &retry_after),
+            Duration::from_secs(60)
+        );
+    }
+
+    /// Two calls through a primary that keeps refusing with `error` and a
+    /// working fallback; returns how often the primary was tried.
+    async fn primary_calls_over_two_turns(error: &'static str) -> (usize, bool) {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "primary".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "never",
+                        error,
+                    }),
+                ),
+                (
+                    "fallback".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        fail_until_attempt: 0,
+                        response: "from fallback",
+                        error: "fallback down",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        for _ in 0..2 {
+            let reply = model_provider
+                .simple_chat("hello", "test", Some(0.0))
+                .await
+                .unwrap();
+            assert_eq!(reply, "from fallback");
+        }
+        (
+            primary_calls.load(Ordering::SeqCst),
+            model_provider.provider_cooldown_active("primary"),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_seat_is_skipped_until_its_stated_reset() {
+        // Retryable classification (the type string alone): the cooldown now
+        // lasts until the stated reset instead of ten seconds, so the second
+        // turn goes straight to the fallback.
+        let (calls, cooling) = primary_calls_over_two_turns(CODEX_USAGE_LIMIT_429).await;
+        assert_eq!(
+            calls, 1,
+            "the second turn must not re-try the exhausted seat"
+        );
+        assert!(cooling);
+    }
+
+    #[tokio::test]
+    async fn a_business_quota_refusal_with_a_stated_reset_is_skipped_until_then() {
+        // Non-retryable classification (business-quota wording): it already
+        // moved on at once; with a stated reset it now also stays out.
+        let (calls, cooling) = primary_calls_over_two_turns(
+            "API error (429 Too Many Requests): {\"error\":{\"type\":\"insufficient_quota\",\"resets_in_seconds\":600}}",
+        )
+        .await;
+        assert_eq!(calls, 1);
+        assert!(cooling);
+    }
+
+    #[tokio::test]
+    async fn a_business_quota_refusal_without_a_reset_is_still_tried_each_turn() {
+        // Unchanged: no stated reset, no cooldown; one attempt per turn.
+        let (calls, cooling) = primary_calls_over_two_turns(
+            "API error (429 Too Many Requests): {\"error\":{\"type\":\"insufficient_quota\"}}",
+        )
+        .await;
+        assert_eq!(calls, 2);
+        assert!(!cooling);
     }
 
     #[tokio::test]
@@ -9172,6 +10178,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",
@@ -9377,6 +10384,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -9419,6 +10427,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -9507,7 +10516,7 @@ mod tests {
         );
     }
 
-    // ── Gap 2-4: Parity tests for chat() ────────────────────────
+    // ── Parity tests for chat() ────────────────────────
 
     #[test]
     fn homogeneous_chains_do_not_report_mixed_native_tool_support() {
@@ -9610,6 +10619,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let err = model_provider
@@ -9712,6 +10722,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -9763,6 +10774,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -9843,6 +10855,20 @@ mod tests {
         assert!(is_context_window_exceeded(&anyhow::Error::msg(
             "request (8968 tokens) exceeds the available context size (8448 tokens), try increasing it"
         )));
+    }
+
+    #[test]
+    fn is_context_window_exceeded_detects_snake_case_error_code() {
+        // The reply arrives nested under the fallback wrapper, so the detector
+        // must look through the cause chain; a spaced-prose-only list misses it
+        // and the turn fails instead of trimming the oldest turns and retrying.
+        let err = anyhow::Error::msg(
+            "Custom API error (400 Bad Request): {\"error\":{\"message\":\"context_length_exceeded: prompt is 32866 tokens, over the configured 32768-token prompt-plus-reply window.\",\"code\":\"context_length_exceeded\"}}",
+        )
+        .context("All model providers/models failed after 1 failure event(s)");
+
+        assert!(!err.to_string().contains("context_length_exceeded"));
+        assert!(is_context_window_exceeded(&err));
     }
 
     #[test]
@@ -10089,6 +11115,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -10194,6 +11221,433 @@ mod tests {
         }
         fn alias(&self) -> &str {
             "ContextOverflowMock"
+        }
+    }
+
+    enum NativeLimitFixtureReply {
+        Limit,
+        Completion(Option<&'static str>),
+        Failure,
+    }
+
+    struct NativeLimitFixture {
+        reply: NativeLimitFixtureReply,
+        usage: TokenUsage,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for NativeLimitFixture {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(self.reply()?.text.unwrap_or_default())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.reply()
+        }
+
+        async fn chat_with_tools(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[serde_json::Value],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.reply()
+        }
+    }
+
+    impl NativeLimitFixture {
+        fn reply(&self) -> anyhow::Result<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let text = match self.reply {
+                NativeLimitFixtureReply::Limit => {
+                    return Err(AnthropicIncompleteError::new(
+                        zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit,
+                        Some(self.usage.clone()),
+                        true,
+                        None,
+                    )
+                    .into());
+                }
+                NativeLimitFixtureReply::Completion(text) => text,
+                NativeLimitFixtureReply::Failure => anyhow::bail!("HTTP 401 Unauthorized"),
+            };
+            Ok(ChatResponse {
+                text: text.map(str::to_owned),
+                usage: Some(self.usage.clone()),
+                tool_calls: Vec::new(),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for NativeLimitFixture {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "NativeLimitFixture"
+        }
+    }
+
+    fn native_limit_fixture(
+        reply: NativeLimitFixtureReply,
+        [input, output, cache_read, cache_write]: [u64; 4],
+        calls: &Arc<AtomicUsize>,
+    ) -> Box<dyn ModelProvider> {
+        Box::new(NativeLimitFixture {
+            reply,
+            usage: TokenUsage {
+                input_tokens: Some(input),
+                output_tokens: Some(output),
+                cached_input_tokens: Some(cache_read),
+                cache_creation_input_tokens: Some(cache_write),
+            },
+            calls: Arc::clone(calls),
+        })
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_does_not_hide_a_later_context_failure() {
+        let messages = [
+            ChatMessage::system("system"),
+            ChatMessage::user("old request"),
+            ChatMessage::assistant("old response"),
+            ChatMessage::user("new request"),
+        ];
+        for route in ["history", "tools", "structured"] {
+            for budget in [0, 1] {
+                let caps = Arc::new(AtomicUsize::new(0));
+                let overflows = Arc::new(AtomicUsize::new(0));
+                let provider = ReliableModelProvider::new(
+                    "test",
+                    vec![
+                        (
+                            "cap".into(),
+                            native_limit_fixture(
+                                NativeLimitFixtureReply::Limit,
+                                [12, 3, 4, 2],
+                                &caps,
+                            ),
+                        ),
+                        (
+                            "overflow".into(),
+                            Box::new(ContextOverflowMock {
+                                calls: Arc::clone(&overflows),
+                                fail_until_attempt: 1,
+                                post_context_error: None,
+                                message_counts: parking_lot::Mutex::new(Vec::new()),
+                            }),
+                        ),
+                    ],
+                    budget,
+                    1,
+                );
+                let result = match route {
+                    "history" => provider.chat_with_history(&messages, "model", None).await,
+                    "tools" => provider
+                        .chat_with_tools(&messages, &[], "model", None)
+                        .await
+                        .map(|r| r.text.unwrap()),
+                    _ => provider
+                        .chat(
+                            ChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking: None,
+                                thinking_level: None,
+                            },
+                            "model",
+                            None,
+                        )
+                        .await
+                        .map(|r| r.text.unwrap()),
+                };
+                assert_eq!(caps.load(Ordering::SeqCst), 1, "{route}");
+                assert_eq!(
+                    overflows.load(Ordering::SeqCst),
+                    budget as usize + 1,
+                    "{route}"
+                );
+                if budget == 0 {
+                    let error = result.unwrap_err();
+                    assert!(is_context_window_exceeded(&error), "{route}: {error:#}");
+                    assert!(
+                        crate::anthropic_incomplete_from_error(&error).is_none(),
+                        "{route}: {error:#}"
+                    );
+                    assert_eq!(
+                        crate::rejected_attempt_usage_from_error(&error)
+                            .unwrap()
+                            .input_tokens,
+                        Some(12)
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), "recovered after truncation");
+                }
+            }
+        }
+
+        let caps = Arc::new(AtomicUsize::new(0));
+        let sole = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "cap".into(),
+                native_limit_fixture(NativeLimitFixtureReply::Limit, [12, 3, 4, 2], &caps),
+            )],
+            0,
+            1,
+        );
+        let error = sole
+            .chat_with_history(&messages, "model", None)
+            .await
+            .unwrap_err();
+        assert!(crate::anthropic_incomplete_from_error(&error).is_some());
+        assert_eq!(caps.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_preserves_nested_usage_with_a_different_terminal_cause() {
+        use NativeLimitFixtureReply::{Completion, Failure, Limit};
+
+        let messages = [ChatMessage::user("request")];
+        for tools in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let inner = ReliableModelProvider::new(
+                "inner",
+                vec![
+                    (
+                        "cap".into(),
+                        native_limit_fixture(Limit, [10, 1, 3, 2], &calls),
+                    ),
+                    (
+                        "failure".into(),
+                        native_limit_fixture(Failure, [0; 4], &calls),
+                    ),
+                ],
+                0,
+                1,
+            );
+            let request = || ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+                thinking_level: None,
+            };
+            let terminal = if tools {
+                inner.chat_with_tools(&messages, &[], "model", None).await
+            } else {
+                inner.chat(request(), "model", None).await
+            }
+            .unwrap_err();
+            assert!(
+                terminal
+                    .chain()
+                    .any(|cause| cause.to_string().contains("HTTP 401"))
+            );
+            assert!(crate::anthropic_incomplete_from_error(&terminal).is_none());
+            assert_eq!(
+                crate::rejected_attempt_usage_from_error(&terminal)
+                    .unwrap()
+                    .input_tokens,
+                Some(10)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+            let outer = ReliableModelProvider::new(
+                "outer",
+                vec![
+                    ("nested".into(), Box::new(inner)),
+                    (
+                        "accepted".into(),
+                        native_limit_fixture(Completion(Some("answer")), [5, 1, 1, 1], &calls),
+                    ),
+                ],
+                0,
+                1,
+            );
+            let response = if tools {
+                outer.chat_with_tools(&messages, &[], "model", None).await
+            } else {
+                outer.chat(request(), "model", None).await
+            }
+            .unwrap();
+            let usage = response.usage.unwrap();
+            assert_eq!(
+                [
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                    usage.cache_creation_input_tokens
+                ],
+                [Some(15), Some(2), Some(4), Some(3)]
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+            let dispatch = ProviderDispatch::from_ref(&outer);
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let accepted = scope
+                .scope(async {
+                    if tools {
+                        dispatch
+                            .chat_with_tools(&messages, &[], "model", None)
+                            .await
+                    } else {
+                        dispatch.chat(request(), "model", None).await
+                    }
+                })
+                .await
+                .unwrap()
+                .usage
+                .unwrap();
+            scope.mark_logical_success();
+            let report = scope.take();
+            assert_eq!(accepted.input_tokens, Some(5));
+            assert_eq!(accepted.cache_creation_input_tokens, Some(1));
+            assert!(
+                matches!(report.attempts(),
+                    [capped, failed, accepted] if capped.provider_ref() == "cap"
+                        && matches!(capped.outcome(),
+                            crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                            if usage.input_tokens == Some(10) && usage.cache_creation_input_tokens == Some(2))
+                        && matches!(failed.outcome(),
+                            crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: None })
+                        && matches!(accepted.outcome(), crate::dispatch::AttemptUsageOutcome::Complete(_))
+                ),
+                "{report:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 8);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_preserves_nested_and_mixed_rejected_usage() {
+        use NativeLimitFixtureReply::{Completion, Limit};
+        let messages = [ChatMessage::user("request")];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = ReliableModelProvider::new(
+            "inner",
+            vec![
+                (
+                    "first".into(),
+                    native_limit_fixture(Limit, [10, 1, 3, 2], &calls),
+                ),
+                (
+                    "second".into(),
+                    native_limit_fixture(Limit, [20, 2, 4, 3], &calls),
+                ),
+            ],
+            0,
+            1,
+        );
+        let outer = ReliableModelProvider::new(
+            "outer",
+            vec![
+                ("nested".into(), Box::new(inner)),
+                (
+                    "accepted".into(),
+                    native_limit_fixture(Completion(Some("answer")), [5, 1, 1, 1], &calls),
+                ),
+            ],
+            0,
+            1,
+        );
+        let response = outer
+            .chat_with_tools(&messages, &[], "model", None)
+            .await
+            .unwrap();
+        assert_eq!(response.text.as_deref(), Some("answer"));
+        let usage = response.usage.unwrap();
+        assert_eq!(
+            [
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cached_input_tokens,
+                usage.cache_creation_input_tokens
+            ],
+            [Some(35), Some(4), Some(8), Some(6)]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        for (cap, cap_first) in [(true, true), (true, false), (false, false)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut entries = vec![
+                (
+                    "first".into(),
+                    native_limit_fixture(
+                        if cap { Limit } else { Completion(None) },
+                        [10, 1, 3, 2],
+                        &calls,
+                    ),
+                ),
+                (
+                    "second".into(),
+                    native_limit_fixture(Completion(None), [20, 2, 4, 3], &calls),
+                ),
+            ];
+            if !cap_first {
+                entries.swap(0, 1);
+            }
+            entries.push((
+                "accepted".into(),
+                native_limit_fixture(Completion(Some("answer")), [5, 1, 1, 1], &calls),
+            ));
+            let provider = ReliableModelProvider::new("mixed", entries, 0, 1);
+            let request = || ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+                thinking_level: None,
+            };
+            let usage = provider
+                .chat(request(), "model", None)
+                .await
+                .unwrap()
+                .usage
+                .unwrap();
+            assert_eq!(
+                [
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                    usage.cache_creation_input_tokens
+                ],
+                [Some(35), Some(4), Some(8), cap.then_some(6)]
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+            let scoped = ProviderDispatch::from_ref(&provider)
+                .chat_accounted(request(), "model", None)
+                .await
+                .unwrap();
+            let accepted = scoped.response.usage.unwrap();
+            assert_eq!(
+                [
+                    accepted.input_tokens,
+                    accepted.output_tokens,
+                    accepted.cached_input_tokens,
+                    accepted.cache_creation_input_tokens
+                ],
+                [Some(5), Some(1), Some(1), Some(1)]
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 6);
         }
     }
 
@@ -10308,6 +11762,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let err = all_non_stream_context_overflow_provider(Arc::clone(&chat_calls))
@@ -11321,6 +12776,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "model",
@@ -11356,6 +12812,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "model-requested",
@@ -11404,6 +12861,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "model",
@@ -11437,6 +12895,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "model-requested",
@@ -11474,6 +12933,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "model-requested",
@@ -11516,6 +12976,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "model-requested",
@@ -11580,6 +13041,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -11592,6 +13054,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -11646,6 +13109,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -11661,6 +13125,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -11717,6 +13182,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -11732,6 +13198,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -11786,6 +13253,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -11801,6 +13269,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -11857,6 +13326,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -11872,6 +13342,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -11916,6 +13387,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -11929,6 +13401,7 @@ mod tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             "served-model",
@@ -11979,6 +13452,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -11991,6 +13465,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12120,6 +13595,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12132,6 +13608,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12182,6 +13659,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12194,6 +13672,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12247,6 +13726,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12259,6 +13739,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12297,6 +13778,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12309,6 +13791,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "served-model",
@@ -12373,6 +13856,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "requested-model",
@@ -12394,6 +13878,7 @@ mod tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
+                                thinking_level: None,
                                 thinking: None,
                             },
                             "requested-model",
@@ -12466,6 +13951,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "requested-model",
@@ -12484,6 +13970,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "requested-model",
@@ -12543,6 +14030,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",
@@ -12583,6 +14071,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12626,6 +14115,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "served-model",
@@ -12790,6 +14280,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -12812,6 +14303,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -12856,6 +14348,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -12873,6 +14366,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "test",
@@ -12924,6 +14418,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -12941,6 +14436,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -13017,6 +14513,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:route",
@@ -13029,6 +14526,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "hint:route",
@@ -13090,6 +14588,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test",
@@ -13102,6 +14601,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: Some(&tools),
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test",
@@ -13682,6 +15182,97 @@ mod tests {
         assert!(provider.supports_vision());
     }
 
+    #[tokio::test]
+    async fn capabilities_ignore_candidates_excluded_by_turn_policy() {
+        struct CapabilityMock {
+            vision: bool,
+            native_tools: bool,
+            streaming: bool,
+            streaming_tool_events: bool,
+        }
+
+        #[async_trait]
+        impl ModelProvider for CapabilityMock {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+
+            fn supports_vision(&self) -> bool {
+                self.vision
+            }
+
+            fn supports_native_tools(&self) -> bool {
+                self.native_tools
+            }
+
+            fn supports_streaming(&self) -> bool {
+                self.streaming
+            }
+
+            fn supports_streaming_tool_events(&self) -> bool {
+                self.streaming_tool_events
+            }
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for CapabilityMock {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Provider(
+                    ::zeroclaw_api::attribution::ProviderKind::Model(
+                        ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+
+            fn alias(&self) -> &str {
+                "CapabilityMock"
+            }
+        }
+
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "custom.local".into(),
+                    Box::new(CapabilityMock {
+                        vision: true,
+                        native_tools: true,
+                        streaming: false,
+                        streaming_tool_events: false,
+                    }) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "custom.cloud".into(),
+                    Box::new(CapabilityMock {
+                        vision: false,
+                        native_tools: false,
+                        streaming: true,
+                        streaming_tool_events: true,
+                    }) as Box<dyn ModelProvider>,
+                ),
+            ],
+            0,
+            0,
+        );
+
+        let allowed = Arc::new(HashSet::from(["custom.local".to_string()]));
+        scope_provider_attempt_allowlist(Some(allowed), async {
+            assert!(provider.supports_vision());
+            assert!(provider.supports_native_tools());
+            assert!(!provider.supports_streaming());
+            assert!(!provider.supports_streaming_tool_events());
+            assert!(provider.capabilities_for_model("model").vision);
+            assert!(provider.capabilities_for_model("model").native_tool_calling);
+            assert_eq!(provider.vision_limited_by("model"), None);
+        })
+        .await;
+    }
+
     // `vision_limited_by` names the entry an error site should blame for a
     // non-vision aggregate, so an operator debugging "does not support
     // vision" sees which configured entry is actually responsible instead of
@@ -13996,6 +15587,7 @@ mod tests {
         let req = ChatRequest {
             messages: &[],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let _ = dispatch.chat(req, "m", None).await;

@@ -1,4 +1,7 @@
 use super::ModelProvider;
+use super::dispatch::accounting::{
+    CapRouteOwner, CapRouteStep, cap_forward, cap_route_stream, with_cap_recovery,
+};
 use super::dispatch::{
     ProviderDispatch, mark_current_dispatch_composite, stream_as_dispatch_composite,
 };
@@ -10,6 +13,7 @@ use futures_util::stream::BoxStream;
 
 pub struct ModelPinnedProvider {
     alias: String,
+    cap_route_owner: CapRouteOwner,
     pinned_model: String,
     inner: Box<dyn ModelProvider>,
 }
@@ -48,6 +52,7 @@ impl ModelPinnedProviderBuilder {
     pub fn build(self) -> ModelPinnedProvider {
         ModelPinnedProvider {
             alias: self.alias,
+            cap_route_owner: CapRouteOwner::default(),
             pinned_model: self
                 .pinned_model
                 .expect("ModelPinnedProviderBuilder: pinned_model() is required"),
@@ -84,6 +89,10 @@ impl ModelProvider for ModelPinnedProvider {
 
     fn has_stable_request_identity(&self, model: &str) -> bool {
         model == self.pinned_model && self.inner.has_stable_request_identity(&self.pinned_model)
+    }
+
+    fn supports_single_tool_rounds(&self, _model: &str) -> bool {
+        self.inner.supports_single_tool_rounds(&self.pinned_model)
     }
 
     fn capabilities(&self) -> super::traits::ProviderCapabilities {
@@ -182,10 +191,34 @@ impl ModelProvider for ModelPinnedProvider {
         _model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            _model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    async fn chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
-        ProviderDispatch::from_ref(&*self.inner)
-            .chat(request, &self.pinned_model, temperature)
-            .await
+        let recovery = cap_forward(&self.cap_route_owner, model, &self.pinned_model, 0)?;
+        with_cap_recovery(
+            recovery,
+            ProviderDispatch::from_ref(&*self.inner).chat_with_tool_round_policy(
+                request,
+                &self.pinned_model,
+                temperature,
+                policy,
+            ),
+        )
+        .await
     }
 
     async fn chat_with_tools(
@@ -244,12 +277,38 @@ impl ModelProvider for ModelPinnedProvider {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> BoxStream<'static, StreamResult<StreamEvent>> {
-        stream_as_dispatch_composite(ProviderDispatch::from_ref(&*self.inner).stream_chat(
+        self.stream_chat_with_tool_round_policy(
             request,
-            &self.pinned_model,
+            _model,
             temperature,
             options,
-        ))
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+    }
+
+    fn stream_chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+        cap_route_stream(
+            CapRouteStep::Forward {
+                owner: self.cap_route_owner.clone(),
+                requested: model.to_owned(),
+                served: self.pinned_model.clone(),
+                entry_index: 0,
+            },
+            ProviderDispatch::from_ref(&*self.inner).stream_chat_with_tool_round_policy(
+                request,
+                &self.pinned_model,
+                temperature,
+                options,
+                policy,
+            ),
+        )
     }
 }
 
@@ -348,6 +407,7 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         for (pin, expected) in [("pinned-model", true), ("other-model", false)] {
@@ -422,6 +482,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-model",

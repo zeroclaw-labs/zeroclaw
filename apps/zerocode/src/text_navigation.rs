@@ -60,7 +60,11 @@ fn previous_safe_cursor(text: &str, cursor: usize) -> usize {
 
 pub(crate) fn previous_word_boundary(text: &str, cursor: usize) -> usize {
     let cursor = previous_safe_cursor(text, cursor);
-    let mut graphemes = text[..cursor].grapheme_indices(true).rev();
+    let mut graphemes = text
+        .get(..cursor)
+        .unwrap_or_default()
+        .grapheme_indices(true)
+        .rev();
 
     let mut target_is_word = None;
     for (_, grapheme) in graphemes.by_ref() {
@@ -87,7 +91,11 @@ pub(crate) fn previous_word_boundary(text: &str, cursor: usize) -> usize {
 
 pub(crate) fn next_word_boundary(text: &str, cursor: usize) -> usize {
     let cursor = normalize_grapheme_cursor(text, cursor);
-    let mut graphemes = text[cursor..].grapheme_indices(true).peekable();
+    let mut graphemes = text
+        .get(cursor..)
+        .unwrap_or_default()
+        .grapheme_indices(true)
+        .peekable();
 
     while graphemes
         .peek()
