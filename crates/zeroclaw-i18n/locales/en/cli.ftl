@@ -1824,6 +1824,10 @@ tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+tool-shell-verification-missing-tests = No passing or failing tests were reported. Check the test runner's discovery configuration and test paths, then rerun a command that executes tests before claiming completion.
+tool-shell-verification-conflicting-result = The process exited successfully but its test summary reports failures. Investigate the discrepancy before claiming completion.
+tool-shell-verification-missing-proof = The Throng report did not establish independent proof. Inspect the local report and configure appropriate acceptance tests if needed.
+tool-shell-verification-failed-proof = Throng's independent proof tests failed. Inspect the reported failures, correct the change, and rerun local verification.
 
 # ── Tool arguments a tool's schema does not declare ──
 # Returned to the model when a call carries a top-level argument the tool does

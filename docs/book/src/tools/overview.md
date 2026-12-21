@@ -19,6 +19,28 @@ recorded in the inventory's
 [Replacement-First Policy](../developing/tool-inventory.md#replacement-first-policy)
 section.
 
+## Test and verification results
+
+Direct Cargo, pytest, Python unittest, Jest and Vitest shell runs can return
+structured test counts in `output_data.test_summary`. The sibling
+`output_data.verification` object describes the evidence from those counts.
+An empty or contradicted test result includes a local explanation. A passing
+test result is evidence about the reported tests, not proof that the requested
+task is complete. The actual exit status still decides shell success.
+
+When a user has explicitly chosen Throng 0.6.0's local headless JSON mode
+(`throng -p ... --json`), the shell also extracts its reported independent
+proof gate, outcome and counts. It checks those fields against the process
+exit code and ignores incomplete or malformed reports. No extra command,
+model call, account or network connection is started by ZeroClaw.
+
+An empty suite's explanation points to local test discovery. When an explicitly
+selected Throng run fails independent proof, inspect the reported acceptance test
+failures, correct the change and rerun local verification.
+
+The unittest parser and verification evidence handling follow the
+[Throng 0.6.0 runner and verdict contract](https://github.com/Mattbusel/throng/tree/v0.6.0).
+
 ## Minimal and full tools
 
 To decide between full, minimal and shell-only setups, and what each costs per model call, see [Choosing a tool set](choosing-a-tool-set.md).
@@ -249,6 +271,7 @@ to a third-party service under SpecStream's
 [Terms](https://specstream.ai/terms) and
 [Privacy Policy](https://specstream.ai/privacy). It does not change the default
 provider and is not used as an automatic fallback.
+
 ### Autom provider
 
 [Autom](https://autom.dev) is an explicit, opt-in backend for `web_search_tool`
