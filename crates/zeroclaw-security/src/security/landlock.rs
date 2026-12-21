@@ -777,12 +777,9 @@ mod tests {
     /// compatibility layer cannot be that oracle — it is what reported a
     /// ruleset as created on a kernel that enforces nothing.
     ///
-    /// The assertion holds on both kinds of host, which is the point: on a
-    /// Landlock kernel it pins that the hard-requirement probe does not reject
-    /// a working backend, and on a kernel without Landlock it pins that the
-    /// backend stops calling itself available. Verified on both: Astra Linux
-    /// SE 1.8.7 (kernel 6.18, no Landlock — the probe answers `EOPNOTSUPP`)
-    /// and a 7.0 kernel reporting ABI 8.
+    /// Compare only the hard-requirement probe. Building the full ruleset
+    /// can also fail if a required path is missing, even on a kernel that
+    /// supports Landlock.
     #[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
     #[test]
     fn availability_agrees_with_what_the_kernel_reports() {
@@ -801,7 +798,7 @@ mod tests {
         };
         let kernel_enforces = abi > 0;
 
-        let available = LandlockSandbox::with_roots(None, vec![], vec![], vec![]).is_ok();
+        let available = kernel_enforces_landlock().is_ok();
 
         assert_eq!(
             available, kernel_enforces,
