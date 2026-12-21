@@ -839,6 +839,29 @@ pub struct ModelProviderRuntimeOptions {
     pub tool_result_image_policy: zeroclaw_config::schema::ToolResultImagePolicy,
 }
 
+fn is_ollama_provider_family(family: &str, options: &ModelProviderRuntimeOptions) -> bool {
+    family == "ollama"
+        || options
+            .provider_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .map(canonicalize_v2_model_provider_name)
+            == Some("ollama")
+}
+
+fn apply_ollama_timeout_default(
+    family: &str,
+    entry: Option<&zeroclaw_config::schema::ModelProviderConfig>,
+    options: &mut ModelProviderRuntimeOptions,
+) {
+    if entry.and_then(|entry| entry.timeout_secs).is_none()
+        && is_ollama_provider_family(family, options)
+    {
+        options.provider_timeout_secs = None;
+    }
+}
+
 impl Default for ModelProviderRuntimeOptions {
     fn default() -> Self {
         Self {
@@ -960,6 +983,13 @@ pub fn provider_runtime_options_for_agent(
     let entry = config.model_provider_for_agent(agent_alias);
     let mut options = model_provider_runtime_options_from_model_provider_entry(config, entry);
 
+    if let Some(agent) = config.agents.get(agent_alias) {
+        let family = agent
+            .model_provider
+            .split_once('.')
+            .map_or(agent.model_provider.as_str(), |(family, _)| family);
+        apply_ollama_timeout_default(family, entry, &mut options);
+    }
     if let Some(agent) = config.agents.get(agent_alias)
         && let Some((family, alias)) = agent.model_provider.split_once('.')
     {
@@ -983,6 +1013,7 @@ pub fn provider_runtime_options_for_alias(
 ) -> ModelProviderRuntimeOptions {
     let entry = config.providers.models.find(family, alias);
     let mut options = model_provider_runtime_options_from_model_provider_entry(config, entry);
+    apply_ollama_timeout_default(family, entry, &mut options);
     if options.provider_api_url.is_none()
         && let Some(uri) = config.providers.models.resolved_endpoint_uri(family, alias)
     {
@@ -1027,6 +1058,9 @@ pub fn options_for_provider_ref(
             // alias's cache opt-ins (there is no entry to turn them off on).
             options.cache_ttl = None;
             options.cache_passthrough = false;
+            if canonicalize_v2_model_provider_name(name) == "ollama" {
+                options.provider_timeout_secs = None;
+            }
             // Sampling overrides are per-alias opt-ins; non-standard keys like
             // `top_k` / `min_p` are rejected by strict endpoints, so a bare
             // family ref must not inherit another alias's sampling parameters.
@@ -4083,6 +4117,48 @@ model = "{MODEL}"
             Some("/tmp/example-ca.pem"),
             "tls_ca_cert_path must propagate from ModelProviderConfig to ModelProviderRuntimeOptions"
         );
+    }
+
+    #[test]
+    fn ollama_alias_unset_timeout_uses_family_default() {
+        use zeroclaw_config::schema::{
+            Config, ModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
+        };
+
+        let mut config = Config::default();
+        config
+            .providers
+            .models
+            .ollama
+            .insert("local".to_string(), OllamaModelProviderConfig::default());
+        let options = provider_runtime_options_for_alias(&config, "ollama", "local");
+        assert_eq!(options.provider_timeout_secs, None);
+
+        config.providers.models.ollama.insert(
+            "slow".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    timeout_secs: Some(30),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let options = provider_runtime_options_for_alias(&config, "ollama", "slow");
+        assert_eq!(options.provider_timeout_secs, Some(30));
+
+        config.providers.models.openai.insert(
+            "proxy".to_string(),
+            OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    kind: Some("ollama".to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+        let options = provider_runtime_options_for_alias(&config, "openai", "proxy");
+        assert_eq!(options.provider_kind.as_deref(), Some("ollama"));
+        assert_eq!(options.provider_timeout_secs, None);
     }
 
     #[test]
