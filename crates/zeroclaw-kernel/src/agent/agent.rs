@@ -3564,8 +3564,7 @@ impl Agent {
                 format!("agents.{agent_alias}: failed to build security policy")
             })?;
             if let Some(cwd) = session_cwd {
-                policy.rebase_workspace(cwd.to_path_buf());
-                policy.allowed_roots.push(agent_workspace.clone());
+                policy.rebase_to_session_cwd(cwd.to_path_buf());
             }
             policy
         });

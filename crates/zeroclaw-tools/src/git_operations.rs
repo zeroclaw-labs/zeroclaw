@@ -8190,6 +8190,41 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cached_diff_of_a_denied_pathname_is_refused_when_it_now_links_elsewhere() {
+        // The staged blob belongs to `private/secret.txt`, but the working-tree
+        // entry has since been replaced by a link to the readable `notes.txt`.
+        // `diff --cached` prints the staged content, so the pathname itself
+        // must be checked, not only the link target.
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::write(root.join("private/secret.txt"), "initial").unwrap();
+        run_git(&root, &["add", "private/secret.txt"]);
+        run_git(&root, &["commit", "-m", "secret"]);
+        std::fs::write(root.join("private/secret.txt"), "SECRET=staged").unwrap();
+        run_git(&root, &["add", "private/secret.txt"]);
+        std::fs::remove_file(root.join("private/secret.txt")).unwrap();
+        std::os::unix::fs::symlink("../notes.txt", root.join("private/secret.txt")).unwrap();
+
+        let tool = deny_read_git_tool(&root, "private");
+        let result = tool
+            .execute(json!({"operation": "diff", "files": "private/secret.txt", "cached": true}))
+            .await
+            .unwrap();
+
+        assert!(
+            !result.success,
+            "a cached diff of a denied pathname must be refused"
+        );
+        assert!(
+            !format!("{result:?}").contains("SECRET=staged"),
+            "a refused cached diff must not surface the staged content"
+        );
+    }
+
     #[tokio::test]
     async fn diff_fails_closed_when_a_multi_file_pathspec_includes_a_denied_file() {
         // The default "." pathspec expands to several files. One denied entry

@@ -6692,11 +6692,29 @@ impl SecurityPolicy {
         // prefix, even when a caller supplies an absolute but not yet fully
         // resolved spelling. Failure to resolve (for example, a symlink cycle)
         // must deny rather than fall back to a potentially aliased path.
-        let Some(resolved_path) = resolve_symlinked_path(resolved) else {
+        let Some(followed) = resolve_symlinked_path(resolved) else {
             return false;
         };
-        let resolved = resolved_path.as_path();
+        // The pathname itself, with only its parent resolved. When the final
+        // component is a symlink this differs from the followed target, and
+        // both must be readable: content stored under a denied pathname (for
+        // example a staged blob Git prints) must not become readable because
+        // the working-tree entry now links somewhere allowed.
+        let entry = match (resolved.parent(), resolved.file_name()) {
+            (Some(parent), Some(name)) => match resolve_symlinked_path(parent) {
+                Some(parent) => parent.join(name),
+                None => return false,
+            },
+            _ => followed.clone(),
+        };
+        self.resolved_path_read_decision(&followed)
+            && (entry == followed || self.resolved_path_read_decision(&entry))
+    }
 
+    /// Read admission for an already-resolved namespace path. Callers go
+    /// through [`Self::is_resolved_path_readable`], which resolves the target
+    /// and applies this to both the followed target and the entry.
+    fn resolved_path_read_decision(&self, resolved: &Path) -> bool {
         // Universal POSIX device files: any operator running on Linux,
         // macOS, or BSD expects these to be readable. Adding them to
         // the per-agent config would be friction without security
@@ -7249,6 +7267,25 @@ impl SecurityPolicy {
         false
     }
 
+    /// Rebase onto a session working directory while keeping the previous
+    /// workspace reachable with exactly the access the canonical policy gave
+    /// it: read-write when it was readable and writable, read-only when it
+    /// was only readable, and not at all otherwise. Decided before the rebase,
+    /// while the previous workspace is still the policy workspace, so an
+    /// explicit `allow_write` that excludes it cannot be undone by adding it
+    /// back as a read-write root.
+    pub fn rebase_to_session_cwd(&mut self, session_cwd: PathBuf) {
+        let previous = self.workspace_dir.clone();
+        let readable = self.is_resolved_path_readable(&previous);
+        let writable = self.is_resolved_path_allowed(&previous);
+        self.rebase_workspace(session_cwd);
+        if readable && writable {
+            self.allowed_roots.push(previous);
+        } else if readable {
+            self.allowed_roots_read_only.push(previous);
+        }
+    }
+
     /// Repoint this policy at a new workspace, RE-RESOLVING every
     /// sandbox-derived path field (`allowed_roots`, `allowed_roots_read_only`,
     /// `allowed_roots_write_only`, `deny_write`) from `self.sandbox_inputs`
@@ -7561,46 +7598,34 @@ impl SecurityPolicy {
             });
         }
 
-        // Allowed roots: every child rw root must be CONTAINED in some
-        // parent rw root (so a child of `/srv/app` under a parent of
-        // `/srv` accepts; a child of `/srv` under a parent of
-        // `/srv/app` does not). Containment, not exact equality, lets
-        // the child legitimately narrow scope.
+        // Allowed roots: every child root must be admitted by the PARENT's
+        // effective policy at that root, in the tier's access mode (rw roots
+        // need parent read and write, read-only roots parent read, write-only
+        // roots parent write). A child of `/srv/app` under a parent granting
+        // `/srv` accepts; a child of `/srv` under a parent granting
+        // `/srv/app` does not, so the child can narrow scope but not widen it.
         //
-        // Tier membership is not the only way a parent can hold a grant: the
-        // parent's own workspace is writable (and readable) without appearing
-        // in any tier, and an explicit `allow_write` naming the workspace puts
-        // the workspace into a tier for the child but not for a parent that
-        // omitted the field. So each loop falls back to asking the canonical
-        // guard whether the PARENT policy itself admits that path. This can
-        // only accept roots the parent genuinely holds — it never widens the
-        // child beyond the parent's own envelope — and it keeps the canonical
-        // policy, rather than a tier's shape, as the source of truth.
+        // Asking the canonical guard, rather than comparing tier shapes,
+        // covers grants that appear in no tier (the parent's implicit
+        // workspace grant) and refuses roots that a parent tier contains but
+        // the parent denies: with parent `allow_read = ["."]` and
+        // `deny_read = ["private"]`, a child adding
+        // `allow_read = ["private/public"]` would otherwise override the
+        // denial it retained through its deeper allow.
         for root in &self.allowed_roots {
-            let in_parent_tier = parent.allowed_roots.iter().any(|p| path_contains(p, root));
             let parent_grants_rw =
                 parent.is_resolved_path_allowed(root) && parent.is_resolved_path_readable(root);
-            if !in_parent_tier && !parent_grants_rw {
+            if !parent_grants_rw {
                 return Err(EscalationViolation::ReadWriteRootNotInParent { path: root.clone() });
             }
         }
         for root in &self.allowed_roots_read_only {
-            let in_parent_rw = parent.allowed_roots.iter().any(|p| path_contains(p, root));
-            let in_parent_ro = parent
-                .allowed_roots_read_only
-                .iter()
-                .any(|p| path_contains(p, root));
-            if !in_parent_rw && !in_parent_ro && !parent.is_resolved_path_readable(root) {
+            if !parent.is_resolved_path_readable(root) {
                 return Err(EscalationViolation::ReadOnlyRootNotInParent { path: root.clone() });
             }
         }
         for root in &self.allowed_roots_write_only {
-            let in_parent_rw = parent.allowed_roots.iter().any(|p| path_contains(p, root));
-            let in_parent_wo = parent
-                .allowed_roots_write_only
-                .iter()
-                .any(|p| path_contains(p, root));
-            if !in_parent_rw && !in_parent_wo && !parent.is_resolved_path_allowed(root) {
+            if !parent.is_resolved_path_allowed(root) {
                 return Err(EscalationViolation::WriteOnlyRootNotInParent { path: root.clone() });
             }
         }
@@ -15231,6 +15256,88 @@ mod tests {
             "a child confined to its parent's own workspace is not an escalation: {:?}",
             child.ensure_no_escalation_beyond(&parent)
         );
+    }
+
+    #[test]
+    fn ensure_no_escalation_rejects_child_read_root_inside_a_parent_denial() {
+        // The child keeps the parent's denial but adds a deeper allow inside
+        // it. The new root is contained in the parent's listed read root, so
+        // containment alone would accept it, and the deeper allow would then
+        // override the denial for the child.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("private/public")).unwrap();
+        let mut parent_profile = crate::schema::RiskProfileConfig::default();
+        parent_profile.sandbox_policy.allow_read = Some(vec![".".into()]);
+        parent_profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, &root);
+
+        let mut child_profile = parent_profile.clone();
+        child_profile.sandbox_policy.allow_read = Some(vec![".".into(), "private/public".into()]);
+        let child = SecurityPolicy::from_risk_profile(&child_profile, &root);
+
+        assert!(
+            child.is_resolved_path_readable(&root.join("private/public/file.txt")),
+            "precondition: the child's deeper allow overrides its retained denial"
+        );
+        assert!(!parent.is_resolved_path_readable(&root.join("private/public/file.txt")));
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("a child must not reopen a subtree the parent denies");
+        assert!(
+            matches!(
+                err,
+                EscalationViolation::ReadOnlyRootNotInParent { .. }
+                    | EscalationViolation::ReadWriteRootNotInParent { .. }
+            ),
+            "unexpected violation: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rebase_to_session_cwd_keeps_the_previous_workspace_at_its_canonical_access() {
+        let agent = tempfile::TempDir::new().unwrap();
+        let session = tempfile::TempDir::new().unwrap();
+        let agent_root = agent.path().canonicalize().unwrap();
+        let session_root = session.path().canonicalize().unwrap();
+
+        // An explicit `allow_write` that excludes the agent workspace keeps
+        // it readable but not writable after the rebase.
+        let mut narrow = crate::schema::RiskProfileConfig::default();
+        narrow.sandbox_policy.allow_write = Some(vec![]);
+        let mut policy = SecurityPolicy::from_risk_profile(&narrow, &agent_root);
+        policy.rebase_to_session_cwd(session_root.clone());
+        assert_eq!(policy.workspace_dir, session_root);
+        assert!(policy.is_resolved_path_readable(&agent_root.join("notes.txt")));
+        assert!(!policy.is_resolved_path_allowed(&agent_root.join("notes.txt")));
+        assert!(!policy.allowed_roots.contains(&agent_root));
+
+        // The default profile grants the workspace read-write, and the
+        // previous workspace stays read-write.
+        let default = crate::schema::RiskProfileConfig::default();
+        let mut policy = SecurityPolicy::from_risk_profile(&default, &agent_root);
+        policy.rebase_to_session_cwd(session_root.clone());
+        assert!(policy.is_resolved_path_allowed(&agent_root.join("notes.txt")));
+        assert!(policy.is_resolved_path_readable(&agent_root.join("notes.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_denial_covers_a_symlink_entry_as_well_as_its_target() {
+        // Content stored under a denied pathname must stay unreadable when the
+        // working-tree entry is replaced by a link to an allowed file.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::write(root.join("notes.txt"), "notes").unwrap();
+        std::os::unix::fs::symlink(root.join("notes.txt"), root.join("private/secret.txt"))
+            .unwrap();
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, &root);
+
+        assert!(!policy.is_resolved_path_readable(&root.join("private/secret.txt")));
+        assert!(policy.is_resolved_path_readable(&root.join("notes.txt")));
     }
 
     #[test]
