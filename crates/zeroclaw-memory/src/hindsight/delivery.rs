@@ -136,6 +136,7 @@ async fn deliver(
                     &item.document_id,
                     None,
                     &zeroclaw_api::memory_traits::MemoryCategory::Conversation,
+                    crate::scanned::WriteOwner::Agent(Some(&stream.agent)),
                 )
                 .await?;
             Ok::<_, anyhow::Error>(())
@@ -420,6 +421,7 @@ pub(super) async fn resume_notes(
                                 &item.document_id,
                                 note.scope.namespace.as_deref(),
                                 &zeroclaw_api::memory_traits::MemoryCategory::Core,
+                                crate::scanned::WriteOwner::Principal(&note.scope),
                             )
                             .await?;
                     }

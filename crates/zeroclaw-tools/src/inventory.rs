@@ -293,6 +293,21 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
     },
     // Sessions.
     BuiltinToolSpec {
+        name: "session_prompt_list",
+        tier: ToolTier::Host,
+        compilation: BuiltinToolCompilation::Always,
+    },
+    BuiltinToolSpec {
+        name: "session_prompt_set",
+        tier: ToolTier::Host,
+        compilation: BuiltinToolCompilation::Always,
+    },
+    BuiltinToolSpec {
+        name: "session_prompt_delete",
+        tier: ToolTier::Host,
+        compilation: BuiltinToolCompilation::Always,
+    },
+    BuiltinToolSpec {
         name: "sessions_current",
         tier: ToolTier::Host,
         compilation: BuiltinToolCompilation::Always,
@@ -678,6 +693,7 @@ pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSe
             "email_search" | "email_read" => {
                 config.channels.email.values().any(|email| email.enabled)
             }
+            "git_forge" => config.channels.git.values().any(|git| git.enabled),
             "delegate" => !config.agents.is_empty(),
             "sop_list" | "sop_status" | "sop_advance" | "sop_execute" | "sop_approve" => {
                 config.sop.runtime_enabled()

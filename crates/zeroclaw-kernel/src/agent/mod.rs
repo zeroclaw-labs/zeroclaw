@@ -41,6 +41,7 @@ pub use turn::{
     semantic_empty_terminal_completion_message, terminal_completion_error_message,
 };
 
+/// Whether the runtime supplies the private `approved` argument for this tool.
 pub(crate) fn is_runtime_approved_arg_tool(tool_name: &str) -> bool {
     zeroclaw_api::tool::takes_runtime_approval(tool_name)
 }
@@ -80,6 +81,9 @@ pub use loop_::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod qwen_video_tests;
 
 #[cfg(test)]
 mod turn_characterization;

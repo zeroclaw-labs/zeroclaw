@@ -1031,6 +1031,7 @@ mod tests {
             "fixture".into(),
             zeroclaw_config::schema::AliasedAgentConfig {
                 memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
+                    auto_recall: true,
                     backend: zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight,
                 },
                 ..Default::default()
@@ -1093,6 +1094,7 @@ mod tests {
             "fixture".into(),
             zeroclaw_config::schema::AliasedAgentConfig {
                 memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
+                    auto_recall: true,
                     backend: zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight,
                 },
                 ..Default::default()
@@ -1193,6 +1195,7 @@ mod tests {
             "fixture".into(),
             zeroclaw_config::schema::AliasedAgentConfig {
                 memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
+                    auto_recall: true,
                     backend: zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight,
                 },
                 ..Default::default()
@@ -1280,6 +1283,7 @@ mod tests {
             "fixture".into(),
             zeroclaw_config::schema::AliasedAgentConfig {
                 memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
+                    auto_recall: true,
                     backend: zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight,
                 },
                 ..Default::default()
@@ -1361,6 +1365,7 @@ mod service_tests {
             "fixture".into(),
             zeroclaw_config::schema::AliasedAgentConfig {
                 memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
+                    auto_recall: true,
                     backend: zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight,
                 },
                 ..Default::default()

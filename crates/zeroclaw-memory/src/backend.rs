@@ -2,7 +2,6 @@
 pub enum MemoryBackendKind {
     Hindsight,
     Sqlite,
-    Lucid,
     Postgres,
     Qdrant,
     Markdown,
@@ -36,15 +35,6 @@ const SQLITE_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     uses_sqlite_hygiene: true,
     sqlite_based: true,
     optional_dependency: false,
-};
-
-const LUCID_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
-    key: "lucid",
-    label: "Lucid Memory bridge — sync with local lucid-memory CLI, keep SQLite fallback",
-    auto_save_default: true,
-    uses_sqlite_hygiene: true,
-    sqlite_based: true,
-    optional_dependency: true,
 };
 
 const MARKDOWN_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
@@ -92,9 +82,8 @@ const CUSTOM_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     optional_dependency: false,
 };
 
-const SELECTABLE_MEMORY_BACKENDS: [MemoryBackendProfile; 6] = [
+const SELECTABLE_MEMORY_BACKENDS: [MemoryBackendProfile; 5] = [
     SQLITE_PROFILE,
-    LUCID_PROFILE,
     POSTGRES_PROFILE,
     MARKDOWN_PROFILE,
     HINDSIGHT_PROFILE,
@@ -110,10 +99,12 @@ pub fn default_memory_backend_key() -> &'static str {
 }
 
 pub fn classify_memory_backend(backend: &str) -> MemoryBackendKind {
+    // Only the explicit "none" disables memory. A blank value is not a
+    // choice someone wrote down, so it classifies as unknown and fails
+    // construction like any other unrecognised name.
     match backend {
         "hindsight" => MemoryBackendKind::Hindsight,
         "sqlite" => MemoryBackendKind::Sqlite,
-        "lucid" => MemoryBackendKind::Lucid,
         "postgres" => MemoryBackendKind::Postgres,
         "qdrant" => MemoryBackendKind::Qdrant,
         "markdown" => MemoryBackendKind::Markdown,
@@ -126,7 +117,6 @@ pub fn memory_backend_profile(backend: &str) -> MemoryBackendProfile {
     match classify_memory_backend(backend) {
         MemoryBackendKind::Hindsight => HINDSIGHT_PROFILE,
         MemoryBackendKind::Sqlite => SQLITE_PROFILE,
-        MemoryBackendKind::Lucid => LUCID_PROFILE,
         MemoryBackendKind::Postgres => POSTGRES_PROFILE,
         MemoryBackendKind::Qdrant => QDRANT_PROFILE,
         MemoryBackendKind::Markdown => MARKDOWN_PROFILE,
@@ -142,7 +132,6 @@ mod tests {
     #[test]
     fn classify_known_backends() {
         assert_eq!(classify_memory_backend("sqlite"), MemoryBackendKind::Sqlite);
-        assert_eq!(classify_memory_backend("lucid"), MemoryBackendKind::Lucid);
         assert_eq!(
             classify_memory_backend("postgres"),
             MemoryBackendKind::Postgres
@@ -159,16 +148,28 @@ mod tests {
         assert_eq!(classify_memory_backend("redis"), MemoryBackendKind::Unknown);
     }
 
+    /// The removed Lucid backend is no longer a kind or an onboarding
+    /// option. Classifying it gives `Unknown`, which is why the factory
+    /// refuses it before classification.
+    #[test]
+    fn lucid_is_no_longer_a_backend_kind_or_an_onboarding_option() {
+        assert_eq!(classify_memory_backend("lucid"), MemoryBackendKind::Unknown);
+        assert!(
+            !selectable_memory_backends()
+                .iter()
+                .any(|backend| backend.key == "lucid")
+        );
+    }
+
     #[test]
     fn selectable_backends_are_ordered_for_onboarding() {
         let backends = selectable_memory_backends();
-        assert_eq!(backends.len(), 6);
+        assert_eq!(backends.len(), 5);
         assert_eq!(backends[0].key, "sqlite");
-        assert_eq!(backends[1].key, "lucid");
-        assert_eq!(backends[2].key, "postgres");
-        assert_eq!(backends[3].key, "markdown");
-        assert_eq!(backends[4], memory_backend_profile("hindsight"));
-        assert_eq!(backends[5].key, "none");
+        assert_eq!(backends[1].key, "postgres");
+        assert_eq!(backends[2].key, "markdown");
+        assert_eq!(backends[3], memory_backend_profile("hindsight"));
+        assert_eq!(backends[4].key, "none");
     }
 
     #[test]
@@ -200,14 +201,6 @@ mod tests {
     }
 
     #[test]
-    fn lucid_profile_is_sqlite_based_optional_backend() {
-        let profile = memory_backend_profile("lucid");
-        assert!(profile.sqlite_based);
-        assert!(profile.optional_dependency);
-        assert!(profile.uses_sqlite_hygiene);
-    }
-
-    #[test]
     fn unknown_profile_preserves_extensibility_defaults() {
         let profile = memory_backend_profile("custom-memory");
         assert_eq!(profile.key, "custom");
@@ -229,8 +222,14 @@ mod tests {
     }
 
     #[test]
+    fn classify_treats_a_blank_backend_as_unknown_not_disabled() {
+        assert_eq!(classify_memory_backend(""), MemoryBackendKind::Unknown);
+        assert_eq!(classify_memory_backend("   "), MemoryBackendKind::Unknown);
+    }
+
+    #[test]
     fn each_known_backend_profile_carries_a_matching_key() {
-        for name in ["sqlite", "lucid", "postgres", "qdrant", "markdown", "none"] {
+        for name in ["sqlite", "postgres", "qdrant", "markdown", "none"] {
             assert_eq!(
                 memory_backend_profile(name).key,
                 name,

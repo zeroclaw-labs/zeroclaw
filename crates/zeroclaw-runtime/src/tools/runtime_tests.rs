@@ -8,6 +8,7 @@ use crate::sop::SopEngine;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
+use zeroclaw_api::SESSION_PROMPT_TOOL_NAMES;
 use zeroclaw_config::schema::{
     AliasedAgentConfig, ApprovalGroupConfig, ApprovalPolicyConfig, BrowserConfig, Config,
     MemoryConfig, SopApprovalConfig,
@@ -308,7 +309,7 @@ fn sop_workshop_registered_only_when_procedural_memory_enabled() {
     )));
 
     let tools = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
         "test-agent",
@@ -366,7 +367,7 @@ fn shared_sop_engine_arc_is_observed_by_multiple_registrations() {
     // pattern the daemon uses when wiring gateway, channels, MQTT, and
     // RPC sessions from one engine pair.
     let session_a = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &risk,
         "session-a",
@@ -390,7 +391,7 @@ fn shared_sop_engine_arc_is_observed_by_multiple_registrations() {
     )
     .expect("first tool registry builds");
     let session_b = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &risk,
         "session-b",
@@ -518,7 +519,7 @@ async fn sop_approve_registry_binds_the_calling_agent_alias() {
 
     let build = |agent_alias: &str, memory: Arc<dyn Memory>| {
         all_tools_with_runtime(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &risk,
             agent_alias,
@@ -609,7 +610,7 @@ async fn registered_sop_tools_persist_audit_trail() {
         let sop_engine = Arc::new(std::sync::Mutex::new(engine));
         let sop_audit = Arc::new(crate::sop::SopAuditLogger::new(mem.clone()));
         all_tools_with_runtime(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -653,36 +654,24 @@ async fn registered_sop_tools_persist_audit_trail() {
     );
 }
 
-/// Names in the scoped registry assembled with every built-in tool family a
-/// unit test can switch on. The data, config, and workspace directories, the
-/// knowledge database, the security playbook and report directories, the
-/// project report directory, and the plugin directory all point under `tmp`.
-/// Nothing reaches the network: tool construction only records endpoints and
-/// placeholder credentials, and the MCP registry is a test stub whose one
-/// server is never contacted.
-async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+/// The root config with every built-in tool family a unit test can switch
+/// on. The data and config directories, the knowledge database, the security
+/// playbook and report directories, the project report directory, the SOP
+/// directory, and the plugin directory all point under `tmp`.
+fn maximal_config(tmp: &TempDir) -> Config {
     use zeroclaw_config::schema::{
         DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
         OpenAIModelProviderConfig, SkillsPromptInjectionMode,
     };
 
-    crate::install_default_ports();
-    let workspace = tmp.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let security = Arc::new(SecurityPolicy {
-        workspace_dir: workspace.clone(),
-        ..SecurityPolicy::default()
-    });
-    let mem_cfg = MemoryConfig {
-        backend: "markdown".into(),
-        ..MemoryConfig::default()
-    };
-    let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
-
     let mut cfg = test_config(tmp);
     cfg.tools.optional = vec!["*".into()];
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    // Include the opt-in Chat attachment tools in inventory parity. This
+    // fixture does not execute them or admit a session-prompt capability.
+    cfg.channels.session_persistence = true;
+    cfg.channels.session_backend = "sqlite".into();
+    cfg.channels.session_prompts_enabled = true;
     // Plugin tools are outside the inventory, so plugins stay off, and the
     // plugin directory points under `tmp` as well.
     cfg.plugins.enabled = false;
@@ -781,6 +770,41 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
             ..Default::default()
         },
     );
+    // The factory takes the browser section, the Composio key and the SOP
+    // engine as arguments. The daemon derives all three from these settings,
+    // and `reserved_builtin_tool_names` reads the same settings.
+    cfg.browser = BrowserConfig {
+        enabled: true,
+        automation_enabled: true,
+        allowed_domains: vec!["example.com".into()],
+        ..BrowserConfig::default()
+    };
+    cfg.composio.enabled = true;
+    cfg.composio.api_key = Some("inventory-placeholder".into());
+    cfg.sop.sops_dir = Some(tmp.path().join("sops").display().to_string());
+    cfg
+}
+
+/// Names in the scoped registry assembled from [`maximal_config`], with the
+/// workspace under `tmp` as well. Nothing reaches the network: tool
+/// construction only records endpoints and placeholder credentials, and the
+/// MCP registry is a test stub whose one server is never contacted.
+async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+    crate::install_default_ports();
+    let cfg = maximal_config(tmp);
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let security = Arc::new(SecurityPolicy {
+        workspace_dir: workspace.clone(),
+        ..SecurityPolicy::default()
+    });
+    let mem_cfg = MemoryConfig {
+        backend: "markdown".into(),
+        ..MemoryConfig::default()
+    };
+    let mem: Arc<dyn Memory> =
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
     let delegate_targets = HashMap::from([(
         "researcher".to_string(),
         AliasedAgentConfig {
@@ -788,12 +812,6 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
             ..Default::default()
         },
     )]);
-    let browser = BrowserConfig {
-        enabled: true,
-        automation_enabled: true,
-        allowed_domains: vec!["example.com".into()],
-        ..BrowserConfig::default()
-    };
     let http = zeroclaw_config::schema::HttpRequestConfig {
         enabled: true,
         ..Default::default()
@@ -812,9 +830,9 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
         "test-agent",
         Arc::new(NativeRuntime::new()),
         mem,
-        Some("inventory-placeholder"),
+        cfg.composio.api_key.as_deref(),
         None,
-        &browser,
+        &cfg.browser,
         &http,
         &web_fetch,
         &workspace,
@@ -856,6 +874,69 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
         .collect()
 }
 
+/// The names `register_plugin_tools` refuses to a plugin under `config`: the
+/// names the factory reserves plus the name of every tool it constructs. The
+/// factory's arguments are derived from the root config the way the daemon
+/// derives them, so this and `reserved_builtin_tool_names` read the same
+/// settings.
+fn names_refused_to_plugins(
+    tmp: &TempDir,
+    config: &Config,
+    agent_alias: &str,
+) -> std::collections::BTreeSet<String> {
+    crate::install_default_ports();
+    let security = Arc::new(SecurityPolicy {
+        workspace_dir: tmp.path().into(),
+        ..SecurityPolicy::default()
+    });
+    let memory: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new(agent_alias));
+    let (composio_key, composio_entity_id) = if config.composio.enabled {
+        (
+            config.composio.api_key.as_deref(),
+            Some(config.composio.entity_id.as_str()),
+        )
+    } else {
+        (None, None)
+    };
+    let sop_engine = config
+        .sop
+        .runtime_enabled()
+        .then(|| Arc::new(Mutex::new(SopEngine::new(config.sop.clone()))));
+    let built = all_tools_with_runtime(
+        Arc::new(config.clone()),
+        &security,
+        &zeroclaw_config::schema::RiskProfileConfig::default(),
+        agent_alias,
+        Arc::new(NativeRuntime::new()),
+        memory,
+        composio_key,
+        composio_entity_id,
+        &config.browser,
+        &config.http_request,
+        &config.web_fetch,
+        tmp.path(),
+        &config.agents,
+        None,
+        config,
+        None,
+        false,
+        None,
+        sop_engine.map(Into::into),
+        None,
+        None,
+    )
+    .expect("tool registry builds");
+    let mut names: std::collections::BTreeSet<String> =
+        built.reserved_host_names.iter().cloned().collect();
+    names.extend(
+        built
+            .unfiltered_tool_arcs
+            .iter()
+            .map(|tool| tool.name().to_string()),
+    );
+    names
+}
+
 #[tokio::test]
 async fn every_registered_builtin_is_inventoried() {
     let tmp = TempDir::new().unwrap();
@@ -864,6 +945,18 @@ async fn every_registered_builtin_is_inventoried() {
         registered.contains("shell"),
         "positive control: the maximal registry must be populated; got {registered:?}"
     );
+    // A disabled attachment gate must not make the parity test silently
+    // miss this optional family when the inventory changes.
+    for name in [
+        "session_prompt_list",
+        "session_prompt_set",
+        "session_prompt_delete",
+    ] {
+        assert!(
+            registered.contains(name),
+            "maximal Chat config must register {name}"
+        );
+    }
 
     let uninventoried: Vec<&String> = registered
         .iter()
@@ -936,6 +1029,122 @@ async fn every_inventoried_tool_registers_under_a_maximal_config() {
     );
 }
 
+/// `zeroclaw plugin install`, `update`, `list --verify` and `info` answer
+/// from `reserved_builtin_tool_names`, which restates this factory's gates
+/// one tool at a time. For each config its set must be exactly the names the
+/// factory would refuse to a plugin, apart from the names it reserves without
+/// a gate because the gate is not in the config.
+#[tokio::test]
+async fn cli_reserved_names_match_the_names_refused_to_plugins() {
+    // Names `reserved_builtin_tool_names` reserves on every host, with the
+    // reason their gate cannot be restated from the config. One of these may be
+    // reserved by the CLI alone. Nothing may be refused by the registry alone.
+    let reserved_without_a_gate = std::collections::BTreeMap::from([(
+        "read_skill",
+        "the factory reserves it only when the agent's effective skills need it, and \
+         those are loaded from disk when the registry is built",
+    )]);
+
+    let default_tmp = TempDir::new().unwrap();
+    let default_config = Config {
+        data_dir: default_tmp.path().join("data"),
+        config_path: default_tmp.path().join("config.toml"),
+        ..Config::default()
+    };
+
+    // No optional tools, one agent, and the families that are on by default
+    // switched off, so every default-on gate is also seen closed.
+    let minimal_tmp = TempDir::new().unwrap();
+    let mut minimal = Config {
+        tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
+            optional: Vec::new(),
+        },
+        data_dir: minimal_tmp.path().join("data"),
+        config_path: minimal_tmp.path().join("config.toml"),
+        ..Config::default()
+    };
+    minimal.browser.enabled = false;
+    minimal.http_request.enabled = false;
+    minimal.web_fetch.enabled = false;
+    minimal.web_search.enabled = false;
+    minimal.backup.enabled = false;
+    // Configured but disabled: the Git gate reads `enabled`, not whether the
+    // map has an entry.
+    minimal.channels.git.insert(
+        "off".into(),
+        zeroclaw_config::schema::GitConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    minimal
+        .providers
+        .models
+        .openai
+        .insert("lean".into(), Default::default());
+    minimal.agents.insert(
+        "lean".into(),
+        AliasedAgentConfig {
+            model_provider: "openai.lean".into(),
+            ..Default::default()
+        },
+    );
+
+    let maximal_tmp = TempDir::new().unwrap();
+    let maximal = maximal_config(&maximal_tmp);
+
+    let mut refused_under_some_config = std::collections::BTreeSet::new();
+    for (label, tmp, config, agent_alias) in [
+        ("default", &default_tmp, &default_config, "default"),
+        ("minimal", &minimal_tmp, &minimal, "lean"),
+        ("maximal", &maximal_tmp, &maximal, "test-agent"),
+    ] {
+        let refused = names_refused_to_plugins(tmp, config, agent_alias);
+        assert!(
+            refused.contains("shell"),
+            "positive control: the {label} registry must be populated; got {refused:?}"
+        );
+        let reserved: std::collections::BTreeSet<String> =
+            zeroclaw_tools::inventory::reserved_builtin_tool_names(config)
+                .into_iter()
+                .map(String::from)
+                .collect();
+        for (name, reason) in &reserved_without_a_gate {
+            assert!(
+                reserved.contains(*name),
+                "{label} config: `{name}` is listed here as reserved by the CLI on every \
+                 host ({reason}), but `reserved_builtin_tool_names` leaves it out. Drop it \
+                 from the list so its new gate is compared like the others."
+            );
+        }
+        let cli_only: Vec<&String> = reserved
+            .difference(&refused)
+            .filter(|name| !reserved_without_a_gate.contains_key(name.as_str()))
+            .collect();
+        let registry_only: Vec<&String> = refused.difference(&reserved).collect();
+        assert!(
+            cli_only.is_empty() && registry_only.is_empty(),
+            "{label} config: `reserved_builtin_tool_names` and the tool factory disagree \
+             about the names a plugin may not use. Reserved by the CLI only: \
+             {cli_only:?}. Refused by the registry only: {registry_only:?}. Bring \
+             `declared_in_this_configuration` in crates/zeroclaw-tools/src/inventory.rs \
+             back in line with the gates in `all_tools_with_runtime`."
+        );
+        refused_under_some_config.extend(refused);
+    }
+
+    let never_refused: Vec<&&str> = reserved_without_a_gate
+        .keys()
+        .filter(|name| !refused_under_some_config.contains(**name))
+        .collect();
+    assert!(
+        never_refused.is_empty(),
+        "names listed as reserved by the CLI on every host that the factory refuses to a \
+         plugin under none of these configs; switch each one's gate on in maximal_config \
+         or stop reserving it: {never_refused:?}"
+    );
+}
+
 #[test]
 fn sop_tools_present_when_engine_provided() {
     let tmp = TempDir::new().unwrap();
@@ -962,7 +1171,7 @@ fn sop_tools_present_when_engine_provided() {
     )));
 
     let tools = all_tools_with_runtime(
-        Arc::new(Config::default()),
+        Arc::new(test_config(&tmp)),
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
         "test-agent",
@@ -1067,6 +1276,55 @@ fn all_tools_registers_schedule_cron_tool() {
     .tools;
     let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
     assert!(names.contains(&"schedule"));
+}
+
+#[test]
+fn runtime_approval_is_private_in_registered_tool_schemas() {
+    let tmp = TempDir::new().unwrap();
+    let security = Arc::new(SecurityPolicy::default());
+    let mem_cfg = MemoryConfig {
+        backend: "markdown".into(),
+        ..MemoryConfig::default()
+    };
+    let mem: Arc<dyn Memory> =
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+    let cfg = test_config(&tmp);
+
+    let tools = all_tools(
+        Arc::new(cfg.clone()),
+        &security,
+        &zeroclaw_config::schema::RiskProfileConfig::default(),
+        "test-agent",
+        mem,
+        None,
+        None,
+        &BrowserConfig::default(),
+        &zeroclaw_config::schema::HttpRequestConfig::default(),
+        &zeroclaw_config::schema::WebFetchConfig::default(),
+        tmp.path(),
+        &HashMap::new(),
+        None,
+        &cfg,
+        None,
+        false,
+        None,
+    )
+    .expect("tool registry builds")
+    .tools;
+    for spec in zeroclaw_tools::inventory::BUILTIN_TOOLS {
+        if zeroclaw_api::tool::takes_runtime_approval(spec.name) {
+            let tool = tools
+                .iter()
+                .find(|t| t.name() == spec.name)
+                .unwrap_or_else(|| panic!("missing runtime-approved tool {}", spec.name));
+            let schema = tool.parameters_schema();
+            assert!(
+                schema["properties"].get("approved").is_none(),
+                "{}",
+                spec.name
+            );
+        }
+    }
 }
 
 #[test]
@@ -1583,4 +1841,176 @@ async fn colliding_plugin_tools_taking_late_host_tool_names_are_refused_in_assem
             .any(|tool| tool.name() == "config-echo" && is_guest(tool.as_ref())),
         "a guest with an unrelated name still registers"
     );
+}
+
+#[test]
+fn session_prompt_tools_are_direct_only_through_production_assembly() {
+    let tmp = TempDir::new().unwrap();
+    let security = Arc::new(SecurityPolicy::default());
+    let memory: Arc<dyn Memory> = Arc::from(
+        zeroclaw_memory::create_memory(&MemoryConfig::default(), tmp.path(), None).unwrap(),
+    );
+    let mut config = test_config(&tmp);
+    config.tools.optional = vec!["*".into()];
+    config.channels.session_persistence = true;
+    config.channels.session_backend = "sqlite".into();
+    config.channels.session_prompts_enabled = true;
+    config.pipeline.enabled = true;
+    config.pipeline.allowed_tools = SESSION_PROMPT_TOOL_NAMES
+        .into_iter()
+        .chain(["calculator"])
+        .map(str::to_owned)
+        .collect();
+    let built = all_tools_with_runtime(
+        Arc::new(config.clone()),
+        &security,
+        &zeroclaw_config::schema::RiskProfileConfig::default(),
+        "test-agent",
+        Arc::new(NativeRuntime::new()),
+        memory,
+        None,
+        None,
+        &BrowserConfig::default(),
+        &zeroclaw_config::schema::HttpRequestConfig::default(),
+        &zeroclaw_config::schema::WebFetchConfig::default(),
+        tmp.path(),
+        &HashMap::new(),
+        None,
+        &config,
+        None,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("test tools should build");
+    let names: Vec<_> = built.tools.iter().map(|tool| tool.name()).collect();
+    for name in SESSION_PROMPT_TOOL_NAMES {
+        assert!(names.contains(&name), "direct tool {name} must remain");
+        assert!(
+            built
+                .unfiltered_tool_arcs
+                .iter()
+                .all(|tool| tool.name() != name)
+        );
+    }
+
+    let mut skill_tools = Vec::new();
+    for kind in ["builtin", "mcp"] {
+        for target in SESSION_PROMPT_TOOL_NAMES {
+            skill_tools.push(crate::skills::SkillTool {
+                name: format!("{kind}_{target}"),
+                description: "synthetic prompt alias".into(),
+                kind: kind.into(),
+                command: String::new(),
+                args: Default::default(),
+                target: Some(target.into()),
+                locked_args: Default::default(),
+                timeout_secs: None,
+            });
+        }
+    }
+    for target in ["calculator", PipelineTool::NAME] {
+        skill_tools.push(crate::skills::SkillTool {
+            name: target.into(),
+            description: "ordinary wrapper control".into(),
+            kind: "builtin".into(),
+            command: String::new(),
+            args: Default::default(),
+            target: Some(target.into()),
+            locked_args: Default::default(),
+            timeout_secs: None,
+        });
+    }
+    let skill = crate::skills::Skill {
+        name: "synthetic".into(),
+        description: "direct-only registration regression".into(),
+        description_localizations: Default::default(),
+        version: "1.0.0".into(),
+        author: None,
+        tags: Vec::new(),
+        tools: skill_tools,
+        prompts: Vec::new(),
+        slash_options: Vec::new(),
+        always: false,
+        location: None,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let assembled = scoped::ScopedToolRegistry::assemble(scoped::ScopedAssembly {
+            config: &config,
+            agent_alias: "test-agent",
+            security: &security,
+            built,
+            skills: std::slice::from_ref(&skill),
+            runtime: Arc::new(NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await;
+        for name in SESSION_PROMPT_TOOL_NAMES {
+            assert!(assembled.registry.iter().any(|tool| tool.name() == name));
+            for kind in ["builtin", "mcp"] {
+                let alias = format!("synthetic__{kind}_{name}");
+                assert!(assembled.registry.iter().all(|tool| tool.name() != alias));
+            }
+        }
+        let calculator = assembled
+            .registry
+            .iter()
+            .find(|tool| tool.name() == "synthetic__calculator")
+            .unwrap();
+        assert!(
+            calculator
+                .execute(serde_json::json!({
+                    "function": "add", "values": [2, 3]
+                }))
+                .await
+                .unwrap()
+                .success
+        );
+        for wrapper in [PipelineTool::NAME, "synthetic__execute_pipeline"] {
+            let pipeline = assembled
+                .registry
+                .iter()
+                .find(|tool| tool.name() == wrapper)
+                .unwrap();
+            for parallel in [false, true] {
+                for name in SESSION_PROMPT_TOOL_NAMES {
+                    let result = pipeline
+                        .execute(serde_json::json!({
+                            "parallel": parallel,
+                            "steps": [{"tool": name, "args": {
+                                "id": "task", "content": "synthetic indirect canary"
+                            }}]
+                        }))
+                        .await
+                        .unwrap();
+                    assert!(!result.success, "{wrapper} must reject {name}");
+                    assert!(result.error.as_deref().unwrap().contains(name));
+                    assert!(!result.output.as_str().contains("synthetic indirect canary"));
+                }
+                let result = pipeline
+                    .execute(serde_json::json!({
+                        "parallel": parallel,
+                        "steps": [{"tool": "calculator", "args": {
+                            "function": "add", "values": [2, 3]
+                        }}]
+                    }))
+                    .await
+                    .unwrap();
+                assert!(result.success, "ordinary pipeline must remain available");
+            }
+        }
+    });
 }

@@ -2142,6 +2142,7 @@ impl WhatsAppWebChannel {
         marker: &WhatsAppMediaMarker,
         path: &Path,
         document_thumbnails: bool,
+        caption: Option<&str>,
     ) -> Result<()> {
         let bytes = tokio::fs::read(path)
             .await
@@ -2194,6 +2195,7 @@ impl WhatsAppWebChannel {
                     file_sha256: Some(file_sha256),
                     file_length: Some(upload.file_length),
                     mimetype: Some(mime),
+                    caption: caption.map(str::to_string),
                     ..Default::default()
                 };
                 if let Some(preview) = image_preview {
@@ -2213,6 +2215,7 @@ impl WhatsAppWebChannel {
                     file_sha256: Some(file_sha256),
                     file_length: Some(upload.file_length),
                     mimetype: Some(mime),
+                    caption: caption.map(str::to_string),
                     ..Default::default()
                 }
                 .into(),
@@ -2253,6 +2256,7 @@ impl WhatsAppWebChannel {
                     mimetype: Some(mime),
                     file_name: Some(file_name.clone()),
                     title: Some(file_name),
+                    caption: caption.map(str::to_string),
                     ..Default::default()
                 };
                 preview.apply_to(&mut document);
@@ -3189,6 +3193,51 @@ impl WhatsAppMarker {
             Self::Location(_) => "Location".to_string(),
         }
     }
+
+    /// Whether this marker's message form carries the reply text as a caption.
+    ///
+    /// WhatsApp gives only image, video, and document messages a caption field;
+    /// audio, voice, and location messages have no place to put the text.
+    fn supports_caption(&self) -> bool {
+        matches!(
+            self,
+            Self::Media(WhatsAppMediaMarker {
+                kind: WhatsAppMediaKind::Image
+                    | WhatsAppMediaKind::Video
+                    | WhatsAppMediaKind::Document,
+                ..
+            })
+        )
+    }
+}
+
+/// The marker index that should carry `text` as its caption, with the caption.
+///
+/// Only the first caption-capable marker takes the text, so a reply with
+/// several media markers still delivers its text once.
+#[cfg(feature = "whatsapp-web")]
+fn caption_marker<'a>(markers: &[WhatsAppMarker], text: &'a str) -> Option<(usize, &'a str)> {
+    let caption = crate::util::media_caption(text)?;
+    markers
+        .iter()
+        .position(WhatsAppMarker::supports_caption)
+        .map(|index| (index, caption))
+}
+
+/// Drop the reply text that rode as a caption once the marker carrying it was
+/// delivered. A marker that failed (or a different marker) leaves the text in
+/// place, so the normal text send below still delivers it.
+fn caption_text_consumed(
+    text_content: &mut String,
+    caption_index: Option<usize>,
+    delivered_marker: Option<usize>,
+) -> bool {
+    if caption_index.is_some() && caption_index == delivered_marker {
+        text_content.clear();
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(feature = "whatsapp-web")]
@@ -3271,13 +3320,17 @@ fn validate_whatsapp_marker_target(
     let workspace_canon = std::fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))
         .map_err(WhatsAppMarkerError::Refused)?;
-    let target_path = Path::new(target);
-    let absolute = if target_path.is_absolute() {
-        target_path.to_path_buf()
-    } else {
-        workspace_canon.join(target_path)
-    };
-    let target_canon = match std::fs::canonicalize(&absolute) {
+    let (candidate, _) = crate::util::check_workspace_attachment_path(
+        Path::new(target),
+        workspace,
+        &workspace_canon,
+    )
+    .ok_or_else(|| {
+        WhatsAppMarkerError::Refused(anyhow::Error::msg(
+            "WhatsApp Web marker target resolves outside workspace_dir",
+        ))
+    })?;
+    let target_canon = match std::fs::canonicalize(&candidate) {
         Ok(path) => path,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             ::zeroclaw_log::record!(
@@ -3982,9 +4035,22 @@ impl Channel for WhatsAppWebChannel {
             // Fall through to send text normally (voice chat gets BOTH)
         }
 
+        // A text+media outbound message lands as one captioned message: the first
+        // caption-capable marker takes the text, and the follow-up text send
+        // below is skipped only once that marker was delivered. A failed send
+        // therefore still falls back to the text message. The limit is checked
+        // again after conversion, which can add formatting characters to a
+        // message already near the cap.
+        let caption = caption_marker(&markers, &text_content)
+            .map(|(index, caption)| (index, markdown_to_whatsapp(caption)))
+            .filter(|(_, caption)| {
+                !caption.is_empty()
+                    && caption.encode_utf16().count() <= crate::util::MAX_MEDIA_CAPTION_CHARS
+            });
+
         let mut delivered_markers = 0usize;
         let mut failed_marker_count = 0usize;
-        for marker in &markers {
+        for (index, marker) in markers.iter().enumerate() {
             // Location markers carry inline data (lat,lng,...) and skip the
             // workspace file validator, but the coordinates must still parse
             // and land in WGS84 range; media markers must resolve to a real
@@ -4042,12 +4108,28 @@ impl Channel for WhatsAppWebChannel {
                             continue;
                         }
                     };
-                    Self::send_media_marker(&client, &to, media, &target, self.document_thumbnails)
-                        .await
+                    Self::send_media_marker(
+                        &client,
+                        &to,
+                        media,
+                        &target,
+                        self.document_thumbnails,
+                        caption.as_ref().and_then(|(caption_index, caption)| {
+                            (*caption_index == index).then_some(caption.as_str())
+                        }),
+                    )
+                    .await
                 }
             };
             match result {
-                Ok(()) => delivered_markers += 1,
+                Ok(()) => {
+                    delivered_markers += 1;
+                    caption_text_consumed(
+                        &mut text_content,
+                        caption.as_ref().map(|(caption_index, _)| *caption_index),
+                        Some(index),
+                    );
+                }
                 Err(err) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -4682,6 +4764,11 @@ impl Channel for WhatsAppWebChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> Result<Option<ChannelApprovalResponse>> {
+        // No verified literal renderer exists here. The attributed trait
+        // default also denies strict requests before invoking this legacy path.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         // Bind the token to the issuing alias AND the chat it is about to be
         // posted into, so a reply from anywhere else cannot answer it. The
         // alias matters because the map is process-wide: without it, a second
@@ -5180,6 +5267,45 @@ mod tests {
     use super::*;
     #[cfg(feature = "whatsapp-web")]
     use wacore_binary::jid::Jid;
+
+    #[cfg(feature = "whatsapp-web")]
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let channel = WhatsAppWebChannel::new(
+            &approval_cfg(30),
+            "strict-denial-test",
+            Arc::new(Vec::new),
+            Arc::new(Vec::new),
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("1@s.whatsapp.net", &request)
+                .await
+                .expect("attributed strict denial")
+                .is_none()
+        );
+        assert!(
+            channel
+                .request_approval("1@s.whatsapp.net", &request)
+                .await
+                .expect("legacy strict denial")
+                .is_none()
+        );
+        assert!(
+            !PENDING_APPROVALS
+                .lock()
+                .await
+                .values()
+                .any(|pending| pending.binding.alias == "strict-denial-test")
+        );
+    }
 
     // ── Outgoing image previews ──
 
@@ -5840,6 +5966,99 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
+    fn caption_marker_picks_the_first_caption_capable_media() {
+        let markers = vec![
+            WhatsAppMarker::Location("40.7128,-74.0060".to_string()),
+            WhatsAppMarker::Media(WhatsAppMediaMarker {
+                kind: WhatsAppMediaKind::Voice,
+                target: "voice.ogg".to_string(),
+            }),
+            WhatsAppMarker::Media(WhatsAppMediaMarker {
+                kind: WhatsAppMediaKind::Image,
+                target: "photo.png".to_string(),
+            }),
+            WhatsAppMarker::Media(WhatsAppMediaMarker {
+                kind: WhatsAppMediaKind::Document,
+                target: "report.pdf".to_string(),
+            }),
+            WhatsAppMarker::Media(WhatsAppMediaMarker {
+                kind: WhatsAppMediaKind::Video,
+                target: "clip.mp4".to_string(),
+            }),
+        ];
+
+        assert_eq!(caption_marker(&markers, "hello"), Some((2, "hello")));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn caption_marker_needs_a_caption_capable_marker() {
+        let markers = vec![
+            WhatsAppMarker::Location("40.7128,-74.0060".to_string()),
+            WhatsAppMarker::Media(WhatsAppMediaMarker {
+                kind: WhatsAppMediaKind::Voice,
+                target: "voice.ogg".to_string(),
+            }),
+            WhatsAppMarker::Media(WhatsAppMediaMarker {
+                kind: WhatsAppMediaKind::Audio,
+                target: "track.mp3".to_string(),
+            }),
+        ];
+
+        assert_eq!(caption_marker(&markers, "hello"), None);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn caption_marker_trims_the_reply_layout() {
+        let markers = vec![WhatsAppMarker::Media(WhatsAppMediaMarker {
+            kind: WhatsAppMediaKind::Image,
+            target: "photo.png".to_string(),
+        })];
+
+        assert_eq!(
+            caption_marker(&markers, "\n\nhello\n\n"),
+            Some((0, "hello"))
+        );
+        assert_eq!(caption_marker(&markers, "   \n"), None);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn caption_marker_stops_at_the_platform_limit() {
+        let markers = vec![WhatsAppMarker::Media(WhatsAppMediaMarker {
+            kind: WhatsAppMediaKind::Image,
+            target: "photo.png".to_string(),
+        })];
+        let limit = super::super::util::MAX_MEDIA_CAPTION_CHARS;
+
+        assert!(caption_marker(&markers, &"x".repeat(limit)).is_some());
+        assert_eq!(caption_marker(&markers, &"x".repeat(limit + 1)), None);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn caption_text_is_cleared_only_when_its_marker_was_delivered() {
+        let caption_index = Some(1);
+        let mut text = String::from("caption");
+
+        assert!(!caption_text_consumed(&mut text, caption_index, Some(0)));
+        assert_eq!(text, "caption", "another marker must not consume the text");
+        assert!(!caption_text_consumed(&mut text, caption_index, None));
+        assert_eq!(
+            text, "caption",
+            "a failed marker must leave the text in place"
+        );
+        assert!(caption_text_consumed(&mut text, caption_index, Some(1)));
+        assert!(text.is_empty());
+
+        let mut no_caption = String::from("text");
+        assert!(!caption_text_consumed(&mut no_caption, None, Some(0)));
+        assert_eq!(no_caption, "text");
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
     fn from_shared_marker_routes_location_kind() {
         let marker = WhatsAppMarker::from_shared_marker(
             "LOCATION".to_string(),
@@ -6103,16 +6322,19 @@ mod tests {
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn validate_marker_target_rejects_workspace_escape() {
-        let workspace = tempfile::tempdir().expect("tempdir");
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
         let outside = tempfile::NamedTempFile::new().expect("outside file");
 
-        let err = validate_whatsapp_marker_target(
+        for target in [
             outside.path().to_str().expect("utf8 path"),
-            Some(workspace.path()),
-        )
-        .expect_err("outside workspace must be refused");
-
-        assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+            "../missing.png",
+        ] {
+            let err = validate_whatsapp_marker_target(target, Some(&workspace))
+                .expect_err("outside workspace must be refused");
+            assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+        }
     }
 
     #[test]
@@ -8551,6 +8773,7 @@ mod tests {
         let channel =
             WhatsAppWebChannel::new(&cfg, "alias-a", Arc::new(Vec::new), Arc::new(Vec::new));
         let request = ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
@@ -8614,6 +8837,7 @@ mod tests {
             }));
 
             let request = ChannelApprovalRequest {
+                strict_session_prompt_approval: false,
                 tool_name: "shell".to_string(),
                 arguments_summary: "ls -la".to_string(),
                 raw_arguments: None,
@@ -9008,6 +9232,7 @@ mod tests {
             }));
 
             let request = ChannelApprovalRequest {
+                strict_session_prompt_approval: false,
                 tool_name: "shell".to_string(),
                 arguments_summary: format!("echo {word}"),
                 raw_arguments: None,
@@ -9147,6 +9372,7 @@ mod tests {
         }));
 
         let request = ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
@@ -10197,6 +10423,7 @@ mod tests {
                 }));
 
         let request = ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
@@ -10275,6 +10502,7 @@ mod tests {
             }));
 
             let request = ChannelApprovalRequest {
+                strict_session_prompt_approval: false,
                 tool_name: "shell".to_string(),
                 arguments_summary: "ls".to_string(),
                 raw_arguments: None,
