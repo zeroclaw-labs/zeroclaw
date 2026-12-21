@@ -22636,6 +22636,7 @@ pub struct EstopConfig {
     pub enabled: bool,
 
     /// File where the daemon records the stop state so a restart can recover it.
+    /// Its directory must already exist: the daemon does not create it.
     /// Read once when the process starts; it is not the live authority.
     #[serde(default = "default_estop_state_file")]
     pub state_file: String,

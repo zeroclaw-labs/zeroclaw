@@ -702,11 +702,18 @@ fn persist(state_path: &Path, state: &EstopState) -> Result<()> {
 /// `Ok(Some(message))`: by then the file already holds the new state, so the
 /// caller can tell "not written" from "written, not yet known to survive a
 /// crash". `Err` always means the file was not replaced.
+///
+/// The directory that holds the state file must already exist. It is not
+/// created here: only the directory that holds the file is synced, so the
+/// entry of a directory created by this write could still be lost in a crash
+/// after the write was reported durable, and a start with no state file
+/// starts with nothing engaged.
 fn persist_replacing(state_path: &Path, state: &EstopState) -> Result<Option<String>> {
-    let parent = state_path.parent();
+    let parent = state_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
     if let Some(parent) = parent {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create estop state dir {}", parent.display()))?;
+        ensure_state_dir_exists(parent)?;
     }
 
     let body = serde_json::to_string_pretty(state).context("Failed to serialize estop state")?;
@@ -761,6 +768,21 @@ fn persist_replacing(state_path: &Path, state: &EstopState) -> Result<Option<Str
     }
 
     Ok(None)
+}
+
+/// Refuse to write into a directory that does not exist: see
+/// [`persist_replacing`].
+fn ensure_state_dir_exists(dir: &Path) -> Result<()> {
+    match fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => anyhow::bail!("estop state dir {} is not a directory", dir.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+            "estop state dir {} does not exist; create it so the stop can be recorded durably",
+            dir.display()
+        ),
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to inspect estop state dir {}", dir.display())),
+    }
 }
 
 /// A scope list that the requested level does not take.
@@ -1463,6 +1485,56 @@ mod tests {
             authority.check_tool("shell").is_err(),
             "engage is live in memory even when it could not be persisted"
         );
+    }
+
+    /// The state file's directory does not exist: the write does not create
+    /// it, because the new directory's own entry is not synced and could be
+    /// lost in a crash after the stop was reported durable. The stop is live
+    /// and reported not durable; once the directory exists, the next engage
+    /// is recorded durably and a restart recovers it.
+    #[test]
+    fn an_engage_into_a_missing_state_dir_is_live_and_not_durable() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("missing");
+        let state_path = state_dir.join("estop-state.json");
+        let cfg = estop_config(&state_path);
+        let authority = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+
+        let snapshot = authority.engage(EstopLevel::KillAll).unwrap();
+        assert!(snapshot.state.kill_all);
+        assert!(!snapshot.durable);
+        let error = snapshot.persist_error.expect("the reason is reported");
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(authority.check_tool("shell").is_err());
+        assert!(!state_dir.exists(), "the directory is not created");
+
+        fs::create_dir(&state_dir).unwrap();
+        let saved = authority
+            .engage(EstopLevel::ToolFreeze(vec!["shell".into()]))
+            .unwrap();
+        assert!(saved.durable, "{:?}", saved.persist_error);
+        let restarted = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        assert!(restarted.status().state.kill_all);
+    }
+
+    /// A resume whose state file directory is gone is refused, the stop
+    /// stays in place, and the directory is not created again.
+    #[test]
+    fn a_resume_into_a_missing_state_dir_is_refused() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let state_path = state_dir.join("estop-state.json");
+        let cfg = estop_config(&state_path);
+        let authority = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        let engaged = authority.engage(EstopLevel::KillAll).unwrap();
+        assert!(engaged.durable, "{:?}", engaged.persist_error);
+
+        fs::remove_dir_all(&state_dir).unwrap();
+        assert!(authority.resume(ResumeSelector::KillAll, None).is_err());
+        assert!(authority.check_tool("shell").is_err());
+        assert_eq!(authority.status().revision, engaged.revision);
+        assert!(!state_dir.exists(), "the directory is not created");
     }
 
     #[test]
