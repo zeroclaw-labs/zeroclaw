@@ -27821,16 +27821,18 @@ impl Config {
                     );
                 }
             }
-            // `deny_all_tools` is the explicit deny-all gate; `allowed_tools = []`
-            // stays legacy-unrestricted. Combining the flag with a non-empty
-            // allowlist is contradictory — reject it instead of silently
-            // preferring one side.
             if !(1..=MAX_APPROVAL_PREVIEW_CHARS).contains(&profile.approval_preview_chars) {
-                anyhow::bail!(
+                validation_bail!(
+                    InvalidFormat,
+                    format!("risk_profiles.{profile_alias}.approval_preview_chars"),
                     "risk_profiles.{profile_alias}.approval_preview_chars must be between 1 and {MAX_APPROVAL_PREVIEW_CHARS}, got {}",
                     profile.approval_preview_chars
                 );
             }
+            // `deny_all_tools` is the explicit deny-all gate; `allowed_tools = []`
+            // stays legacy-unrestricted. Combining the flag with a non-empty
+            // allowlist is contradictory — reject it instead of silently
+            // preferring one side.
             if profile.deny_all_tools && !profile.allowed_tools.is_empty() {
                 validation_bail!(
                     InvalidFormat,

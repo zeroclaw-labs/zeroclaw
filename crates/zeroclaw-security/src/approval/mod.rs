@@ -458,10 +458,12 @@ fn read_approval_line_from<R: BufRead>(mut reader: R) -> io::Result<String> {
 }
 
 pub fn summarize_args(args: &serde_json::Value) -> String {
-    summarize_args_with_limit(
-        args,
-        zeroclaw_config::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
-    )
+    let limit = if args.is_object() {
+        zeroclaw_config::schema::DEFAULT_APPROVAL_PREVIEW_CHARS
+    } else {
+        120
+    };
+    summarize_args_with_limit(args, limit)
 }
 
 fn summarize_args_with_limit(args: &serde_json::Value, max_chars: usize) -> String {
@@ -507,7 +509,7 @@ fn summarize_args_with_limit(args: &serde_json::Value, max_chars: usize) -> Stri
         }
         other => {
             let s = other.to_string();
-            truncate_for_summary(&s, max_chars.max(120))
+            truncate_for_summary(&s, max_chars)
         }
     }
 }
@@ -918,6 +920,18 @@ mod tests {
         let args = serde_json::json!("just a string");
         let summary = summarize_args(&args);
         assert!(summary.contains("just a string"));
+    }
+
+    #[test]
+    fn short_preview_limit_applies_to_non_object_arguments() {
+        let profile = RiskProfileConfig {
+            approval_preview_chars: 4,
+            ..RiskProfileConfig::default()
+        };
+        let mgr = ApprovalManager::for_non_interactive(&profile);
+        let args = serde_json::json!([12345]);
+        assert_eq!(mgr.preview_args(&args), "[123…");
+        assert_eq!(summarize_args(&args), "[12345]");
     }
 
     #[test]
