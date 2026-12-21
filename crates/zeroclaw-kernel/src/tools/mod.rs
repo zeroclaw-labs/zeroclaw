@@ -28,6 +28,7 @@ pub mod shell_env;
 pub use zeroclaw_infra::shell_output;
 pub mod spawn_subagent;
 mod subprocess_memory;
+mod task_ssh_sandbox;
 pub mod todo_write;
 pub(crate) mod undeclared_arguments;
 pub use zeroclaw_tools::verifiable_intent_tool as verifiable_intent;
@@ -195,6 +196,41 @@ pub type PerToolChannelHandle =
 /// handle: trusted later writers must apply the context relevant to their own
 /// additions. It is not a continuously filtered view or a native-origin proof.
 pub type DelegateParentToolsHandle = Arc<RwLock<Vec<Arc<dyn Tool>>>>;
+
+/// Clone the authoritative config for a delegated agent, removing MCP servers
+/// that opted out of delegate inheritance before any tool assembly occurs.
+pub(crate) fn config_for_delegated_agent(config: &Config) -> Config {
+    let mut delegated = config.clone();
+    delegated
+        .mcp
+        .servers
+        .retain(|server| !server.deny_delegate_inheritance);
+    delegated
+}
+
+/// Whether `tool_name` is an MCP callable owned by `server_name`.
+///
+/// The connected registry is authoritative when it knows the callable. Its
+/// owner index distinguishes a `read` tool on `team__ordinary` from an
+/// `ordinary__read` tool on `team`, even though both produce the same callable
+/// spelling. Prefix matching is a fail-closed fallback for names absent from
+/// the registry, such as a same-name source tool that a delegated registry has
+/// not admitted.
+pub(crate) fn mcp_tool_name_belongs_to_server(
+    tool_name: &str,
+    server_name: &str,
+    registry: Option<&McpRegistry>,
+) -> bool {
+    if let Some(is_from_server) =
+        registry.and_then(|registry| registry.tool_is_from_server(tool_name, server_name))
+    {
+        return is_from_server;
+    }
+    tool_name
+        .strip_prefix(server_name)
+        .and_then(|suffix| suffix.strip_prefix(zeroclaw_tools::mcp_client::MCP_TOOL_NAME_SEPARATOR))
+        .is_some()
+}
 
 /// Thin wrapper that makes an `Arc<dyn Tool>` usable as `Box<dyn Tool>`.
 pub struct ArcToolRef(pub Arc<dyn Tool>);
@@ -1712,6 +1748,7 @@ fn runtime_shell_assembly(
         Some(&security.workspace_dir),
         &sandbox_extra_roots,
     );
+    let sandbox: Arc<dyn Sandbox> = Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox));
     let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
     RuntimeShellAssembly {
         shell_tool,
@@ -2605,11 +2642,10 @@ fn all_tools_with_runtime_on_thread(
         // that created the task. Daemon restart (process exit) naturally
         // clears it (orphaned routes are stale after a restart).
         let a2a_route_cache = zeroclaw_tools::a2a_client::shared_a2a_route_cache();
-        match A2aHttpClient::new(
+        match zeroclaw_tools::a2a_client::build_a2a_client(
             live,
             root_config.a2a.client.request_timeout_secs,
             a2a_zeroclaw_dir,
-            root_config.secrets.encrypt,
             a2a_route_cache,
         ) {
             Ok(client) => {
@@ -3958,7 +3994,42 @@ mod tests {
 
     use super::*;
     use tempfile::TempDir;
-    use zeroclaw_config::schema::{BrowserConfig, Config, FileDownloadConfig, MemoryConfig};
+    use zeroclaw_config::schema::{
+        BrowserConfig, Config, FileDownloadConfig, McpServerConfig, MemoryConfig,
+    };
+
+    #[test]
+    fn delegated_config_removes_only_withheld_mcp_servers() {
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            McpServerConfig {
+                name: "authority".into(),
+                deny_delegate_inheritance: true,
+                ..McpServerConfig::default()
+            },
+            McpServerConfig {
+                name: "ordinary".into(),
+                ..McpServerConfig::default()
+            },
+        ];
+
+        let delegated = config_for_delegated_agent(&config);
+
+        assert_eq!(
+            config.mcp.servers.len(),
+            2,
+            "the source config is unchanged"
+        );
+        assert_eq!(
+            delegated
+                .mcp
+                .servers
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ordinary"]
+        );
+    }
 
     #[test]
     fn git_write_boundary_rejects_docker_runtime_writes() {
