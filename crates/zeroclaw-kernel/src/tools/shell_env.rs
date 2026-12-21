@@ -9,7 +9,16 @@ pub type ForwardedEnvironment = std::sync::Arc<std::collections::HashMap<String,
 /// Only functional variables are included — never API keys or secrets.
 #[cfg(not(target_os = "windows"))]
 pub const SAFE_SHELL_ENV_VARS: &[&str] = &[
-    "PATH", "HOME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "USER", "SHELL", "TMPDIR",
+    "PATH",
+    "HOME",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "USER",
+    "SHELL",
+    "TMPDIR",
+    "ZEROCLAW_CONFIG_DIR",
 ];
 
 /// Windows allowlist kept as a named slice so every platform's tests can assert
@@ -38,6 +47,7 @@ pub(crate) const WINDOWS_SAFE_SHELL_ENV_VARS: &[&str] = &[
     "TERM",
     "LANG",
     "USERNAME",
+    "ZEROCLAW_CONFIG_DIR",
 ];
 
 /// Windows variables needed for cmd.exe, PowerShell module discovery, and program resolution.

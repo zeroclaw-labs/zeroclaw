@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroclaw_api::agent::TurnEvent;
+use zeroclaw_api::model_provider::StreamError;
 use zeroclaw_api::model_provider::StreamEvent;
 use zeroclaw_config::schema::StreamReasoningMode;
 #[cfg(test)]
@@ -24,6 +25,18 @@ pub(crate) struct StreamProviderFailure {
     source: zeroclaw_api::model_provider::StreamError,
     usage: Option<zeroclaw_providers::traits::TokenUsage>,
     replay_safe: bool,
+}
+
+pub(crate) fn safe_incomplete_text(
+    text: &str,
+    guard_tools: Option<&[crate::tools::ToolSpec]>,
+) -> Option<String> {
+    let plain = StreamThinkTagStripper::default().push(text);
+    let response = StreamTerminalMarkerStripper::new().push(&plain);
+    // Never flush ambiguous fragments from a response without a valid end.
+    let released = StreamTextGuard::new(guard_tools).push(&response)?;
+    let cleaned = super::redact::scrub_credentials(&crate::security::scrub(&released));
+    (!cleaned.trim().is_empty()).then_some(cleaned)
 }
 
 impl StreamProviderFailure {
@@ -96,6 +109,7 @@ pub(crate) async fn consume_provider_streaming_response(
         ChatRequest {
             messages,
             tools: request_tools,
+            thinking_level: zeroclaw_api::current_native_thinking_level(),
             thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
                 .try_with(Clone::clone)
                 .ok()
@@ -144,7 +158,11 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     let mut delta_sender = on_delta;
     let mut think_stripper = StreamThinkTagStripper::default();
     let mut marker_stripper = StreamTerminalMarkerStripper::new();
-    let mut text_guard = StreamTextGuard::new(guard_tools);
+    let mut text_guard = if strict_tool_parsing {
+        StreamTextGuard::for_strict_text()
+    } else {
+        StreamTextGuard::new(guard_tools)
+    };
     // Correlates PreExecutedToolCall events with their later results so both
     // TurnEvents share a stable id (FIFO per tool name).
     let mut pre_executed_ids: std::collections::HashMap<
@@ -158,6 +176,8 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     let mut visible_event_output = false;
     let mut replay_blocking_activity = false;
     let mut forwarded_text = String::new();
+    let mut delivered_chunk_len = 0;
+    let mut delivered_draft = false;
 
     macro_rules! forward_visible {
         ($text:expr, $count_visible:tt) => {{
@@ -176,16 +196,22 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
                 if let Some(tx) = event_tx {
                     outcome.forwarded_live_deltas = true;
                     forward_visible!(@count $count_visible, visible);
-                    let _ = tx
+                    if tx
                         .send(TurnEvent::Chunk {
                             delta: visible.clone(),
                         })
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        forward_visible!(@delivered $count_visible);
+                    }
                 }
                 if let Some(tx) = delta_sender {
                     outcome.forwarded_live_deltas = true;
                     if tx.send(StreamDelta::Text(visible)).await.is_err() {
                         delta_sender = None;
+                    } else {
+                        forward_visible!(@draft $count_visible);
                     }
                 }
             }
@@ -195,6 +221,10 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
             forwarded_text.push_str(&$visible);
         }};
         (@count false, $visible:ident) => {{}};
+        (@delivered true) => {{ delivered_chunk_len = forwarded_text.len(); }};
+        (@delivered false) => {{}};
+        (@draft true) => {{ delivered_draft = true; }};
+        (@draft false) => {{}};
     }
 
     loop {
@@ -225,6 +255,54 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
 
         let event = match event_result {
             Ok(event) => event,
+            Err(StreamError::AnthropicIncomplete(incomplete)) => {
+                let usage = incomplete.output_limit_usage().cloned();
+                let recovery_eligible = incomplete.recovery_eligible;
+                let err = StreamError::AnthropicIncomplete(incomplete);
+                if delivered_chunk_len != 0 {
+                    forwarded_text.truncate(delivered_chunk_len);
+                    let delivered = forwarded_text.as_str();
+                    // A fresh protocol guard can withhold text the live stream already sent.
+                    let partial_text = if delivered.trim().is_empty() {
+                        String::new()
+                    } else {
+                        super::redact::scrub_credentials(&crate::security::scrub(delivered))
+                    };
+                    let message = err.to_string();
+                    let cause = zeroclaw_providers::ReliableProviderTerminalFailure::from_error(
+                        &anyhow::Error::msg(message.clone()),
+                    )
+                    .with_terminal_cause(anyhow::Error::new(err));
+                    return Err(StreamInterruptedAfterOutput {
+                        partial_text,
+                        usage,
+                        message,
+                        cause,
+                    }
+                    .into());
+                }
+                let released_text = !outcome.response_text.trim().is_empty();
+                // Resolve pending normalizer bytes only for replay. They
+                // were not delivered and must not enter the preview or history.
+                let had_text = released_text || {
+                    let trailing = marker_stripper.push(&think_stripper.finish());
+                    !trailing.trim().is_empty() || !marker_stripper.finish().trim().is_empty()
+                };
+                let replay_safe =
+                    recovery_eligible && !replay_blocking_activity && !delivered_draft && !had_text;
+                let preview = (!delivered_draft && released_text)
+                    .then(|| safe_incomplete_text(&outcome.response_text, guard_tools))
+                    .flatten();
+                let error = anyhow::Error::new(StreamProviderFailure {
+                    source: err,
+                    usage,
+                    replay_safe,
+                });
+                return Err(match preview {
+                    Some(text) => error.context(super::outcome::NativeIncompletePreview(text)),
+                    None => error,
+                });
+            }
             Err(err) => {
                 if policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
                     && super::tool_specs::exceeds_single_tool_round(
@@ -403,11 +481,6 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
                 // Append the stripped text to response_text (single accumulation path)
                 outcome.response_text.push_str(&stripped);
 
-                if strict_tool_parsing {
-                    forward_visible!(stripped, true);
-                    continue;
-                }
-
                 let Some(forward_text) = text_guard.push(&stripped) else {
                     continue;
                 };
@@ -422,9 +495,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     if !trailing_delta.is_empty() {
         let trailing_stripped = marker_stripper.push(&trailing_delta);
         outcome.response_text.push_str(&trailing_stripped);
-        if strict_tool_parsing {
-            forward_visible!(trailing_stripped, false);
-        } else if let Some(forward_text) = text_guard.push(&trailing_stripped) {
+        if let Some(forward_text) = text_guard.push(&trailing_stripped) {
             forward_visible!(forward_text, false);
         }
     }
@@ -433,14 +504,12 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     let remaining = marker_stripper.finish();
     if !remaining.is_empty() {
         outcome.response_text.push_str(&remaining);
-        if strict_tool_parsing {
-            forward_visible!(remaining, false);
-        } else if let Some(forward_text) = text_guard.push(&remaining) {
+        if let Some(forward_text) = text_guard.push(&remaining) {
             forward_visible!(forward_text, false);
         }
     }
 
-    if let Some(forward_text) = text_guard.finish() {
+    if let Some(forward_text) = text_guard.finish_with_context(&outcome.response_text) {
         forward_visible!(forward_text, false);
     }
     // Final forward may null delta_sender on send failure; mark it read.

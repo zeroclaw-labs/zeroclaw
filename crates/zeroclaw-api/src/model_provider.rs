@@ -5,6 +5,47 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::sync::Arc;
 
+/// How deeply the model should reason for a given message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Max,
+}
+
+impl ThinkingLevel {
+    /// Parse a level or its existing command alias without case sensitivity.
+    pub fn from_str_insensitive(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "minimal" | "min" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" | "default" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "max" | "maximum" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    /// The canonical serialized name of this level.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 pub const MAX_BUDGET_TOKENS: u32 = 128_000;
 /// Anthropic's documented minimum for extended-thinking `budget_tokens`.
 /// Requests below this are rejected with 400 by the provider; clamping at
@@ -272,6 +313,11 @@ pub struct ChatRequest<'a> {
     /// support extended thinking should send a dedicated thinking budget
     /// in the API request and force `temperature = 1.0`.
     pub thinking: Option<NativeThinkingParams>,
+    /// An opted-in neutral reasoning level for this request, independent of
+    /// token-budget thinking. `None` preserves provider defaults and global
+    /// settings; providers without level support ignore it. Reconstructed
+    /// requests must carry the source request's value.
+    pub thinking_level: Option<ThinkingLevel>,
 }
 
 impl<'a> ChatRequest<'a> {
@@ -280,6 +326,7 @@ impl<'a> ChatRequest<'a> {
             messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         }
     }
 
@@ -348,6 +395,9 @@ impl From<Option<f64>> for CallSampling {
     }
 }
 
+/// Reserved host-envelope key carrying private session-prompt result provenance.
+pub const SESSION_PROMPT_HISTORY_RESULT_KEY: &str = "session_prompt_tool_result";
+
 /// A tool result to feed back to the LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResultMessage {
@@ -355,6 +405,16 @@ pub struct ToolResultMessage {
     pub content: String,
     #[serde(default)]
     pub tool_name: String,
+    /// Host-derived privacy provenance of the executed tool result. Preserve
+    /// this through history replay even when a hook changed the original tool
+    /// name. It grants no capability and leaves the opaque result text unchanged.
+    /// Older serialized results default to ordinary, unmarked content.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_prompt_tool_result: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A message in a multi-turn conversation, including tool interactions.
@@ -594,6 +654,71 @@ pub struct ModelRefusalError {
     pub attempted_candidate_index: Option<usize>,
 }
 
+/// Why a native Anthropic attempt could not complete a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AnthropicIncompleteReason {
+    #[error("Anthropic output limit reached before response completion")]
+    OutputLimit,
+    #[error("Anthropic stream ended with invalid terminal metadata")]
+    InvalidTerminal,
+}
+
+/// A rejected native Anthropic attempt. Usage is independent of replay permission.
+#[derive(Clone, thiserror::Error)]
+#[error("{reason}")]
+pub struct AnthropicIncompleteError {
+    pub reason: AnthropicIncompleteReason,
+    /// Measurements from this attempt, not an accepted response or a price.
+    pub usage: Option<TokenUsage>,
+    /// Whether the adapter proved that a bounded recovery may be considered.
+    /// The caller must still enforce its own delivery and candidate constraints.
+    pub recovery_eligible: bool,
+    buffered_text: Option<String>,
+}
+
+impl AnthropicIncompleteError {
+    pub fn new(
+        reason: AnthropicIncompleteReason,
+        usage: Option<TokenUsage>,
+        recovery_eligible: bool,
+        buffered_text: Option<String>,
+    ) -> Self {
+        Self {
+            reason,
+            usage,
+            recovery_eligible,
+            buffered_text,
+        }
+    }
+
+    /// Buffered native text that has not been delivered. Treat it as untrusted
+    /// content; only a delivery boundary may sanitize and present it.
+    pub fn buffered_text(&self) -> Option<&str> {
+        self.buffered_text.as_deref()
+    }
+
+    /// A confirmed cap is billable even when another request is allowed.
+    /// Counters on an untrustworthy terminal are diagnostic: they cannot
+    /// prove the provider did not reject this request without billing it.
+    pub fn output_limit_usage(&self) -> Option<&TokenUsage> {
+        if self.reason == AnthropicIncompleteReason::OutputLimit {
+            self.usage.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Debug for AnthropicIncompleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicIncompleteError")
+            .field("reason", &self.reason)
+            .field("usage", &self.usage)
+            .field("recovery_eligible", &self.recovery_eligible)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Errors that can occur during streaming.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -627,6 +752,10 @@ pub enum StreamError {
 
     #[error(transparent)]
     ModelRefusal(#[from] Box<ModelRefusalError>),
+
+    /// The native response was truncated or its terminal control was invalid.
+    #[error("{0}")]
+    AnthropicIncomplete(#[from] Box<AnthropicIncompleteError>),
 
     /// The provider already exhausted its own retry/fallback budget producing
     /// this error; consumers must not retry or fall back. Produced only when a
@@ -1831,6 +1960,7 @@ mod projected_entry_count_tests {
 
     fn result(id: &str) -> ToolResultMessage {
         ToolResultMessage {
+            session_prompt_tool_result: false,
             tool_call_id: id.into(),
             content: "out".into(),
             tool_name: "shell".into(),
@@ -1906,5 +2036,30 @@ mod thinking_display_tests {
             !json.contains("display"),
             "expected display field to be omitted, got: {json}"
         );
+    }
+}
+
+#[cfg(test)]
+mod private_result_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn old_tool_results_keep_their_wire_shape_and_private_results_round_trip() {
+        let old_wire = serde_json::json!({
+            "tool_call_id": "ordinary",
+            "tool_name": "ordinary_tool",
+            "content": "ordinary output",
+        });
+        let mut result: ToolResultMessage = serde_json::from_value(old_wire.clone()).unwrap();
+        assert!(!result.session_prompt_tool_result);
+        assert_eq!(serde_json::to_value(&result).unwrap(), old_wire);
+
+        result.session_prompt_tool_result = true;
+        let marked = serde_json::to_value(&result).unwrap();
+        assert_eq!(marked[SESSION_PROMPT_HISTORY_RESULT_KEY], true);
+        let restored: ToolResultMessage = serde_json::from_value(marked).unwrap();
+        assert!(restored.session_prompt_tool_result);
+        assert_eq!(restored.content, result.content);
+        assert_eq!(restored.tool_name, result.tool_name);
     }
 }
