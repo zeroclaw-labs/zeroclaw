@@ -467,6 +467,42 @@ struct SenderAllowlistResolution {
 }
 
 #[cfg(feature = "whatsapp-web")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscribedMediaKind {
+    Document,
+    Video,
+}
+
+#[cfg(feature = "whatsapp-web")]
+enum MediaTranscriptionOutcome {
+    /// Not eligible for transcription, or skipped before downloading
+    /// (e.g. non-audio document, transcription disabled, over duration/size limit).
+    Skipped,
+    /// Downloaded and transcribed to non-empty text.
+    Transcribed {
+        kind: TranscribedMediaKind,
+        text: String,
+    },
+    /// Downloaded, but transcription returned empty text or failed.
+    /// Carries the already-downloaded attachment so the caller does not
+    /// re-download the same payload.
+    FallbackAttachment {
+        kind: TranscribedMediaKind,
+        attachment: MediaAttachment,
+    },
+    /// Download failed; caller should not retry downloading the same media.
+    DownloadFailed { kind: TranscribedMediaKind },
+}
+
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, Clone, Copy)]
+struct MediaCollectionOptions {
+    include_audio: bool,
+    include_document: bool,
+    include_video: bool,
+}
+
+#[cfg(feature = "whatsapp-web")]
 #[derive(Clone)]
 struct WhatsAppInboundContext {
     tx: tokio::sync::mpsc::Sender<ChannelMessage>,
@@ -1090,7 +1126,7 @@ impl WhatsAppWebChannel {
         let conversation_scope = Self::group_context_scope(context.passive_group_context, is_group);
         let mut passive_context = false;
         let text_content = Self::inbound_text(msg).trim().to_string();
-        let has_text = !text_content.is_empty();
+        let has_user_text = !text_content.is_empty();
         let mut content = Self::media_fallback_content(text_content, msg);
 
         ::zeroclaw_log::record!(
@@ -1180,12 +1216,14 @@ impl WhatsAppWebChannel {
             return;
         }
 
-        let voice_text = if let Some(audio) = msg.audio_message.as_option() {
+        let base = msg.get_base_message();
+        let non_ptt_enabled = context
+            .transcription_config
+            .as_ref()
+            .is_some_and(|c| c.transcribe_non_ptt_audio);
+
+        let voice_text = if let Some(audio) = base.audio_message.as_option() {
             let is_ptt = audio.ptt == Some(true);
-            let non_ptt_enabled = context
-                .transcription_config
-                .as_ref()
-                .is_some_and(|c| c.transcribe_non_ptt_audio);
             if is_ptt || non_ptt_enabled {
                 Self::try_transcribe_voice_note(
                     client,
@@ -1206,17 +1244,54 @@ impl WhatsAppWebChannel {
             None
         };
 
+        let mut fallback_media_attachment: Option<MediaAttachment> = None;
+        let mut include_document = true;
+        let mut include_video = true;
+
         if let Some(ref vt) = voice_text {
             if let Ok(mut vs) = context.voice_chats.lock() {
                 vs.insert(reply_target.clone());
             }
             content = format!("[Voice] {vt}");
-        } else if let Ok(mut vs) = context.voice_chats.lock() {
-            vs.remove(&reply_target);
+        } else {
+            if let Ok(mut vs) = context.voice_chats.lock() {
+                vs.remove(&reply_target);
+            }
+            if !base.audio_message.is_set() && non_ptt_enabled {
+                match Self::try_transcribe_media_attachment(
+                    client,
+                    base,
+                    context.transcription_config.as_ref(),
+                    context.transcription_manager.as_deref(),
+                )
+                .await
+                {
+                    MediaTranscriptionOutcome::Skipped => {}
+                    MediaTranscriptionOutcome::Transcribed { kind, text } => {
+                        content =
+                            Self::content_with_media_transcript(&content, has_user_text, &text);
+                        match kind {
+                            TranscribedMediaKind::Document => include_document = false,
+                            TranscribedMediaKind::Video => include_video = false,
+                        }
+                    }
+                    MediaTranscriptionOutcome::FallbackAttachment { kind, attachment } => {
+                        fallback_media_attachment = Some(attachment);
+                        match kind {
+                            TranscribedMediaKind::Document => include_document = false,
+                            TranscribedMediaKind::Video => include_video = false,
+                        }
+                    }
+                    MediaTranscriptionOutcome::DownloadFailed { kind } => match kind {
+                        TranscribedMediaKind::Document => include_document = false,
+                        TranscribedMediaKind::Video => include_video = false,
+                    },
+                }
+            }
         }
         // A media-only message carries the channel's placeholder by now; a
         // caption that happens to read "[Image]" is still the sender's text.
-        let content_is_placeholder = !has_text && voice_text.is_none();
+        let content_is_placeholder = !has_user_text && voice_text.is_none();
         content = Self::media_fallback_content(content, msg);
 
         if content.is_empty() {
@@ -1249,7 +1324,21 @@ impl WhatsAppWebChannel {
         }
 
         let mut attachments = Vec::new();
-        Self::collect_media_attachments(client, msg, "", false, &mut attachments).await;
+        if let Some(attachment) = fallback_media_attachment {
+            attachments.push(attachment);
+        }
+        Self::collect_media_attachments(
+            client,
+            msg,
+            "",
+            MediaCollectionOptions {
+                include_audio: false,
+                include_document,
+                include_video,
+            },
+            &mut attachments,
+        )
+        .await;
         content = Self::persist_inbound_images(
             context,
             &sender_jid,
@@ -1262,8 +1351,18 @@ impl WhatsAppWebChannel {
         )
         .await;
         if let Some(quoted) = Self::extract_quoted_message(msg) {
-            Self::collect_media_attachments(client, quoted, "quoted-", true, &mut attachments)
-                .await;
+            Self::collect_media_attachments(
+                client,
+                quoted,
+                "quoted-",
+                MediaCollectionOptions {
+                    include_audio: true,
+                    include_document: true,
+                    include_video: true,
+                },
+                &mut attachments,
+            )
+            .await;
         }
 
         Self::send_inbound_channel_message(
@@ -1870,12 +1969,346 @@ impl WhatsAppWebChannel {
         });
     }
 
+    /// Sanitize an inbound attachment filename to a single safe path component.
+    #[cfg(feature = "whatsapp-web")]
+    fn sanitize_inbound_filename(raw: &str) -> Option<String> {
+        let base = raw.trim().rsplit(['/', '\\']).next()?.trim();
+        let cleaned: String = base.chars().filter(|ch| !ch.is_control()).collect();
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+            return None;
+        }
+        Some(cleaned.to_string())
+    }
+
+    /// Resolve a file extension from a document MIME type, consulting the
+    /// canonical transcription MIME mapping first so audio types like
+    /// `audio/x-m4a` normalize to accepted extensions (`m4a`).
+    #[cfg(feature = "whatsapp-web")]
+    fn document_extension_for_mime(mime: &str) -> String {
+        if let Some(ext) = zeroclaw_providers::transcription::extension_for_audio_mime(mime) {
+            return ext.to_string();
+        }
+        let base_mime = mime.split(';').next().unwrap_or(mime).trim();
+        if base_mime.eq_ignore_ascii_case("application/octet-stream") {
+            return "bin".to_string();
+        }
+        Self::mime_extension(mime, "bin")
+    }
+
+    /// Resolve a safe filename and MIME type for an inbound WhatsApp document.
+    #[cfg(feature = "whatsapp-web")]
+    fn resolve_document_filename_and_mime(
+        doc: &waproto::whatsapp::message::DocumentMessage,
+        file_prefix: &str,
+    ) -> (String, String) {
+        let mime = doc
+            .mimetype
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+
+        let base_name = doc
+            .file_name
+            .as_deref()
+            .and_then(Self::sanitize_inbound_filename)
+            .or_else(|| {
+                doc.title
+                    .as_deref()
+                    .and_then(Self::sanitize_inbound_filename)
+            });
+
+        let name = match base_name {
+            Some(name) => {
+                let has_ext = name
+                    .rsplit_once('.')
+                    .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty());
+                if has_ext {
+                    name
+                } else {
+                    let ext = Self::document_extension_for_mime(&mime);
+                    if ext == "bin" {
+                        name
+                    } else {
+                        format!("{name}.{ext}")
+                    }
+                }
+            }
+            None => format!(
+                "whatsapp-document.{}",
+                Self::document_extension_for_mime(&mime)
+            ),
+        };
+
+        (format!("{file_prefix}{name}"), mime)
+    }
+
+    /// Return a transcription-ready filename when an inbound document carries
+    /// an audio or video format accepted by `zeroclaw_providers::transcription`.
+    #[cfg(feature = "whatsapp-web")]
+    fn transcribable_filename_for_document(
+        doc: &waproto::whatsapp::message::DocumentMessage,
+    ) -> Option<String> {
+        let (file_name, mime) = Self::resolve_document_filename_and_mime(doc, "");
+        if let Some((_, ext)) = file_name.rsplit_once('.')
+            && zeroclaw_providers::transcription::mime_for_audio(ext).is_some()
+        {
+            return Some(file_name);
+        }
+
+        if let Some(audio_ext) = zeroclaw_providers::transcription::extension_for_audio_mime(&mime)
+        {
+            return Some(format!("{file_name}.{audio_ext}"));
+        }
+
+        let base_mime = mime.split(';').next().unwrap_or(&mime).trim();
+        if base_mime.eq_ignore_ascii_case("video/mp4") {
+            return Some(format!("{file_name}.mp4"));
+        }
+        if base_mime.eq_ignore_ascii_case("video/webm") {
+            return Some(format!("{file_name}.webm"));
+        }
+
+        None
+    }
+
+    /// Return a transcription-ready filename when an inbound video carries a
+    /// container accepted by `zeroclaw_providers::transcription` (e.g. MP4/WebM).
+    #[cfg(feature = "whatsapp-web")]
+    fn transcribable_filename_for_video(
+        video: &waproto::whatsapp::message::VideoMessage,
+    ) -> Option<String> {
+        let mime = video.mimetype.as_deref().unwrap_or("video/mp4");
+        let ext = Self::mime_extension(mime, "mp4");
+        zeroclaw_providers::transcription::mime_for_audio(&ext)
+            .map(|_| format!("whatsapp-video.{ext}"))
+    }
+
+    /// Compose message content from a media transcript, preserving any caption
+    /// the sender typed alongside the document or video.
+    #[cfg(feature = "whatsapp-web")]
+    fn content_with_media_transcript(
+        current_content: &str,
+        had_user_text: bool,
+        transcript: &str,
+    ) -> String {
+        let transcript = transcript.trim();
+        if had_user_text && !current_content.trim().is_empty() {
+            format!("[Audio] {transcript}\n\n{current_content}")
+        } else {
+            format!("[Audio] {transcript}")
+        }
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    async fn transcribe_media_bytes(
+        manager: &zeroclaw_providers::transcription::TranscriptionManager,
+        data: &[u8],
+        file_name: &str,
+        kind_label: &str,
+    ) -> Option<String> {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            &format!(
+                "transcribing WhatsApp {kind_label} ({} bytes, file={})",
+                data.len(),
+                file_name
+            )
+        );
+
+        match manager.transcribe(data, file_name).await {
+            Ok(text) if text.trim().is_empty() => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    &format!("WhatsApp {kind_label} transcription returned empty text, skipping")
+                );
+                None
+            }
+            Ok(text) => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    &format!("WhatsApp {kind_label} transcribed ({} chars)", text.len())
+                );
+                Some(text)
+            }
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "file": file_name,
+                            "kind": kind_label,
+                            "error": format!("{}", e),
+                        })),
+                    "WhatsApp media transcription failed"
+                );
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    async fn download_and_transcribe_media(
+        client: &whatsapp_rust::Client,
+        downloadable: &dyn whatsapp_rust::download::Downloadable,
+        manager: &zeroclaw_providers::transcription::TranscriptionManager,
+        kind: TranscribedMediaKind,
+        kind_label: &str,
+        transcription_file_name: &str,
+        attachment_file_name: String,
+        mime: String,
+    ) -> MediaTranscriptionOutcome {
+        let data = match client.download(downloadable).await {
+            Ok(data) => data,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "file": attachment_file_name,
+                            "kind": kind_label,
+                            "error": format!("{}", e),
+                        })),
+                    "failed to download WhatsApp media for transcription"
+                );
+                return MediaTranscriptionOutcome::DownloadFailed { kind };
+            }
+        };
+
+        match Self::transcribe_media_bytes(manager, &data, transcription_file_name, kind_label)
+            .await
+        {
+            Some(text) => MediaTranscriptionOutcome::Transcribed { kind, text },
+            None => MediaTranscriptionOutcome::FallbackAttachment {
+                kind,
+                attachment: MediaAttachment {
+                    file_name: attachment_file_name,
+                    data,
+                    mime_type: Some(mime),
+                    marker: None,
+                },
+            },
+        }
+    }
+
+    /// Attempt to download and transcribe an inbound WhatsApp audio/video
+    /// document or video message when `transcribe_non_ptt_audio` is enabled.
+    #[cfg(feature = "whatsapp-web")]
+    async fn try_transcribe_media_attachment(
+        client: &whatsapp_rust::Client,
+        base: &waproto::whatsapp::Message,
+        transcription_config: Option<&zeroclaw_config::schema::TranscriptionConfig>,
+        transcription_manager: Option<&zeroclaw_providers::transcription::TranscriptionManager>,
+    ) -> MediaTranscriptionOutcome {
+        let (Some(config), Some(manager)) = (transcription_config, transcription_manager) else {
+            return MediaTranscriptionOutcome::Skipped;
+        };
+
+        use whatsapp_rust::download::Downloadable;
+
+        if let Some(doc) = base.document_message.as_option() {
+            let Some(transcription_file_name) = Self::transcribable_filename_for_document(doc)
+            else {
+                return MediaTranscriptionOutcome::Skipped;
+            };
+
+            if let (Some(max_bytes), Some(file_len)) = (config.max_audio_bytes, doc.file_length)
+                && file_len > max_bytes as u64
+            {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    &format!(
+                        "skipping document transcription ({} bytes exceeds {} byte limit)",
+                        file_len, max_bytes
+                    )
+                );
+                return MediaTranscriptionOutcome::Skipped;
+            }
+
+            let (attachment_file_name, mime) = Self::resolve_document_filename_and_mime(doc, "");
+            return Self::download_and_transcribe_media(
+                client,
+                doc as &dyn Downloadable,
+                manager,
+                TranscribedMediaKind::Document,
+                "document",
+                &transcription_file_name,
+                attachment_file_name,
+                mime,
+            )
+            .await;
+        }
+
+        if let Some(video) = base.video_message.as_option() {
+            let Some(transcription_file_name) = Self::transcribable_filename_for_video(video)
+            else {
+                return MediaTranscriptionOutcome::Skipped;
+            };
+
+            if let Some(seconds) = video.seconds
+                && u64::from(seconds) > config.max_duration_secs
+            {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    &format!(
+                        "skipping video transcription ({}s exceeds {}s limit)",
+                        seconds, config.max_duration_secs
+                    )
+                );
+                return MediaTranscriptionOutcome::Skipped;
+            }
+
+            if let (Some(max_bytes), Some(file_len)) = (config.max_audio_bytes, video.file_length)
+                && file_len > max_bytes as u64
+            {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    &format!(
+                        "skipping video transcription ({} bytes exceeds {} byte limit)",
+                        file_len, max_bytes
+                    )
+                );
+                return MediaTranscriptionOutcome::Skipped;
+            }
+
+            let mime = video
+                .mimetype
+                .clone()
+                .unwrap_or_else(|| "video/mp4".to_string());
+            let attachment_file_name =
+                format!("whatsapp-video.{}", Self::mime_extension(&mime, "mp4"));
+            return Self::download_and_transcribe_media(
+                client,
+                video as &dyn Downloadable,
+                manager,
+                TranscribedMediaKind::Video,
+                "video",
+                &transcription_file_name,
+                attachment_file_name,
+                mime,
+            )
+            .await;
+        }
+
+        MediaTranscriptionOutcome::Skipped
+    }
+
     #[cfg(feature = "whatsapp-web")]
     async fn collect_media_attachments(
         client: &whatsapp_rust::Client,
         msg: &waproto::whatsapp::Message,
         file_prefix: &str,
-        include_audio: bool,
+        options: MediaCollectionOptions,
         attachments: &mut Vec<MediaAttachment>,
     ) {
         use wacore::proto_helpers::MessageExt;
@@ -1902,7 +2335,9 @@ impl WhatsAppWebChannel {
             .await;
         }
 
-        if let Some(video) = base.video_message.as_option() {
+        if options.include_video
+            && let Some(video) = base.video_message.as_option()
+        {
             let mime = video
                 .mimetype
                 .clone()
@@ -1921,7 +2356,9 @@ impl WhatsAppWebChannel {
             .await;
         }
 
-        if include_audio && let Some(audio) = base.audio_message.as_option() {
+        if options.include_audio
+            && let Some(audio) = base.audio_message.as_option()
+        {
             let mime = audio
                 .mimetype
                 .clone()
@@ -1933,6 +2370,20 @@ impl WhatsAppWebChannel {
             Self::push_downloaded_attachment(
                 client,
                 audio as &dyn Downloadable,
+                file_name,
+                Some(mime),
+                attachments,
+            )
+            .await;
+        }
+
+        if options.include_document
+            && let Some(document) = base.document_message.as_option()
+        {
+            let (file_name, mime) = Self::resolve_document_filename_and_mime(document, file_prefix);
+            Self::push_downloaded_attachment(
+                client,
+                document as &dyn Downloadable,
                 file_name,
                 Some(mime),
                 attachments,
@@ -8785,6 +9236,581 @@ mod tests {
             "15550001234",
             None
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn document_filename_resolution_preserves_extensions_and_sanitizes_paths() {
+        let doc = |file_name: Option<&str>, title: Option<&str>, mimetype: Option<&str>| {
+            waproto::whatsapp::message::DocumentMessage {
+                file_name: file_name.map(str::to_string),
+                title: title.map(str::to_string),
+                mimetype: mimetype.map(str::to_string),
+                ..Default::default()
+            }
+        };
+
+        assert_eq!(
+            WhatsAppWebChannel::resolve_document_filename_and_mime(
+                &doc(Some("meeting.m4a"), None, Some("audio/mp4")),
+                ""
+            ),
+            ("meeting.m4a".to_string(), "audio/mp4".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::resolve_document_filename_and_mime(
+                &doc(
+                    Some("recording.m4a"),
+                    None,
+                    Some("application/octet-stream")
+                ),
+                ""
+            ),
+            (
+                "recording.m4a".to_string(),
+                "application/octet-stream".to_string()
+            )
+        );
+        assert_eq!(
+            WhatsAppWebChannel::resolve_document_filename_and_mime(
+                &doc(Some("../../nested/meeting.m4a"), None, Some("audio/mp4")),
+                ""
+            ),
+            ("meeting.m4a".to_string(), "audio/mp4".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::resolve_document_filename_and_mime(
+                &doc(
+                    Some(r"C:\Users\test_user\clip.mp4"),
+                    None,
+                    Some("video/mp4")
+                ),
+                ""
+            ),
+            ("clip.mp4".to_string(), "video/mp4".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::resolve_document_filename_and_mime(
+                &doc(Some(".."), None, Some("audio/x-m4a")),
+                ""
+            ),
+            (
+                "whatsapp-document.m4a".to_string(),
+                "audio/x-m4a".to_string()
+            )
+        );
+        assert_eq!(
+            WhatsAppWebChannel::resolve_document_filename_and_mime(
+                &doc(Some("voice_memo"), None, Some("audio/x-m4a")),
+                ""
+            ),
+            ("voice_memo.m4a".to_string(), "audio/x-m4a".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::resolve_document_filename_and_mime(
+                &doc(None, Some("interview"), Some("video/mp4")),
+                ""
+            ),
+            ("interview.mp4".to_string(), "video/mp4".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::resolve_document_filename_and_mime(&doc(None, None, None), ""),
+            (
+                "whatsapp-document.bin".to_string(),
+                "application/octet-stream".to_string()
+            )
+        );
+        assert_eq!(
+            WhatsAppWebChannel::resolve_document_filename_and_mime(
+                &doc(Some("report.pdf"), None, Some("application/pdf")),
+                "quoted-"
+            ),
+            (
+                "quoted-report.pdf".to_string(),
+                "application/pdf".to_string()
+            )
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn transcribable_document_and_video_classification() {
+        let doc = |file_name: Option<&str>, mimetype: Option<&str>| {
+            waproto::whatsapp::message::DocumentMessage {
+                file_name: file_name.map(str::to_string),
+                mimetype: mimetype.map(str::to_string),
+                ..Default::default()
+            }
+        };
+
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("meeting.m4a"),
+                Some("audio/mp4")
+            )),
+            Some("meeting.m4a".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("meeting.m4a"),
+                Some("application/octet-stream")
+            )),
+            Some("meeting.m4a".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("recording.mp4"),
+                Some("video/mp4")
+            )),
+            Some("recording.mp4".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("recording.mp4"),
+                Some("application/octet-stream")
+            )),
+            Some("recording.mp4".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                None,
+                Some("audio/x-m4a")
+            )),
+            Some("whatsapp-document.m4a".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("clip.bin"),
+                Some("audio/mp4")
+            )),
+            Some("clip.bin.m4a".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("clip.bin"),
+                Some("video/mp4")
+            )),
+            Some("clip.bin.mp4".to_string())
+        );
+
+        // Non-audio/video documents must not be routed to transcription.
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("report.pdf"),
+                Some("application/pdf")
+            )),
+            None
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("photo.png"),
+                Some("image/png")
+            )),
+            None
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("notes.txt"),
+                Some("text/plain")
+            )),
+            None
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_document(&doc(
+                Some("archive.bin"),
+                Some("application/octet-stream")
+            )),
+            None
+        );
+
+        let video = |mimetype: Option<&str>| waproto::whatsapp::message::VideoMessage {
+            mimetype: mimetype.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_video(&video(None)),
+            Some("whatsapp-video.mp4".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_video(&video(Some(
+                "video/mp4; codecs=avc1.42E01E"
+            ))),
+            Some("whatsapp-video.mp4".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_video(&video(Some("video/webm"))),
+            Some("whatsapp-video.webm".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribable_filename_for_video(&video(Some("video/quicktime"))),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn content_with_media_transcript_handles_placeholder_and_caption() {
+        assert_eq!(
+            WhatsAppWebChannel::content_with_media_transcript(
+                "[Document]",
+                false,
+                "  action items discussed  "
+            ),
+            "[Audio] action items discussed"
+        );
+        assert_eq!(
+            WhatsAppWebChannel::content_with_media_transcript("[Video]", false, "demo walkthrough"),
+            "[Audio] demo walkthrough"
+        );
+        assert_eq!(
+            WhatsAppWebChannel::content_with_media_transcript(
+                "Please summarize this recording",
+                true,
+                "action items discussed"
+            ),
+            "[Audio] action items discussed\n\nPlease summarize this recording"
+        );
+        assert_eq!(
+            WhatsAppWebChannel::content_with_media_transcript("", true, "action items discussed"),
+            "[Audio] action items discussed"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn try_transcribe_media_attachment_gates_pre_download_and_attempts_large_documents() {
+        use whatsapp_rust::TokioRuntime;
+        use whatsapp_rust::bot::Bot;
+        use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+        use whatsapp_rust_ureq_http_client::UreqHttpClient;
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let store = Arc::new(crate::whatsapp_storage::RusqliteStore::new(tmp.path()).unwrap());
+        let bot = Bot::builder()
+            .with_backend_arc(store)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(UreqHttpClient::new())
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .unwrap();
+        let client = bot.client();
+
+        let base_config = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            transcribe_non_ptt_audio: true,
+            max_duration_secs: 120,
+            max_audio_bytes: None,
+            local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                url: "http://127.0.0.1:1/v1/audio/transcriptions".to_string(),
+                bearer_token: None,
+                model: None,
+                max_audio_bytes: 100 * 1024 * 1024,
+                timeout_secs: 300,
+            }),
+            ..Default::default()
+        };
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&base_config)
+            .expect("local_whisper snapshot builds a transcription manager");
+
+        // 1. Missing config/manager skips before download.
+        let m4a_doc_msg = waproto::whatsapp::Message {
+            document_message: waproto::whatsapp::message::DocumentMessage {
+                file_name: Some("meeting.m4a".to_string()),
+                mimetype: Some("audio/mp4".to_string()),
+                file_length: Some(55 * 1024 * 1024),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            WhatsAppWebChannel::try_transcribe_media_attachment(&client, &m4a_doc_msg, None, None)
+                .await,
+            MediaTranscriptionOutcome::Skipped
+        ));
+
+        // 2. Non-audio document skips before download.
+        let pdf_msg = waproto::whatsapp::Message {
+            document_message: waproto::whatsapp::message::DocumentMessage {
+                file_name: Some("report.pdf".to_string()),
+                mimetype: Some("application/pdf".to_string()),
+                file_length: Some(1024),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            WhatsAppWebChannel::try_transcribe_media_attachment(
+                &client,
+                &pdf_msg,
+                Some(&base_config),
+                Some(manager.as_ref()),
+            )
+            .await,
+            MediaTranscriptionOutcome::Skipped
+        ));
+
+        // 3. Explicit max_audio_bytes cap skips oversized document before download.
+        let capped_config = zeroclaw_config::schema::TranscriptionConfig {
+            max_audio_bytes: Some(50 * 1024 * 1024),
+            ..base_config.clone()
+        };
+        assert!(matches!(
+            WhatsAppWebChannel::try_transcribe_media_attachment(
+                &client,
+                &m4a_doc_msg,
+                Some(&capped_config),
+                Some(manager.as_ref()),
+            )
+            .await,
+            MediaTranscriptionOutcome::Skipped
+        ));
+
+        // 4. With no max_audio_bytes cap, a ~55 MB .m4a document proceeds to download
+        //    (failing on the offline client rather than being skipped pre-download).
+        assert!(matches!(
+            WhatsAppWebChannel::try_transcribe_media_attachment(
+                &client,
+                &m4a_doc_msg,
+                Some(&base_config),
+                Some(manager.as_ref()),
+            )
+            .await,
+            MediaTranscriptionOutcome::DownloadFailed {
+                kind: TranscribedMediaKind::Document
+            }
+        ));
+
+        // 5. Video exceeding max_duration_secs skips before download.
+        let long_video_msg = waproto::whatsapp::Message {
+            video_message: waproto::whatsapp::message::VideoMessage {
+                mimetype: Some("video/mp4".to_string()),
+                seconds: Some(1680),
+                file_length: Some(55 * 1024 * 1024),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            WhatsAppWebChannel::try_transcribe_media_attachment(
+                &client,
+                &long_video_msg,
+                Some(&base_config),
+                Some(manager.as_ref()),
+            )
+            .await,
+            MediaTranscriptionOutcome::Skipped
+        ));
+
+        // 6. Video within max_duration_secs proceeds to download.
+        let allowed_video_config = zeroclaw_config::schema::TranscriptionConfig {
+            max_duration_secs: 3600,
+            ..base_config.clone()
+        };
+        assert!(matches!(
+            WhatsAppWebChannel::try_transcribe_media_attachment(
+                &client,
+                &long_video_msg,
+                Some(&allowed_video_config),
+                Some(manager.as_ref()),
+            )
+            .await,
+            MediaTranscriptionOutcome::DownloadFailed {
+                kind: TranscribedMediaKind::Video
+            }
+        ));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn transcribe_media_bytes_routes_m4a_and_mp4_through_local_whisper() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "text": "quarterly planning notes" })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "text": "video demo transcript" })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": "   " })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        let config = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            transcribe_non_ptt_audio: true,
+            local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                url: format!("{}/v1/audio/transcriptions", server.uri()),
+                bearer_token: None,
+                model: None,
+                max_audio_bytes: 100 * 1024 * 1024,
+                timeout_secs: 30,
+            }),
+            ..Default::default()
+        };
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config)
+            .expect("local_whisper manager");
+
+        assert_eq!(
+            WhatsAppWebChannel::transcribe_media_bytes(
+                manager.as_ref(),
+                b"fake-m4a-payload",
+                "meeting.m4a",
+                "document"
+            )
+            .await,
+            Some("quarterly planning notes".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribe_media_bytes(
+                manager.as_ref(),
+                b"fake-mp4-payload",
+                "whatsapp-video.mp4",
+                "video"
+            )
+            .await,
+            Some("video demo transcript".to_string())
+        );
+        assert_eq!(
+            WhatsAppWebChannel::transcribe_media_bytes(
+                manager.as_ref(),
+                b"silent-m4a-payload",
+                "silent.m4a",
+                "document"
+            )
+            .await,
+            None
+        );
+
+        let received = server
+            .received_requests()
+            .await
+            .expect("wiremock records received requests");
+        assert_eq!(received.len(), 3);
+        let first_body = String::from_utf8_lossy(&received[0].body);
+        assert!(first_body.contains("filename=\"meeting.m4a\""));
+        let second_body = String::from_utf8_lossy(&received[1].body);
+        assert!(second_body.contains("filename=\"whatsapp-video.mp4\""));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn inbound_document_message_keeps_caption_and_clears_voice_chat_state() {
+        use wacore::types::message::{MessageInfo, MessageSource};
+        use wacore_binary::jid::Jid;
+        use whatsapp_rust::TokioRuntime;
+        use whatsapp_rust::bot::Bot;
+        use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+        use whatsapp_rust_ureq_http_client::UreqHttpClient;
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let store = Arc::new(crate::whatsapp_storage::RusqliteStore::new(tmp.path()).unwrap());
+        let bot = Bot::builder()
+            .with_backend_arc(store)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(UreqHttpClient::new())
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .unwrap();
+        let client = bot.client();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let voice_chats = Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
+            "15551234567@s.whatsapp.net".to_string(),
+        ])));
+        let context = WhatsAppInboundContext {
+            poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            tx,
+            alias: Arc::new("doc-test".to_string()),
+            peer_resolver: Arc::new(|| vec!["+15551234567".to_string()]),
+            allowed_groups_resolver: Arc::new(Vec::new),
+            mode: zeroclaw_config::schema::WhatsAppWebMode::Personal,
+            dm_policy: zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+            group_policy: zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+            self_chat_mode: false,
+            mention_only: false,
+            passive_group_context: false,
+            bot_phone: Arc::new(Mutex::new(None)),
+            bot_lid: Arc::new(Mutex::new(None)),
+            dm_mention_patterns: Arc::new(Vec::new()),
+            group_mention_patterns: Arc::new(Vec::new()),
+            transcription_config: None,
+            transcription_manager: None,
+            voice_chats: Arc::clone(&voice_chats),
+        };
+
+        let wrapped_doc = waproto::whatsapp::Message {
+            document_with_caption_message: waproto::whatsapp::message::FutureProofMessage {
+                message: waproto::whatsapp::Message {
+                    document_message: waproto::whatsapp::message::DocumentMessage {
+                        file_name: Some("meeting.m4a".to_string()),
+                        mimetype: Some("audio/mp4".to_string()),
+                        caption: Some("summarize this call".to_string()),
+                        ..Default::default()
+                    }
+                    .into(),
+                    ..Default::default()
+                }
+                .into(),
+            }
+            .into(),
+            ..Default::default()
+        };
+        let event = single_message_event(
+            Arc::new(wrapped_doc),
+            Arc::new(MessageInfo {
+                source: MessageSource {
+                    chat: Jid::pn("15551234567"),
+                    sender: Jid::pn("15551234567"),
+                    is_from_me: false,
+                    is_group: false,
+                    ..Default::default()
+                },
+                id: "doc-msg-1".to_string(),
+                r#type: "media".to_string(),
+                push_name: "test_user".to_string(),
+                timestamp: chrono::Utc::now(),
+                ..Default::default()
+            }),
+        );
+
+        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context).await;
+        let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("document message must reach channel dispatch")
+            .expect("channel sender must remain open");
+        assert_eq!(dispatched.content, "summarize this call");
+        assert!(
+            !voice_chats
+                .lock()
+                .unwrap()
+                .contains("15551234567@s.whatsapp.net"),
+            "document messages must clear voice_chats so replies are not forced to TTS"
+        );
     }
 
     #[test]
