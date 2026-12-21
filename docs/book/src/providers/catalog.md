@@ -544,6 +544,43 @@ from the environment the same way as any other provider key (see
 > OAuth, or provider-specific credential storage. Set `api_key` (or its env
 > injection) to run inference.
 
+### LLMTR: slot `llmtr`
+
+```toml
+[providers.models.llmtr.home]
+model   = "minimax/minimax-m3.1-flash"
+api_key = "..."
+```
+
+OpenAI-compatible chat gateway at `https://llmtr.com/v1`. Bearer auth.
+Requests go to `POST /v1/chat/completions`. This slot does not select the
+Responses API: `wire_api = "responses"` is ignored.
+
+`GET /v1/models` is public. A successful listing does not validate
+`api_key`. Inference needs a key on the typed alias. Bridge an existing
+`LLMTR_API_KEY` with
+`ZEROCLAW_providers__models__llmtr__home__api_key="$LLMTR_API_KEY"`.
+The provider constructor does not read `LLMTR_API_KEY` itself.
+
+Model ids are sent verbatim, including an `llmtr/` prefix and a vendor path
+such as `minimax/minimax-m3.1-flash`. The public catalog record for that id
+(retrieved 2026-11-06) reports `context_length` 1000000 and
+`top_provider.max_completion_tokens` 524288, and it lists only
+`CHAT_COMPLETIONS` / `/v1/chat/completions`. Those figures are catalog
+fields. This slot does not copy them into the request, and it does not ship
+a price table. When the live record includes `pricing.prompt`,
+`pricing.completion`, or `pricing.input_cache_read`, listing keeps those
+strings. Set `max_tokens` when the completion must be shorter than the
+catalog cap.
+
+That catalog record also marks reasoning as mandatory and enabled by
+default on the server. This slot omits a `reasoning` object and omits
+`reasoning_effort`, even when `reasoning_effort` or
+`reasoning_effort_passthrough` is set on the runtime options. It does not
+send a disable flag. Server-side reasoning still applies.
+
+Use the canonical `llmtr` slot only.
+
 ---
 
 ## All slots
@@ -608,6 +645,19 @@ model = "..."
 api_key = "..."
 ```
 
+**Standard Compute**: slot `standardcompute`. OpenAI-compatible endpoint
+`https://api.stdcmpt.com/v1` with bearer-token auth; monthly plans with a fixed
+compute budget. The model `standardcompute` routes each request to one of the
+models enabled in the account; an exact ID such as `anthropic/claude-sonnet-5.5`
+pins one model. `GET https://api.stdcmpt.com/v1/models` lists the IDs without a
+key. Key from [standardcompute.com](https://standardcompute.com).
+
+```toml
+[providers.models.standardcompute.default]
+model = "standardcompute"
+api_key = "..."
+```
+
 **bf16.ai**: slot `bf16`. An OpenAI-compatible uncensored LLM API serving
 open-weight models (refusal behavior removed from the weights rather than
 papered over with system prompts) with 1M context windows, vision, structured
@@ -658,6 +708,30 @@ Set the key through the typed profile's environment override:
 export ZEROCLAW_providers__models__lowrefusal__default__api_key="$LOWREFUSAL_API_KEY"
 ```
 
+**Hopscotch** uses the `hopscotch` slot for OpenAI Chat Completions. It is an
+OpenAI-compatible LLM router; model ids are pinned as `provider/model` (for
+example `z-ai/glm-5.3` or `google-aistudio/gemini-4-neon`), and the keyed
+`GET /v1/models` endpoint lists them. Create an
+[API key](https://platform.hopscotchlabs.ai/keys) first. The default API base is
+`https://api.hopscotchlabs.ai/v1`. Hopscotch has no embeddings endpoint, so use
+another provider for embeddings.
+
+```toml
+schema_version = 4
+
+[providers.models.hopscotch.default]
+model = "z-ai/glm-5.3"
+
+[agents.main]
+model_provider = "hopscotch.default"
+```
+
+Set the key through the typed profile's environment override:
+
+```sh
+export ZEROCLAW_providers__models__hopscotch__default__api_key="$HOPSCOTCH_API_KEY"
+```
+
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
 gateway with one endpoint for models from several labs. Current models and
 prices are on [cheaperinference.com](https://cheaperinference.com/#models). The
@@ -699,6 +773,18 @@ key. Create a key at [inference.net/dashboard](https://inference.net/dashboard).
 ```toml
 [providers.models.inference_net.default]
 model = "deepseek-v4.1-flash-1017"
+api_key = "..."
+```
+
+**MartLLM**: slot `martllm`. OpenAI-compatible endpoint
+`https://api.martllm.com/v1` with bearer-token auth.
+`GET https://api.martllm.com/v1/models` lists available model IDs without a
+key. Create a key at
+[martllm.com](https://martllm.com/signup?ref=agent:zeroclaw&next=/dashboard/keys).
+
+```toml
+[providers.models.martllm.default]
+model = "deepseek/deepseek-v4.1-flash"
 api_key = "..."
 ```
 

@@ -1,5 +1,6 @@
 //! Heuristics for detecting tool-protocol fragments in streamed model text.
 
+use crate::SPECIAL_TOKEN_TOOL_CALL_OPEN;
 use crate::{
     ParsedToolCall, ToolProtocolEnvelopeKind, classify_tool_protocol_envelope,
     contains_tool_protocol_tag_call, embedded_tool_protocol_envelope_mentions_known_tool,
@@ -22,6 +23,7 @@ pub fn find_embedded_protocol_candidate_start(text: &str) -> Option<usize> {
     let mut earliest: Option<usize> = None;
 
     for pattern in [
+        SPECIAL_TOKEN_TOOL_CALL_OPEN,
         "<tool_call",
         "<toolcall",
         "<tool-call",
@@ -54,7 +56,8 @@ pub fn find_embedded_protocol_candidate_start(text: &str) -> Option<usize> {
 
 pub fn find_incomplete_protocol_candidate_start(text: &str) -> Option<usize> {
     let lower = text.to_ascii_lowercase();
-    let mut earliest: Option<usize> = None;
+    let partial = longest_suffix_matching_prefix(&lower, SPECIAL_TOKEN_TOOL_CALL_OPEN);
+    let mut earliest = (partial > 0).then_some(text.len() - partial);
 
     for pattern in [
         "<tool",
@@ -175,6 +178,7 @@ pub fn starts_suspicious_protocol_prefix(text: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     lower.starts_with('{')
         || lower.starts_with('[')
+        || lower.starts_with(SPECIAL_TOKEN_TOOL_CALL_OPEN)
         || lower.starts_with("<tool")
         || lower.starts_with("<invoke")
         || lower.starts_with("<function")
@@ -268,7 +272,9 @@ pub fn detect_tool_call_parse_issue_for_known_tools(
         return (matches!(
             kind,
             ToolProtocolEnvelopeKind::TaggedToolCall | ToolProtocolEnvelopeKind::ToolResult
-        ) || tool_protocol_envelope_mentions_known_tool(trimmed, known_tool_names))
+        ) || tool_protocol_envelope_mentions_known_tool(trimmed, known_tool_names)
+            // An inactive envelope can share its object with an active stub.
+            || embedded_tool_protocol_envelope_mentions_known_tool(trimmed, known_tool_names))
         .then(|| message.into());
     }
 
@@ -295,4 +301,27 @@ pub fn json_fence_body(trimmed: &str) -> Option<&str> {
         return None;
     }
     Some(body_with_close[..close_start].trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_inactive_envelope_cannot_hide_an_active_stub() {
+        let text = r#"{"tool_calls":[{"name":"weather","arguments":{}}],"tool_name":"shell","tool_code":"print(shell())"}"#;
+        let (_, calls) = crate::parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "weather");
+
+        // The turn discards the inactive weather call before this check.
+        let shell = HashSet::from(["shell".to_string()]);
+        assert!(detect_tool_call_parse_issue_for_known_tools(text, &[], &shell).is_some());
+
+        let other = HashSet::from(["other".to_string()]);
+        assert!(detect_tool_call_parse_issue_for_known_tools(text, &[], &other).is_none());
+
+        let both = HashSet::from(["weather".to_string(), "shell".to_string()]);
+        assert!(detect_tool_call_parse_issue_for_known_tools(text, &calls, &both).is_none());
+    }
 }
