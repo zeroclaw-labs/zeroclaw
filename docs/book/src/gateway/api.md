@@ -271,6 +271,22 @@ closing the socket, or aborting the turn, fails the waiting tool at once.
 A dashboard sign-in session that is not an administrator session chats through
 the daemon core instead. The capability has no effect on that path.
 
+## Chat WebSocket memory consolidation
+
+For `/ws/chat` connections handled locally by the gateway, `memory.auto_save` controls automatic memory consolidation. When enabled, the gateway skips user messages shorter than 20 characters. For messages of 20 characters or more, it can summarise the completed turn in a daily note and record durable facts.
+
+A test harness or measurement job can opt out of consolidation for one connection by setting `consolidate_memory=false`.
+
+```text
+/ws/chat?agent=<alias>&session_id=<id>&consolidate_memory=false
+```
+
+Omitting the parameter or setting it to `true` leaves `memory.auto_save` in control. The parameter does not affect explicit memory tool calls or scoped dashboard sessions that chat through the daemon core.
+
+For a successful turn handled locally, the gateway includes `turn_id` in the `done` frame. If consolidation runs, match this value to the INFO event’s `trace_id`. The event and the frame can arrive in either order. Scoped dashboard sessions that chat through the daemon core receive neither this `turn_id` nor this consolidation record.
+
+The `WS memory consolidation stored` and `WS memory consolidation failed` events include the session key and a report of completed writes. The report lists the daily note key (`daily_key`), new core keys (`core_keys`), keys of existing rows updated by a merge (`merged_keys`) and a count of skipped duplicates (`duplicates_skipped`). These fields omit memory contents. Failure events also include diagnostic error text.
+
 ## Event stream contract
 
 `GET /api/events` is a raw Server-Sent Events stream of observable runtime

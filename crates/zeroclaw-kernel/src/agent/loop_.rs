@@ -284,6 +284,32 @@ fn effort_turn_route(
     }))
 }
 
+/// The effort policy a run routes by. A child whose inherited allowlist
+/// excludes the cloud route's provider routes as if escalation were off, so a
+/// detailed subtask from a local-only turn runs locally instead of failing.
+/// The cloud route is found as `resolve_effort_route` finds it: last exact hint.
+fn effort_policy_within(
+    config: &Config,
+    policy: Option<&zeroclaw_config::scattered_types::EffortRoutingConfig>,
+    inherited: Option<&Arc<HashSet<String>>>,
+) -> Option<zeroclaw_config::scattered_types::EffortRoutingConfig> {
+    let mut policy = policy?.clone();
+    if let Some(inherited) = inherited {
+        let cloud_hint = policy.cloud_hint.trim();
+        let cloud_allowed = config
+            .model_routes
+            .iter()
+            .rev()
+            .find(|route| route.hint == cloud_hint)
+            .is_some_and(|route| inherited.contains(&route.model_provider));
+        if !cloud_allowed {
+            policy.cloud_escalation =
+                zeroclaw_config::scattered_types::CloudEscalationPolicy::Never;
+        }
+    }
+    Some(policy)
+}
+
 pub(super) fn effort_scoped_provider_config(
     config: &Config,
     allowed_provider_refs: &HashSet<String>,
@@ -324,10 +350,6 @@ pub use super::history::{
     truncate_tool_result,
 };
 
-/// Minimum user-message length (in chars) for auto-save to memory.
-/// Matches the channel-side constant in `channels/mod.rs`.
-const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
-
 fn interactive_context_recovery_budget(
     context_limits: zeroclaw_config::schema::ResolvedContextLimits,
 ) -> usize {
@@ -350,7 +372,7 @@ fn should_autosave_user_message(
 ) -> bool {
     auto_save
         && zeroclaw_memory::should_autosave_origin(origin)
-        && content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+        && zeroclaw_memory::meets_autosave_min_length(content)
         && !zeroclaw_memory::should_skip_autosave_content(content)
 }
 
@@ -454,7 +476,7 @@ fn run_approval_manager(
     } else if headless_sop_step {
         ApprovalManager::for_non_interactive(risk_profile)
     } else {
-        ApprovalManager::for_bounded_non_interactive(risk_profile)
+        ApprovalManager::for_bounded_non_interactive(risk_profile, &[])
     }
 }
 
@@ -1520,6 +1542,23 @@ pub struct AgentRunOverrides {
     /// inherits the step's boundary rather than rebuilding the agent's full
     /// surface. `None` for every ordinary agent run.
     pub sop_step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
+    /// Provider profiles the parent turn may attempt, for a child run started
+    /// from inside it. Every provider attempt of the child, including fallbacks
+    /// and its own effort routing, stays inside this set. `None` for a run
+    /// with no enclosing provider restriction.
+    pub provider_allowlist: Option<Arc<HashSet<String>>>,
+}
+
+/// Narrow a run's own provider allowlist by the one it inherited, so a child
+/// never attempts a provider its parent turn could not.
+fn narrow_provider_allowlist(
+    own: Arc<HashSet<String>>,
+    inherited: Option<&Arc<HashSet<String>>>,
+) -> Arc<HashSet<String>> {
+    match inherited {
+        Some(inherited) => Arc::new(own.intersection(inherited).cloned().collect()),
+        None => own,
+    }
 }
 
 fn agent_provider_composite(
@@ -2078,14 +2117,18 @@ async fn run_inner(
         };
         let mut effort_provider_config = None;
         let mut active_effort_provider_refs: Option<Arc<HashSet<String>>> = None;
+        let inherited_provider_allowlist = overrides.provider_allowlist.clone();
+        let effort_policy = effort_policy_within(
+            &config,
+            agent.resolved.effort_routing.as_ref(),
+            inherited_provider_allowlist.as_ref(),
+        );
         if automatic_model_routing && let Some(initial_message) = message.as_deref() {
             let effective_message =
                 crate::agent::thinking::strip_thinking_directive(initial_message);
-            if let Some(selection) = effort_turn_route(
-                &config,
-                agent.resolved.effort_routing.as_ref(),
-                effective_message.as_ref(),
-            )? {
+            if let Some(selection) =
+                effort_turn_route(&config, effort_policy.as_ref(), effective_message.as_ref())?
+            {
                 provider_name = selection.model_provider;
                 model_name = selection.model;
                 effort_provider_config = Some(effort_scoped_provider_config(
@@ -2094,6 +2137,21 @@ async fn run_inner(
                 ));
                 active_effort_provider_refs = Some(selection.allowed_provider_refs);
             }
+        }
+        let allowed = match active_effort_provider_refs.take() {
+            Some(own) => Some(narrow_provider_allowlist(
+                own,
+                inherited_provider_allowlist.as_ref(),
+            )),
+            None => inherited_provider_allowlist.clone(),
+        };
+        if let Some(allowed) = allowed {
+            anyhow::ensure!(
+                allowed.contains(&provider_name),
+                "model provider `{provider_name}` is outside the enclosing turn's provider allowlist"
+            );
+            effort_provider_config = Some(effort_scoped_provider_config(&config, &allowed));
+            active_effort_provider_refs = Some(allowed);
         }
         let mut context_limits =
             config.resolved_context_limits_for_route(agent_alias, &provider_name, &model_name);
@@ -2503,7 +2561,8 @@ async fn run_inner(
             // ingress origin (agent::memory_inject). Hardware RAG context
             // stays site-built; the engine prepends the memory block above
             // it, preserving the legacy mem -> hw -> [now] msg order.
-            let rag_limit = if eff_compact_context { 2 } else { 5 };
+            let rag_limit =
+                crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
             let hw_context = hardware_rag
                 .as_ref()
                 .map(|r| {
@@ -2955,21 +3014,20 @@ async fn run_inner(
                 });
 
                 if automatic_model_routing
-                    && let Some(selection) = effort_turn_route(
-                        &config,
-                        agent.resolved.effort_routing.as_ref(),
-                        &effective_input,
-                    )?
+                    && let Some(selection) =
+                        effort_turn_route(&config, effort_policy.as_ref(), &effective_input)?
                 {
+                    let allowed_provider_refs = narrow_provider_allowlist(
+                        selection.allowed_provider_refs,
+                        inherited_provider_allowlist.as_ref(),
+                    );
                     if provider_name != selection.model_provider
                         || model_name != selection.model
                         || active_effort_provider_refs.as_deref()
-                            != Some(selection.allowed_provider_refs.as_ref())
+                            != Some(allowed_provider_refs.as_ref())
                     {
-                        let scoped_config = effort_scoped_provider_config(
-                            &config,
-                            selection.allowed_provider_refs.as_ref(),
-                        );
+                        let scoped_config =
+                            effort_scoped_provider_config(&config, allowed_provider_refs.as_ref());
                         model_provider =
                             capabilities.model_provider(&crate::composition::ProviderRequest {
                                 config: &scoped_config,
@@ -2987,7 +3045,7 @@ async fn run_inner(
                         );
                         turn_guard.set_model_route(provider_name.clone(), model_name.clone());
                     }
-                    active_effort_provider_refs = Some(selection.allowed_provider_refs);
+                    active_effort_provider_refs = Some(allowed_provider_refs);
                 }
 
                 // Compute per-turn excluded MCP tools from tool_filter_groups
@@ -3075,7 +3133,8 @@ async fn run_inner(
                 // the ingress origin (agent::memory_inject). Hardware RAG
                 // stays site-built; the engine prepends the memory block
                 // above it.
-                let rag_limit = if eff_compact_context { 2 } else { 5 };
+                let rag_limit =
+                    crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
                 let hw_context = hardware_rag
                     .as_ref()
                     .map(|r| {
@@ -4448,7 +4507,7 @@ async fn process_message_inner(
         // root span (it runs before AgentStart) but carries the matching
         // zeroclaw.turn_id attribute; nesting it is a tracked follow-up.
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let rag_limit = if eff_compact_context { 2 } else { 5 };
+        let rag_limit = crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
         let hw_context = hardware_rag
             .as_ref()
             .map(|r| {
