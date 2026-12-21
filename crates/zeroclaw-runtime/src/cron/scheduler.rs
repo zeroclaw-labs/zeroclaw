@@ -3459,6 +3459,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             )),
         )
         .await;
@@ -3490,6 +3491,7 @@ mod tests {
                 &job,
                 None,
                 false,
+                None,
                 None,
                 None,
             )),
@@ -3911,7 +3913,7 @@ mod tests {
 
         let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
             crate::test_gates::WorkDeniedAfter::all(),
-            agent_job_turn(&config, None, &security, TEST_AGENT, &job, None),
+            agent_job_turn(&config, None, &security, TEST_AGENT, &job, None, None),
         )
         .await;
         assert!(!success);
@@ -3920,7 +3922,7 @@ mod tests {
         // A direct entry point under the same gate is refused by the stop.
         let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
             crate::test_gates::WorkDeniedAfter::all(),
-            Box::pin(run_agent_job(&config, &security, TEST_AGENT, &job, None)),
+            Box::pin(run_agent_job(&config, &security, TEST_AGENT, &job, None, None)),
         )
         .await;
         assert!(!success);
@@ -4476,6 +4478,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             )),
         )
         .await;
@@ -4557,7 +4560,7 @@ mod tests {
         let run = zeroclaw_api::dispatch_gate::with_scoped_gate(
             crate::test_gates::WorkDeniedAfter::after(1),
             Box::pin(run_job_attempts(
-                &config, &security, TEST_AGENT, &job, None, false, None, None,
+                &config, &security, TEST_AGENT, &job, None, false, None, None, None,
             )),
         )
         .await;
@@ -4761,7 +4764,7 @@ mod tests {
         /// Whether the job holds its in-flight claim: it is due within a second,
         /// yet `due_jobs` does not offer it.
         fn is_claimed(config: &Config, job: &CronJob) -> bool {
-            !due_jobs(config, Utc::now() + ChronoDuration::seconds(1))
+            !crate::cron::due_jobs(config, Utc::now() + ChronoDuration::seconds(1))
                 .unwrap()
                 .iter()
                 .any(|due| due.id == job.id)
@@ -5001,7 +5004,7 @@ mod tests {
             assert!(runs_oldest_first(&config, &job).is_empty());
             assert_eq!(clear_stale_locks(&config).unwrap(), 1);
             assert!(
-                due_jobs(&config, Utc::now())
+                crate::cron::due_jobs(&config, Utc::now())
                     .unwrap()
                     .iter()
                     .any(|due| due.id == job.id),
@@ -6313,7 +6316,8 @@ mod tests {
             "binding-test",
             None,
         ))
-        .await;
+        .await
+        .expect("the stop is not engaged, so the job runs");
         assert!(success, "bound cron run failed: {output}");
 
         // The provider saw the conversation, then the job's own message.
@@ -7013,12 +7017,12 @@ mod tests {
         for output in ["HEARTBEAT_OK", "HEARTBEAT_OK: disk full"] {
             report_job_result(
                 &events,
-                ScheduledJobResult {
+                Some(ScheduledJobResult {
                     job_id: "prompt".into(),
                     job_type: JobType::Agent,
                     success: true,
                     output: output.into(),
-                },
+                }),
             );
         }
         assert_eq!(rx.try_recv().unwrap()["output"], "HEARTBEAT_OK: disk full");
