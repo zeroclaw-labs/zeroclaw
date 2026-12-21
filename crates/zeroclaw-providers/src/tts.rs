@@ -1071,6 +1071,7 @@ pub async fn transcode_to_opus(audio: Vec<u8>) -> Result<Vec<u8>> {
 
 pub struct TtsManager {
     tts_providers: HashMap<String, Box<dyn TtsProvider>>,
+    provider_errors: HashMap<String, String>,
     voice_by_alias: HashMap<String, String>,
     /// Resolved alias for the agent that owns this manager. Empty when
     /// the agent has no TTS preference (opt-out).
@@ -1086,6 +1087,7 @@ impl TtsManager {
 
     pub fn from_config_for_agent(config: &Config, agent_alias: Option<&str>) -> Result<Self> {
         let mut tts_providers: HashMap<String, Box<dyn TtsProvider>> = HashMap::new();
+        let mut provider_errors: HashMap<String, String> = HashMap::new();
         let mut voice_by_alias: HashMap<String, String> = HashMap::new();
 
         // Typed dispatch over the TtsProviders container's named slots. The
@@ -1118,6 +1120,7 @@ impl TtsManager {
                     }
                 }
                 Err(e) => {
+                    provider_errors.insert(dotted.clone(), e.to_string());
                     let config_path = format!("[providers.tts.{dotted}]");
                     ::zeroclaw_log::record!(
                         WARN,
@@ -1150,6 +1153,7 @@ impl TtsManager {
 
         Ok(Self {
             tts_providers,
+            provider_errors,
             voice_by_alias,
             agent_tts_provider,
             default_voice: config.tts.default_voice.clone(),
@@ -1222,7 +1226,23 @@ impl TtsManager {
             );
         }
 
-        let tts = self.tts_providers.get(provider_alias).ok_or_else(|| {
+        let Some(tts) = self.tts_providers.get(provider_alias) else {
+            if let Some(error) = self.provider_errors.get(provider_alias) {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "tts_provider": provider_alias,
+                            "error": error,
+                        })),
+                    "tts: provider failed to initialize"
+                );
+                return Err(anyhow::Error::msg(format!(
+                    "TTS model_provider '{}' failed to initialize: {}",
+                    provider_alias, error
+                )));
+            }
             let available = self.available_providers().join(", ");
             ::zeroclaw_log::record!(
                 ERROR,
@@ -1234,11 +1254,11 @@ impl TtsManager {
                     })),
                 "tts: provider not configured"
             );
-            anyhow::Error::msg(format!(
+            return Err(anyhow::Error::msg(format!(
                 "TTS model_provider '{}' not configured (available: {})",
                 provider_alias, available
-            ))
-        })?;
+            )));
+        };
 
         use ::zeroclaw_log::Instrument;
         let span = ::zeroclaw_log::attribution_span!(tts.as_ref());
@@ -2012,6 +2032,39 @@ mod tests {
         cfg.tts.max_text_length = 0;
         let manager = TtsManager::from_config(&cfg).unwrap();
         assert_eq!(manager.max_text_length, DEFAULT_MAX_TEXT_LENGTH);
+    }
+
+    #[tokio::test]
+    async fn synthesize_surfaces_selected_provider_init_error() {
+        let mut cfg = Config::default();
+        cfg.agents.insert(
+            "default".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                tts_provider: "openai.work".into(),
+                ..Default::default()
+            },
+        );
+        cfg.providers.tts.openai.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("sk-test".to_string()),
+                    ..TtsProviderConfig::default()
+                },
+            },
+        );
+
+        let manager = TtsManager::from_config_for_agent(&cfg, Some("default")).unwrap();
+        assert!(manager.available_providers().is_empty());
+        let error = manager
+            .synthesize("hello")
+            .await
+            .expect_err("selected provider initialization error must be surfaced");
+        let message = error.to_string();
+        assert!(
+            message.contains("providers.tts.openai.work.model"),
+            "synthesis must keep the repair advice: {message}"
+        );
     }
 
     #[tokio::test]
