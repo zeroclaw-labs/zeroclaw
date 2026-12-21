@@ -12562,7 +12562,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 .resolved_runtime_agent_alias()
                 .filter(|alias| config.agents.get(*alias).is_some_and(|agent| agent.enabled))
                 .or_else(|| agent_aliases.first().map(|alias| alias.as_str()));
-            let memory_backend = zeroclaw_memory::configured_memory_backend(&config, runtime_agent);
+            let memory_backend = zeroclaw_memory::reportable_memory_backend(&config, runtime_agent)
+                .unwrap_or_else(|| t("cli-status-memory-invalid", "invalid (see memory.backend)"));
             let memory_auto_save = if config.memory.auto_save {
                 t("cli-status-word-on", "on")
             } else {
