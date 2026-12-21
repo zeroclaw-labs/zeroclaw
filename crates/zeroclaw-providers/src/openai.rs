@@ -1334,6 +1334,32 @@ impl OpenAiResponsesModelProvider {
                 effort: effort.as_str().to_owned(),
             });
             request.temperature = profile_temperature(request.temperature, Some(effort));
+        } else {
+            request.temperature = Self::fallback_temperature(
+                &request.model,
+                request.temperature,
+                request
+                    .reasoning
+                    .as_ref()
+                    .map(|reasoning| reasoning.effort.as_str()),
+            );
+        }
+    }
+
+    // Custom Responses aliases may lack a native profile. Only a turn override
+    // selecting reasoning should suppress their configured sampling behavior.
+    fn fallback_temperature(
+        model: &str,
+        temperature: Option<f64>,
+        effort: Option<&str>,
+    ) -> Option<f64> {
+        if zeroclaw_api::reasoning_effort_override().is_some()
+            && super::is_openai_reasoning_model(model)
+            && effort.is_some_and(|value| value != "none")
+        {
+            None
+        } else {
+            temperature
         }
     }
 
@@ -1356,6 +1382,19 @@ impl OpenAiResponsesModelProvider {
         }
     }
 
+    /// `reasoning.effort` for `model`: this turn's effort fitted to a
+    /// reasoning model, else the configured one.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        turn_effort
+            .filter(|_| super::is_openai_reasoning_model(model))
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort).to_string())
+            .or_else(|| self.reasoning_effort.clone())
+    }
+
     fn build_request(
         &self,
         instructions: Option<String>,
@@ -1367,11 +1406,8 @@ impl OpenAiResponsesModelProvider {
     ) -> ResponsesApiRequest {
         let has_tools = has_responses_tools(tools.as_deref());
         let reasoning = self
-            .reasoning_effort
-            .as_deref()
-            .map(|effort| ResponsesApiReasoning {
-                effort: effort.to_string(),
-            });
+            .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override())
+            .map(|effort| ResponsesApiReasoning { effort });
         ResponsesApiRequest {
             model: model.to_string(),
             input,
@@ -1754,10 +1790,13 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             request.tools.is_some_and(|tools| !tools.is_empty()),
             ReasoningCall::Turn,
         );
-        let reasoning_effort = effort
-            .map(|effort| effort.as_str().to_owned())
-            .or_else(|| self.reasoning_effort.clone());
-        let temperature = profile_temperature(temperature, effort);
+        let reasoning_effort = effort.map(|effort| effort.as_str().to_owned()).or_else(|| {
+            self.reasoning_effort_for_model(&model, zeroclaw_api::reasoning_effort_override())
+        });
+        let temperature = match effort {
+            Some(_) => profile_temperature(temperature, effort),
+            None => Self::fallback_temperature(&model, temperature, reasoning_effort.as_deref()),
+        };
         let max_tokens = self.max_tokens;
         let top_p = self.top_p;
         let top_k = self.top_k;
@@ -1773,11 +1812,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             let tools = convert_tools(tools_owned.as_deref());
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = has_responses_tools(tools.as_deref());
-            let reasoning = reasoning_effort
-                .as_deref()
-                .map(|effort| ResponsesApiReasoning {
-                    effort: effort.to_string(),
-                });
+            let reasoning = reasoning_effort.map(|effort| ResponsesApiReasoning { effort });
             let req = ResponsesApiRequest {
                 model,
                 input,
@@ -4011,6 +4046,63 @@ mod tests {
             Some("high"),
             ".reasoning_effort(Some(\"high\")) must surface as reasoning.effort = \"high\" on the wire body"
         );
+    }
+
+    #[tokio::test]
+    async fn responses_request_prefers_turn_reasoning_effort_for_reasoning_models() {
+        let provider = OpenAiResponsesModelProvider::builder("openai")
+            .credential(None)
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+        let effort = |model: &'static str| {
+            let req = provider.build_request(
+                None,
+                vec![serde_json::json!({"role": "user", "content": "hi"})],
+                None,
+                model,
+                None,
+                false,
+            );
+            serde_json::to_value(&req)
+                .expect("ResponsesApiRequest must serialize")
+                .pointer("/reasoning/effort")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+
+        zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(Some("xhigh"), async {
+                assert_eq!(effort("gpt-5.2").as_deref(), Some("xhigh"));
+                assert_eq!(effort("o3").as_deref(), Some("high"));
+                assert_eq!(
+                    effort("gpt-4o").as_deref(),
+                    Some("low"),
+                    "non-reasoning models keep the configured effort"
+                );
+            })
+            .await;
+        assert_eq!(effort("o3").as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn custom_responses_turn_reasoning_omits_temperature() {
+        let provider = OpenAiResponsesModelProvider::builder("custom")
+            .reasoning_effort(Some("none".to_string()))
+            .build();
+        let request = |model: &str| {
+            let mut req = provider.build_request(None, vec![], None, model, Some(0.4), false);
+            provider.apply_profile_effort(&mut req, None, ReasoningCall::Turn);
+            req
+        };
+        assert_eq!(request("gpt-5.1").temperature, Some(0.4));
+        zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(Some("high"), async {
+                let req = request("gpt-5.1");
+                assert_eq!(req.reasoning.unwrap().effort, "high");
+                assert_eq!(req.temperature, None);
+                assert_eq!(request("gpt-4o").temperature, Some(0.4));
+            })
+            .await;
     }
 
     #[test]
