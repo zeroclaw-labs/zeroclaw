@@ -28,6 +28,7 @@ pub mod shell_env;
 pub use zeroclaw_infra::shell_output;
 pub mod spawn_subagent;
 mod subprocess_memory;
+mod task_ssh_sandbox;
 pub mod todo_write;
 pub(crate) mod undeclared_arguments;
 pub use zeroclaw_tools::verifiable_intent_tool as verifiable_intent;
@@ -129,8 +130,9 @@ pub use zeroclaw_tools::send_via::{
     AgentPeerGroupResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
 };
 pub use zeroclaw_tools::sessions::{
-    AcpSessionReadView, SessionDeleteTool, SessionResetTool, SessionsCurrentTool,
-    SessionsHistoryTool, SessionsListTool, SessionsSendTool,
+    AcpSessionReadView, SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool,
+    SessionPromptSetTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
+    SessionsListTool, SessionsSendTool,
 };
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::text_browser::TextBrowserTool;
@@ -143,6 +145,7 @@ pub use zeroclaw_tools::web_search_tool::WebSearchTool;
 pub use zeroclaw_tools::wrappers::{PathGuardedTool, RateLimitedTool};
 
 use crate::live_config_authority::AgentExecutionCapability;
+pub(crate) use zeroclaw_api::SESSION_PROMPT_TOOL_NAMES;
 
 // Traits from zeroclaw-api
 pub use zeroclaw_api::schema::{CleaningStrategy, SchemaCleanr};
@@ -193,6 +196,41 @@ pub type PerToolChannelHandle =
 /// handle: trusted later writers must apply the context relevant to their own
 /// additions. It is not a continuously filtered view or a native-origin proof.
 pub type DelegateParentToolsHandle = Arc<RwLock<Vec<Arc<dyn Tool>>>>;
+
+/// Clone the authoritative config for a delegated agent, removing MCP servers
+/// that opted out of delegate inheritance before any tool assembly occurs.
+pub(crate) fn config_for_delegated_agent(config: &Config) -> Config {
+    let mut delegated = config.clone();
+    delegated
+        .mcp
+        .servers
+        .retain(|server| !server.deny_delegate_inheritance);
+    delegated
+}
+
+/// Whether `tool_name` is an MCP callable owned by `server_name`.
+///
+/// The connected registry is authoritative when it knows the callable. Its
+/// owner index distinguishes a `read` tool on `team__ordinary` from an
+/// `ordinary__read` tool on `team`, even though both produce the same callable
+/// spelling. Prefix matching is a fail-closed fallback for names absent from
+/// the registry, such as a same-name source tool that a delegated registry has
+/// not admitted.
+pub(crate) fn mcp_tool_name_belongs_to_server(
+    tool_name: &str,
+    server_name: &str,
+    registry: Option<&McpRegistry>,
+) -> bool {
+    if let Some(is_from_server) =
+        registry.and_then(|registry| registry.tool_is_from_server(tool_name, server_name))
+    {
+        return is_from_server;
+    }
+    tool_name
+        .strip_prefix(server_name)
+        .and_then(|suffix| suffix.strip_prefix(zeroclaw_tools::mcp_client::MCP_TOOL_NAME_SEPARATOR))
+        .is_some()
+}
 
 /// Thin wrapper that makes an `Arc<dyn Tool>` usable as `Box<dyn Tool>`.
 pub struct ArcToolRef(pub Arc<dyn Tool>);
@@ -601,7 +639,9 @@ pub(crate) fn register_prepared_skill_tools<T>(
     );
     let mut registered = 0;
     for tool in skill_tools {
-        if existing_names.contains(name(&tool)) {
+        // Reserve the sensitive native names even when the tools are disabled.
+        if existing_names.contains(name(&tool)) || SESSION_PROMPT_TOOL_NAMES.contains(&name(&tool))
+        {
             #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
             late_tool_search_observer::record("skill-decision", "duplicate", 0, 0);
             ::zeroclaw_log::record!(
@@ -746,8 +786,9 @@ pub struct AllToolsResult {
     /// registry keeps it and pins it when its session is pinned to an owner.
     /// `None` when the tool set was not built by this factory.
     pub session_memory: Option<Arc<zeroclaw_tools::session_memory::SessionMemoryRoute>>,
-    /// Pre-boxed Arcs of every tool (before policy filter). Used by
-    /// skill-scoped builtin elevation to resolve targets at registration.
+    /// Pre-boxed Arcs eligible for indirect execution (before policy filter).
+    /// Used by pipeline construction and skill-scoped builtin elevation.
+    /// Direct-only session-prompt tools are deliberately absent.
     pub unfiltered_tool_arcs: Vec<Arc<dyn Tool>>,
     /// The capability slots of the tools this factory registered that start
     /// child operations (delegate, `spawn_subagent`, `send_message_to_peer`, `cron_run`),
@@ -1707,6 +1748,7 @@ fn runtime_shell_assembly(
         Some(&security.workspace_dir),
         &sandbox_extra_roots,
     );
+    let sandbox: Arc<dyn Sandbox> = Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox));
     let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
     RuntimeShellAssembly {
         shell_tool,
@@ -2600,11 +2642,10 @@ fn all_tools_with_runtime_on_thread(
         // that created the task. Daemon restart (process exit) naturally
         // clears it (orphaned routes are stale after a restart).
         let a2a_route_cache = zeroclaw_tools::a2a_client::shared_a2a_route_cache();
-        match A2aHttpClient::new(
+        match zeroclaw_tools::a2a_client::build_a2a_client(
             live,
             root_config.a2a.client.request_timeout_secs,
             a2a_zeroclaw_dir,
-            root_config.secrets.encrypt,
             a2a_route_cache,
         ) {
             Ok(client) => {
@@ -3033,7 +3074,7 @@ fn all_tools_with_runtime_on_thread(
         ))
     );
 
-    if [
+    let session_tools_selected = [
         "sessions_current",
         "sessions_list",
         "sessions_history",
@@ -3041,11 +3082,20 @@ fn all_tools_with_runtime_on_thread(
     ]
     .iter()
     .map(|name| select_tool!(name))
-    .fold(false, |selected, enabled| selected | enabled)
+    .fold(false, |selected, enabled| selected | enabled);
+    let prompt_tools_selected = SESSION_PROMPT_TOOL_NAMES
+        .iter()
+        .map(|name| select_tool!(name))
+        .fold(false, |selected, enabled| selected | enabled);
+    let prompt_tools_available = acp_sessions.is_none()
+        && config.channels.session_prompts_enabled
+        && config.channels.session_persistence
+        && config.channels.session_backend == "sqlite";
+    if (session_tools_selected || (prompt_tools_selected && prompt_tools_available))
         && let Ok(backend) =
             zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
     {
-        if let Some(acp_sessions) = acp_sessions {
+        if let Some(acp_sessions) = acp_sessions.as_ref() {
             register_tool!(
                 "sessions_current",
                 Arc::new(SessionsCurrentTool::with_acp_sessions(
@@ -3073,7 +3123,7 @@ fn all_tools_with_runtime_on_thread(
                 Arc::new(SessionsSendTool::with_acp_sessions(
                     backend,
                     security.clone(),
-                    acp_sessions,
+                    acp_sessions.clone(),
                 ))
             );
         } else {
@@ -3092,6 +3142,22 @@ fn all_tools_with_runtime_on_thread(
             register_tool!(
                 "sessions_send",
                 Arc::new(SessionsSendTool::new(backend, security.clone()))
+            );
+        }
+        // Prompt-only selection shares backend validation, not ordinary-tool
+        // selection. ACP still lacks the Chat-owned attachment capability.
+        if prompt_tools_available {
+            register_tool!(
+                "session_prompt_list",
+                Arc::new(SessionPromptListTool::new(security.clone()))
+            );
+            register_tool!(
+                "session_prompt_set",
+                Arc::new(SessionPromptSetTool::new(security.clone()))
+            );
+            register_tool!(
+                "session_prompt_delete",
+                Arc::new(SessionPromptDeleteTool::new(security.clone()))
             );
         }
     }
@@ -3384,7 +3450,7 @@ fn all_tools_with_runtime_on_thread(
                 let tools = native_memory.wrap_actual_tools(&tool_arcs);
                 return Ok(AllToolsResult {
                     native_memory,
-                    unfiltered_tool_arcs: tool_arcs,
+                    unfiltered_tool_arcs: indirect_tool_registry(&tool_arcs),
                     tools,
                     reserved_host_names,
                     delegate_handle: None,
@@ -3574,6 +3640,11 @@ fn all_tools_with_runtime_on_thread(
                     capability_slots.push(wake_slot);
                     let mut registered_names = reserved_host_names.clone();
                     registered_names.extend(tool_arcs.iter().map(|tool| tool.name().to_string()));
+                    registered_names.extend(
+                        SESSION_PROMPT_TOOL_NAMES
+                            .iter()
+                            .map(|name| (*name).to_string()),
+                    );
                     let plugin_limits = crate::plugin_runtime::plugin_limits(&config);
                     let egress_service =
                         plugin_egress_service(Arc::clone(&config), live_config.clone());
@@ -3622,7 +3693,7 @@ fn all_tools_with_runtime_on_thread(
     let tools = native_memory.wrap_actual_tools(&tool_arcs);
     Ok(AllToolsResult {
         native_memory,
-        unfiltered_tool_arcs: tool_arcs,
+        unfiltered_tool_arcs: indirect_tool_registry(&tool_arcs),
         tools,
         reserved_host_names,
         delegate_handle,
@@ -3635,6 +3706,23 @@ fn all_tools_with_runtime_on_thread(
         escalate_handle,
         delegate_tool: built_delegate_tool,
     })
+}
+
+fn indirect_tool_registry(tools: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>> {
+    // Session-prompt calls must reach the top-level dispatcher under their
+    // canonical names for exact mutation approval and sensitive-egress masking.
+    // Skill aliases and pipeline children call execute directly, bypassing both.
+    // Propagation is possible, but would require guarded child dispatch after
+    // locked-argument merging or pipeline interpolation, exact one-time approval,
+    // cancellation handling, and privacy protection for intermediate/aggregate
+    // results and pre-execution exports. That cross-wrapper redesign is not
+    // justified for this bounded feature; keep indirect invocation unavailable
+    // unless a separate design establishes and tests those guarantees.
+    tools
+        .iter()
+        .filter(|tool| !SESSION_PROMPT_TOOL_NAMES.contains(&tool.name()))
+        .cloned()
+        .collect()
 }
 
 /// Why [`claim_plugin_tool_name`] refused a guest-declared tool name.
@@ -3883,9 +3971,65 @@ pub fn tool_packages_reaching_construction_for_test(
 
 #[cfg(test)]
 mod tests {
+    // Both ordinary and prepared skill registration share this boundary, even
+    // when native prompts are absent from the current executable snapshot.
+    #[test]
+    fn prepared_skills_cannot_capture_disabled_prompt_tool_names() {
+        let mut proposed: Vec<String> = SESSION_PROMPT_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).into())
+            .collect();
+        proposed.push("synthetic_skill".into());
+        let mut registered = Vec::new();
+        register_prepared_skill_tools(
+            proposed,
+            &std::collections::HashSet::new(),
+            &[],
+            &SecurityPolicy::default(),
+            |name| name.as_str(),
+            |name| registered.push(name),
+        );
+        assert_eq!(registered, ["synthetic_skill"]);
+    }
+
     use super::*;
     use tempfile::TempDir;
-    use zeroclaw_config::schema::{BrowserConfig, Config, FileDownloadConfig, MemoryConfig};
+    use zeroclaw_config::schema::{
+        BrowserConfig, Config, FileDownloadConfig, McpServerConfig, MemoryConfig,
+    };
+
+    #[test]
+    fn delegated_config_removes_only_withheld_mcp_servers() {
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            McpServerConfig {
+                name: "authority".into(),
+                deny_delegate_inheritance: true,
+                ..McpServerConfig::default()
+            },
+            McpServerConfig {
+                name: "ordinary".into(),
+                ..McpServerConfig::default()
+            },
+        ];
+
+        let delegated = config_for_delegated_agent(&config);
+
+        assert_eq!(
+            config.mcp.servers.len(),
+            2,
+            "the source config is unchanged"
+        );
+        assert_eq!(
+            delegated
+                .mcp
+                .servers
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ordinary"]
+        );
+    }
 
     #[test]
     fn git_write_boundary_rejects_docker_runtime_writes() {
@@ -5370,7 +5514,7 @@ permissions = ["http_client"]
         std::fs::write(&cfg.config_path, "[web_search]\n").unwrap();
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -5436,7 +5580,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -5575,7 +5719,7 @@ permissions = ["http_client"]
         );
 
         let tools = all_tools_with_runtime(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6463,7 +6607,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6521,7 +6665,7 @@ permissions = ["http_client"]
             .to_string();
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6570,7 +6714,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6631,7 +6775,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6682,7 +6826,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6826,7 +6970,7 @@ permissions = ["http_client"]
         );
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6866,7 +7010,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",

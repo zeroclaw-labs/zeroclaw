@@ -202,7 +202,7 @@ When the PR changes the gitlink relative to the merge commit's first parent, the
 
 ### Docker Image PR Check (`docker-image-pr.yml`)
 
-Runs only when Docker image, Compose, or release-Docker context files change. It validates the merged default-plus-Alpine Compose configuration and, for changes beyond Compose-only edits, builds the default and Debian prebuilt smoke images plus the source Dockerfiles without pushing them. When the only Docker-path change is `release-stable-manual.yml`, it builds just the prebuilt smoke images: the release workflow's Docker job packages prebuilt binaries through `scripts/ci/prepare_docker_context.sh`, which those images exercise, and it never consumes the source Dockerfiles. A diff that also touches any source-image input (a Dockerfile, the Containerfile, Compose files, `.dockerignore`, the config template, the Docker context scripts, or this workflow) still builds the full source matrix. The default and Alpine source images build for `linux/amd64` and `linux/arm64`; the Debian source image builds for `linux/amd64`. Separate Alpine and Debian `linux/amd64` lanes enable `plugins-wasm-runtime-only` so their builder contexts continuously prove that the repository WIT contract is available to plugin-enabled source builds.
+Runs only when Docker image, Compose, release-Docker context files, or the shell-capability sources (`crates/zeroclaw-config/src/platform/**`, `crates/zeroclaw-runtime/src/tools/mod.rs`, `crates/zeroclaw-runtime/src/skills/mod.rs`, `crates/zeroclaw-api/src/runtime_traits.rs`) and the shell-free image smoke change. It validates the merged default-plus-Alpine Compose configuration and, for changes beyond Compose-only edits, builds the default and Debian prebuilt smoke images plus the source Dockerfiles without pushing them. When the only Docker-path change is `release-stable-manual.yml`, it builds just the prebuilt smoke images: the release workflow's Docker job packages prebuilt binaries through `scripts/ci/prepare_docker_context.sh`, which those images exercise, and it never consumes the source Dockerfiles. The shell-capability sources and the shell-free smoke do not count against that shortcut, because the diff also lists whatever master changed since the PR branched and those files change often; a PR that changes both the release workflow and a shell-capability source therefore builds only the prebuilt smoke images and does not run the shell-free smoke. A diff that also touches any other source-image input (a Dockerfile, the Containerfile, Compose files, `.dockerignore`, the config template, the Docker context scripts, or this workflow) still builds the full source matrix. When every source-image input in the diff is a shell-capability source or the shell-free smoke (`scripts/ci/smoke_release_image_no_shell.sh`, `scripts/ci/mock_chat_server.py`), the selection ignores files that are not source-image inputs and builds only the default `linux/amd64` source image, which is the root `Dockerfile`'s distroless release stage, and runs the checks that lane carries (the non-root user check, the Compose published-port smoke and the shell-free smoke); that case builds no prebuilt smoke images. That smoke starts the image, which has no shell, against a stand-in chat provider, requires `POST /webhook` to return the provider's reply, and requires that no tool offered to the model is `shell` or `schedule`. It runs only on pull requests that change the paths above, never on master or the merge queue. It asserts the webhook turn in that image and makes no claim about other entry points that build the native runtime through `create_runtime`; the paths above do not include those callers, so a change confined to one of them does not trigger it. The default and Alpine source images build for `linux/amd64` and `linux/arm64`; the Debian source image builds for `linux/amd64`. Separate Alpine and Debian `linux/amd64` lanes enable `plugins-wasm-runtime-only` so their builder contexts continuously prove that the repository WIT contract is available to plugin-enabled source builds.
 
 The all-features `Containerfile` source image builds for `linux/amd64` when that file or the Docker workflow changes. It uses an isolated cache scope and is neither loaded nor pushed. The Alpine amd64 lane runs both binaries, starts the built image through the merged Compose configuration, and checks the gateway health and dashboard surfaces. The Alpine arm64 lane is compile- and image-assembly coverage only. It cross-builds on `blacksmith-8vcpu-ubuntu-2404`, the existing 32 GB heavy Rust runner class, because its release link exhausted memory on `ubuntu-latest`. Other Docker jobs remain on `ubuntu-latest`; release optimization, build flags and matrix size are unchanged. Compose-only changes use a reduced Alpine amd64 matrix so they still exercise the runtime contract without rebuilding unrelated images. All jobs have read-only repository permissions and no registry write permission.
 
@@ -258,6 +258,56 @@ If the AUR RPC is unreachable the check warns and passes rather than failing. An
 Docs are built and published as part of the release pipeline rather than on every `master` push. Translation is a local-only workflow for dedicated translation-cache PRs, new locales, and release translation passes. Routine English docs PRs may defer broad generated `.po` churn. See [Docs & Translations](./docs-and-translations.md) for contributor guidance and the [Release Runbook](./release-runbook.md#refresh-and-pin-translations) for the release procedure.
 
 ## Manual and Advisory Workflows
+
+### Core benchmarks (`benchmark.yml`)
+
+Use **Actions → Core benchmarks → Run workflow** on `master`. Select one suite
+and two different, full lowercase commit IDs. Use an upstream branch tip or an
+ancestor of master. The baseline can also be an ancestor of the candidate.
+Review both commits, their build scripts and the pinned
+[zeroclaw-ab harness](https://github.com/zeroclaw-labs/zeroclaw-ab) before approval.
+Only use trusted revisions. This job runs their code.
+
+For example, to reproduce the [V4 switch review](https://github.com/zeroclaw-labs/zeroclaw/issues/13258)
+while the candidate is an upstream tip, run the following command.
+
+```sh
+gh workflow run benchmark.yml --repo zeroclaw-labs/zeroclaw --ref master \
+  -f suite=models -f runner=macos-15 \
+  -f baseline=e4cf0da262d5958b495ad84c0f73bf25a66f04cc \
+  -f candidate=07219f4f2c36216027ea3fabe0f13812b9fa971b
+```
+
+Use `macos-15` for all six suites. The `resources`, `listeners` and `endurance`
+probes require Darwin process counters. The `models`, `size` and `permissions`
+suites also accept `ubuntu-24.04`. Both model builds must read the V4 fixture.
+Listener and model candidates must support the requested live operation.
+For permissions, both commits must expose `NativeToolPolicy`. The harness
+builds its policy probe against each config crate without applying prototype
+patches. A failed correctness assertion stops publication.
+
+The protected `core-benchmarks` environment is the operator list. Configure
+individual human reviewers from the [Core membership decisions](../foundations/fnd-003-governance.md#53-recording-team-membership).
+Maintain at least two operators and remove access when someone leaves Core.
+Use a single custom deployment branch rule for `master`, prevent self-review
+and disallow administrator bypass. Leave the environment free of secrets.
+The requester must be a listed reviewer. A different listed reviewer must
+approve the run. Write access alone is insufficient. Submit a fresh request
+instead of re-running jobs. Missing policy, changed inputs or unverified
+approval stop the run before either source tree is built.
+
+The job builds the revisions in separate temporary checkouts with locked
+dependencies, using a single hosted machine. Compare paired measurements
+within each run. Treat different runner types and different runs separately.
+Read the job summary and download `benchmark-RUN_ID-1` before retention expires.
+The measurement job has read-only repository access. To preserve a public
+result, import it in a trusted zeroclaw-ab checkout with `python3 -B ci/archive.py RUN_ID`,
+regenerate the dashboard and review the five evidence files in a results PR.
+The dashboard updates when that PR lands on the benchmark repository's main
+branch. Never use a local session directory as the upload path.
+
+Run `python3 -IB scripts/github/benchmark_test.py` and
+`actionlint .github/workflows/benchmark.yml` after changing this workflow.
 
 ### Docker dist rehearsal (`docker-dist-rehearsal.yml`)
 
@@ -338,7 +388,7 @@ and `release_tools_only: false` for a finite, nonpublishing qualification.
 Empty, unknown, malformed, broad-distribution, or tools-only combinations are
 refused. Four GNU build rows run on Ubuntu22: x86_64, aarch64, armv7, and arm.
 They call the same local `build-release-payloads` action as Stable, with its
-existing linker and ARMv6 bindings, Rust1.98, locked release profile, explicit
+existing linker and ARMv6 bindings, Rust 1.100.1, locked release profile, explicit
 canonical features, ordinary Cargo jobs, three payloads per row, 90-minute
 ceiling, and inclusive 83,886,080-byte main-binary cap. Only the qualifier
 enables the action's features output; its manifest consumes that single
@@ -584,11 +634,12 @@ All third-party refs are pinned to a full commit SHA with a trailing version com
 | `dtolnay/rust-toolchain` (`stable`) | `validate-translations-pin.yml` | Build the release example checker only for a changed translation pin |
 | `actions/cache` (`v4.2.3`, `v5.0.5`) | `docker-image-pr.yml`, `tweet-release.yml` | Generic dependency and Trivy database caching |
 | `actions/setup-node` (`v7.0.0`) | `ci-sbom.yml`, `ci.yml`, `cross-platform-build-manual.yml`, `daily-npm-audit.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml` | Node toolchain for npm SBOM generation, web tests/audit, and web/desktop builds |
-| `actions/upload-artifact` (`v7.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload build artifacts and Trivy SARIF handoff artifacts |
+| `actions/setup-python` (`v7.1.0`) | `benchmark.yml` | Install Python 3.12 for the benchmark CLI |
+| `actions/upload-artifact` (`v7.0.1`) | `benchmark.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload benchmark evidence, build artifacts and Trivy SARIF handoff artifacts |
 | `actions/download-artifact` (`v8.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml` | Download build artifacts and Trivy SARIF handoff artifacts |
 | `actions/attest` (`v4.2.2`) | `release-stable-manual.yml` | Generate GitHub-hosted Build Level 2 provenance for release assets |
 | `actions/labeler` (`v6.1.0`) | `pr-path-labeler.yml` | Apply path/scope labels from `.github/labeler.yml` |
-| `dtolnay/rust-toolchain` (`stable`, `v1`) | `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
+| `dtolnay/rust-toolchain` (`stable`, `v1`) | `benchmark.yml`, `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
 | `Swatinem/rust-cache` (`v2.9.2`) | `ci.yml` (GitHub-hosted composite path and direct Blacksmith Windows recovery), `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `desktop-check.yml`, `docs-deploy.yml` | Cargo build/dependency caching on GitHub-hosted runners and Blacksmith Windows recovery |
 | `useblacksmith/rust-cache` (`v3.0.1`) | `ci.yml` (Blacksmith path of `./.github/actions/rust-cache`) | Cargo build/dependency caching on Blacksmith sticky disk; selected by the `use-blacksmith: 'true'` input each Blacksmith compile job passes to the composite (a checked-in constant) |
 | `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`, `v4.3.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `docker-dist-rehearsal.yml` | Docker Buildx setup |
