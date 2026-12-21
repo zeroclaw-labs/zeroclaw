@@ -3718,6 +3718,16 @@ impl DelegateTool {
                 })
             });
         let dispatcher = ProviderDispatch::from_ref(&*model_provider);
+        // One-shot delegates skip the loop that normally reserves an iteration.
+        // A child reservation protects both the origin's and target's final slots.
+        if zeroclaw_tools::sessions_prompt::current_injected_from_session().is_some() {
+            let Some(budget) = ExecutionTreeBudget::current() else {
+                return Ok(ToolResult::err("sessions_prompt_origin_budget_unavailable"));
+            };
+            if let Err(error) = budget.child().reserve() {
+                return Ok(ToolResult::err(error.to_string()));
+            }
+        }
         // A single-call background delegate has no tool loop to observe, so
         // its one model request and the reply are recorded here.
         if let Some(sink) = self.progress.as_deref() {
@@ -24871,6 +24881,70 @@ command = "rm independent-delegate-marker"
                 .iter()
                 .all(|record| record.conversation_id.as_deref() == Some("origin"))
         );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_one_shot_delegates_reserve_before_dispatch() {
+        use std::sync::atomic::Ordering;
+        use zeroclaw_tools::sessions_prompt::scope_injected_from_session;
+
+        let (server, requests) = start_usage_chat_server(5).await;
+        let mut fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let config = Arc::make_mut(fixture.tool.root_config.as_mut().unwrap());
+        config
+            .runtime_profiles
+            .get_mut("delegate_cost_runtime")
+            .unwrap()
+            .agentic = false;
+        fixture.tool.runtime_profiles = Arc::new(config.runtime_profiles.clone());
+        let origin = ExecutionTreeBudget::root(5);
+        let target = origin.child_with_limit(Some(3));
+        let direct = json!({"agent": "target", "prompt": "report status"});
+        scope_injected_from_session(
+            Some("origin".into()),
+            ExecutionTreeBudget::scope(target.clone(), async {
+                let first = fixture.tool.execute(direct.clone()).await.unwrap();
+                assert!(first.success, "{first:?}");
+                assert_eq!(origin.remaining(), 4);
+                let parallel = fixture
+                    .tool
+                    .execute(json!({
+                        "parallel": ["target", "target2"], "prompt": "report status"
+                    }))
+                    .await
+                    .unwrap();
+                assert!(!parallel.success, "{parallel:?}");
+                assert!(
+                    parallel
+                        .output
+                        .contains("execution tree iteration budget exhausted"),
+                    "{parallel:?}"
+                );
+                assert_eq!(target.remaining(), 1);
+                assert_eq!(origin.remaining(), 3);
+                assert_eq!(requests.load(Ordering::SeqCst), 2);
+            }),
+        )
+        .await;
+
+        // Without a local limit, the originating turn still owns the final slot.
+        let last = ExecutionTreeBudget::root(1);
+        let refused = scope_injected_from_session(
+            Some("origin".into()),
+            ExecutionTreeBudget::scope(last.child(), fixture.tool.execute(direct.clone())),
+        )
+        .await
+        .unwrap();
+        assert!(!refused.success);
+        assert_eq!(last.remaining(), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        let ordinary = ExecutionTreeBudget::scope(last.clone(), fixture.tool.execute(direct))
+            .await
+            .unwrap();
+        assert!(ordinary.success, "{ordinary:?}");
+        assert_eq!(last.remaining(), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
