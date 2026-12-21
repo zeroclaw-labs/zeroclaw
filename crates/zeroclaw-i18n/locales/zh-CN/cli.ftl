@@ -569,6 +569,7 @@ cli-memory-by-category = {"  "}按类别:
 cli-memory-none-to-clear = 无可清除的条目。
 cli-memory-found-in-scope = 在 '{$scope}' 中找到 {$count} 个条目。
 cli-memory-aborted = 已中止。
+cli-memory-confirm-delete-key = 删除 '{$key}'？
 cli-memory-deleted-key = 已删除键：{$key}
 cli-cron-none = 暂无计划任务。
 cli-cron-usage = 用法：

@@ -568,6 +568,7 @@ cli-memory-by-category = {"  "}カテゴリ別:
 cli-memory-none-to-clear = クリアするエントリがありません。
 cli-memory-found-in-scope = '{$scope}' に {$count} 件のエントリが見つかりました。
 cli-memory-aborted = 中止しました。
+cli-memory-confirm-delete-key = '{$key}' を削除しますか?
 cli-memory-deleted-key = 削除されたキー: {$key}
 cli-cron-none = スケジュールされたタスクはまだありません。
 cli-cron-usage = 使用方法:

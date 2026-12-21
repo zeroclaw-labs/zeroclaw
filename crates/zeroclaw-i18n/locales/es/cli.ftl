@@ -570,6 +570,7 @@ cli-memory-by-category = {"  "}Por categoría:
 cli-memory-none-to-clear = No hay entradas para borrar.
 cli-memory-found-in-scope = Se encontraron {$count} entradas en '{$scope}'.
 cli-memory-aborted = Abortado.
+cli-memory-confirm-delete-key = ¿Eliminar '{$key}'?
 cli-memory-deleted-key = Clave eliminada: {$key}
 cli-cron-none = Aún no hay tareas programadas.
 cli-cron-usage = Uso:

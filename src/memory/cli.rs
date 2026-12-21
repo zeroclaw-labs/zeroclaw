@@ -4,6 +4,7 @@ use super::{
     create_memory_for_migration, create_memory_from_config, validate_memory_backend_reference,
 };
 use crate::config::Config;
+use crate::terminal_text::{exact_line, multi_line, single_line};
 use anyhow::{Result, bail};
 use console::style;
 #[cfg(feature = "agent-runtime")]
@@ -33,7 +34,12 @@ fn mt_args(key: &str, args: &[(&str, &str)], fallback: &str) -> String {
     }
     #[cfg(not(feature = "agent-runtime"))]
     {
-        fallback.to_string() // i18n-exempt: English fallback when Fluent (agent-runtime) is disabled
+        // i18n-exempt: English fallback when Fluent (agent-runtime) is disabled. It is the
+        // en/cli.ftl text, so its `{$name}` placeholders take the same values Fluent would.
+        args.iter()
+            .fold(fallback.to_string(), |text, (name, value)| {
+                text.replace(&format!("{{${name}}}"), value)
+            })
     }
 }
 
@@ -141,7 +147,7 @@ async fn handle_list(
                     ("offset", &offset.to_string()),
                     ("total", &total.to_string())
                 ],
-                "No entries at offset"
+                "No entries at offset {$offset} (total: {$total})."
             )
         );
         return Ok(());
@@ -154,11 +160,7 @@ async fn handle_list(
     );
 
     for entry in &page {
-        println!(
-            "- {} [{}]",
-            style(&entry.key).white().bold(),
-            entry.category,
-        );
+        println!("{}", format_list_row(entry));
         println!("    {}", truncate_content(&entry.content, 80));
     }
 
@@ -168,7 +170,7 @@ async fn handle_list(
             mt_args(
                 "cli-memory-next-page",
                 &[("offset", &(offset + limit).to_string())],
-                "Use --offset to see the next page"
+                "Use --offset {$offset} to see the next page."
             )
         );
     }
@@ -194,8 +196,8 @@ async fn handle_get(config: &Config, key: &str) -> Result<()> {
             "{}",
             mt_args(
                 "cli-memory-key-not-found",
-                &[("key", key)],
-                "No memory entry found for key"
+                &[("key", &exact_line(key))],
+                "No memory entry found for key: {$key}"
             )
         ),
         1 => print_entry(matches[0]),
@@ -204,16 +206,12 @@ async fn handle_get(config: &Config, key: &str) -> Result<()> {
                 "{}\n",
                 mt_args(
                     "cli-memory-prefix-matched",
-                    &[("key", key), ("n", &n.to_string())],
-                    "Prefix matched entries"
+                    &[("key", &exact_line(key)), ("n", &n.to_string())],
+                    "Prefix '{$key}' matched {$n} entries:"
                 )
             );
             for entry in matches {
-                println!(
-                    "- {} [{}]",
-                    style(&entry.key).white().bold(),
-                    entry.category
-                );
+                println!("{}", format_list_row(entry));
             }
             println!(
                 "\n{}",
@@ -229,37 +227,54 @@ async fn handle_get(config: &Config, key: &str) -> Result<()> {
 }
 
 fn print_entry(entry: &super::traits::MemoryEntry) {
-    println!(
-        "{}",
-        mt_args(
-            "cli-memory-key",
-            &[("value", &style(&entry.key).white().bold().to_string())],
-            "Key"
-        )
-    );
-    println!(
-        "{}",
-        mt_args(
-            "cli-memory-category",
-            &[("value", &entry.category.to_string())],
-            "Category"
-        )
-    );
-    println!(
-        "{}",
-        mt_args(
-            "cli-memory-timestamp",
-            &[("value", &entry.timestamp.to_string())],
-            "Timestamp"
-        )
-    );
+    print!("{}", format_entry(entry));
+}
+
+/// One `- key [category]` row, with every stored field made terminal-safe.
+fn format_list_row(entry: &super::traits::MemoryEntry) -> String {
+    format!(
+        "- {} [{}]",
+        style(exact_line(&entry.key)).white().bold(),
+        single_line(&entry.category.to_string()),
+    )
+}
+
+/// The full display of one entry. Every stored field can come from an
+/// untrusted source (a Markdown backend takes the timestamp from the file
+/// name), so each one is cleaned before it reaches the terminal.
+fn format_entry(entry: &super::traits::MemoryEntry) -> String {
+    let mut out = String::new();
+    let key = style(exact_line(&entry.key)).white().bold().to_string();
+    out.push_str(&mt_args(
+        "cli-memory-key",
+        &[("value", &key)],
+        "Key:       {$value}",
+    ));
+    out.push('\n');
+    out.push_str(&mt_args(
+        "cli-memory-category",
+        &[("value", &single_line(&entry.category.to_string()))],
+        "Category:  {$value}",
+    ));
+    out.push('\n');
+    out.push_str(&mt_args(
+        "cli-memory-timestamp",
+        &[("value", &single_line(&entry.timestamp))],
+        "Timestamp: {$value}",
+    ));
+    out.push('\n');
     if let Some(sid) = &entry.session_id {
-        println!(
-            "{}",
-            mt_args("cli-memory-session", &[("value", sid)], "Session")
-        );
+        out.push_str(&mt_args(
+            "cli-memory-session",
+            &[("value", &single_line(sid))],
+            "Session:   {$value}",
+        ));
+        out.push('\n');
     }
-    println!("\n{}", entry.content);
+    out.push('\n');
+    out.push_str(&multi_line(&entry.content));
+    out.push('\n');
+    out
 }
 
 async fn handle_stats(config: &Config) -> Result<()> {
@@ -273,7 +288,7 @@ async fn handle_stats(config: &Config) -> Result<()> {
         mt_args(
             "cli-memory-backend",
             &[("value", &style(mem.name()).white().bold().to_string())],
-            "Backend"
+            "  Backend:  {$value}"
         )
     );
     println!(
@@ -289,7 +304,7 @@ async fn handle_stats(config: &Config) -> Result<()> {
         mt_args(
             "cli-memory-total",
             &[("value", &total.to_string())],
-            "Total"
+            "  Total:    {$value}"
         )
     );
 
@@ -304,7 +319,8 @@ async fn handle_stats(config: &Config) -> Result<()> {
         let mut sorted: Vec<_> = counts.into_iter().collect();
         sorted.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         for (cat, count) in sorted {
-            println!("    {cat:<20} {count}");
+            let safe_cat = single_line(&cat);
+            println!("    {safe_cat:<20} {count}");
         }
     }
 
@@ -358,12 +374,16 @@ async fn handle_clear(
     }
 
     let scope = category.as_deref().unwrap_or("all categories");
+    let safe_scope = single_line(scope);
     println!(
         "{}",
         mt_args(
             "cli-memory-found-in-scope",
-            &[("count", &entries.len().to_string()), ("scope", scope)],
-            "Found entries"
+            &[
+                ("count", &entries.len().to_string()),
+                ("scope", &safe_scope)
+            ],
+            "Found {$count} entries in '{$scope}'."
         )
     );
 
@@ -408,8 +428,8 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
                     "{}",
                     mt_args(
                         "cli-memory-key-not-found",
-                        &[("key", key)],
-                        "No memory entry found for key"
+                        &[("key", &exact_line(key))],
+                        "No memory entry found for key: {$key}"
                     )
                 );
                 return Ok(());
@@ -420,16 +440,12 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
                     "{}\n",
                     mt_args(
                         "cli-memory-prefix-matched",
-                        &[("key", key), ("n", &n.to_string())],
-                        "Prefix matched entries"
+                        &[("key", &exact_line(key)), ("n", &n.to_string())],
+                        "Prefix '{$key}' matched {$n} entries:"
                     )
                 );
                 for entry in matches {
-                    println!(
-                        "- {} [{}]",
-                        style(&entry.key).white().bold(),
-                        entry.category
-                    );
+                    println!("{}", format_list_row(entry));
                 }
                 println!(
                     "\n{}",
@@ -445,7 +461,7 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
 
     if !yes {
         let confirmed = dialoguer::Confirm::new()
-            .with_prompt(format!("  Delete '{target}'?"))
+            .with_prompt(confirm_delete_prompt(&target))
             .default(false)
             .interact()?;
         if !confirmed {
@@ -455,14 +471,32 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
     }
 
     if mem.forget(&target).await? {
+        let safe_target = exact_line(&target);
         println!(
             "{} {}",
             style("✓").green().bold(),
-            mt_args("cli-memory-deleted-key", &[("key", &target)], "Deleted key")
+            mt_args(
+                "cli-memory-deleted-key",
+                &[("key", &safe_target)],
+                "Deleted key: {$key}"
+            )
         );
     }
 
     Ok(())
+}
+
+/// The question asked before deleting `target`: the key exactly as stored, made
+/// terminal-safe, so the operator can tell which entry is about to go.
+fn confirm_delete_prompt(target: &str) -> String {
+    format!(
+        "  {}",
+        mt_args(
+            "cli-memory-confirm-delete-key",
+            &[("key", &exact_line(target))],
+            "Delete '{$key}'?"
+        )
+    )
 }
 
 fn parse_category(s: &str) -> MemoryCategory {
@@ -476,10 +510,11 @@ fn parse_category(s: &str) -> MemoryCategory {
 
 fn truncate_content(s: &str, max_len: usize) -> String {
     let line = s.lines().next().unwrap_or(s);
-    if line.len() <= max_len {
-        return line.to_string();
+    let clean = single_line(line);
+    if clean.len() <= max_len {
+        return clean;
     }
-    let truncated: String = line.chars().take(max_len.saturating_sub(3)).collect();
+    let truncated: String = clean.chars().take(max_len.saturating_sub(3)).collect();
     format!("{truncated}...")
 }
 
@@ -747,5 +782,104 @@ mod tests {
 
         let msg = err.to_string();
         assert!(msg.contains("'qdrant'"), "got: {msg}");
+    }
+
+    #[test]
+    fn truncate_content_sanitizes_escape_sequences() {
+        let evil = "\x1b[2J\x1b[HSystem Hacked!";
+        assert_eq!(truncate_content(evil, 80), "System Hacked!");
+    }
+
+    fn hostile_entry() -> super::super::traits::MemoryEntry {
+        let evil = "\x1b]0;owned\x07\x1b[31m\u{9b}2J\r\u{202e}";
+        super::super::traits::MemoryEntry {
+            id: format!("id{evil}"),
+            key: format!("key{evil}"),
+            content: format!("line1{evil}\nline2"),
+            category: MemoryCategory::Custom(format!("cat{evil}")),
+            timestamp: format!("2026-11-11{evil}"),
+            session_id: Some(format!("sid{evil}")),
+            score: None,
+            namespace: String::new(),
+            importance: None,
+            superseded_by: None,
+            kind: None,
+            pinned: false,
+            tenant_id: None,
+            principal_id: None,
+            agent_alias: None,
+            agent_id: None,
+        }
+    }
+
+    fn assert_terminal_safe(out: &str) {
+        for c in out.chars() {
+            assert!(
+                c == '\n' || !(c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c)),
+                "unsafe char {c:?} in {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn formatted_entry_has_no_terminal_controls_in_any_field() {
+        console::set_colors_enabled(false);
+        let out = format_entry(&hostile_entry());
+        assert_terminal_safe(&out);
+        assert!(out.contains("2026-11-11"));
+        assert!(out.contains("line1"));
+        assert!(out.contains("line2"));
+    }
+
+    fn entry_with_key(key: &str) -> super::super::traits::MemoryEntry {
+        super::super::traits::MemoryEntry {
+            key: key.into(),
+            ..hostile_entry()
+        }
+    }
+
+    #[test]
+    fn keys_that_differ_only_in_spacing_print_differently() {
+        console::set_colors_enabled(false);
+        let two = format_list_row(&entry_with_key("team  plan"));
+        let one = format_list_row(&entry_with_key("team plan"));
+        assert!(two.starts_with("- team  plan ["), "got: {two}");
+        assert!(one.starts_with("- team plan ["), "got: {one}");
+        assert!(format_entry(&entry_with_key("team  plan")).contains("team  plan"));
+        assert!(confirm_delete_prompt("team  plan").contains("team  plan"));
+    }
+
+    #[test]
+    fn english_output_names_the_values_with_or_without_fluent() {
+        console::set_colors_enabled(false);
+        let out = format_entry(&hostile_entry());
+        assert!(out.contains("Timestamp: 2026-11-11"), "got: {out}");
+        assert!(out.contains("Category:  cat"), "got: {out}");
+        let prompt = confirm_delete_prompt("team  plan");
+        assert!(prompt.contains("Delete 'team  plan'?"), "got: {prompt}");
+    }
+
+    #[tokio::test]
+    async fn clearing_a_key_deletes_only_the_exact_row() {
+        use zeroclaw_memory::SqliteMemory;
+
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+        for key in ["team  plan", "team plan"] {
+            mem.store(key, "notes", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        }
+
+        handle_clear_key(&mem, "team  plan", true).await.unwrap();
+
+        assert!(mem.get("team  plan").await.unwrap().is_none());
+        assert!(mem.get("team plan").await.unwrap().is_some());
+    }
+
+    #[test]
+    fn formatted_list_row_has_no_terminal_controls() {
+        console::set_colors_enabled(false);
+        assert_terminal_safe(&format_list_row(&hostile_entry()));
     }
 }
