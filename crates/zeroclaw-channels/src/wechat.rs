@@ -720,6 +720,8 @@ pub struct WeChatChannel {
     account_id: RwLock<Option<String>>,
     /// API base URL.
     api_base_url: String,
+    /// Resolves the current steering admission policy from canonical config.
+    steering_enabled_resolver: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Resolves the outgoing text encoding mode from canonical configuration.
     /// Legacy/test constructors provide a fixed-value resolver; daemon-managed
     /// channels use the live config resolver so published changes apply without
@@ -1081,6 +1083,27 @@ impl WeChatChannel {
         )
     }
 
+    pub fn new_with_options(
+        alias: impl Into<String>,
+        peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+        api_base_url: Option<String>,
+        cdn_base_url: Option<String>,
+        state_dir: Option<PathBuf>,
+        text_format_resolver: Arc<dyn Fn() -> WeChatTextFormat + Send + Sync>,
+        steering_enabled_resolver: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> anyhow::Result<Self> {
+        let mut channel = Self::new_with_text_format_resolver(
+            alias,
+            peer_resolver,
+            api_base_url,
+            cdn_base_url,
+            state_dir,
+            text_format_resolver,
+        )?;
+        channel.steering_enabled_resolver = steering_enabled_resolver;
+        Ok(channel)
+    }
+
     pub fn new_with_text_format_resolver(
         alias: impl Into<String>,
         peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
@@ -1143,6 +1166,7 @@ impl WeChatChannel {
             bot_token: RwLock::new(None),
             account_id: RwLock::new(None),
             api_base_url,
+            steering_enabled_resolver: Arc::new(|| false),
             text_format_resolver,
             cdn_base_url,
             alias,
@@ -3059,6 +3083,10 @@ impl ::zeroclaw_api::attribution::Attributable for WeChatChannel {
 impl Channel for WeChatChannel {
     fn name(&self) -> &str {
         "wechat"
+    }
+
+    fn sender_allowed_for_steering(&self, sender: &str) -> bool {
+        (self.steering_enabled_resolver)() && self.is_user_allowed(sender)
     }
 
     fn supports_draft_updates(&self) -> bool {

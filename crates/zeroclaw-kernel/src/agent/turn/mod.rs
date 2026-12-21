@@ -3932,6 +3932,63 @@ async fn run_tool_call_loop_scoped<'a>(
                 ))
                 .await;
             }
+            if !knobs.yield_to_steering
+                && !cancellation_token
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
+                let mut admit_and_push =
+                    |steering_rx: &mut Option<&mut tokio::sync::mpsc::Receiver<SteeringInput>>| {
+                        let mut accepted = false;
+                        for steering_input in drain_steering_messages(steering_rx) {
+                            match steering_input.admit() {
+                                SteeringAdmission::Admitted(posture)
+                                    if posture == SteeringPosture::default() => {}
+                                _ => continue,
+                            }
+                            match steering_policy(
+                                steering_input.text(),
+                                steering_input.ingress(),
+                                &ingress_policy_cfg,
+                            ) {
+                                IngressDecision::Drop { .. } => continue,
+                                IngressDecision::Loop
+                                | IngressDecision::Annotate { .. }
+                                | IngressDecision::Gate { .. } => {}
+                            }
+                            if let Some(ingress) = steering_input.ingress() {
+                                zeroclaw_tools::helpers::link_provenance::record_admitted_input(
+                                    ingress,
+                                    steering_input.text(),
+                                );
+                            }
+                            let msg = ChatMessage::user(steering_input.into_text());
+                            turn_state.push_dual(msg);
+                            accepted = true;
+                        }
+                        accepted
+                    };
+
+                if admit_and_push(&mut steering) {
+                    *history_has_trim_breadcrumb = turn_state.crumb_present;
+                    continue;
+                }
+
+                // Close before the final drain, matching `Agent::turn_streamed_with_steering_state`.
+                // Any sender racing after `close()` sees `Closed` and falls back to normal
+                // turn routing; anything that landed before `close()` is caught here.
+                if let Some(rx) = steering.as_deref_mut() {
+                    rx.close();
+                }
+                if admit_and_push(&mut steering) {
+                    *history_has_trim_breadcrumb = turn_state.crumb_present;
+                    continue;
+                }
+            } else if !knobs.yield_to_steering
+                && let Some(rx) = steering.as_deref_mut()
+            {
+                rx.close();
+            }
             *history_has_trim_breadcrumb = turn_state.crumb_present;
             return Ok(accumulated_display_text);
         }
