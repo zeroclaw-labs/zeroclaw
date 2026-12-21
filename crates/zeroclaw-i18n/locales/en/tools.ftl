@@ -20,6 +20,8 @@ tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI fo
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
+
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.
 tool-channel-room-param-action = Room-management action to perform.
 tool-channel-room-param-channel = Active channel key such as 'matrix.default'.
@@ -178,6 +180,7 @@ tool-memory-forget = Remove a memory by key. Use to delete outdated facts or sen
 
 tool-memory-purge = Delete all memories in a namespace or session and report how many were deleted. If you supply both, the tool purges the namespace first. Those memories stay deleted even if the session purge fails. This operation cannot be undone.
 tool-memory-purge-namespace = Purged { $count } memories from namespace '{ $namespace }'
+tool-memory-purge-session = Purged { $count } memories from session '{ $session_id }'
 tool-memory-purge-error-session = Failed to purge session: { $error }
 
 tool-memory-recall = Search long-term memory for relevant facts, preferences, or context. Returns scored results ranked by relevance. Omit the query or pass bare * to return recent memories.
@@ -270,11 +273,18 @@ tool-sop-status = Query SOP execution status. Provide run_id for a specific run,
 tool-tool-search = Fetch full schema definitions for deferred MCP tools so they can be called. Use "select:name1,name2" for exact match or keywords to search.
 
 tool-web-fetch = Fetch a web page and return its content as clean plain text. HTML pages are automatically converted to readable text. JSON and plain text responses are returned as-is. Only GET requests; follows redirects. Security: allowlist-only domains, no local/private hosts.
+tool-web-fetch-error-provenance = web_fetch refused: {$host} was not named by the user, this exact link did not appear earlier in the conversation (a message, a search result or a fetched page), and the host is not on the known-sites list. Search for the page and open a result link.
+tool-web-fetch-error-provenance-url = web_fetch refused: the URL could not be parsed
 
 tool-web-search-tool = Search the web for information. Returns relevant search results with titles, URLs, and descriptions. Use this to find current information, news, or research topics.
 tool-web-search-tool-error-duckduckgo-blocked = DuckDuckGo is rate-limiting this machine. Do not retry or rephrase the search; wait a few minutes, fetch known URLs directly with web_fetch, or configure SearXNG, Brave, or Tavily as the web_search provider.
 tool-web-search-tool-error-rate-limited = The search provider is rate-limiting these searches. Do not retry or rephrase the search in this turn; answer from the results you already have, or fetch known URLs directly with web_fetch.
 tool-web-search-tool-error-searxng-not-configured = SearXNG instance URL not configured. Set [web_search] searxng_instance_url in config.toml, or override it with the ZEROCLAW_web_search__searxng_instance_url environment variable.
+tool-web-search-tool-error-deepseek-query-length = DeepSeek search queries can contain at most { $limit } Unicode characters. Shorten the query and try again.
+tool-web-search-tool-error-deepseek-key-missing = Set [web_search] deepseek_api_key in config.toml or supply ZEROCLAW_web_search__deepseek_api_key.
+tool-web-search-tool-error-deepseek-config-read = Could not read config.toml for the DeepSeek search API key.
+tool-web-search-tool-error-deepseek-config-parse = Check the TOML syntax and field types in config.toml before retrying DeepSeek search.
+tool-web-search-tool-error-deepseek-key-resolve = Could not resolve the DeepSeek search API key. Check [web_search] deepseek_api_key in config.toml.
 tool-web-search-tool-note-truncated-results = (further results omitted)
 tool-web-search-tool-error-anysearch-config-parse = Failed to parse config file { $path } for AnySearch API key ({ $error_code }{ $location })
 tool-web-search-tool-error-anysearch-config-parse-line = , line { $line }
@@ -295,6 +305,12 @@ tool-web-search-tool-error-firecrawl-invalid-response = Invalid Firecrawl API re
 tool-web-search-tool-error-firecrawl-api = Firecrawl search returned an error: { $message }
 tool-web-search-tool-firecrawl-no-title = No title
 tool-web-search-tool-firecrawl-no-error-details = (no message)
+tool-web-search-tool-error-specstream-api-key-not-configured = SpecStream API key not configured. Set [web_search] specstream_api_key in config.toml (or ZEROCLAW_web_search__specstream_api_key). Create one at https://specstream.ai
+tool-web-search-tool-error-specstream-api-key-decrypted-empty = SpecStream API key not configured (decrypted value is empty)
+tool-web-search-tool-error-specstream-config-read = Failed to read config file { $path } for SpecStream API key: { $error }
+tool-web-search-tool-error-specstream-config-parse = Failed to parse config file { $path } for SpecStream API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-specstream-config-parse-line = , line={ $line }
+tool-web-search-tool-error-specstream-invalid-response = Invalid SpecStream API response
 tool-web-search-tool-error-autom-api-key-not-configured = Autom API key not configured. Set [web_search] autom_api_key in config.toml (or ZEROCLAW_web_search__autom_api_key). Obtain one at https://autom.dev
 tool-web-search-tool-error-autom-api-key-decrypted-empty = Autom API key not configured (decrypted value is empty)
 tool-web-search-tool-error-autom-config-read = Failed to read config file { $path } for Autom API key: { $error }
@@ -311,11 +327,42 @@ tool-web-search-tool-error-sofya-config-parse = Failed to parse config file { $p
 tool-web-search-tool-error-sofya-config-parse-line = , line={ $line }
 tool-web-search-tool-error-sofya-invalid-response = Invalid Sofya API response
 tool-web-search-tool-sofya-no-title = No title
+tool-web-search-tool-error-searchapi-api-key-not-configured = SearchApi API key not configured. Set [web_search] searchapi_api_key in config.toml (or ZEROCLAW_web_search__searchapi_api_key). Obtain one at https://www.searchapi.io
+tool-web-search-tool-error-searchapi-api-key-decrypted-empty = SearchApi API key not configured (decrypted value is empty)
+tool-web-search-tool-error-searchapi-config-read = Failed to read config file { $path } for SearchApi API key: { $error }
+tool-web-search-tool-error-searchapi-config-parse = Failed to parse config file { $path } for SearchApi API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
+tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
+tool-web-search-tool-searchapi-no-title = No title
+tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
+tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
+tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
+tool-web-search-tool-error-perplexity-config-parse = Failed to parse config file { $path } for Perplexity API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-perplexity-config-parse-line = , line={ $line }
+tool-web-search-tool-error-perplexity-invalid-response = Invalid Perplexity API response
+tool-web-search-tool-perplexity-no-title = No title
 
 tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, create, info, export. Each workspace provides isolated memory, audit, secrets, and tool restrictions.
 
 tool-weather = Get current weather conditions and forecast for any location worldwide. Supports city names (in any language or script), IATA airport codes (e.g. 'LAX'), GPS coordinates (e.g. '51.5,-0.1'), postal/zip codes, and domain-based geolocation. Returns temperature, feels-like, humidity, wind speed/direction, precipitation, visibility, pressure, UV index, and cloud cover. Optional 0-3 day forecast with hourly breakdown. Units default to metric (°C, km/h, mm) but can be set to imperial (°F, mph, inches) per request. No API key required.
 
+tool-session-prompt-list = List persistent prompt attachments for the chat session currently running this agent.
+tool-session-prompt-set = Create or replace one persistent prompt attachment for the current chat session.
+tool-session-prompt-delete = Delete one persistent prompt attachment from the current chat session.
+tool-session-prompt-param-id = Lowercase symbolic ID: [a-z][a-z0-9_.-]{"{"}0,63{"}"}.
+tool-session-prompt-param-content = Prompt text, up to 2048 UTF-8 bytes.
+tool-session-prompt-error-no-context = No active chat-session context. This tool is unavailable to auxiliary calls.
+tool-session-prompt-error-no-backend = No active chat-session backend. This tool is unavailable to auxiliary calls.
+tool-session-prompt-error-missing-id = Missing 'id' parameter.
+tool-session-prompt-error-missing-content = Missing 'content' parameter.
+tool-session-prompt-error-list = Failed to list session prompts: { $err }
+tool-session-prompt-error-set = Failed to set session prompt: { $err }
+tool-session-prompt-error-delete = Failed to delete session prompt: { $err }
+tool-session-prompt-set-created = Session prompt '{ $id }' created; it applies on the next top-level turn.
+tool-session-prompt-set-updated = Session prompt '{ $id }' updated; it applies on the next top-level turn.
+tool-session-prompt-delete-success = Session prompt '{ $id }' deleted; the change applies on the next top-level turn.
+tool-session-prompt-error-missing = Session prompt '{ $id }' does not exist.
 tool-a2a-discover = List available remote A2A peer agents and their advertised capabilities. Call with no peer to list all configured peers, or a specific peer to fetch its Agent Card (name, description, skills). Use before a2a_send to find the right peer and agent for a task.
 tool-a2a-discover-desc-peer = Peer name to fetch the Agent Card for. Omit to list all configured peers.
 tool-a2a-discover-desc-filter-tags = Optional tags to filter peers by (e.g. ["production"]).

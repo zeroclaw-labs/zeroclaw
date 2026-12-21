@@ -95,7 +95,7 @@ pub use zeroclaw_tools::mcp_client::{McpRegistry, McpServer};
 pub use zeroclaw_tools::mcp_context;
 pub use zeroclaw_tools::mcp_deferred::{
     ActivatedToolSet, DeferredMcpToolSet, build_deferred_tools_section,
-    build_deferred_tools_section_excluding, build_deferred_tools_section_filtered,
+    build_deferred_tools_section_filtered,
 };
 pub use zeroclaw_tools::mcp_prompts_tool::McpPromptsTool;
 pub use zeroclaw_tools::mcp_resources_tool::McpResourcesTool;
@@ -129,8 +129,9 @@ pub use zeroclaw_tools::send_via::{
     AgentPeerGroupResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
 };
 pub use zeroclaw_tools::sessions::{
-    AcpSessionReadView, SessionDeleteTool, SessionResetTool, SessionsCurrentTool,
-    SessionsHistoryTool, SessionsListTool, SessionsSendTool,
+    AcpSessionReadView, SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool,
+    SessionPromptSetTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
+    SessionsListTool, SessionsSendTool,
 };
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::text_browser::TextBrowserTool;
@@ -143,6 +144,7 @@ pub use zeroclaw_tools::web_search_tool::WebSearchTool;
 pub use zeroclaw_tools::wrappers::{PathGuardedTool, RateLimitedTool};
 
 use crate::live_config_authority::AgentExecutionCapability;
+pub(crate) use zeroclaw_api::SESSION_PROMPT_TOOL_NAMES;
 
 // Traits from zeroclaw-api
 pub use zeroclaw_api::schema::{CleaningStrategy, SchemaCleanr};
@@ -250,21 +252,6 @@ impl Tool for ArcToolRef {
     ) -> anyhow::Result<ToolResult> {
         self.0.execute_with_context(args, context).await
     }
-}
-
-/// Serply credential override state for `WebSearchTool`.
-///
-/// `Some(_)` when the config loader applied `ZEROCLAW_web_search__serply_api_key`
-/// (the inner value is the in-memory credential, `None` for a blank override),
-/// so the schema-mirror value wins for this process. `None` when no override is
-/// active, in which case the tool keeps resolving `[web_search] serply_api_key`
-/// from `config.toml` at use time so rotation and removal take effect without a
-/// restart.
-#[cfg(feature = "tools-external")]
-fn serply_api_key_override(root_config: &Config) -> Option<Option<String>> {
-    root_config
-        .prop_is_env_overridden("web_search.serply_api_key")
-        .then(|| root_config.web_search.serply_api_key.clone())
 }
 
 fn any_coding_cli_tool_enabled(root_config: &Config) -> bool {
@@ -616,7 +603,9 @@ pub(crate) fn register_prepared_skill_tools<T>(
     );
     let mut registered = 0;
     for tool in skill_tools {
-        if existing_names.contains(name(&tool)) {
+        // Reserve the sensitive native names even when the tools are disabled.
+        if existing_names.contains(name(&tool)) || SESSION_PROMPT_TOOL_NAMES.contains(&name(&tool))
+        {
             #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
             late_tool_search_observer::record("skill-decision", "duplicate", 0, 0);
             ::zeroclaw_log::record!(
@@ -761,8 +750,9 @@ pub struct AllToolsResult {
     /// registry keeps it and pins it when its session is pinned to an owner.
     /// `None` when the tool set was not built by this factory.
     pub session_memory: Option<Arc<zeroclaw_tools::session_memory::SessionMemoryRoute>>,
-    /// Pre-boxed Arcs of every tool (before policy filter). Used by
-    /// skill-scoped builtin elevation to resolve targets at registration.
+    /// Pre-boxed Arcs eligible for indirect execution (before policy filter).
+    /// Used by pipeline construction and skill-scoped builtin elevation.
+    /// Direct-only session-prompt tools are deliberately absent.
     pub unfiltered_tool_arcs: Vec<Arc<dyn Tool>>,
     /// The capability slots of the tools this factory registered that start
     /// child operations (delegate, `spawn_subagent`, `send_message_to_peer`, `cron_run`),
@@ -1805,6 +1795,8 @@ const TOOL_REGISTRY_BUILD_STACK_BYTES: usize = 4 * 1024 * 1024;
 fn warm_lazy_regexes() {
     std::sync::LazyLock::force(&crate::agent::turn::redact::SENSITIVE_KV_REGEX);
     std::sync::LazyLock::force(&crate::agent::turn::redact::SENSITIVE_KEY_REGEX);
+    std::sync::LazyLock::force(&crate::agent::turn::redact::URL_USERINFO_REGEX);
+    std::sync::LazyLock::force(&crate::agent::turn::redact::CREDENTIAL_QUERY_REGEX);
     std::sync::LazyLock::force(&crate::agent::loop_::IMAGE_DATA_URI_REGEX);
     zeroclaw_providers::multimodal::warm_lazy_regexes();
 }
@@ -2678,6 +2670,10 @@ fn all_tools_with_runtime_on_thread(
             root_config.security.nat64_prefixes.clone(),
         ) {
             Ok(tool) => {
+                let tool = tool.with_provenance(
+                    web_fetch_config.provenance,
+                    web_fetch_config.known_hosts_file.clone(),
+                );
                 tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
             }
             Err(e) => {
@@ -2733,36 +2729,7 @@ fn all_tools_with_runtime_on_thread(
         register_tool!(
             "web_search_tool",
             Arc::new(RateLimitedTool::new(
-                WebSearchTool::new_with_config_and_anysearch_override(
-                root_config.web_search.search_provider.clone(),
-                root_config.web_search.brave_api_key.clone(),
-                root_config.web_search.tavily_api_key.clone(),
-                root_config.web_search.jina_api_key.clone(),
-                root_config
-                    .pre_override_snapshots
-                    .contains_key("web_search.anysearch_api_key")
-                    .then(|| root_config.web_search.anysearch_api_key.clone()),
-                root_config.web_search.searxng_instance_url.clone(),
-                root_config.web_search.max_results,
-                root_config.web_search.timeout_secs,
-                root_config.config_path.clone(),
-                root_config.secrets.encrypt,
-            )
-            .with_serply_api_key_override(serply_api_key_override(root_config))
-            .with_searxng_tls_ca_cert_path(root_config.web_search.searxng_tls_ca_cert_path.clone())
-            // The loader applies `ZEROCLAW_web_search__keenable_api_key` in
-            // memory only. Without handing it over, the tool would reread
-            // `config.toml` and miss an env-only key, or send a stored key
-            // that a blank override was meant to suppress.
-            .with_keenable_api_key_override(WebSearchTool::keenable_api_key_override(
-                root_config,
-            ))
-            .with_firecrawl_api_key_override(WebSearchTool::firecrawl_api_key_override(
-                root_config,
-            ))
-            .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
-            .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
-            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config)),
+                WebSearchTool::from_config(root_config),
                 security.clone(),
             ))
         );
@@ -3071,7 +3038,7 @@ fn all_tools_with_runtime_on_thread(
         ))
     );
 
-    if [
+    let session_tools_selected = [
         "sessions_current",
         "sessions_list",
         "sessions_history",
@@ -3079,11 +3046,20 @@ fn all_tools_with_runtime_on_thread(
     ]
     .iter()
     .map(|name| select_tool!(name))
-    .fold(false, |selected, enabled| selected | enabled)
+    .fold(false, |selected, enabled| selected | enabled);
+    let prompt_tools_selected = SESSION_PROMPT_TOOL_NAMES
+        .iter()
+        .map(|name| select_tool!(name))
+        .fold(false, |selected, enabled| selected | enabled);
+    let prompt_tools_available = acp_sessions.is_none()
+        && config.channels.session_prompts_enabled
+        && config.channels.session_persistence
+        && config.channels.session_backend == "sqlite";
+    if (session_tools_selected || (prompt_tools_selected && prompt_tools_available))
         && let Ok(backend) =
             zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
     {
-        if let Some(acp_sessions) = acp_sessions {
+        if let Some(acp_sessions) = acp_sessions.as_ref() {
             register_tool!(
                 "sessions_current",
                 Arc::new(SessionsCurrentTool::with_acp_sessions(
@@ -3111,7 +3087,7 @@ fn all_tools_with_runtime_on_thread(
                 Arc::new(SessionsSendTool::with_acp_sessions(
                     backend,
                     security.clone(),
-                    acp_sessions,
+                    acp_sessions.clone(),
                 ))
             );
         } else {
@@ -3130,6 +3106,22 @@ fn all_tools_with_runtime_on_thread(
             register_tool!(
                 "sessions_send",
                 Arc::new(SessionsSendTool::new(backend, security.clone()))
+            );
+        }
+        // Prompt-only selection shares backend validation, not ordinary-tool
+        // selection. ACP still lacks the Chat-owned attachment capability.
+        if prompt_tools_available {
+            register_tool!(
+                "session_prompt_list",
+                Arc::new(SessionPromptListTool::new(security.clone()))
+            );
+            register_tool!(
+                "session_prompt_set",
+                Arc::new(SessionPromptSetTool::new(security.clone()))
+            );
+            register_tool!(
+                "session_prompt_delete",
+                Arc::new(SessionPromptDeleteTool::new(security.clone()))
             );
         }
     }
@@ -3422,7 +3414,7 @@ fn all_tools_with_runtime_on_thread(
                 let tools = native_memory.wrap_actual_tools(&tool_arcs);
                 return Ok(AllToolsResult {
                     native_memory,
-                    unfiltered_tool_arcs: tool_arcs,
+                    unfiltered_tool_arcs: indirect_tool_registry(&tool_arcs),
                     tools,
                     reserved_host_names,
                     delegate_handle: None,
@@ -3612,6 +3604,11 @@ fn all_tools_with_runtime_on_thread(
                     capability_slots.push(wake_slot);
                     let mut registered_names = reserved_host_names.clone();
                     registered_names.extend(tool_arcs.iter().map(|tool| tool.name().to_string()));
+                    registered_names.extend(
+                        SESSION_PROMPT_TOOL_NAMES
+                            .iter()
+                            .map(|name| (*name).to_string()),
+                    );
                     let plugin_limits = crate::plugin_runtime::plugin_limits(&config);
                     let egress_service =
                         plugin_egress_service(Arc::clone(&config), live_config.clone());
@@ -3623,7 +3620,6 @@ fn all_tools_with_runtime_on_thread(
                         Some(egress_service),
                         &mut registered_names,
                         &mut tool_arcs,
-                        Some(agent_alias),
                     );
                 }
                 Err(e) => {
@@ -3661,7 +3657,7 @@ fn all_tools_with_runtime_on_thread(
     let tools = native_memory.wrap_actual_tools(&tool_arcs);
     Ok(AllToolsResult {
         native_memory,
-        unfiltered_tool_arcs: tool_arcs,
+        unfiltered_tool_arcs: indirect_tool_registry(&tool_arcs),
         tools,
         reserved_host_names,
         delegate_handle,
@@ -3674,6 +3670,23 @@ fn all_tools_with_runtime_on_thread(
         escalate_handle,
         delegate_tool: built_delegate_tool,
     })
+}
+
+fn indirect_tool_registry(tools: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>> {
+    // Session-prompt calls must reach the top-level dispatcher under their
+    // canonical names for exact mutation approval and sensitive-egress masking.
+    // Skill aliases and pipeline children call execute directly, bypassing both.
+    // Propagation is possible, but would require guarded child dispatch after
+    // locked-argument merging or pipeline interpolation, exact one-time approval,
+    // cancellation handling, and privacy protection for intermediate/aggregate
+    // results and pre-execution exports. That cross-wrapper redesign is not
+    // justified for this bounded feature; keep indirect invocation unavailable
+    // unless a separate design establishes and tests those guarantees.
+    tools
+        .iter()
+        .filter(|tool| !SESSION_PROMPT_TOOL_NAMES.contains(&tool.name()))
+        .cloned()
+        .collect()
 }
 
 /// Why [`claim_plugin_tool_name`] refused a guest-declared tool name.
@@ -3733,7 +3746,6 @@ fn register_plugin_tools(
     egress: Option<zeroclaw_plugins::egress::EgressHostService>,
     registered_names: &mut std::collections::HashSet<String>,
     tool_arcs: &mut Vec<Arc<dyn Tool>>,
-    caller_alias: Option<&str>,
 ) {
     let plan = match crate::plugin_runtime::PluginActivationPlan::build(config, host) {
         Ok(plan) => plan,
@@ -3791,15 +3803,7 @@ fn register_plugin_tools(
             services.clone(),
             plugin_limits,
             egress.clone(),
-        )
-        // The host-owned alias of the agent whose turn runs this tool. Without
-        // it a guest `dispatch` call reports no caller, which the wake backend
-        // records as "no agent turn behind this call" — omission narrows
-        // attribution, it never widens it.
-        .map(|tool| match caller_alias {
-            Some(alias) => tool.with_caller_alias(alias),
-            None => tool,
-        });
+        );
         match tool {
             Ok(tool) => {
                 match claim_plugin_tool_name(registered_names, tool.name()) {
@@ -3923,7 +3927,6 @@ pub fn tool_packages_reaching_construction_for_test(
         None,
         &mut registered_names,
         &mut tool_arcs,
-        None,
     );
     let mut probed = probed.lock().unwrap().clone();
     probed.sort();
@@ -3932,6 +3935,27 @@ pub fn tool_packages_reaching_construction_for_test(
 
 #[cfg(test)]
 mod tests {
+    // Both ordinary and prepared skill registration share this boundary, even
+    // when native prompts are absent from the current executable snapshot.
+    #[test]
+    fn prepared_skills_cannot_capture_disabled_prompt_tool_names() {
+        let mut proposed: Vec<String> = SESSION_PROMPT_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).into())
+            .collect();
+        proposed.push("synthetic_skill".into());
+        let mut registered = Vec::new();
+        register_prepared_skill_tools(
+            proposed,
+            &std::collections::HashSet::new(),
+            &[],
+            &SecurityPolicy::default(),
+            |name| name.as_str(),
+            |name| registered.push(name),
+        );
+        assert_eq!(registered, ["synthetic_skill"]);
+    }
+
     use super::*;
     use tempfile::TempDir;
     use zeroclaw_config::schema::{BrowserConfig, Config, FileDownloadConfig, MemoryConfig};
@@ -4214,37 +4238,6 @@ mod tests {
             "expected build_mcp_capability_tools to wire SecurityPolicy into mcp_prompts, got: {:?}",
             res.error
         );
-    }
-
-    /// The Serply resolver only honours `ZEROCLAW_web_search__serply_api_key`
-    /// if the runtime hands it the loader's override state. Pin the mapping for
-    /// the three states the loader can produce (no override, non-empty
-    /// override, blank override) using the same `set_prop` path the loader
-    /// uses, so a schema-mirror value wins for the process while on-disk
-    /// rotation stays in force when no override is active.
-    #[test]
-    #[cfg(feature = "tools-external")]
-    fn serply_api_key_override_mirrors_env_override_state() {
-        let mut cfg = Config::default();
-
-        // No override: the tool keeps resolving the key from config.toml.
-        cfg.web_search.serply_api_key = Some("stored-key".to_string());
-        assert_eq!(serply_api_key_override(&cfg), None);
-
-        // `ZEROCLAW_web_search__serply_api_key=env-key` applied by the loader.
-        cfg.set_prop("web_search.serply_api_key", "env-key")
-            .unwrap();
-        cfg.env_overridden_paths
-            .insert("web_search.serply_api_key".to_string());
-        assert_eq!(
-            serply_api_key_override(&cfg),
-            Some(Some("env-key".to_string()))
-        );
-
-        // A blank override clears the in-memory value but stays overridden, so
-        // the tool must report "not configured" rather than read the disk key.
-        cfg.set_prop("web_search.serply_api_key", "").unwrap();
-        assert_eq!(serply_api_key_override(&cfg), Some(None));
     }
 
     #[test]
@@ -5182,7 +5175,6 @@ permissions = ["http_client"]
             None,
             &mut registered_names,
             &mut tool_arcs,
-            None,
         );
         let mut probed = probed.lock().unwrap().clone();
         probed.sort();
@@ -5451,7 +5443,7 @@ permissions = ["http_client"]
         std::fs::write(&cfg.config_path, "[web_search]\n").unwrap();
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -5517,7 +5509,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -5656,7 +5648,7 @@ permissions = ["http_client"]
         );
 
         let tools = all_tools_with_runtime(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6544,7 +6536,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6602,7 +6594,7 @@ permissions = ["http_client"]
             .to_string();
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6651,7 +6643,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6712,7 +6704,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6763,7 +6755,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6907,7 +6899,7 @@ permissions = ["http_client"]
         );
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
@@ -6947,7 +6939,7 @@ permissions = ["http_client"]
         let cfg = test_config(&tmp);
 
         let tools = all_tools(
-            Arc::new(Config::default()),
+            Arc::new(test_config(&tmp)),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
