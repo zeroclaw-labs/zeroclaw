@@ -294,13 +294,15 @@ impl EstopAuthority {
         match level {
             EstopLevel::KillAll => kill_all = true,
             EstopLevel::NetworkKill | EstopLevel::DomainBlock(_) => {
-                anyhow::bail!(
-                    "network-kill and domain-block are not enforced by any runtime path and cannot be engaged"
-                );
+                anyhow::bail!(zeroclaw_i18n::get_required_cli_string(
+                    "cli-estop-level-not-enforced"
+                ));
             }
             EstopLevel::ToolFreeze(tools) => {
                 if tools.is_empty() {
-                    anyhow::bail!("tool-freeze requires at least one tool name");
+                    anyhow::bail!(zeroclaw_i18n::get_required_cli_string(
+                        "cli-estop-tool-freeze-needs-tools"
+                    ));
                 }
                 for tool in tools {
                     next_tools.push(normalize_tool_name(&tool)?);
@@ -475,16 +477,20 @@ impl EstopAuthority {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
-                anyhow::Error::new(OtpRequired(
-                    "OTP code is required to resume estop state".to_string(),
-                ))
+                anyhow::Error::new(OtpRequired(zeroclaw_i18n::get_required_cli_string(
+                    "cli-estop-otp-required",
+                )))
             })?;
         let validator = self.otp.as_ref().ok_or_else(|| {
-            denied("OTP validator is required to resume estop state with OTP enabled")
+            denied(&zeroclaw_i18n::get_required_cli_string(
+                "cli-estop-otp-validator-missing",
+            ))
         })?;
         match validator.validate_single_use(code) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(denied("Invalid OTP code; estop resume denied")),
+            Ok(false) => Err(denied(&zeroclaw_i18n::get_required_cli_string(
+                "cli-estop-otp-invalid",
+            ))),
             Err(error) => Err(denied(&format!("{error:#}"))),
         }
     }
@@ -492,17 +498,20 @@ impl EstopAuthority {
     fn deny_reason(&self, tool: Option<&str>) -> Option<String> {
         let inner = self.inner.read();
         if inner.state.kill_all {
-            return Some(format!(
-                "emergency stop is engaged (kill-all, revision {})",
-                inner.state.revision
+            return Some(zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-estop-refused-kill-all",
+                &[("revision", &inner.state.revision.to_string())],
             ));
         }
         if let Some(tool) = tool {
             let canonical = tool.trim().to_ascii_lowercase();
             if inner.state.frozen_tools.contains(&canonical) {
-                return Some(format!(
-                    "tool `{canonical}` is frozen by the emergency stop (revision {})",
-                    inner.state.revision
+                return Some(zeroclaw_i18n::get_required_cli_string_with_args(
+                    "cli-estop-refused-tool-frozen",
+                    &[
+                        ("tool", &canonical),
+                        ("revision", &inner.state.revision.to_string()),
+                    ],
                 ));
             }
         }
@@ -824,13 +833,18 @@ pub fn misplaced_scope(
 fn normalize_tool_name(raw: &str) -> Result<String> {
     let value = raw.trim().to_ascii_lowercase();
     if value.is_empty() {
-        anyhow::bail!("Tool name must not be empty");
+        anyhow::bail!(zeroclaw_i18n::get_required_cli_string(
+            "cli-estop-tool-name-empty"
+        ));
     }
     if !value
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
     {
-        anyhow::bail!("Tool name '{raw}' contains invalid characters");
+        anyhow::bail!(zeroclaw_i18n::get_required_cli_string_with_args(
+            "cli-estop-tool-name-invalid",
+            &[("name", raw)],
+        ));
     }
     Ok(value)
 }

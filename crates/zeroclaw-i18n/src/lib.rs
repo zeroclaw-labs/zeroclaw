@@ -3129,7 +3129,7 @@ mod tests {
     #[test]
     fn estop_strings_are_translated_in_every_locale() {
         type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
-        let cases: [Case; 21] = [
+        let cases: [Case; 30] = [
             ("cli-estop-about", &[], &[]),
             ("cli-status-estop", &[("v", "true")], &["true"]),
             (
@@ -3207,6 +3207,31 @@ mod tests {
             ),
             ("cli-estop-status-about", &[], &[]),
             ("cli-estop-resume-about", &[], &["OTP"]),
+            (
+                "cli-estop-refused-kill-all",
+                &[("revision", "7")],
+                &["kill-all", "7"],
+            ),
+            (
+                "cli-estop-refused-tool-frozen",
+                &[("tool", "shell"), ("revision", "7")],
+                &["`shell`", "7"],
+            ),
+            (
+                "cli-estop-level-not-enforced",
+                &[],
+                &["network-kill", "domain-block"],
+            ),
+            ("cli-estop-tool-freeze-needs-tools", &[], &["tool-freeze"]),
+            ("cli-estop-tool-name-empty", &[], &[]),
+            (
+                "cli-estop-tool-name-invalid",
+                &[("name", "b@d")],
+                &["'b@d'"],
+            ),
+            ("cli-estop-otp-required", &[], &["OTP"]),
+            ("cli-estop-otp-validator-missing", &[], &["OTP"]),
+            ("cli-estop-otp-invalid", &[], &["OTP"]),
         ];
 
         let english_source = include_str!("../locales/en/cli.ftl");

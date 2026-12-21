@@ -293,6 +293,21 @@ type BoxRpcFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = RpcRe
 /// The RPC error for a refused `estop/resume`. A resume that failed only
 /// because no code was sent carries `data.reason = "otp_required"`, so a client
 /// can ask the operator for one and send the request again.
+/// The parameters of `estop/resume`.
+#[derive(serde::Deserialize)]
+struct EstopResumeParams {
+    #[serde(default)]
+    kill_all: bool,
+    #[serde(default)]
+    network: bool,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
+    otp: Option<String>,
+}
+
 fn estop_resume_error(error: anyhow::Error) -> JsonRpcError {
     if error.is::<crate::security::estop::OtpRequired>() {
         return JsonRpcError {
@@ -13164,7 +13179,7 @@ impl RpcDispatcher {
                 if req.tools.is_empty() {
                     return Err(rpc_err(
                         INVALID_PARAMS,
-                        "tool-freeze requires at least one tool name",
+                        crate::i18n::get_required_cli_string("cli-estop-tool-freeze-needs-tools"),
                     ));
                 }
                 EstopLevel::ToolFreeze(req.tools)
@@ -13196,22 +13211,40 @@ impl RpcDispatcher {
     }
 
     async fn handle_estop_resume(&self, params: &Value) -> RpcResult {
-        #[derive(serde::Deserialize)]
-        struct Params {
-            #[serde(default)]
-            kill_all: bool,
-            #[serde(default)]
-            network: bool,
-            #[serde(default)]
-            domains: Vec<String>,
-            #[serde(default)]
-            tools: Vec<String>,
-            #[serde(default)]
-            otp: Option<String>,
-        }
-        use crate::security::estop::ResumeSelector;
-        let req: Params = parse_params(params)?;
+        let req: EstopResumeParams = parse_params(params)?;
         let authority = self.estop_authority_for_write()?;
+        self.resume_estop(authority, req).await
+    }
+
+    /// Lift the stop for a caller that held operator grants when the request
+    /// was admitted.
+    ///
+    /// A resume can wait for another engage or resume to finish writing the
+    /// state file, so the grants checked at admission may be stale by the
+    /// time it runs. Every accepted-policy publication and every paired-token
+    /// revocation takes the config writer gate (see
+    /// `recheck_cron_write_authority`), so the resume takes that gate, checks
+    /// the caller's current grants under it, and holds it until the stop is
+    /// lifted: operator access revoked while the request waited is refused,
+    /// and none can be revoked between the check and the change. An engage
+    /// does not take the gate: it must not wait on configuration, and an
+    /// engage by a caller whose access was just revoked is the safe direction.
+    async fn resume_estop(
+        &self,
+        authority: std::sync::Arc<crate::security::estop::EstopAuthority>,
+        req: EstopResumeParams,
+    ) -> RpcResult {
+        use crate::security::estop::ResumeSelector;
+        let config_writer = self.ctx.config_authority.lock_config_writer().await;
+        let still_operator = self
+            .recheck_authority_after_admission(Method::EstopResume)?
+            .is_some_and(|grants| grants.admin);
+        if !still_operator {
+            return Err(rpc_err(
+                FORBIDDEN,
+                "emergency-stop engage and resume require operator (admin) grants",
+            ));
+        }
         let mut selectors = Vec::new();
         if req.network {
             selectors.push(ResumeSelector::Network);
@@ -13230,6 +13263,7 @@ impl RpcDispatcher {
             tokio::task::spawn_blocking(move || authority.resume_many(selectors, otp.as_deref()))
                 .await
                 .map_err(|e| rpc_err(INTERNAL_ERROR, e.to_string()))?;
+        drop(config_writer);
         let actor = self.estop_actor();
         let snapshot = match result {
             Ok(snapshot) => snapshot,
@@ -51559,6 +51593,106 @@ mod tests {
                 resume.message
             );
         }
+    }
+
+    /// A local roster principal (alice, `uid`) whose only profile grants
+    /// operator (admin) access.
+    fn estop_operator_config_in(
+        tmp: &tempfile::TempDir,
+        uid: u32,
+    ) -> zeroclaw_config::schema::Config {
+        let mut config = roster_config_in(tmp, uid);
+        config
+            .permission_profiles
+            .get_mut("reader")
+            .expect("the fixture profile exists")
+            .admin = true;
+        config
+    }
+
+    /// Republish the accepted policy with alice's operator access gone.
+    fn revoke_alice_admin(ctx: &Arc<RpcContext>) {
+        let mut narrowed = ctx.config.read().clone();
+        narrowed
+            .permission_profiles
+            .get_mut("reader")
+            .expect("the fixture profile exists")
+            .admin = false;
+        ctx.auth
+            .refresh_from_config(&narrowed)
+            .expect("the narrowed policy compiles");
+    }
+
+    /// An authority of its own (not the process-wide one) with `kill-all`
+    /// engaged and no OTP required.
+    fn engaged_estop_authority(
+        tmp: &tempfile::TempDir,
+    ) -> Arc<crate::security::estop::EstopAuthority> {
+        use crate::security::estop::{EstopAuthority, EstopLevel};
+        let config = zeroclaw_config::schema::EstopConfig {
+            enabled: true,
+            state_file: tmp.path().join("estop-state.json").display().to_string(),
+            require_otp_to_resume: false,
+        };
+        let authority = Arc::new(EstopAuthority::new(&config, tmp.path(), None).unwrap());
+        authority.engage(EstopLevel::KillAll).unwrap();
+        authority
+    }
+
+    fn resume_kill_all() -> EstopResumeParams {
+        EstopResumeParams {
+            kill_all: true,
+            network: false,
+            domains: Vec::new(),
+            tools: Vec::new(),
+            otp: None,
+        }
+    }
+
+    /// Alice is an operator when the resume is admitted, the resume parks on
+    /// the config writer gate, and her operator access is revoked while it
+    /// waits. The resume must be refused and the stop stays in place.
+    #[tokio::test]
+    async fn estop_resume_revoked_while_queued_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = enforcement_ctx(estop_operator_config_in(&tmp, 4242));
+        let (alice, _rx) = roster_peer(&ctx, 4242).await;
+        assert!(alice.has_admin_grants(), "alice is admitted as an operator");
+        let authority = engaged_estop_authority(&tmp);
+        let queued = Arc::clone(&authority);
+
+        let result = rpc_result_after_midwait_policy_change(
+            Arc::clone(&ctx),
+            async move { alice.resume_estop(queued, resume_kill_all()).await },
+            revoke_alice_admin,
+        )
+        .await;
+
+        let err = result.expect_err("an operator revoked while queued must not lift the stop");
+        assert_eq!(err.code, FORBIDDEN, "{err:?}");
+        assert!(authority.status().state.kill_all, "the stop stays in place");
+    }
+
+    /// The same parked resume with no policy change lifts the stop: the
+    /// recheck refuses only a caller whose access changed.
+    #[tokio::test]
+    async fn estop_resume_with_unchanged_grants_lifts_the_stop_after_the_recheck() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = enforcement_ctx(estop_operator_config_in(&tmp, 4242));
+        let (alice, _rx) = roster_peer(&ctx, 4242).await;
+        let authority = engaged_estop_authority(&tmp);
+        let queued = Arc::clone(&authority);
+
+        let result = rpc_result_after_midwait_policy_change(
+            Arc::clone(&ctx),
+            async move { alice.resume_estop(queued, resume_kill_all()).await },
+            |_| {},
+        )
+        .await;
+
+        let snapshot = result.expect("unchanged operator access must not be refused");
+        assert_eq!(snapshot["state"]["kill_all"], json!(false), "{snapshot}");
+        assert!(!authority.status().state.kill_all);
     }
 
     #[test]
