@@ -387,9 +387,9 @@ impl Tool for SpawnSubagentTool {
             schema["properties"]["model_hint"] = json!({
                 "type": "string",
                 "enum": hints,
-                "description": "Optional. Run the SubAgent on the model of an operator-declared \
-                    route instead of this agent's own model, e.g. a lighter or lower-reasoning \
-                    one for broad, mechanical passes. Omit to use this agent's model."
+                "description": crate::i18n::get_required_cli_string(
+                    "tool-spawn-subagent-model-hint-description"
+                )
             });
         }
         schema

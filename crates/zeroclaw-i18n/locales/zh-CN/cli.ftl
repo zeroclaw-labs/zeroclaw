@@ -1453,6 +1453,7 @@ channel-approval-opt-allow-always = 始终允许
 channel-approval-opt-reject = 拒绝
 channel-approval-opt-reject-with-edit = 编辑后拒绝
 tool-git-operations-error-docker-runtime-write-unsupported = Git 写入命令在 Docker 运行时中不可用，因为无法将其限制在其容器内。
+tool-spawn-subagent-model-hint-description = 可选。使用运维人员配置的路由所指定的模型运行子代理。例如，批量处理重复性任务时，可以选择更轻量的模型或推理强度更低的模型。省略此参数将使用当前代理的模型。
 tool-spawn-subagent-error-model-hint-invalid = spawn_subagent：model_hint 必须是指向已配置路由的非空字符串；省略它即可使用此代理自身的模型运行。
 tool-spawn-subagent-error-model-hint-unknown = spawn_subagent：未知的 model_hint“{ $hint }”；已配置的提示：{ $hints }
 tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent：未知的 model_hint“{ $hint }”；未配置任何 [[model_routes]]，因此子代理使用此代理自身的模型运行。
