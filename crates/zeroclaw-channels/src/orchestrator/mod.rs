@@ -62758,6 +62758,37 @@ This is an example JSON object for profile settings."#;
         ));
     }
 
+    /// The Teams listener gives a team-channel root post and the replies in
+    /// its thread the root's id as both reply thread and interruption scope.
+    /// A turn is registered and a `/stop` looked up under the same key, so the
+    /// thread's `/stop` must key the root's turn and not another root's.
+    #[test]
+    fn msteams_thread_stop_keys_the_root_turn_only() {
+        let ctx = router_test_ctx();
+        let teams_message = |root_id: &str, content: &str| zeroclaw_api::channel::ChannelMessage {
+            sender: "29:user-x".into(),
+            reply_target: "19:general@thread.tacv2".into(),
+            content: content.into(),
+            channel: "msteams".into(),
+            channel_alias: Some("work".to_string()),
+            thread_ts: Some(root_id.to_string()),
+            interruption_scope_id: Some(root_id.to_string()),
+            ..Default::default()
+        };
+        let root = teams_message("1700", "long job");
+        let thread_stop = teams_message("1700", "/stop");
+        let other_root = teams_message("1900", "other job");
+
+        assert_eq!(
+            runtime_interruption_scope_key(&ctx, &thread_stop),
+            runtime_interruption_scope_key(&ctx, &root),
+        );
+        assert_ne!(
+            runtime_interruption_scope_key(&ctx, &thread_stop),
+            runtime_interruption_scope_key(&ctx, &other_root),
+        );
+    }
+
     #[test]
     fn interrupt_on_new_message_disabled_for_discord_by_default() {
         let cfg = InterruptOnNewMessageConfig {

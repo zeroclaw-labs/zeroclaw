@@ -916,12 +916,14 @@ async fn process_activity(
             .as_ref()
             .is_some_and(|recipient| activity.mentions(&recipient.id));
 
+    // Cancellation follows the thread the reply goes to: a root post and the
+    // follow-ups in its thread share the root's id, so a `/stop` sent in the
+    // thread reaches the root's turn, and another root stays independent.
+    let interruption_scope_id = thread_ts.clone();
     let msg = ChannelMessage {
         channel_alias: Some(state.alias.clone()),
         thread_ts,
-        interruption_scope_id: is_team_channel
-            .then(|| message_id_suffix.map(str::to_string))
-            .flatten(),
+        interruption_scope_id,
         explicitly_addressed,
         ..ChannelMessage::new(
             activity
@@ -1585,6 +1587,58 @@ mod tests {
         assert_eq!(msg.content, "status?");
         assert_eq!(msg.sender, "29:user-x");
         assert!(!ch.is_direct_message(&msg));
+    }
+
+    /// A root post arrives without a `;messageid=` suffix; the replies in its
+    /// thread carry the root's id as that suffix. Both must resolve to the
+    /// same interruption scope so a `/stop` in the thread reaches the root's
+    /// turn, while a different root keeps its own scope.
+    #[tokio::test]
+    async fn a_thread_reply_shares_its_roots_interruption_scope() {
+        let auth_server = MockServer::start().await;
+        mock_jwks(&auth_server).await;
+        let ch = channel_with(test_config(), vec!["*".to_string()], &auth_server);
+        let (url, mut rx) = spawn_listener(&ch).await;
+        let token = mint_service_token();
+
+        let mut root = channel_activity("<at>ZeroClaw</at> long job", true);
+        root["id"] = serde_json::json!("1700");
+        root["conversation"]["id"] = serde_json::json!("19:general@thread.tacv2");
+        let mut stop = channel_activity("<at>ZeroClaw</at> /stop", true);
+        stop["id"] = serde_json::json!("1701");
+        let mut other_root = channel_activity("<at>ZeroClaw</at> other job", true);
+        other_root["id"] = serde_json::json!("1900");
+        other_root["conversation"]["id"] = serde_json::json!("19:general@thread.tacv2");
+
+        for activity in [&root, &stop, &other_root] {
+            assert_eq!(post_activity(&url, &token, activity).await, 200);
+        }
+        let root = rx.recv().await.unwrap();
+        let stop = rx.recv().await.unwrap();
+        let other_root = rx.recv().await.unwrap();
+
+        assert_eq!(root.thread_ts.as_deref(), Some("1700"));
+        assert_eq!(root.interruption_scope_id.as_deref(), Some("1700"));
+        assert_eq!(stop.interruption_scope_id, root.interruption_scope_id);
+        assert_eq!(other_root.interruption_scope_id.as_deref(), Some("1900"));
+    }
+
+    /// A personal chat has no threads, so a message there carries no
+    /// interruption scope beyond the conversation itself.
+    #[tokio::test]
+    async fn a_personal_message_has_no_thread_interruption_scope() {
+        let auth_server = MockServer::start().await;
+        mock_jwks(&auth_server).await;
+        let ch = channel_with(test_config(), vec!["*".to_string()], &auth_server);
+        let (url, mut rx) = spawn_listener(&ch).await;
+        let token = mint_service_token();
+
+        let mut activity = personal_activity("hi");
+        activity["conversation"]["id"] = serde_json::json!("a:1conv;messageid=1712345");
+        assert_eq!(post_activity(&url, &token, &activity).await, 200);
+        let msg = rx.recv().await.unwrap();
+        assert!(msg.thread_ts.is_none());
+        assert!(msg.interruption_scope_id.is_none());
     }
 
     /// A channel message that @-mentions the bot and another user drops
