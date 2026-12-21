@@ -209,6 +209,29 @@ where
     }
 }
 
+/// Whether `timestamp` lies within the inclusive `since`/`until` recall bounds.
+/// RFC3339 values are compared as instants, since stored timestamps keep the
+/// offset of the host that wrote them; anything else keeps the text comparison.
+pub(crate) fn timestamp_in_range(
+    timestamp: &str,
+    since: Option<&str>,
+    until: Option<&str>,
+) -> bool {
+    let instant = chrono::DateTime::parse_from_rfc3339(timestamp).ok();
+    let compare = |bound: &str| {
+        match (
+            instant.as_ref(),
+            chrono::DateTime::parse_from_rfc3339(bound),
+        ) {
+            (Some(instant), Ok(bound)) => instant.cmp(&bound),
+            // Keep the legacy comparison for non-RFC3339 values.
+            _ => timestamp.cmp(bound),
+        }
+    };
+    since.is_none_or(|bound| !compare(bound).is_lt())
+        && until.is_none_or(|bound| !compare(bound).is_gt())
+}
+
 /// Extract the backend kind from a V3 dotted reference (`<kind>.<alias>`).
 /// Bare names (`"sqlite"`) are returned as-is. Returned lowercase.
 pub fn backend_kind_from_dotted(memory_backend: &str) -> String {
@@ -256,6 +279,17 @@ pub fn should_autosave_origin(origin: zeroclaw_api::ingress::TurnOrigin) -> bool
         TurnOrigin::Interactive | TurnOrigin::Channel | TurnOrigin::AgentDirect => true,
         TurnOrigin::Cron | TurnOrigin::Daemon | TurnOrigin::SubTurn => false,
     }
+}
+
+/// Minimum user-message length, in chars, for a turn to be autosaved or
+/// consolidated into memory. Shorter messages ("ok", "thanks") are skipped
+/// so they do not add noise to recall. Every autosave and consolidation site
+/// uses this one value so the gates cannot drift apart.
+pub const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
+
+/// Whether a user message is long enough to autosave or consolidate.
+pub fn meets_autosave_min_length(content: &str) -> bool {
+    content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
 }
 
 /// Filter known synthetic autosave noise patterns that should not be
@@ -1199,6 +1233,15 @@ mod tests {
     use tempfile::TempDir;
     use zeroclaw_config::schema::Config;
     use zeroclaw_config::schema::EmbeddingRouteConfig;
+
+    #[test]
+    fn autosave_length_floor_counts_chars_not_bytes() {
+        assert!(!meets_autosave_min_length("ok, thanks"));
+        assert!(!meets_autosave_min_length(&"a".repeat(19)));
+        assert!(meets_autosave_min_length(&"a".repeat(20)));
+        // 19 two-byte chars are 38 bytes but still under the floor.
+        assert!(!meets_autosave_min_length(&"é".repeat(19)));
+    }
 
     #[test]
     fn factory_sqlite() {
