@@ -210,13 +210,15 @@ impl LogEntry {
     }
 
     fn short_time(&self) -> &str {
-        if let Some(t_pos) = self.timestamp.find('T') {
-            let after_t = &self.timestamp[t_pos + 1..];
+        if let Some((_, after_t)) = self.timestamp.split_once('T') {
             let end = after_t
                 .find('Z')
                 .or_else(|| after_t.find('+'))
                 .unwrap_or(after_t.len());
-            &after_t[..end.min(12)]
+            // `@timestamp` is daemon data, so the 12-byte cut can land inside
+            // a character; keep the whole characters before it.
+            let end = after_t.floor_char_boundary(end.min(12));
+            after_t.get(..end).unwrap_or_default()
         } else {
             &self.timestamp
         }
@@ -2117,6 +2119,51 @@ mod tests {
             message: "TUI disconnected; session ended".into(),
             live_detail_fallback: None,
         }
+    }
+
+    fn entry_at(timestamp: &str) -> LogEntry {
+        LogEntry {
+            timestamp: timestamp.into(),
+            ..sample_entry()
+        }
+    }
+
+    #[test]
+    fn short_time_keeps_the_clock_part_of_the_timestamp() {
+        assert_eq!(
+            entry_at("2026-05-29T11:31:43.543Z").short_time(),
+            "11:31:43.543"
+        );
+        assert_eq!(
+            entry_at("2026-05-29T11:31:43+02:00").short_time(),
+            "11:31:43"
+        );
+        assert_eq!(
+            entry_at("2026-05-29T11:31:43.5432109").short_time(),
+            "11:31:43.543"
+        );
+        assert_eq!(entry_at("2026-05-29").short_time(), "2026-05-29");
+        assert_eq!(entry_at("T").short_time(), "");
+    }
+
+    #[test]
+    fn short_time_cuts_a_non_ascii_timestamp_on_a_char_boundary() {
+        // The daemon owns `@timestamp`; byte 12 after the `T` falls inside
+        // the three-byte `日`, so the cut moves back to the previous character.
+        assert_eq!(
+            entry_at("2026-05-29T11:31:43.5日本").short_time(),
+            "11:31:43.5"
+        );
+        assert_eq!(entry_at("xTaééééééé").short_time(), "aééééé");
+    }
+
+    #[tokio::test]
+    async fn log_list_draws_a_non_ascii_timestamp() {
+        let mut logs = test_logs();
+        logs.events.push(entry_at("2026-05-29T11:31:43.5日本"));
+        logs.list_state.select(Some(0));
+        let screen = rendered(&mut logs, 100, 12);
+        assert!(screen.contains("11:31:43.5 "), "{screen}");
     }
 
     fn test_logs() -> Logs {

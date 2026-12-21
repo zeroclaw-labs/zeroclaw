@@ -58,9 +58,12 @@ use message_queue::{AdmissionError, MessageQueue, QueuePauseReason};
 pub(crate) use message_queue::{QueueItemStatus, QueuedMessage};
 use transcript_layout::{EntryLayoutInput, LinesDirty, TranscriptLayoutCache};
 
-// Height of the approval popup anchored to the bottom of the content area.
-// Used both in render_approval_overlay and to pad diffs so they aren't covered.
-const APPROVAL_OVERLAY_HEIGHT: u16 = 7;
+// The strict approval body scrolls while its decision footer stays visible. Reserve
+// its largest supported footprint in the transcript so the full binding never
+// obscures conversation content beneath the modal.
+const APPROVAL_OVERLAY_MAX_HEIGHT: u16 = 16;
+// Ordinary approvals retain the existing compact, non-scrolling presentation.
+const ORDINARY_APPROVAL_OVERLAY_HEIGHT: u16 = 7;
 
 /// How often the cwd line re-polls the daemon for the current git branch.
 const GIT_BRANCH_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -5384,6 +5387,38 @@ impl Chat {
                     }
                 }
             }
+            Some(
+                ChatTabAction::BrowseUp | ChatTabAction::BrowseUpVim | ChatTabAction::ScrollUp,
+            ) if state
+                .pending_approval()
+                .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(-1);
+            }
+            Some(
+                ChatTabAction::BrowseDown
+                | ChatTabAction::BrowseDownVim
+                | ChatTabAction::ScrollDown,
+            ) if state
+                .pending_approval()
+                .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(1);
+            }
+            Some(ChatTabAction::PageUp)
+                if state
+                    .pending_approval()
+                    .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(-5);
+            }
+            Some(ChatTabAction::PageDown)
+                if state
+                    .pending_approval()
+                    .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(5);
+            }
             Some(ChatTabAction::ApprovalApprove) if state.pending_approval().is_some() => {
                 if let Some(pa) = state.take_pending_approval() {
                     let _ = self
@@ -5409,7 +5444,11 @@ impl Chat {
                 }
             }
             Some(ChatTabAction::ApprovalApproveAll) if state.pending_approval().is_some() => {
-                if let Some(pa) = state.take_pending_approval() {
+                let allow_always = state
+                    .pending_approval()
+                    .map(|pa| pa.allow_always)
+                    .unwrap_or(false);
+                if allow_always && let Some(pa) = state.take_pending_approval() {
                     let _ = self
                         .rpc
                         .session_approve(
@@ -6978,25 +7017,7 @@ impl crate::widgets::HelpContext for Chat {
                     return HelpNode::entries(entries);
                 }
                 if state.pending_approval().is_some() {
-                    use crate::keymap::{ChatTabAction as C, action_key_labels};
-                    return HelpNode::entries(vec![
-                        E::new(
-                            action_key_labels(C::ApprovalApprove),
-                            crate::i18n::t("zc-chat-help-approve"),
-                        ),
-                        E::new(
-                            action_key_labels(C::ApprovalApproveAll),
-                            crate::i18n::t("zc-chat-help-always-approve"),
-                        ),
-                        E::new(
-                            action_key_labels(C::CancelTurn),
-                            crate::i18n::t("zc-chat-help-deny"),
-                        ),
-                        E::new(
-                            action_key_labels(C::CancelTurn),
-                            crate::i18n::t("zc-chat-help-cancel-turn"),
-                        ),
-                    ]);
+                    return HelpNode::entries(pending_approval_help_entries(state));
                 }
                 if state.in_browse_mode() {
                     use crate::keymap::{ChatTabAction as C, action_key_labels};
@@ -7800,14 +7821,8 @@ fn file_ext(input: &serde_json::Value) -> Option<&str> {
 /// Return a prefix of `s` no longer than `max_bytes`, guaranteed to end on a
 /// valid UTF-8 char boundary. Never panics on multi-byte characters.
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    s.get(..s.floor_char_boundary(max_bytes))
+        .unwrap_or_default()
 }
 
 fn terminal_safe_tool_text_limited(
@@ -7953,7 +7968,7 @@ fn delegate_response_parts<'a>(
     let agent = input.get("agent")?.as_str()?;
     // Only separate the matching synchronous runtime envelope; never infer an outcome.
     let newline = truncate_utf8(result, TOOL_EXPANDED_MAX_BYTES).find('\n')?;
-    let header = &result[..newline];
+    let (header, body) = result.split_at_checked(newline)?;
     let details = header
         .strip_prefix(&format!("[Agent '{agent}' ("))?
         .strip_suffix(")]")?;
@@ -7967,7 +7982,7 @@ fn delegate_response_parts<'a>(
     {
         return None;
     }
-    Some((&result[newline + 1..], details))
+    Some((body.strip_prefix('\n')?, details))
 }
 
 fn bounded_tool_output(raw_output: String) -> String {
@@ -8928,16 +8943,22 @@ fn url_line_regions_with_path_links(
             // actual wrapping and alignment; these colors are never displayed.
             let mut spans = Vec::new();
             let mut offset = 0;
+            // Link ranges are sorted, disjoint and on char boundaries of `text`.
             for (idx, (start, end, _)) in urls.iter().enumerate() {
-                spans.push(Span::raw(text[offset..*start].to_owned()));
+                spans.push(Span::raw(
+                    text.get(offset..*start).unwrap_or_default().to_owned(),
+                ));
                 let tag = u32::try_from(idx).ok().filter(|tag| *tag <= 0x00ff_ffff);
                 let style = tag.map_or_else(Style::default, |tag| {
                     Style::default().fg(Color::Rgb((tag >> 16) as u8, (tag >> 8) as u8, tag as u8))
                 });
-                spans.push(Span::styled(text[*start..*end].to_owned(), style));
+                spans.push(Span::styled(
+                    text.get(*start..*end).unwrap_or_default().to_owned(),
+                    style,
+                ));
                 offset = *end;
             }
-            spans.push(Span::raw(text[offset..].to_owned()));
+            spans.push(Span::raw(text.get(offset..).unwrap_or_default().to_owned()));
             let mut tagged = Line::from(spans);
             tagged.alignment = line.alignment;
 
@@ -9069,7 +9090,9 @@ fn append_wrapped_hit_rects(
         if screen_row < scroll || screen_row >= scroll.saturating_add(body.height) {
             continue;
         }
-        let width = crate::display_width::display_width(&text[visual_line.start..visual_line.end])
+        let width = text
+            .get(visual_line.start..visual_line.end)
+            .map_or(0, crate::display_width::display_width)
             .min(usize::from(body.width));
         if width > 0 {
             regions.push((
@@ -9247,7 +9270,9 @@ fn pinned_preview_source(message: &str, width: u16) -> &str {
         // One positive-width lookahead lets the existing wrapper settle the first
         // row's word boundary without laying out the invisible message tail.
         if cells >= usize::from(width) && grapheme_width > 0 {
-            return &message[..offset + grapheme.len()];
+            return message
+                .split_at_checked(offset + grapheme.len())
+                .map_or(message, |(source, _)| source);
         }
         cells += grapheme_width;
     }
@@ -9775,41 +9800,61 @@ fn render_copied_label(f: &mut Frame, label: &str, rect: Rect) {
     );
 }
 
-fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
+fn pending_approval_help_entries(state: &ChatState) -> Vec<crate::widgets::HelpEntry> {
+    use crate::keymap::{ChatTabAction as C, action_key_labels};
+    use crate::widgets::HelpEntry as E;
+
+    let mut entries = vec![E::new(
+        action_key_labels(C::ApprovalApprove),
+        crate::i18n::t("zc-chat-help-approve"),
+    )];
+    let allow_always = state
+        .pending_approval()
+        .map(|pa| pa.allow_always)
+        .unwrap_or(false);
+    if allow_always {
+        entries.push(E::new(
+            action_key_labels(C::ApprovalApproveAll),
+            crate::i18n::t("zc-chat-help-always-approve"),
+        ));
+    }
+    entries.extend([
+        E::new(
+            action_key_labels(C::CancelTurn),
+            crate::i18n::t("zc-chat-help-deny"),
+        ),
+        E::new(
+            action_key_labels(C::CancelTurn),
+            crate::i18n::t("zc-chat-help-cancel-turn"),
+        ),
+    ]);
+    entries
+}
+
+fn render_approval_overlay(f: &mut Frame, state: &mut ChatState, area: Rect) {
     let pa = match state.pending_approval() {
-        Some(p) => p,
+        Some(p) => p.clone(),
         None => return,
     };
-
-    // Anchor to the bottom of the given area.
-    let vert = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(0),
-            Constraint::Length(APPROVAL_OVERLAY_HEIGHT),
-        ])
-        .split(area);
-    let overlay_area = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(5),
-            Constraint::Min(60),
-            Constraint::Percentage(5),
-        ])
-        .split(vert[1])[1];
-
-    f.render_widget(Clear, overlay_area);
 
     let is_edit_tool = matches!(pa.tool_name.as_str(), "file_edit" | "file_write");
     let allow = crate::i18n::t("zc-chat-approval-action-allow");
     let always = crate::i18n::t("zc-chat-approval-action-always");
     let reject = crate::i18n::t("zc-chat-approval-action-reject");
     let edit = crate::i18n::t("zc-chat-approval-action-edit");
-    let keys = if is_edit_tool {
+    let keys = if is_edit_tool && pa.allow_always {
         format!("Enter={allow}  a={always}  Ctrl+D={reject}  e={edit}")
-    } else {
+    } else if is_edit_tool {
+        format!("Enter={allow}  Ctrl+D={reject}  e={edit}")
+    } else if pa.allow_always {
         format!("Enter={allow}  a={always}  Ctrl+D={reject}")
+    } else {
+        // Required session-prompt approval is deliberately single-use. Keep
+        // ZeroCode from advertising an Always action that the daemon rejects.
+        format!("Enter={allow}  Ctrl+D={reject}")
     };
+    let scroll_hint = crate::i18n::t("zc-chat-approval-scroll-hint");
+    let footer = format!("↑/↓ {scroll_hint} · {keys}");
 
     // For file_edit/file_write, strip bulk content fields already shown by
     // the conversation's edit diff or supplied-content preview.
@@ -9824,24 +9869,122 @@ fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
         "zc-chat-approval-title",
         &[("tool", &pa.tool_name), ("secs", &secs)],
     );
-    let text = if summary.is_empty() {
-        format!("{title}\n\n  {keys}")
+    let text = if !pa.is_strict_session_prompt() {
+        if summary.is_empty() {
+            format!("{title}\n\n  {keys}")
+        } else {
+            format!("{title}\n\n  {summary}\n\n  {keys}")
+        }
+    } else if summary.is_empty() {
+        title
     } else {
-        format!("{title}\n\n  {summary}\n\n  {keys}")
+        format!("{title}\n\n{summary}")
     };
 
+    // Only required session-prompt previews own a scrollable body. Ordinary
+    // approvals keep their existing footprint and transcript navigation.
+    // Anchor both presentations to the bottom of the given area. Strict
+    // approvals keep their action footer visible above a scrollable binding.
+    let overlay_height = if pa.is_strict_session_prompt() {
+        let overlay_columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(5),
+                Constraint::Min(60),
+                Constraint::Percentage(5),
+            ])
+            .split(Rect::new(area.x, area.y, area.width, 1));
+        let estimated_inner_width = overlay_columns[1].width.saturating_sub(2).max(1);
+        let estimated_footer_height = Paragraph::new(footer.as_str())
+            .wrap(Wrap { trim: true })
+            .line_count(estimated_inner_width)
+            .max(1) as u16;
+        let content_height = Paragraph::new(text.as_str())
+            .wrap(Wrap { trim: false })
+            .line_count(estimated_inner_width) as u16;
+        let desired_height = content_height
+            .saturating_add(estimated_footer_height)
+            .saturating_add(2);
+        let max_height = area.height.saturating_sub(2).max(3);
+        desired_height
+            .clamp(3, APPROVAL_OVERLAY_MAX_HEIGHT)
+            .min(max_height)
+    } else {
+        ORDINARY_APPROVAL_OVERLAY_HEIGHT
+    };
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(overlay_height)])
+        .split(area);
+    let overlay_area = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(5),
+            Constraint::Min(60),
+            Constraint::Percentage(5),
+        ])
+        .split(vert[1])[1];
+
+    f.render_widget(Clear, overlay_area);
+
     let fill = theme::fill_style();
-    let p = Paragraph::new(text)
-        .style(fill)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(" Approval Required ", theme::warn_style()))
-                .border_style(theme::approval_border_style())
-                .style(fill),
-        )
-        .wrap(Wrap { trim: true });
-    f.render_widget(p, overlay_area);
+    if !pa.is_strict_session_prompt() {
+        f.render_widget(
+            Paragraph::new(text)
+                .style(fill)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(Span::styled(" Approval Required ", theme::warn_style()))
+                        .border_style(theme::approval_border_style())
+                        .style(fill),
+                )
+                .wrap(Wrap { trim: true }),
+            overlay_area,
+        );
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(" Approval Required ", theme::warn_style()))
+        .border_style(theme::approval_border_style())
+        .style(fill);
+    let inner = block.inner(overlay_area);
+    f.render_widget(block, overlay_area);
+    // The footer is fixed, but it must still wrap on narrow terminals so every
+    // approval action remains visible rather than clipping the reject affordance.
+    let footer_height = Paragraph::new(footer.as_str())
+        .wrap(Wrap { trim: true })
+        .line_count(inner.width.max(1))
+        .clamp(1, overlay_height.saturating_sub(1) as usize) as u16;
+    let body_and_footer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
+        .split(inner);
+    let body_area = body_and_footer[0];
+    let max_scroll = Paragraph::new(text.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(body_area.width.max(1))
+        .saturating_sub(body_area.height as usize) as u16;
+    // Rendering establishes the authoritative viewport bound for the current
+    // terminal geometry. Keep stored state in sync so one Up key immediately
+    // moves from the visible bottom after any number of Down/PageDown inputs.
+    let scroll_offset = pa.scroll_offset.min(max_scroll);
+    if let Some(approval) = state.pending_approval.as_mut() {
+        approval.scroll_offset = scroll_offset;
+    }
+    f.render_widget(
+        Paragraph::new(text)
+            .style(fill)
+            // Retain leading spaces after normal word-wrap boundary handling.
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_offset, 0)),
+        body_area,
+    );
+    f.render_widget(
+        Paragraph::new(footer).style(fill).wrap(Wrap { trim: true }),
+        body_and_footer[1],
+    );
 }
 
 fn render_elicitation_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
@@ -9951,8 +10094,8 @@ fn strip_content_fields(summary: &str) -> String {
     let mut s = summary;
     for key in &["old_string", "new_string", "content"] {
         // Key appears mid-string as ", key: …"
-        if let Some(i) = s.find(&format!(", {key}:")) {
-            s = &s[..i];
+        if let Some((head, _)) = s.split_once(&format!(", {key}:")) {
+            s = head;
         } else if s.starts_with(&format!("{key}:")) {
             s = "";
         }
@@ -10456,8 +10599,11 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         .collect::<Vec<_>>();
     starts.sort_by_key(|(start, _)| *start);
     for (start, _) in starts {
+        let Some((preceding, rest)) = text.split_at_checked(start) else {
+            continue;
+        };
         let has_left_boundary = start == 0
-            || text[..start].chars().next_back().is_some_and(|ch| {
+            || preceding.chars().next_back().is_some_and(|ch| {
                 ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '\'' | '"')
             });
         if !has_left_boundary {
@@ -10466,16 +10612,17 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         if ranges.last().is_some_and(|(_, end, _)| start < *end) {
             continue;
         }
-        let end = text[start..]
-            .char_indices()
-            .find_map(|(offset, ch)| ch.is_whitespace().then_some(start + offset))
-            .unwrap_or(text.len());
-        let mut candidate_end = end;
-        while let Some((offset, ch)) = text[start..candidate_end].char_indices().last() {
+        let mut candidate = rest
+            .split_once(char::is_whitespace)
+            .map_or(rest, |(token, _)| token);
+        while let Some(ch) = candidate.chars().next_back() {
             let trim = match ch {
                 '.' | ',' | ';' | ':' | '\'' | '"' | '>' => true,
                 '!' | '?' => {
-                    let before = text[start..start + offset].trim_end_matches(['!', '?']);
+                    let before = candidate
+                        .strip_suffix(ch)
+                        .unwrap_or_default()
+                        .trim_end_matches(['!', '?']);
                     match before.chars().next_back() {
                         Some('>' | '\'' | '"') => true,
                         Some(')') => before.matches('(').count() < before.matches(')').count(),
@@ -10484,26 +10631,17 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
                         _ => false,
                     }
                 }
-                ')' => {
-                    text[start..candidate_end].matches('(').count()
-                        < text[start..candidate_end].matches(')').count()
-                }
-                ']' => {
-                    text[start..candidate_end].matches('[').count()
-                        < text[start..candidate_end].matches(']').count()
-                }
-                '}' => {
-                    text[start..candidate_end].matches('{').count()
-                        < text[start..candidate_end].matches('}').count()
-                }
+                ')' => candidate.matches('(').count() < candidate.matches(')').count(),
+                ']' => candidate.matches('[').count() < candidate.matches(']').count(),
+                '}' => candidate.matches('{').count() < candidate.matches('}').count(),
                 _ => false,
             };
             if !trim {
                 break;
             }
-            candidate_end = start + offset;
+            candidate = candidate.strip_suffix(ch).unwrap_or_default();
         }
-        let candidate = &text[start..candidate_end];
+        let candidate_end = start + candidate.len();
         if !candidate.is_empty()
             && !candidate.contains('\u{2026}')
             && crate::url_open::validate_url(candidate).is_ok()
@@ -10622,16 +10760,23 @@ fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
                 if overlap_end <= overlap_start {
                     continue;
                 }
+                // Link ranges and span edges are char boundaries of the line text.
                 let local_start = overlap_start - span_start;
                 let local_end = overlap_end - span_start;
                 if local_start > cursor {
                     styled.push(Span::styled(
-                        content[cursor..local_start].to_string(),
+                        content
+                            .get(cursor..local_start)
+                            .unwrap_or_default()
+                            .to_string(),
                         span.style,
                     ));
                 }
                 styled.push(Span::styled(
-                    content[local_start..local_end].to_string(),
+                    content
+                        .get(local_start..local_end)
+                        .unwrap_or_default()
+                        .to_string(),
                     span.style
                         .fg(theme::active().accent)
                         .add_modifier(Modifier::UNDERLINED),
@@ -10639,7 +10784,10 @@ fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
                 cursor = local_end;
             }
             if cursor < content.len() {
-                styled.push(Span::styled(content[cursor..].to_string(), span.style));
+                styled.push(Span::styled(
+                    content.get(cursor..).unwrap_or_default().to_string(),
+                    span.style,
+                ));
             }
             line_offset = span_end;
         }
@@ -10805,7 +10953,8 @@ fn wrap_table_cell(text: &str, budget: usize) -> Vec<TableCellLine<'_>> {
         .into_iter()
         .zip(disabled_url_ranges)
         .map(|((start, end), disabled_url_ranges)| TableCellLine {
-            text: &text[start..end],
+            // Fragment edges are grapheme boundaries of `text`.
+            text: text.get(start..end).unwrap_or_default(),
             disabled_url_ranges,
         })
         .collect()
@@ -10939,7 +11088,9 @@ fn render_table(
                     if let Some(fragment) = cell_lines.get(line_index) {
                         let content_range = table_fragment_content_range(fragment.text);
                         let text_start = content_range.start;
-                        let text = &fragment.text[content_range];
+                        // Content and disabled-link edges are char boundaries
+                        // of the fragment, measured by the wrapper above.
+                        let text = fragment.text.get(content_range).unwrap_or_default();
                         let (left_padding, right_padding) =
                             cell_padding(text, widths[index], align);
                         spans.push(Span::raw(" ".repeat(outer_left_padding + left_padding)));
@@ -10948,17 +11099,19 @@ fn render_table(
                             let start = start.saturating_sub(text_start).min(text.len());
                             let end = end.saturating_sub(text_start).min(text.len());
                             if start > cursor {
-                                spans.push(Span::raw(text[cursor..start].to_string()));
+                                spans.push(Span::raw(
+                                    text.get(cursor..start).unwrap_or_default().to_string(),
+                                ));
                             }
                             spans.push(Span::styled(
-                                text[start..end].to_string(),
+                                text.get(start..end).unwrap_or_default().to_string(),
                                 disabled_url_actions_style(),
                             ));
                             cursor = end;
                         }
                         spans.push(Span::raw(format!(
                             "{}{}{}",
-                            &text[cursor..],
+                            text.get(cursor..).unwrap_or_default(),
                             " ".repeat(right_padding),
                             " ".repeat(outer_right_padding),
                         )));
@@ -10996,6 +11149,31 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub arguments_summary: String,
     pub timeout_secs: u64,
+    /// Daemon-owned policy marker. `false` hides the persistent action; it
+    /// must not be inferred from the tool name because the explicit
+    /// `session_prompt_approval = "disabled"` override keeps the ordinary
+    /// action for these tools.
+    pub allow_always: bool,
+    /// Ephemeral viewport offset for the approval details. It is client-local:
+    /// the daemon owns the approval request and never needs presentation state.
+    pub scroll_offset: u16,
+}
+
+impl PendingApproval {
+    // The tool family identifies the strict preview format, while the daemon
+    // marker excludes disabled-policy prompts and unrelated ordinary approvals.
+    fn is_strict_session_prompt(&self) -> bool {
+        !self.allow_always
+            && zeroclaw_api::SESSION_PROMPT_MUTATION_TOOL_NAMES.contains(&self.tool_name.as_str())
+    }
+
+    fn reserved_height(&self) -> u16 {
+        if self.is_strict_session_prompt() {
+            APPROVAL_OVERLAY_MAX_HEIGHT
+        } else {
+            ORDINARY_APPROVAL_OVERLAY_HEIGHT
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -12988,8 +13166,8 @@ impl ChatState {
                 Span::styled(self.streaming_thought.clone(), theme::dim_style()),
             ]));
         }
-        if self.pending_approval.is_some() {
-            for _ in 0..APPROVAL_OVERLAY_HEIGHT {
+        if let Some(approval) = &self.pending_approval {
+            for _ in 0..approval.reserved_height() {
                 lines.push(Line::default());
             }
         }
@@ -13398,6 +13576,18 @@ impl ChatState {
         self.pending_approval.take()
     }
 
+    fn scroll_pending_approval(&mut self, delta: i16) {
+        let Some(approval) = self.pending_approval.as_mut() else {
+            return;
+        };
+        approval.scroll_offset = if delta.is_negative() {
+            approval.scroll_offset.saturating_sub(delta.unsigned_abs())
+        } else {
+            approval.scroll_offset.saturating_add(delta as u16)
+        };
+        self.mark_dirty_full();
+    }
+
     pub fn pending_elicitation(&self) -> Option<&PendingElicitation> {
         self.pending_elicitation.as_ref()
     }
@@ -13690,6 +13880,7 @@ impl ChatState {
                 tool_name,
                 arguments_summary,
                 timeout_secs,
+                allow_always,
                 ..
             } => {
                 self.pending_approval = Some(PendingApproval {
@@ -13697,6 +13888,8 @@ impl ChatState {
                     tool_name,
                     arguments_summary,
                     timeout_secs,
+                    allow_always,
+                    scroll_offset: 0,
                 });
                 self.set_turn_activity(TurnStatus::WaitingForApproval);
             }
@@ -15253,10 +15446,10 @@ fn strip_enrichment_prefix(content: &str) -> &str {
     let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
         return content;
     };
-    let Some(bracket_end) = rest.find(']') else {
+    let Some((_, message)) = rest.split_once(']') else {
         return content;
     };
-    rest[bracket_end + 1..].trim_start()
+    message.trim_start()
 }
 
 /// Strip the runtime envelope without discarding authored whitespace.
@@ -15264,13 +15457,11 @@ fn strip_refresh_enrichment_prefix(content: &str) -> &str {
     let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
         return content;
     };
-    let Some(bracket_end) = rest.find(']') else {
+    let Some((_, message)) = rest.split_once(']') else {
         return content;
     };
     // The runtime inserts exactly two newlines. Authored whitespace is identity.
-    rest[bracket_end + 1..]
-        .strip_prefix("\n\n")
-        .unwrap_or(content)
+    message.strip_prefix("\n\n").unwrap_or(content)
 }
 
 /// Body-only clipboard text.
@@ -15910,6 +16101,67 @@ mod tests {
         assert_eq!(
             entry.created_at.as_deref(),
             Some("2026-10-08T17:00:00+00:00")
+        );
+    }
+
+    #[test]
+    fn recognized_urls_keep_byte_ranges_around_non_ascii_text() {
+        let text = "見て https://example.com/a), 終わり (https://example.com/b(c))! \
+                    🙂 https://example.com/🙂. x日https://example.com/e";
+        let ranges = recognized_url_ranges(text);
+        let urls = ranges
+            .iter()
+            .map(|(_, _, url)| url.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/a",
+                "https://example.com/b(c)",
+                "https://example.com/🙂",
+            ]
+        );
+        for (start, end, url) in &ranges {
+            assert_eq!(text.get(*start..*end), Some(url.as_str()));
+        }
+    }
+
+    #[test]
+    fn truncate_utf8_cuts_on_a_char_boundary() {
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+        assert_eq!(truncate_utf8("abc", 3), "abc");
+        assert_eq!(truncate_utf8("日本語", 4), "日");
+        assert_eq!(truncate_utf8("日本語", 2), "");
+        assert_eq!(truncate_utf8("日本語", 0), "");
+    }
+
+    #[test]
+    fn strip_content_fields_cuts_at_the_first_bulk_field() {
+        assert_eq!(
+            strip_content_fields("path: 日本.rs, old_string: é, new_string: 語"),
+            "path: 日本.rs"
+        );
+        assert_eq!(strip_content_fields("content: 日本"), "");
+        assert_eq!(strip_content_fields("path: é, "), "path: é");
+    }
+
+    #[test]
+    fn enrichment_prefix_strippers_keep_non_ascii_bodies() {
+        assert_eq!(
+            strip_enrichment_prefix("[CURRENT DATE & TIME: 日本]  語 "),
+            "語 "
+        );
+        assert_eq!(
+            strip_enrichment_prefix("[CURRENT DATE & TIME: 日本"),
+            "[CURRENT DATE & TIME: 日本"
+        );
+        assert_eq!(
+            strip_refresh_enrichment_prefix("[CURRENT DATE & TIME: é]\n\n 語"),
+            " 語"
+        );
+        assert_eq!(
+            strip_refresh_enrichment_prefix("[CURRENT DATE & TIME: é] 語"),
+            "[CURRENT DATE & TIME: é] 語"
         );
     }
 
@@ -19859,6 +20111,8 @@ mod tests {
             tool_name: "shell".into(),
             arguments_summary: "pwd".into(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         prior.pending_elicitation = Some(single_elicitation());
         chat.phase = ChatPhase::Active(Box::new(prior));
@@ -20420,6 +20674,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         }
     }
 
@@ -20453,7 +20709,7 @@ mod tests {
             slice.len()
         );
         assert!(
-            local_scroll < height + APPROVAL_OVERLAY_HEIGHT,
+            local_scroll < height + ORDINARY_APPROVAL_OVERLAY_HEIGHT,
             "local scroll ({local_scroll}) must land inside the visible window"
         );
     }
@@ -20685,7 +20941,7 @@ mod tests {
             "overlay-only history renders the overlay verbatim"
         );
         assert_eq!(local_scroll, 0);
-        assert!(total_rows >= APPROVAL_OVERLAY_HEIGHT);
+        assert!(total_rows >= ORDINARY_APPROVAL_OVERLAY_HEIGHT);
     }
 
     #[test]
@@ -21953,6 +22209,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         prior.pending_elicitation = Some(PendingElicitation {
             request_id: serde_json::json!("elicitation-r"),
@@ -22143,6 +22401,8 @@ mod tests {
             tool_name: "shell".into(),
             arguments_summary: "ls".into(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         assert_eq!(
             s.sidebar_status(),
@@ -23074,6 +23334,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         active.pending_elicitation = Some(PendingElicitation {
             request_id: serde_json::json!("elicitation-lag"),
@@ -30459,6 +30721,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         chat.phase = ChatPhase::Active(Box::new(active));
         let approve = tokio::spawn(async move {
@@ -33321,6 +33585,24 @@ mod tests {
     }
 
     #[test]
+    fn delegate_response_parts_split_at_the_first_newline_within_the_limit() {
+        let input = serde_json::json!({"agent": "fable"});
+        assert_eq!(
+            delegate_response_parts(&input, "[Agent 'fable' (anthropic/model)]\n日本\n語"),
+            Some(("日本\n語", "anthropic/model"))
+        );
+        assert_eq!(
+            delegate_response_parts(&input, "[Agent 'fable' (anthropic/model)]"),
+            None
+        );
+        let long_header = format!(
+            "[Agent 'fable' (anthropic/{})]\nbody",
+            "m".repeat(TOOL_EXPANDED_MAX_BYTES)
+        );
+        assert_eq!(delegate_response_parts(&input, &long_header), None);
+    }
+
+    #[test]
     fn tool_entry_disclosure_shows_full_retained_content_only_when_expanded() {
         let input = format!(r#"{{"command":"{}"}}"#, "x".repeat(180));
         let result = format!(
@@ -34171,11 +34453,84 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "rm -rf /".to_string(),
             timeout_secs: 30,
+            allow_always: true,
         });
         assert!(s.pending_approval().is_some());
         let pa = s.pending_approval().unwrap();
         assert_eq!(pa.request_id, "req-1");
         assert_eq!(pa.tool_name, "shell");
+    }
+
+    // Key overrides are process-global; keep default bindings stable while
+    // exercising the production asynchronous key dispatcher.
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    #[tokio::test]
+    async fn approval_scroll_keys_preserve_ordinary_transcript_navigation() {
+        use crossterm::event::KeyCode;
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+
+        for (tool_name, allow_always, strict) in [
+            ("file_edit", true, false),
+            ("shell", false, false),
+            ("session_prompt_set", true, false),
+            ("session_prompt_set", false, true),
+            ("session_prompt_delete", false, true),
+        ] {
+            for (code, transcript_delta, approval_delta) in [
+                (KeyCode::Up, -1_i16, -1_i16),
+                (KeyCode::Down, 1, 1),
+                (KeyCode::PageUp, -10, -5),
+                (KeyCode::PageDown, 10, 5),
+            ] {
+                let (tx, mut rx) = mpsc::channel::<String>(16);
+                let client = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+                let mut chat = Chat::new(client, PaneKind::Chat);
+                let mut active = state();
+                active.scroll_offset = 30;
+                active.last_total_rows = 100;
+                active.last_inner_height = 10;
+                active.pinned_to_bottom = false;
+                active.pending_approval = Some(PendingApproval {
+                    tool_name: tool_name.into(),
+                    allow_always,
+                    scroll_offset: 10,
+                    ..approval()
+                });
+                chat.phase = ChatPhase::Active(Box::new(active));
+                chat.handle_key(KeyEvent::from(code), &mut key_term()).await;
+
+                let active = active_state(&mut chat);
+                assert_eq!(
+                    active.scroll_offset,
+                    if strict {
+                        30
+                    } else {
+                        (30_i16 + transcript_delta) as u16
+                    },
+                    "transcript route for {tool_name}, always={allow_always}, {code:?}"
+                );
+                assert_eq!(
+                    active.pending_approval().unwrap().scroll_offset,
+                    if strict {
+                        (10_i16 + approval_delta) as u16
+                    } else {
+                        10
+                    },
+                    "approval route for {tool_name}, always={allow_always}, {code:?}"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "scrolling must not resolve approval"
+                );
+            }
+        }
     }
 
     #[test]
@@ -34197,6 +34552,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "command: pwd".to_string(),
             timeout_secs: 120,
+            allow_always: true,
         });
 
         let area = Rect::new(0, 0, 100, 30);
@@ -34204,7 +34560,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| {
-                render_approval_overlay(frame, &s, area);
+                render_approval_overlay(frame, &mut s, area);
             })
             .expect("draw approval overlay");
 
@@ -34213,6 +34569,281 @@ mod tests {
             cell.style().bg,
             Some(expected_bg),
             "approval overlay interior must use the active ZeroCode theme background"
+        );
+    }
+
+    #[test]
+    fn ordinary_approval_overlay_preserves_its_fixed_height_and_footer() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "shell".to_string(),
+            arguments_summary: "command: pwd".to_string(),
+            timeout_secs: 120,
+            allow_always: true,
+        });
+
+        let area = Rect::new(0, 0, 100, 30);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("draw approval overlay");
+
+        let top_border = (0..area.height)
+            .find(|&y| (0..area.width).any(|x| terminal.backend().buffer()[(x, y)].symbol() == "┌"))
+            .expect("approval overlay has a top border");
+        assert_eq!(top_border, area.height - ORDINARY_APPROVAL_OVERLAY_HEIGHT);
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("a=Always"));
+        assert!(!rendered.contains("↑/↓"));
+        assert_eq!(
+            s.build_overlay_lines(100).len(),
+            ORDINARY_APPROVAL_OVERLAY_HEIGHT as usize
+        );
+    }
+
+    #[test]
+    fn approval_overlay_scroll_is_ephemeral_and_bounded_at_zero() {
+        let mut s = state();
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: "content_escaped: a long exact binding".to_string(),
+            timeout_secs: 30,
+            allow_always: false,
+        });
+
+        s.scroll_pending_approval(5);
+        assert_eq!(s.pending_approval().unwrap().scroll_offset, 5);
+        s.scroll_pending_approval(-9);
+        assert_eq!(
+            s.pending_approval().unwrap().scroll_offset,
+            0,
+            "scrolling above the first exact detail must clamp to its start"
+        );
+    }
+
+    #[test]
+    fn strict_approval_overlay_preserves_spaces_at_soft_wraps() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let area = Rect::new(0, 0, 60, 30);
+        // The strict body is 58 columns wide here. Keep a short word after
+        // enough spaces to leave indentation after the normal wrap separator.
+        let summary = format!("{}    b", "a".repeat(56));
+        let mut s = state();
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".into(),
+            request_id: "strict-spaces".into(),
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: summary,
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("spaced overlay");
+        let buffer = terminal.backend().buffer();
+        let b_row = (0..area.height)
+            .find(|&y| (1..area.width - 1).any(|x| buffer[(x, y)].symbol() == "b"))
+            .expect("wrapped word");
+        assert_eq!(buffer[(1, b_row)].symbol(), " ");
+        assert_eq!(buffer[(2, b_row)].symbol(), "b");
+    }
+
+    #[test]
+    fn strict_approval_overlay_renders_markers_and_markup_literally() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        let summary = "[FILE:report.txt] **literal** <b>text</b> @room";
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".into(),
+            request_id: "strict-test".into(),
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: summary.into(),
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        assert_eq!(
+            s.pending_approval().expect("approval").arguments_summary,
+            summary
+        );
+        let area = Rect::new(0, 0, 120, 30);
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("literal overlay");
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains(summary));
+        assert!(rendered.contains("Enter=Allow") && rendered.contains("Ctrl+D=Reject"));
+        assert!(!rendered.contains("Always"));
+    }
+
+    #[test]
+    fn approval_overlay_renders_scrolled_exact_details_with_fixed_actions() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        let details = (0..28)
+            .map(|line| format!("exact detail line {line}"))
+            .chain(std::iter::once("BOTTOM_DETAILS_VISIBLE".to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: details,
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        s.scroll_pending_approval(24);
+
+        for width in [60, 80, 100] {
+            let area = Rect::new(0, 0, width, 30);
+            let backend = TestBackend::new(area.width, area.height);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| render_approval_overlay(frame, &mut s, area))
+                .expect("draw scrolled approval overlay");
+
+            let rendered = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                rendered.contains("BOTTOM_DETAILS_VISIBLE"),
+                "the terminal viewport must expose the tail of a long exact binding at {width} columns"
+            );
+            assert!(
+                rendered.contains("↑/↓ scroll · Enter=Allow"),
+                "the current translated scroll affordance must remain visible at {width} columns"
+            );
+            assert!(
+                rendered.contains("Enter=Allow") && rendered.contains("Ctrl+D=Reject"),
+                "all approval actions must remain visible while details scroll at {width} columns"
+            );
+            assert!(
+                !rendered.contains("Always"),
+                "single-use session-prompt approval must not advertise an Always action at {width} columns"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_help_hides_always_for_session_prompt_mutations() {
+        let mut session_prompt_state = state();
+        session_prompt_state.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: "id: rule".to_string(),
+            timeout_secs: 30,
+            allow_always: false,
+        });
+
+        let session_prompt_entries = pending_approval_help_entries(&session_prompt_state);
+        assert!(
+            !session_prompt_entries
+                .iter()
+                .any(|entry| entry.keys.iter().any(|key| key == "a")),
+            "help must not advertise approve-all for one-shot session-prompt approval"
+        );
+
+        let mut ordinary_state = state();
+        ordinary_state.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-2".to_string(),
+            tool_name: "shell".to_string(),
+            arguments_summary: "command: true".to_string(),
+            timeout_secs: 30,
+            allow_always: true,
+        });
+        let ordinary_entries = pending_approval_help_entries(&ordinary_state);
+        assert!(
+            ordinary_entries
+                .iter()
+                .any(|entry| entry.keys.iter().any(|key| key == "a")),
+            "ordinary approval must retain the approve-all help action"
+        );
+
+        let mut disabled_state = state();
+        disabled_state.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-3".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: "id: rule".to_string(),
+            timeout_secs: 30,
+            allow_always: true,
+        });
+        assert!(
+            pending_approval_help_entries(&disabled_state)
+                .iter()
+                .any(|entry| entry.keys.iter().any(|key| key == "a")),
+            "the disabled session-prompt policy must retain the approve-all action"
+        );
+    }
+
+    #[test]
+    fn approval_scroll_clamps_to_the_rendered_viewport_before_the_next_keypress() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        let details = (0..80)
+            .map(|line| format!("exact detail line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: details,
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        s.scroll_pending_approval(200);
+
+        let area = Rect::new(0, 0, 80, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("draw approval overlay");
+
+        let rendered_bottom = s.pending_approval().unwrap().scroll_offset;
+        assert!(
+            rendered_bottom < 200,
+            "rendering stores the viewport ceiling"
+        );
+        s.scroll_pending_approval(-1);
+        assert_eq!(
+            s.pending_approval().unwrap().scroll_offset,
+            rendered_bottom.saturating_sub(1),
+            "one Up key must move immediately from the visible bottom"
         );
     }
 
@@ -38123,6 +38754,7 @@ mod tests {
                 tool_name: "shell".to_string(),
                 arguments_summary: "ls".to_string(),
                 timeout_secs: 30,
+                allow_always: true,
             },
         ];
         for update in late {
@@ -38352,6 +38984,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             timeout_secs: 30,
+            allow_always: true,
         });
         active.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
         chat.phase = ChatPhase::Active(Box::new(active));
@@ -41203,6 +41836,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
 
         chat.handle_paste(" must not reach the composer");
@@ -41358,6 +41993,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         assert!(!chat.claims_pane_navigation(&word_left));
 
@@ -41402,6 +42039,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         assert!(
             chat.claims_session_shortcut(&shortcut),
