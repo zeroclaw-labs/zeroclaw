@@ -22,6 +22,7 @@ pub enum WebSearchProvider {
     SpecStream,
     Autom,
     Sofya,
+    SearchApi,
     Perplexity,
     DeepSeek,
     Codex,
@@ -29,7 +30,7 @@ pub enum WebSearchProvider {
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -44,6 +45,7 @@ impl WebSearchProvider {
         Self::SpecStream,
         Self::Autom,
         Self::Sofya,
+        Self::SearchApi,
         Self::Perplexity,
         Self::DeepSeek,
         Self::Codex,
@@ -69,6 +71,7 @@ impl WebSearchProvider {
             Self::SpecStream => "specstream",
             Self::Autom => "autom",
             Self::Sofya => "sofya",
+            Self::SearchApi => "searchapi",
             Self::Perplexity => "perplexity",
             Self::DeepSeek => "deepseek",
             Self::Codex => "codex",
@@ -101,6 +104,7 @@ impl WebSearchProvider {
             "specstream" | "specstream-search" | "specstream_search" => Self::SpecStream,
             "autom" | "autom-dev" | "autom_dev" => Self::Autom,
             "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
+            "searchapi" | "searchapi-io" | "searchapi_io" => Self::SearchApi,
             "perplexity" | "perplexity-search" | "perplexity_search" => Self::Perplexity,
             "deepseek" => Self::DeepSeek,
             "codex" => Self::Codex,

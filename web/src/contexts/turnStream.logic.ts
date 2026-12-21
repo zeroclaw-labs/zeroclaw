@@ -133,10 +133,12 @@ export function reduceTurnFrame(
  * request that caused them, so the turn keeps streaming: `CAPABILITY_MISSING`
  * (a message sent mid-turn, or an SOP approval answer, on a gateway that
  * serves chat through the core), `INVALID_JSON` (a malformed client frame),
- * and `STEERING_QUEUE_FULL` / `STEERING_CLOSED` (a mid-turn steering message
+ * `APPROVAL_ACTION_UNAVAILABLE` (an unacknowledged approval action), and
+ * `STEERING_QUEUE_FULL` / `STEERING_CLOSED` (a mid-turn steering message
  * the running turn could not queue). Every other error code ends it.
  */
 export function errorEndsTurn(code: string | undefined): boolean {
   return code !== 'CAPABILITY_MISSING' && code !== 'INVALID_JSON'
+    && code !== 'APPROVAL_ACTION_UNAVAILABLE'
     && code !== 'STEERING_QUEUE_FULL' && code !== 'STEERING_CLOSED';
 }

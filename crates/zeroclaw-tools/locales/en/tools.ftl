@@ -359,6 +359,14 @@ tool-web-search-tool-error-sofya-config-parse = Failed to parse config file { $p
 tool-web-search-tool-error-sofya-config-parse-line = , line={ $line }
 tool-web-search-tool-error-sofya-invalid-response = Invalid Sofya API response
 tool-web-search-tool-sofya-no-title = No title
+tool-web-search-tool-error-searchapi-api-key-not-configured = SearchApi API key not configured. Set [web_search] searchapi_api_key in config.toml (or ZEROCLAW_web_search__searchapi_api_key). Obtain one at https://www.searchapi.io
+tool-web-search-tool-error-searchapi-api-key-decrypted-empty = SearchApi API key not configured (decrypted value is empty)
+tool-web-search-tool-error-searchapi-config-read = Failed to read config file { $path } for SearchApi API key: { $error }
+tool-web-search-tool-error-searchapi-config-parse = Failed to parse config file { $path } for SearchApi API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
+tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
+tool-web-search-tool-searchapi-no-title = No title
 tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
 tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
 tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
@@ -371,6 +379,22 @@ tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, crea
 
 tool-weather = Get current weather conditions and forecast for any location worldwide. Supports city names (in any language or script), IATA airport codes (e.g. 'LAX'), GPS coordinates (e.g. '51.5,-0.1'), postal/zip codes, and domain-based geolocation. Returns temperature, feels-like, humidity, wind speed/direction, precipitation, visibility, pressure, UV index, and cloud cover. Optional 0-3 day forecast with hourly breakdown. Units default to metric (°C, km/h, mm) but can be set to imperial (°F, mph, inches) per request. No API key required.
 
+tool-session-prompt-list = List persistent prompt attachments for the chat session currently running this agent.
+tool-session-prompt-set = Create or replace one persistent prompt attachment for the current chat session.
+tool-session-prompt-delete = Delete one persistent prompt attachment from the current chat session.
+tool-session-prompt-param-id = Lowercase symbolic ID: [a-z][a-z0-9_.-]{"{"}0,63{"}"}.
+tool-session-prompt-param-content = Prompt text, up to 2048 UTF-8 bytes.
+tool-session-prompt-error-no-context = No active chat-session context. This tool is unavailable to auxiliary calls.
+tool-session-prompt-error-no-backend = No active chat-session backend. This tool is unavailable to auxiliary calls.
+tool-session-prompt-error-missing-id = Missing 'id' parameter.
+tool-session-prompt-error-missing-content = Missing 'content' parameter.
+tool-session-prompt-error-list = Failed to list session prompts: { $err }
+tool-session-prompt-error-set = Failed to set session prompt: { $err }
+tool-session-prompt-error-delete = Failed to delete session prompt: { $err }
+tool-session-prompt-set-created = Session prompt '{ $id }' created; it applies on the next top-level turn.
+tool-session-prompt-set-updated = Session prompt '{ $id }' updated; it applies on the next top-level turn.
+tool-session-prompt-delete-success = Session prompt '{ $id }' deleted; the change applies on the next top-level turn.
+tool-session-prompt-error-missing = Session prompt '{ $id }' does not exist.
 tool-a2a-discover = List available remote A2A peer agents and their advertised capabilities. Call with no peer to list all configured peers, or a specific peer to fetch its Agent Card (name, description, skills). Use before a2a_send to find the right peer and agent for a task.
 tool-a2a-discover-desc-peer = Peer name to fetch the Agent Card for. Omit to list all configured peers.
 tool-a2a-discover-desc-filter-tags = Optional tags to filter peers by (e.g. ["production"]).
