@@ -1480,10 +1480,10 @@ fn build_ollama_compat_provider(
 ) -> crate::compatible::OpenAiCompatibleBuilder {
     let base_url = normalize_ollama_compat_base_url(api_url);
     let ollama_key = key.map(str::trim).filter(|value| !value.is_empty());
-    let timeout_secs = config
-        .base
-        .timeout_secs
+    let timeout_secs = opts
+        .provider_timeout_secs
         .filter(|secs| *secs > 0)
+        .or(config.base.timeout_secs.filter(|secs| *secs > 0))
         .unwrap_or(crate::ollama::TIMEOUT_SECS_DEFAULT);
     let mut b = OpenAiCompatibleModelProvider::builder(alias)
         .display_name("Ollama")
@@ -1511,13 +1511,13 @@ impl FamilyProviderFactory for OllamaModelProviderConfig {
         api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        // The shared resolver fills an unset timeout with the compat 120 s
-        // fallback, so this family resolves its own timeout from the canonical
-        // config entry and keeps apply_compat_options from replacing it.
+        // The builder resolves the timeout from explicit runtime options or
+        // the typed config, then applies the family default. Keep
+        // apply_compat_options from overwriting it with a zero/fallback value.
         let mut effective_opts = opts.clone();
         effective_opts.provider_timeout_secs = None;
         Ok(apply_compat_options(
-            build_ollama_compat_provider(self, alias, key, api_url, &effective_opts),
+            build_ollama_compat_provider(self, alias, key, api_url, opts),
             &effective_opts,
         ))
     }
@@ -4347,7 +4347,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ollama_factory_uses_config_timeout_over_resolver_fallback() {
+    async fn ollama_factory_honors_explicit_options_timeout_without_typed_entry() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+
+        let opts = ModelProviderRuntimeOptions {
+            provider_timeout_secs: Some(1),
+            ..Default::default()
+        };
+        let provider = OllamaModelProviderConfig::default()
+            .create_provider("local", None, Some(&server.uri()), &opts)
+            .expect("Ollama provider should build");
+        let error = provider
+            .chat_with_system(None, "hello", "test-model", None)
+            .await
+            .expect_err("explicit 1s runtime timeout should reject slow Ollama response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_legacy_factory_honors_explicit_options_timeout() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+
+        let opts = ModelProviderRuntimeOptions {
+            provider_timeout_secs: Some(1),
+            provider_api_url: Some(server.uri()),
+            ..Default::default()
+        };
+        let provider = crate::create_model_provider_with_options("ollama", None, &opts)
+            .expect("legacy Ollama factory should build");
+        let error = provider
+            .chat_with_system(None, "hello", "test-model", None)
+            .await
+            .expect_err("explicit 1s runtime timeout should reach the legacy Ollama factory");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_factory_uses_configured_timeout_when_options_unset() {
         use serde_json::json;
         use std::time::Duration;
         use wiremock::matchers::{method, path};
@@ -4372,13 +4448,13 @@ mod tests {
             },
             ..Default::default()
         };
-        let opts = ModelProviderRuntimeOptions {
-            // What the shared resolver supplies when config left timeout_secs unset.
-            provider_timeout_secs: Some(120),
-            ..Default::default()
-        };
         let provider = config
-            .create_provider("local", None, Some(&server.uri()), &opts)
+            .create_provider(
+                "local",
+                None,
+                Some(&server.uri()),
+                &ModelProviderRuntimeOptions::default(),
+            )
             .expect("Ollama provider should build");
         let error = provider
             .chat_with_system(None, "hello", "test-model", None)
