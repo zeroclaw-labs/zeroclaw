@@ -7,6 +7,7 @@ pub mod v2;
 use crate::autonomy::AutonomyLevel;
 use crate::autonomy::DelegationPolicy;
 use crate::domain_matcher::DomainMatcher;
+use crate::goal::GoalConfigError;
 use crate::pairing::{
     PAIR_ATTEMPTS_RANGE, PAIR_LOCKOUT_SECS_RANGE, PAIRING_CODE_MAX_LENGTH, PAIRING_CODE_MIN_LENGTH,
     PAIRING_CODE_TTL_MAX_SECS, PAIRING_CODE_TTL_MIN_SECS, PairingCodePolicy,
@@ -567,6 +568,13 @@ pub struct Config {
     #[nested]
     #[group = "Operations"]
     pub cost: CostConfig,
+
+    /// Experimental Goal Mode admission inputs (`[goal]`). This stage only
+    /// stores and validates the configuration; runtime admission is deferred.
+    #[serde(default)]
+    #[nested]
+    #[group = "Agent"]
+    pub goal: crate::goal::GoalConfig,
 
     /// Peripheral board configuration for hardware integration (`[peripherals]`).
     #[serde(default)]
@@ -2765,6 +2773,78 @@ pub struct AtlasCloudModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Opper ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OpperEndpoint {
+    #[default]
+    Default,
+}
+
+impl OpperEndpoint {
+    /// Canonical Opper endpoint. Single source of truth: `CompatFamilySpec::DEFAULT_URL`
+    /// for `OpperModelProviderConfig` references this const so the schema and factory
+    /// surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.opper.ai/v3/compat";
+}
+
+impl ModelEndpoint for OpperEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.opper"]
+pub struct OpperModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod opper_tests {
+    use super::*;
+
+    #[test]
+    fn opper_endpoint_uri() {
+        assert_eq!(
+            OpperEndpoint::Default.uri(),
+            "https://api.opper.ai/v3/compat"
+        );
+    }
+
+    #[test]
+    fn opper_config_defaults_empty() {
+        let cfg = OpperModelProviderConfig::default();
+        assert!(cfg.base.api_key.is_none());
+        assert!(cfg.base.model.is_none());
+    }
+
+    #[test]
+    fn opper_alias_round_trips_through_config() {
+        let toml = r#"
+[providers.models.opper.default]
+model = "claude-sonnet-4-6"
+"#;
+        let config: Config = toml::from_str(toml).expect("opper alias deserializes");
+        let alias = config
+            .providers
+            .models
+            .opper
+            .get("default")
+            .expect("opper.default present");
+        assert_eq!(alias.base.model.as_deref(), Some("claude-sonnet-4-6"));
+    }
+}
+
 // ── Standard Compute ──
 
 #[derive(
@@ -4336,6 +4416,7 @@ impl_default_family_endpoint! {
     VercelModelProviderConfig,
     CloudflareModelProviderConfig,
     AtlasCloudModelProviderConfig,
+    OpperModelProviderConfig,
     StandardComputeModelProviderConfig,
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
@@ -4619,15 +4700,15 @@ impl ResolvedRuntime {
 impl Default for ResolvedRuntime {
     fn default() -> Self {
         Self {
-            compact_context: true,
-            max_tool_iterations: 10,
+            compact_context: crate::runtime_defaults::COMPACT_CONTEXT,
+            max_tool_iterations: crate::runtime_defaults::MAX_TOOL_ITERATIONS,
             max_execution_tree_iterations: None,
-            max_history_messages: 50,
+            max_history_messages: crate::runtime_defaults::MAX_HISTORY_MESSAGES,
             max_context_tokens: None,
-            model_context_window: 32_000,
+            model_context_window: UNCONFIGURED_CONTEXT_WINDOW_FALLBACK,
             model_context_window_source: ModelContextWindowSource::CompatibilityFallback,
             context_compact_ratio: None,
-            parallel_tools: false,
+            parallel_tools: crate::runtime_defaults::PARALLEL_TOOLS,
             tool_dispatcher: default_agent_tool_dispatcher(),
             strict_tool_parsing: false,
             tool_call_dedup_exempt: Vec::new(),
@@ -5253,7 +5334,7 @@ impl Config {
         self.runtime_profile_for_agent(agent_alias)
             .map(|p| p.max_tool_iterations)
             .filter(|&v| v > 0)
-            .unwrap_or(10)
+            .unwrap_or(crate::runtime_defaults::MAX_TOOL_ITERATIONS)
     }
 
     #[must_use]
@@ -5273,7 +5354,7 @@ impl Config {
     pub fn effective_max_history_messages(&self, agent_alias: &str) -> usize {
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.max_history_messages)
-            .unwrap_or(50)
+            .unwrap_or(crate::runtime_defaults::MAX_HISTORY_MESSAGES)
     }
 
     /// Resolve the whole-turn history cap used by structured `Agent` sessions.
@@ -5477,7 +5558,7 @@ impl Config {
         let raw = self
             .runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.memory_recall_limit)
-            .unwrap_or(5);
+            .unwrap_or(crate::runtime_defaults::MEMORY_RECALL_LIMIT);
         if raw == 0 { usize::MAX } else { raw }
     }
 
@@ -5485,14 +5566,14 @@ impl Config {
     pub fn effective_compact_context(&self, agent_alias: &str) -> bool {
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.compact_context)
-            .unwrap_or(true)
+            .unwrap_or(crate::runtime_defaults::COMPACT_CONTEXT)
     }
 
     #[must_use]
     pub fn effective_parallel_tools(&self, agent_alias: &str) -> bool {
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.parallel_tools)
-            .unwrap_or(false)
+            .unwrap_or(crate::runtime_defaults::PARALLEL_TOOLS)
     }
 
     #[must_use]
@@ -6646,6 +6727,15 @@ pub struct McpServerConfig {
     /// parsing, not this wire cap.
     #[serde(default)]
     pub max_response_bytes: Option<u64>,
+    /// Prevent this server's tools from being exposed to delegated agents and
+    /// subagents. Direct turns of an agent granted this server are unchanged.
+    ///
+    /// This covers every delegated execution mode, including bounded tool
+    /// inheritance and independently assembled targets. Use it for MCP servers
+    /// whose tools cross an authority boundary that a delegated model must not
+    /// inherit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deny_delegate_inheritance: bool,
     /// Resource URIs to read once at agent startup and inject into the system
     /// prompt as untrusted, server-origin context. Each is read via
     /// `resources/read` on this server; pins on a server that does not advertise
@@ -6695,6 +6785,7 @@ impl Default for McpServerConfig {
             headers: HashMap::new(),
             tool_timeout_secs: None,
             max_response_bytes: None,
+            deny_delegate_inheritance: false,
             pinned_resources: Vec::new(),
             tls_ca_cert_path: None,
             working_dir: None,
@@ -7636,11 +7727,11 @@ impl Default for ToolReceiptsConfig {
 }
 
 fn default_max_tool_result_chars() -> usize {
-    50_000
+    crate::runtime_defaults::MAX_TOOL_RESULT_CHARS
 }
 
 fn default_keep_tool_context_turns() -> usize {
-    2
+    crate::runtime_defaults::KEEP_TOOL_CONTEXT_TURNS
 }
 
 fn default_agent_tool_dispatcher() -> String {
@@ -7648,7 +7739,7 @@ fn default_agent_tool_dispatcher() -> String {
 }
 
 fn default_max_system_prompt_chars() -> usize {
-    0
+    crate::runtime_defaults::MAX_SYSTEM_PROMPT_CHARS
 }
 
 // ── Pacing ────────────────────────────────────────────────────────
@@ -14049,7 +14140,7 @@ pub struct MemoryConfig {
     /// disable persistence entirely.
     #[serde(default = "default_memory_backend")]
     pub backend: String,
-    /// Auto-save what *you* tell ZeroClaw into memory as conversation history — the agent's own replies are not saved. Turn off if you want memory to only hold things you explicitly record via the memory tool.
+    /// Auto-save each conversation turn into memory: what *you* tell ZeroClaw is kept as conversation history, and after each turn a model call summarises your message and the agent's reply into a daily note and may record durable facts. Messages under 20 characters are skipped. Turn off if you want memory to only hold things you explicitly record via the memory tool.
     #[serde(default = "default_auto_save")]
     pub auto_save: bool,
     /// Run the periodic hygiene pass that archives stale daily/session files and enforces retention windows. Leave on unless you want to manage cleanup yourself.
@@ -16424,6 +16515,10 @@ pub struct RiskProfileConfig {
     pub auto_approve: Vec<String>,
     /// Tools that always require approval in this profile.
     pub always_ask: Vec<String>,
+    /// Characters of each tool argument a channel approval prompt shows before
+    /// cutting it off with `…`. Default: 80. Accepted range: 1 to
+    /// [`MAX_APPROVAL_PREVIEW_CHARS`].
+    pub approval_preview_chars: usize,
     /// Override the global persistent-session-prompt approval policy for
     /// agents assigned to this profile. Omitted means inherit the global
     /// `session_prompt_approval` setting.
@@ -16511,6 +16606,14 @@ pub struct RiskProfileConfig {
     pub sandbox_image: Option<String>,
 }
 
+/// Default for [`RiskProfileConfig::approval_preview_chars`].
+pub const DEFAULT_APPROVAL_PREVIEW_CHARS: usize = 80;
+
+/// Upper bound for [`RiskProfileConfig::approval_preview_chars`]. Channels
+/// refuse messages over their size limit, and a refused approval prompt is a
+/// denial.
+pub const MAX_APPROVAL_PREVIEW_CHARS: usize = 500;
+
 impl Default for RiskProfileConfig {
     fn default() -> Self {
         Self {
@@ -16523,6 +16626,7 @@ impl Default for RiskProfileConfig {
             shell_env_passthrough: vec![],
             auto_approve: default_auto_approve(),
             always_ask: default_always_ask(),
+            approval_preview_chars: DEFAULT_APPROVAL_PREVIEW_CHARS,
             session_prompt_approval: None,
             allowed_roots: Vec::new(),
             delegation_policy: DelegationPolicy::default(),
@@ -16702,7 +16806,7 @@ pub struct RuntimeProfileConfig {
 impl Default for RuntimeProfileConfig {
     fn default() -> Self {
         Self {
-            agentic: false,
+            agentic: crate::runtime_defaults::AGENTIC,
             max_tool_iterations: 0,
             max_execution_tree_iterations: None,
             max_actions_per_hour: 20,
@@ -19056,6 +19160,16 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub rich_messages: bool,
+    /// Echo the transcript of each voice note back to the sender as a plain
+    /// text message in the same chat or topic, before the agent replies.
+    ///
+    /// Lets the sender catch a mis-heard word without waiting for the answer.
+    /// The echo is a direct notice: it never enters the message the agent
+    /// sees and is never spoken back. Requires `[transcription]` to be
+    /// enabled. Default: `false`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub send_transcript: bool,
     /// When `true` (default), group-chat sessions key on the sender, so
     /// distinct members of the same group (or forum topic) each get an
     /// isolated conversation context (matches the existing behavior). When
@@ -19123,7 +19237,8 @@ pub struct TelegramConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -19151,6 +19266,7 @@ impl Default for TelegramConfig {
             trusted_dm_users: Vec::new(),
             unauthorized_message: None,
             rich_messages: false,
+            send_transcript: false,
             per_user_session: true,
             passive_group_context: false,
             ack_reactions: None,
@@ -19388,7 +19504,8 @@ pub struct DiscordConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -19569,7 +19686,8 @@ pub struct SlackConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -19773,7 +19891,8 @@ pub struct MattermostConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
     /// Seconds to wait for operator approval on `always_ask` tools before
@@ -19883,6 +20002,12 @@ pub struct ZulipConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub dm_enabled: Option<bool>,
+    /// Topic name prefixes (e.g. `"agent:"`) whose topics belong to the agent:
+    /// there every message counts as addressed to the bot, without a mention.
+    /// Case-insensitive; the ✔ mark Zulip adds to resolved topics is ignored.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub agent_topic_prefixes: Vec<String>,
     /// Per-channel proxy URL; overrides the global `[proxy]` setting.
     #[secret]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
@@ -19916,6 +20041,7 @@ impl Default for ZulipConfig {
             stream_ids: Vec::new(),
             mention_only: None,
             dm_enabled: None,
+            agent_topic_prefixes: Vec::new(),
             proxy_url: None,
             excluded_tools: Vec::new(),
             reply_min_interval_secs: 0,
@@ -19992,7 +20118,8 @@ pub struct WebhookConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 
@@ -20050,7 +20177,8 @@ pub struct IMessageConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -20245,7 +20373,8 @@ pub struct MatrixConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -20419,7 +20548,8 @@ pub struct SignalConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -20760,7 +20890,8 @@ pub struct WhatsAppConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -22759,7 +22890,7 @@ pub enum WeChatTextFormat {
 /// Uses the iLink Bot API (`ilinkai.weixin.qq.com`) with QR-code login.
 /// The bot token is obtained by scanning a QR code and persisted to disk
 /// so subsequent restarts do not require re-scanning.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.wechat"]
 pub struct WeChatConfig {
@@ -23854,6 +23985,7 @@ impl Default for Config {
             google_workspace: GoogleWorkspaceConfig::default(),
             proxy: ProxyConfig::default(),
             cost: CostConfig::default(),
+            goal: crate::goal::GoalConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
             agents: HashMap::new(),
@@ -24137,7 +24269,7 @@ impl ConfigResolutionSource {
 /// In non-TTY environments (e.g. cron), HOME may not be set, causing
 /// `shellexpand::tilde` to return the literal `~` unexpanded. This helper
 /// detects that case and uses `directories::UserDirs` as a fallback.
-fn expand_tilde_path(path: &str) -> PathBuf {
+pub(crate) fn expand_tilde_path(path: &str) -> PathBuf {
     let expanded = shellexpand::tilde(path);
     let expanded_str = expanded.as_ref();
 
@@ -27160,7 +27292,10 @@ impl Config {
 
     /// Refuse the retired `gemini_cli` model provider and tool with their
     /// migration paths.
-    fn validate_retired_gemini_cli(&self) -> Result<()> {
+    ///
+    /// [`Self::validate`] runs this after the live checks. Scoped gateway
+    /// saves also run it when validation stops at a retained Goal error.
+    pub fn validate_retired_gemini_cli(&self) -> Result<()> {
         if let Some(alias) = self.providers.models.gemini_cli.keys().min() {
             validation_bail!(
                 ValidationFailed,
@@ -27955,6 +28090,14 @@ impl Config {
                         "risk_profiles.{profile_alias}.shell_env_passthrough[{i}] is invalid ({env_name}); expected [A-Za-z_][A-Za-z0-9_]*"
                     );
                 }
+            }
+            if !(1..=MAX_APPROVAL_PREVIEW_CHARS).contains(&profile.approval_preview_chars) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("risk_profiles.{profile_alias}.approval_preview_chars"),
+                    "risk_profiles.{profile_alias}.approval_preview_chars must be between 1 and {MAX_APPROVAL_PREVIEW_CHARS}, got {}",
+                    profile.approval_preview_chars
+                );
             }
             // `deny_all_tools` is the explicit deny-all gate; `allowed_tools = []`
             // stays legacy-unrestricted. Combining the flag with a non-empty
@@ -29450,12 +29593,126 @@ impl Config {
             }
         }
 
+        // Goal validation is the last live check; retired sections follow it.
+        self.validate_goal_config()?;
+
         // Retired sections are checked last. Validation stops at the first
         // error, so checking them earlier would hide every problem in the
         // checks above, which guard live behavior, behind a removal notice.
         self.validate_retired_gemini_cli()?;
 
         Ok(())
+    }
+
+    /// Validate local `[goal]` configuration and, when Goal Mode is enabled,
+    /// resolve its verifier through `providers.models` and check any required
+    /// custom endpoint.
+    ///
+    /// This returns the same structured error used by [`Config::validate`].
+    pub fn validate_goal_config(&self) -> Result<()> {
+        if let Err(error) = self.goal.validate() {
+            match error {
+                GoalConfigError::MissingVerifierProvider => validation_bail!(
+                    RequiredFieldEmpty,
+                    "goal.verifier.model_provider",
+                    "goal.verifier.model_provider is required when goal.enabled is true"
+                ),
+                GoalConfigError::TokenLimitOutOfRange => validation_bail!(
+                    InvalidNumericRange,
+                    "goal.default_token_limit",
+                    "goal.default_token_limit must be less than or equal to {}",
+                    i64::MAX
+                ),
+                GoalConfigError::InvalidCostLimit => validation_bail!(
+                    InvalidNumericRange,
+                    "goal.default_cost_limit_usd",
+                    "goal.default_cost_limit_usd must be finite and non-negative"
+                ),
+                GoalConfigError::EmptyVerifierModel => validation_bail!(
+                    RequiredFieldEmpty,
+                    "goal.verifier.model",
+                    "goal.verifier.model must not be empty when provided"
+                ),
+            }
+        }
+        if !self.goal.enabled {
+            return Ok(());
+        }
+
+        let Some((provider_type, provider_alias)) = self.goal_verifier_reference() else {
+            validation_bail!(
+                InvalidFormat,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider must use `<type>.<alias>` format"
+            );
+        };
+        if provider_type.is_empty() || provider_alias.is_empty() {
+            validation_bail!(
+                InvalidFormat,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components"
+            );
+        }
+        if provider_type == "gemini_cli" {
+            validation_bail!(
+                ValidationFailed,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider cannot use the retired `gemini_cli` model provider; select a supported provider"
+            );
+        }
+        let providers = &self.providers.models;
+        let Some(profile) = providers.find(provider_type, provider_alias) else {
+            validation_bail!(
+                DanglingReference,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider has no matching configured providers.models entry"
+            );
+        };
+        let kind = profile
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or(provider_type);
+        if kind == "custom"
+            && profile
+                .uri
+                .as_deref()
+                .or_else(|| providers.resolved_endpoint_uri(provider_type, provider_alias))
+                .is_none_or(|uri| uri.trim().is_empty())
+        {
+            validation_bail!(
+                RequiredFieldEmpty,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider requires a non-empty uri on its custom provider entry"
+            );
+        }
+        Ok(())
+    }
+
+    fn goal_verifier_reference(&self) -> Option<(&str, &str)> {
+        self.goal
+            .verifier
+            .model_provider
+            .as_str()
+            .trim()
+            .split_once('.')
+    }
+
+    /// Return the paths whose values decide [`Config::validate_goal_config`].
+    /// A Goal error is reported at a `goal.*` path even when another of these
+    /// paths caused it, so callers classifying errors by changed paths must
+    /// compare against all of them.
+    pub fn goal_validation_input_paths(&self) -> Vec<String> {
+        let mut paths = vec!["goal".to_owned()];
+        if self.goal.enabled
+            && let Some((provider_type, provider_alias)) = self.goal_verifier_reference()
+            && !provider_type.is_empty()
+            && !provider_alias.is_empty()
+        {
+            paths.push(format!("providers.models.{provider_type}.{provider_alias}"));
+        }
+        paths
     }
 
     pub fn mark_dirty(&mut self, path: &str) {
@@ -29812,7 +30069,7 @@ impl Config {
         // operator's actual choices (no hundreds of lines of struct
         // defaults the operator never touched). The schema's
         // `#[serde(default = "...")]` annotations re-supply the
-        // defaults on load, so the pruned file round-trips identically.
+        // defaults on load.
         let mut new_table: toml::Table = toml::Value::try_from(&config_to_save)
             .context("Failed to serialize config to TOML value")?
             .try_into()
@@ -31334,7 +31591,7 @@ fn apply_dirty_map_key_path(
 
 /// Shared tail of the generic and map-key dirty-path walkers: reconcile
 /// the resolved `segs` against the doc — delete the leaf when the
-/// in-memory value is absent or equals the schema default, otherwise
+/// in-memory value is absent or equals the schema default. Otherwise
 /// write the pruned in-memory value. One copy so a future fix to the
 /// delete-vs-write rule cannot land in one walker only.
 fn write_or_delete_leaf(
@@ -39429,6 +39686,7 @@ auto_save = true
                         reply_queue_depth_max: 0,
 
                         rich_messages: false,
+                        send_transcript: false,
                     },
                 )]),
                 discord: HashMap::new(),
@@ -39508,6 +39766,7 @@ auto_save = true
             proxy: ProxyConfig::default(),
             pacing: PacingConfig::default(),
             cost: CostConfig::default(),
+            goal: crate::goal::GoalConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
             agents: HashMap::new(),
@@ -39835,6 +40094,46 @@ allowed_tools = []
             profile.effective_allowed_tools(),
             Some(vec!["shell".into()])
         );
+    }
+
+    #[test]
+    async fn risk_profile_approval_preview_chars_defaults_and_parses() {
+        assert_eq!(
+            RiskProfileConfig::default().approval_preview_chars,
+            DEFAULT_APPROVAL_PREVIEW_CHARS
+        );
+        assert_eq!(DEFAULT_APPROVAL_PREVIEW_CHARS, 80);
+
+        let raw = r#"
+default_temperature = 0.7
+
+[risk_profiles.default]
+approval_preview_chars = 400
+"#;
+        let parsed = parse_test_config(raw);
+        assert_eq!(parsed.risk_profiles["default"].approval_preview_chars, 400);
+        parsed
+            .validate()
+            .expect("an in-range approval_preview_chars must validate");
+    }
+
+    /// A summary longer than a channel's message limit fails the send, and a
+    /// failed approval send is a deny, so the length is bounded on both ends.
+    #[test]
+    async fn risk_profile_approval_preview_chars_out_of_range_is_rejected() {
+        for value in [0, MAX_APPROVAL_PREVIEW_CHARS + 1] {
+            let raw = format!(
+                "default_temperature = 0.7\n\n[risk_profiles.default]\napproval_preview_chars = {value}\n"
+            );
+            let err = parse_test_config(&raw)
+                .validate()
+                .expect_err("an out-of-range approval_preview_chars must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("risk_profiles.default.approval_preview_chars"),
+                "error must name the offending path, got: {err}"
+            );
+        }
     }
 
     /// `deny_all_tools = true` is the explicit deny-all representation and is
@@ -41071,6 +41370,355 @@ default_temperature = 0.7
         let _ = fs::remove_dir_all(&dir).await;
     }
 
+    fn goal_budget_defaults_config(temp: &tempfile::TempDir) -> Config {
+        Config {
+            config_path: temp.path().join("config.toml"),
+            data_dir: temp.path().join("data"),
+            ..Config::default()
+        }
+    }
+
+    fn assert_goal_budget_defaults_round_trip(
+        raw: &str,
+        enabled: bool,
+        token_limit: Option<u64>,
+        cost_limit_usd: Option<f64>,
+    ) {
+        let value: toml::Value = toml::from_str(raw).expect("saved TOML parses");
+        let goal = value.get("goal").and_then(toml::Value::as_table);
+        assert_eq!(
+            goal.and_then(|table| table.get("default_token_limit"))
+                .is_some(),
+            token_limit.is_some()
+        );
+        assert_eq!(
+            goal.and_then(|table| table.get("default_cost_limit_usd"))
+                .is_some(),
+            cost_limit_usd.is_some()
+        );
+
+        let loaded =
+            crate::migration::migrate_to_current(raw).expect("saved config strictly migrates");
+        assert_eq!(loaded.goal.enabled, enabled);
+        assert_eq!(loaded.goal.default_token_limit, token_limit);
+        assert_eq!(loaded.goal.default_cost_limit_usd, cost_limit_usd);
+
+        let salvaged = crate::migration::migrate_to_current_salvaged(raw);
+        assert!(
+            salvaged.dropped.is_empty(),
+            "valid saved [goal] must not be salvage-dropped: {:?}",
+            salvaged.dropped
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_unrelated_saves_keep_absence_and_tool_selection() {
+        for selected in [
+            Vec::new(),
+            vec!["calculator".to_owned()],
+            vec!["*".to_owned()],
+        ] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let mut config = goal_budget_defaults_config(&temp);
+            config.tools.optional = selected.clone();
+            config.save().await.unwrap();
+
+            for dirty_save in [false, true] {
+                if dirty_save {
+                    config
+                        .set_prop_persistent("observability.backend", "log")
+                        .unwrap();
+                    config.save_dirty().await.unwrap();
+                }
+                let raw = fs::read_to_string(&config.config_path).await.unwrap();
+                assert!(!raw.contains("default_token_limit"), "got:\n{raw}");
+                assert!(!raw.contains("default_cost_limit_usd"), "got:\n{raw}");
+                assert_goal_budget_defaults_round_trip(&raw, false, None, None);
+                let value: toml::Value = toml::from_str(&raw).unwrap();
+                assert_eq!(
+                    value["tools"]["optional"],
+                    toml::Value::Array(selected.iter().cloned().map(toml::Value::String).collect()),
+                    "tool selection after dirty_save={dirty_save}"
+                );
+                let loaded = crate::migration::migrate_to_current(&raw).unwrap();
+                assert_eq!(loaded.tools.optional, selected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_full_save_of_enabled_goal_writes_no_budget_keys() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut config = goal_budget_defaults_config(&temp);
+        config.goal.enabled = true;
+        config.goal.verifier.model_provider = "openai.default".into();
+
+        config.save().await.unwrap();
+
+        let raw = fs::read_to_string(&config.config_path).await.unwrap();
+        assert!(!raw.contains("default_token_limit"), "got:\n{raw}");
+        assert!(!raw.contains("default_cost_limit_usd"), "got:\n{raw}");
+        assert_goal_budget_defaults_round_trip(&raw, true, None, None);
+        assert_eq!(
+            crate::migration::migrate_to_current(&raw)
+                .unwrap()
+                .goal
+                .default_budget(),
+            Ok(crate::goal::GoalDefaultBudget::Unconfigured)
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_dirty_save_creating_goal_writes_no_budget_keys() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut config = goal_budget_defaults_config(&temp);
+        config.save().await.unwrap();
+        let initial = fs::read_to_string(&config.config_path).await.unwrap();
+        assert!(
+            !initial.contains("[goal]"),
+            "fixture must start without Goal:\n{initial}"
+        );
+
+        config.set_prop_persistent("goal.enabled", "true").unwrap();
+        config.save_dirty().await.unwrap();
+
+        let raw = fs::read_to_string(&config.config_path).await.unwrap();
+        assert!(!raw.contains("default_token_limit"), "got:\n{raw}");
+        assert!(!raw.contains("default_cost_limit_usd"), "got:\n{raw}");
+        assert_goal_budget_defaults_round_trip(&raw, true, None, None);
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_explicit_values_survive_full_dirty_and_force_saves() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let _env_lock = env_override_lock().await;
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", temp.path());
+        let _data_guard = EnvValueGuard::remove("ZEROCLAW_DATA_DIR");
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+
+        for (token, cost) in [
+            (Some(0), Some(0.0)),
+            (Some(500), Some(2.5)),
+            (Some(500), Some(0.0)),
+            (Some(500), None),
+        ] {
+            let mut seed = format!(
+                "schema_version = {}\n\n[goal]\nenabled = true\n",
+                crate::migration::CURRENT_SCHEMA_VERSION
+            );
+            if let Some(value) = token {
+                seed.push_str(&format!("default_token_limit = {value}\n"));
+            }
+            if let Some(value) = cost {
+                seed.push_str(&format!("default_cost_limit_usd = {value:?}\n"));
+            }
+            seed.push_str("\n[goal.verifier]\nmodel_provider = \"openai.default\"\n");
+            fs::write(&config_path, &seed).await.unwrap();
+
+            let mut loaded = Box::pin(Config::load_or_init()).await.unwrap();
+            assert_eq!(loaded.goal.default_token_limit, token);
+            assert_eq!(loaded.goal.default_cost_limit_usd, cost);
+            loaded
+                .set_prop_persistent("observability.backend", "log")
+                .unwrap();
+            loaded.save_dirty().await.unwrap();
+            let raw_dirty = fs::read_to_string(&config_path).await.unwrap();
+            for line in seed.lines().filter(|line| line.starts_with("default_")) {
+                assert!(
+                    raw_dirty.lines().any(|candidate| candidate == line),
+                    "missing {line:?}:\n{raw_dirty}"
+                );
+            }
+            assert_goal_budget_defaults_round_trip(&raw_dirty, true, token, cost);
+
+            loaded.save().await.unwrap();
+            let raw_save = fs::read_to_string(&config_path).await.unwrap();
+            for line in seed.lines().filter(|line| line.starts_with("default_")) {
+                assert!(
+                    raw_save.lines().any(|candidate| candidate == line),
+                    "missing {line:?}:\n{raw_save}"
+                );
+            }
+            assert_goal_budget_defaults_round_trip(&raw_save, true, token, cost);
+
+            let mut force = goal_budget_defaults_config(&temp);
+            force.goal.enabled = true;
+            force.goal.verifier.model_provider = "openai.default".into();
+            force.goal.default_token_limit = token;
+            force.goal.default_cost_limit_usd = cost;
+            force.force_save().await.unwrap();
+            let raw_force = fs::read_to_string(&config_path).await.unwrap();
+            for line in seed.lines().filter(|line| line.starts_with("default_")) {
+                assert!(
+                    raw_force.lines().any(|candidate| candidate == line),
+                    "missing {line:?}:\n{raw_force}"
+                );
+            }
+            assert_goal_budget_defaults_round_trip(&raw_force, true, token, cost);
+            let reloaded = crate::migration::migrate_to_current(&raw_force).unwrap();
+            assert_eq!(reloaded.goal.default_budget(), loaded.goal.default_budget());
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_dirty_set_zero_and_unset_persist_presence() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let seed = format!(
+            "schema_version = {}\n\n[goal]\nenabled = true\ndefault_token_limit = 500\ndefault_cost_limit_usd = 2.5\n\n[goal.verifier]\nmodel_provider = \"openai.default\"\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        fs::write(&config_path, &seed).await.unwrap();
+
+        let mut config = goal_budget_defaults_config(&temp);
+        config.goal.enabled = true;
+        config.goal.verifier.model_provider = "openai.default".into();
+        config
+            .set_prop_persistent("goal.default_token_limit", "0")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(
+            raw.lines().any(|line| line == "default_token_limit = 0"),
+            "got:\n{raw}"
+        );
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), Some(2.5));
+
+        config
+            .set_prop_persistent("goal.default_cost_limit_usd", "")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(!raw.contains("default_cost_limit_usd"), "got:\n{raw}");
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), None);
+        assert_eq!(
+            crate::migration::migrate_to_current(&raw)
+                .unwrap()
+                .goal
+                .default_budget(),
+            Ok(crate::goal::GoalDefaultBudget::Unconfigured)
+        );
+
+        config
+            .set_prop_persistent("goal.default_cost_limit_usd", "2.5")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(
+            raw.lines()
+                .any(|line| line == "default_cost_limit_usd = 2.5"),
+            "got:\n{raw}"
+        );
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), Some(2.5));
+        config
+            .set_prop_persistent("goal.default_token_limit", crate::traits::UNSET_DISPLAY)
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(!raw.contains("default_token_limit"), "got:\n{raw}");
+        assert_goal_budget_defaults_round_trip(&raw, true, None, Some(2.5));
+    }
+
+    #[tokio::test]
+    async fn goal_budget_dirty_save_also_removes_retired_config() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let seed = format!(
+            "schema_version = {}\n\n[goal]\nenabled = true\ndefault_token_limit = 500\ndefault_cost_limit_usd = 2.5\n\n[goal.verifier]\nmodel_provider = \"openai.default\"\n\n[security.nevis]\nclient_secret = \"retired-fixture-value\"\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        fs::write(&config_path, seed).await.unwrap();
+
+        let mut config = goal_budget_defaults_config(&temp);
+        config.goal.enabled = true;
+        config.goal.verifier.model_provider = "openai.default".into();
+        config
+            .set_prop_persistent("goal.default_token_limit", "0")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(!raw.contains("nevis"), "retired config survived:\n{raw}");
+        assert!(!raw.contains("retired-fixture-value"));
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), Some(2.5));
+
+        config
+            .set_prop_persistent("goal.default_cost_limit_usd", "")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), None);
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_all_default_goal_is_still_omitted() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config = goal_budget_defaults_config(&temp);
+        config.save().await.unwrap();
+
+        let raw = fs::read_to_string(&config.config_path).await.unwrap();
+        assert!(
+            !raw.contains("[goal]"),
+            "all-default Goal must stay omitted:\n{raw}"
+        );
+        let loaded = crate::migration::migrate_to_current(&raw)
+            .expect("config without [goal] loads with Goal defaults");
+        assert!(!loaded.goal.enabled);
+        assert_eq!(loaded.goal.default_token_limit, None);
+        assert_eq!(loaded.goal.default_cost_limit_usd, None);
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_malformed_existing_section_is_not_repaired() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let seed = format!(
+            "schema_version = {}\n\n[observability]\nbackend = \"none\"\n\n[goal]\nenabled = true\ndefault_token_limit = \"unbounded\"\n\n[goal.verifier]\nmodel_provider = \"openai.default\"\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        fs::write(&config_path, &seed).await.unwrap();
+
+        let mut config = goal_budget_defaults_config(&temp);
+        config.goal.enabled = true;
+        config.set_prop_persistent("goal.enabled", "true").unwrap();
+        config.save_dirty().await.unwrap();
+
+        let after_goal_save = fs::read_to_string(&config_path).await.unwrap();
+        assert!(after_goal_save.contains("default_token_limit = \"unbounded\""));
+        let error = crate::migration::migrate_to_current(&after_goal_save)
+            .expect_err("writer must not repair a malformed pre-existing [goal]");
+        assert!(
+            format!("{error:#}").contains("default_token_limit"),
+            "strict load should name the malformed budget: {error:#}"
+        );
+        let salvaged = crate::migration::migrate_to_current_salvaged(&after_goal_save);
+        assert!(
+            salvaged.dropped.iter().any(|path| path == "goal"),
+            "salvage should report malformed Goal as dropped: {:?}",
+            salvaged.dropped
+        );
+
+        let goal_bytes = after_goal_save
+            .split("[goal]")
+            .nth(1)
+            .expect("Goal table remains present")
+            .to_owned();
+        config
+            .set_prop_persistent("observability.backend", "otel")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let after_unrelated_save = fs::read_to_string(&config_path).await.unwrap();
+        assert_eq!(
+            after_unrelated_save
+                .split("[goal]")
+                .nth(1)
+                .expect("Goal table remains present"),
+            goal_bytes,
+            "non-Goal dirty save must preserve existing Goal bytes"
+        );
+    }
+
     #[tokio::test]
     async fn config_save_keeps_operator_set_non_default_fields() {
         let dir =
@@ -41193,6 +41841,7 @@ default_temperature = 0.7
             proxy: ProxyConfig::default(),
             pacing: PacingConfig::default(),
             cost: CostConfig::default(),
+            goal: crate::goal::GoalConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
             agents: HashMap::new(),
@@ -41733,6 +42382,7 @@ default_temperature = 0.7
             debounce_ms: None,
 
             rich_messages: false,
+            send_transcript: false,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: TelegramConfig = serde_json::from_str(&json).unwrap();
@@ -41778,6 +42428,16 @@ stream_mode = "single_message"
         let enabled: TelegramConfig =
             serde_json::from_str(r#"{"bot_token":"t","rich_messages":true}"#).unwrap();
         assert!(enabled.rich_messages);
+    }
+
+    #[test]
+    async fn telegram_config_send_transcript_defaults_off_and_parses_true() {
+        let parsed: TelegramConfig = serde_json::from_str(r#"{"bot_token":"t"}"#).unwrap();
+        assert!(!parsed.send_transcript);
+        assert!(!TelegramConfig::default().send_transcript);
+        let enabled: TelegramConfig =
+            serde_json::from_str(r#"{"bot_token":"t","send_transcript":true}"#).unwrap();
+        assert!(enabled.send_transcript);
     }
 
     #[test]
@@ -50191,6 +50851,7 @@ high_entropy_tokens = false
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
 

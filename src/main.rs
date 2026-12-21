@@ -1521,6 +1521,7 @@ an explicit IANA timezone.
 
 Examples:
   zeroclaw cron list
+  zeroclaw cron runs --limit 10
   zeroclaw cron add '0 9 * * 1-5' 'Good morning' --agent sentinel --prompt --tz America/New_York
   zeroclaw cron add '*/30 * * * *' 'Check system health' --agent sentinel --prompt
   zeroclaw cron add '*/5 * * * *' 'echo ok' --agent sentinel
@@ -2526,7 +2527,14 @@ async fn run_quickstart_cli(
                     &t("cli-quickstart-risk-profile-prompt", "Risk profile"),
                     RISK_PRESETS
                         .iter()
-                        .map(|p| (p.preset_name, p.label, p.help))
+                        .map(|p| {
+                            let help = match p.preset_name {
+                                "locked_down" => qta("cli-quickstart-risk-locked-down-help", &[]),
+                                "balanced" => qta("cli-quickstart-risk-balanced-help", &[]),
+                                _ => p.help.to_string(),
+                            };
+                            (p.preset_name, p.label, help)
+                        })
                         .collect(),
                     &state.risk_profiles,
                 )?;
@@ -3560,7 +3568,7 @@ fn prompt_for_catalog_model(
 #[cfg(feature = "agent-runtime")]
 fn pick_preset(
     prompt: &str,
-    presets: Vec<(&'static str, &'static str, &'static str)>,
+    presets: Vec<(&'static str, &'static str, String)>,
     existing: &[String],
 ) -> anyhow::Result<Option<Result<&'static str, String>>> {
     use dialoguer::FuzzySelect;
@@ -9427,6 +9435,24 @@ fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
                 arg.help(crate::i18n::get_required_cli_string(
                     "cli-status-format-local-health",
                 ))
+            })
+        });
+        let cmd = cmd.mut_subcommand("migrate", |cmd| {
+            cmd.mut_subcommand("session-ownership", |mut cmd| {
+                for (id, key) in [
+                    ("list", "cli-migrate-session-ownership-list-help"),
+                    ("claim", "cli-migrate-session-ownership-claim-help"),
+                    (
+                        "agent_alias",
+                        "cli-migrate-session-ownership-agent-alias-help",
+                    ),
+                    ("yes", "cli-migrate-session-ownership-yes-help"),
+                ] {
+                    cmd = cmd.mut_arg(id, |arg| {
+                        arg.help(crate::i18n::get_required_cli_string(key))
+                    });
+                }
+                cmd
             })
         });
         apply_cmd_translations(cmd, "cli")

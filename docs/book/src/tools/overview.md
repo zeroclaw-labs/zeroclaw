@@ -569,5 +569,10 @@ The editor also compares the saved alias with the daemon's admitted record
 immediately before persistence. If an operator rotated, removed or changed that
 alias directly in `config.toml`, the editor refuses the conflicting mutation with
 409 instead of restoring its stale in-memory value. Reload the daemon's
-configuration before editing that alias again. The comparison uses the existing
-pre-write snapshot; no credential values are returned in conflict responses.
+configuration before editing that alias again. The comparison checks both the pre-write snapshot and the original document read
+by the incremental writer. If the newer file is unreadable, the editor refuses
+the mutation and preserves that file for recovery. No credential values are
+returned in conflict responses.
+Direct file edits must still avoid overlapping an active configuration save,
+because the file writer does not provide atomic compare-and-swap against external
+writers.

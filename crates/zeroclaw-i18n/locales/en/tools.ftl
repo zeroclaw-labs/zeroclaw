@@ -69,6 +69,14 @@ tool-data-management = Shared data directory retention preview and storage stati
 
 tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; a target whose runtime profile is agentic can iterate with a filtered tool-call loop.
 
+tool-escalate-to-human = Escalate a situation to a human operator. Send a structured message to the active channel. High and critical urgency also notify the channels in `[escalation] alert_channels`, which can serve as a fallback if the active channel cannot deliver. The active channel never receives a duplicate alert. When alerts are requested without waiting, `alerted_to` lists the channels that accepted the alert. An empty list means only the active channel received it. Set `wait_for_response` to wait for a human reply. A successful wait returns only the reply. If only alternate channels accepted the escalation, the result lists them and no reply can be collected this turn. Do not resend the escalation in that case.
+tool-escalate-to-human-error-send-failed = Failed to send escalation to channel '{ $channel }': { $error }.
+tool-escalate-to-human-error-send-failed-alerts-failed = Failed to send escalation to channel '{ $channel }': { $error }. The configured `[escalation] alert_channels` could not deliver it either.
+tool-escalate-to-human-error-no-reply-origin-failed = Channel '{ $channel }' could not take the escalation ({ $error }), so it was sent to `[escalation] alert_channels` instead, and { $alerted } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
+tool-escalate-to-human-error-no-reply-undeliverable-origin = Channel '{ $channel }' cannot deliver an escalation message, so it was sent to `[escalation] alert_channels` instead, and { $delivered } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
+tool-escalate-to-human-note-delivered-via-alerts = Channel '{ $channel }' could not take the escalation; it was delivered to the configured alert channels instead.
+tool-escalate-to-human-note-no-alert-accepted = No configured `[escalation] alert_channels` accepted this alert; only the origin channel received it.
+
 tool-file-edit = Edit a file by replacing an exact string match with new content
 
 tool-file-download = Download a file from the configured remote endpoint and write it to the agent's workspace. Supply the identifier of the document to fetch and a workspace-relative destination path; the endpoint URL is fixed by host config and is never model-controlled. Bytes are streamed straight to disk and are not loaded into model context. Returns the HTTP status, the number of bytes written, and the destination path.
@@ -199,6 +207,7 @@ tool-model-routing-config-error-shared-runtime-profile = runtime profile `{$prof
 tool-model-routing-config-error-runtime-profile-collision = runtime profile `{$profile}` already exists; refusing to overwrite it while isolating agent `{$agent}`
 
 tool-notion = Interact with Notion: query databases, read/create/update pages, and search the workspace.
+tool-notion-error-response-too-large = Notion { $operation } response exceeded the { $limit } byte limit
 
 
 tool-project-intel = Project delivery intelligence: generate status reports, detect risks, draft client updates, summarize sprints, and estimate effort. Read-only analysis tool.

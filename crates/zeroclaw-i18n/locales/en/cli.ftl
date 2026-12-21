@@ -231,6 +231,33 @@ cli-migrate-openclaw-no-agents = (none)
 cli-migrate-openclaw-agent-choice-required = Several agents are configured ({$agents}); pass --agent <alias> to choose which one receives the imported memory
 cli-migrate-openclaw-agent-backend-incompatible = Agent '{$alias}' uses the {$backend} memory backend and cannot read memory imported into the install-wide {$store} store. Choose an agent that uses the install-wide store, or change agents.{$alias}.memory.backend before migrating.
 
+# migrate session-ownership (operator admin command)
+cli-migrate-session-ownership-about = Backfill session ownership metadata for pre-migration sessions
+cli-migrate-session-ownership-list-help = List unowned sessions without claiming them
+cli-migrate-session-ownership-claim-help = Claim a session by key. Requires --agent-alias to identify the new owner
+cli-migrate-session-ownership-agent-alias-help = Assign ownership to this agent alias
+cli-migrate-session-ownership-yes-help = Skip the confirmation prompt
+cli-migrate-session-ownership-err-open-backend = open session backend
+cli-migrate-session-ownership-err-backend-unsupported = session backend does not implement atomic ownership claim; refusing to run rather than fall back to a non-atomic read-then-overwrite that could silently overwrite a concurrent owner. Re-run on a backend that implements the contract (e.g. sqlite) or add atomic claim support to this backend first.
+cli-migrate-session-ownership-err-missing-alias = --claim requires --agent-alias <alias> to record an owner; refusing to write ownership for an unowned session without a target agent
+cli-migrate-session-ownership-confirm-claim = Claim session "{$key}" for agent "{$alias}"? [y/N]
+cli-migrate-session-ownership-aborted = Aborted.
+cli-migrate-session-ownership-claimed-one = Session "{$key}" now owned by agent "{$alias}".
+cli-migrate-session-ownership-err-already-owned = session "{$key}" already owned by agent "{$existing}"; use --agent-alias "{$existing}" or clear ownership first
+cli-migrate-session-ownership-err-write = write ownership for session "{$key}"
+cli-migrate-session-ownership-err-unknown-agent = unknown agent alias "{$alias}"; it is not a configured agent — refusing to write ownership that would be permanently inaccessible
+cli-migrate-session-ownership-err-unknown-session = session "{$key}" does not exist; refusing to create a ghost session
+cli-migrate-session-ownership-none-found = No unowned non-empty sessions found.
+cli-migrate-session-ownership-found-count = Found {$count} unowned non-empty session(s):
+cli-migrate-session-ownership-list-header = Unowned non-empty sessions:
+cli-migrate-session-ownership-list-item = {$key}  ({$count} messages)
+cli-migrate-session-ownership-prompt-alias = Agent alias to assign as owner:
+cli-migrate-session-ownership-no-alias = No alias provided; aborting.
+cli-migrate-session-ownership-skip-owned = Skipping "{$key}": already owned by "{$existing}"
+cli-migrate-session-ownership-skip-error = Skipping "{$key}": {$error}
+cli-migrate-session-ownership-summary = Done: claimed {$claimed}, skipped {$skipped}, failed {$failed}.
+cli-migrate-session-ownership-err-partial = {$failed} session(s) failed to claim
+
 cli-agent-long-about =
     Start the AI agent loop.
 
@@ -713,6 +740,8 @@ cli-cron-updated = ✅ Updated cron job {$id}
 cli-cron-owner-empty = Cron job '{$id}': the agent alias cannot be empty
 cli-cron-owner-declarative = Cron job '{$id}': the owning agent of a declarative job is set by [agents.<alias>].cron_jobs in config.toml, not the database. Move the id between agents' cron_jobs lists and restart the daemon.
 cli-cron-update-owner-forbidden = cron_update cannot change a job's owning agent. Ask an operator to reassign it with `zeroclaw cron update <id> --agent <alias>`.
+tool-cron-add-param-session-target = Agent session context: 'isolated' starts a fresh session each run; 'main' runs with the conversation this job is created from as context and records each run there (channel conversations only; created anywhere else, a 'main' job runs without conversation context)
+tool-cron-update-param-session-target = Agent session context: 'isolated' starts fresh each run; 'main' runs with the conversation the job was created from as context and records each run there, when the job was created as 'main' from a channel conversation (otherwise it runs without conversation context)
 cli-cron-update-no-field = At least one of --expression, --tz, --command, --name, --allowed-tool, --uses-memory, or a delivery flag (--channel, --to, --thread, --best-effort, --no-best-effort) must be provided
 cli-cron-removed = ✅ Removed cron job {$id}
 cli-cron-paused = ⏸️  Paused cron job {$id}
@@ -731,6 +760,8 @@ cli-cron-at2 = {"  "}At  : {$v}
 cli-cron-every = {"  "}Every(ms): {$v}
 cli-cron-delivery = {"  "}Delivery: {$v}
 cli-cron-delivery-disabled = disabled (output is not sent anywhere)
+cli-cron-runs-header = 🕒 Recent cron runs (showing {$count}):
+cli-cron-runs-none = No cron runs found.
 
 # ── main / status / quickstart / pairing / desktop ──
 cli-no-command = No command provided.
@@ -789,6 +820,8 @@ cli-quickstart-model-field-missing-warning = WARN: schema produced no `model` fi
 cli-quickstart-model-id-for = Model id for {$name}
 cli-quickstart-model-type-id = Type a model ID…
 cli-quickstart-risk-profile-prompt = Risk profile
+cli-quickstart-risk-locked-down-help = Tightest defaults. Workspace-only filesystem access, approval required for medium risk, high-risk commands blocked outright even when allowlisted, no shell environment passthrough.
+cli-quickstart-risk-balanced-help = Trusted daily driver for a personal dev box. Supervised, workspace-scoped with sensitive paths blocked and the sandbox on. Any command runs without an allowlist, but high-risk commands stay blocked even when allowlisted; set block_high_risk_commands = false to allow them under approval. Recommended for most users.
 cli-quickstart-memory-backend-prompt = Memory backend
 cli-quickstart-add-channel = + Add a channel
 cli-quickstart-channels-done = Done (channels selector counts as visited)
@@ -1750,6 +1783,7 @@ cli-tunnel-tcp-service-published = {"  "}🔒 Tunnel {$service} (TLS passthrough
 # ── Supplied capabilities (CLI session channel, delegate tool preparation) ──
 cli-agent-error-channel-unavailable = This agent has no channel for the CLI session.
 tool-delegate-error-target-tools-initialization = Tools could not be prepared safely for agent '{$agent_name}'.
+tool-delegate-error-caller-profile-unresolved = delegation refused: risk profile "{$profile}" could not be resolved for the bounded child's caller always_ask limit
 
 # ── Context window (doctor update-context-windows, agent interactive) ──
 cli-delegate-error-invalid-semantic-completion = Agent '{$agent_name}' failed: model provider returned an invalid semantic completion.
@@ -1908,6 +1942,9 @@ channel-telegram-model-picker-unavailable = Model switching is temporarily unava
 channel-telegram-voice-drop-too-long = ⚠️ Audio message skipped: it is longer than the { $limit_secs }s limit. Send a shorter recording or split it into parts.
 channel-telegram-voice-drop-file-unavailable = ⚠️ Audio message skipped: the file could not be retrieved from Telegram — it may be too large or no longer available. Please try a smaller or shorter file.
 channel-telegram-voice-drop-empty-transcript = ⚠️ Audio message skipped: nothing could be recognized in the recording. Please try again with a clearer recording.
+channel-telegram-voice-drop-transcription-rejected = ⚠️ Audio message skipped: the transcription service could not process this recording - it may be too long or in an unsupported format. Please try a shorter recording or a different format.
+channel-telegram-voice-drop-retries-exhausted = ⚠️ Audio message skipped: attempts to retrieve or transcribe this recording kept failing. Please try sending it again in a moment.
+channel-telegram-voice-transcript = Transcript: { $transcript }
 channel-discord-approval-btn-allow-once = Allow once
 channel-discord-approval-btn-allow-session = Allow this session
 channel-discord-approval-btn-allow-always = Always allow
@@ -1926,6 +1963,12 @@ peer-delivery-registration-failed = peer delivery rejected: {$error}
 peer-delivery-discord-external-peer = target {$target} is a Discord external peer (a user ID), but Discord delivery needs a channel or thread ID, so this send cannot be delivered; bots cannot DM other bots, and peer groups carry no channel mapping. Post in a channel or thread the peer shares with this agent and mention the peer there instead
 peer-delivery-accepted = accepted for in-process delivery to peer agent "{$recipient}" (task_id={$task_id})
 tool-git-operations-error-docker-runtime-write-unsupported = Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.
+tool-spawn-subagent-model-hint-description = Optional. Run the SubAgent on the model of an operator-declared route instead of this agent's own model, e.g. a lighter or lower-reasoning one for broad, mechanical passes. Omit to use this agent's model.
+tool-spawn-subagent-error-model-hint-invalid = spawn_subagent: model_hint must be a non-empty string naming a configured route; omit it to run on this agent’s own model.
+tool-spawn-subagent-error-model-hint-unknown = spawn_subagent: unknown model_hint "{ $hint }"; configured hints: { $hints }
+tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent: unknown model_hint "{ $hint }"; no [[model_routes]] are configured, so subagents run on this agent’s own model.
+tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent: model_hint chooses the subagent’s model, and this agent’s risk profile does not allow it to switch models (model_switch); omit model_hint to run on this agent’s own model.
+tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent: model_hint chooses the subagent’s model, and switching models requires approval for this agent (model_switch), which a subagent spawn cannot grant; omit model_hint to run on this agent’s own model.
 
 # ── RPC inbound authentication ──
 rpc-auth-required-token = Authentication required: present auth_token in initialize, or connect from a mapped local uid
