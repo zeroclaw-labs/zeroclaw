@@ -3668,20 +3668,25 @@ impl DelegateTool {
 
         // Keep legacy single-call dispatch intact while binding the target's
         // policy independently of auxiliary calls inside an enclosing turn.
-        let native_level = match target_mode {
+        // An independent target's effort is `None` when its config does not
+        // override the level, so its provider keeps the configured effort.
+        let (native_level, reasoning_effort) = match target_mode {
             DelegateExecutionMode::Independent => {
                 let runtime = self.resolve_loop_runtime_from_config(
                     authoritative_config,
                     agent_name,
                     agent_config,
                 );
-                crate::agent::thinking::apply_thinking_level_with_config(
+                let params = crate::agent::thinking::apply_thinking_level_with_config(
                     runtime.thinking.default_level,
                     &runtime.thinking,
-                )
-                .native_level
+                );
+                (params.native_level, params.reasoning_effort)
             }
-            DelegateExecutionMode::Bounded => zeroclaw_api::current_native_thinking_level(),
+            DelegateExecutionMode::Bounded => (
+                zeroclaw_api::current_native_thinking_level(),
+                zeroclaw_api::reasoning_effort_override(),
+            ),
         };
 
         // Wrap the model_provider call in a timeout to prevent indefinite blocking
@@ -3704,9 +3709,17 @@ impl DelegateTool {
         }
         let result = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
-            zeroclaw_api::ONE_SHOT_NATIVE_THINKING_LEVEL.scope(
-                native_level,
-                dispatcher.chat_with_system(system_prompt_ref, &full_prompt, &model, temperature),
+            zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(
+                reasoning_effort,
+                zeroclaw_api::ONE_SHOT_NATIVE_THINKING_LEVEL.scope(
+                    native_level,
+                    dispatcher.chat_with_system(
+                        system_prompt_ref,
+                        &full_prompt,
+                        &model,
+                        temperature,
+                    ),
+                ),
             ),
         )
         .await;
@@ -4119,6 +4132,7 @@ impl DelegateTool {
         let parent_session_key = current_tool_loop_session_key();
         let parent_session_id = current_tool_loop_session_id();
         let parent_native_level = zeroclaw_api::current_native_thinking_level();
+        let parent_reasoning_effort = zeroclaw_api::reasoning_effort_override();
         // Receipt continuity for detached work: capture the launching turn's
         // generator so the background sub-loop signs with the same key. The
         // wrapper below pairs it with a fresh collector, never the parent's
@@ -4240,8 +4254,10 @@ impl DelegateTool {
                     DelegateAdmission::Prevalidated,
                     target_execution_admission.clone(),
                 ));
-                let worker = zeroclaw_api::NATIVE_THINKING_LEVEL
-                    .scope(parent_native_level, worker);
+                let worker = zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(
+                    parent_reasoning_effort,
+                    zeroclaw_api::NATIVE_THINKING_LEVEL.scope(parent_native_level, worker),
+                );
 
                 // Race the delegation against cancellation
                 let outcome = tokio::select! {
@@ -4483,6 +4499,7 @@ impl DelegateTool {
         let parent_session_key = current_tool_loop_session_key();
         let parent_session_id = current_tool_loop_session_id();
         let parent_native_level = zeroclaw_api::current_native_thinking_level();
+        let parent_reasoning_effort = zeroclaw_api::reasoning_effort_override();
         let parent_budget = ExecutionTreeBudget::current();
         // Captured once here and restored inside every worker: each fan-out
         // target runs on its own spawned task, which does not inherit the SOP
@@ -4636,8 +4653,12 @@ impl DelegateTool {
                                 DelegateAdmission::Required,
                                 target_execution_admission,
                             ));
-                            zeroclaw_api::NATIVE_THINKING_LEVEL
-                                .scope(parent_native_level, zeroclaw_tools::task_ssh::scope_inherited(ssh_task, worker))
+                            let worker = zeroclaw_tools::task_ssh::scope_inherited(ssh_task, worker);
+                            zeroclaw_api::REASONING_EFFORT_OVERRIDE
+                                .scope(
+                                    parent_reasoning_effort,
+                                    zeroclaw_api::NATIVE_THINKING_LEVEL.scope(parent_native_level, worker),
+                                )
                                 .await
                         },
                     );
@@ -16114,6 +16135,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_call_delegate_scopes_its_own_reasoning_effort() {
+        for (mode, native, parent_effort, expected) in [
+            (
+                DelegateExecutionMode::Independent,
+                false,
+                Some("xhigh"),
+                "low",
+            ),
+            (
+                DelegateExecutionMode::Independent,
+                true,
+                Some("xhigh"),
+                "low",
+            ),
+            (
+                DelegateExecutionMode::Bounded,
+                false,
+                Some("xhigh"),
+                "xhigh",
+            ),
+        ] {
+            let (server, captured) = start_scripted_chat_server(&[json!({
+                "choices": [{"message": {"role": "assistant", "content": "delegate complete"}}]
+            })])
+            .await;
+            struct StopServer(tokio::task::AbortHandle);
+            impl Drop for StopServer {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _server_guard = StopServer(server._task.abort_handle());
+            let temp = TempDir::new().unwrap();
+            let (mut tool, _) = thinking_delegate_fixture(
+                mode,
+                ThinkingConfig {
+                    default_level: ThinkingLevel::Low,
+                    native_thinking: native,
+                    ..Default::default()
+                },
+            );
+            let mut config = tool.root_config.as_deref().unwrap().clone();
+            config.data_dir = temp.path().join("data");
+            config.config_path = temp.path().join("config.toml");
+            config.reliability.provider_retries = 0;
+            config.runtime.reasoning_effort = Some("low".into());
+            config.providers.models.custom.insert(
+                "local".into(),
+                CustomModelProviderConfig {
+                    base: ModelProviderConfig {
+                        uri: Some(server.uri.clone()),
+                        api_key: Some("fixture-key".into()),
+                        model: Some("gpt-5.2".into()),
+                        timeout_secs: Some(2),
+                        ..Default::default()
+                    },
+                },
+            );
+            config
+                .runtime_profiles
+                .get_mut("target-runtime")
+                .unwrap()
+                .agentic = false;
+            for agent in config.agents.values_mut() {
+                agent.model_provider = "custom.local".into();
+                agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::None;
+            }
+            tool.agents = Arc::new(config.agents.clone());
+            tool.runtime_profiles = Arc::new(config.runtime_profiles.clone());
+            tool = tool
+                .with_root_config(Arc::new(config))
+                .with_workspace_dir(temp.path().join("workspace"));
+            let result = zeroclaw_api::REASONING_EFFORT_OVERRIDE
+                .scope(
+                    parent_effort,
+                    tool.execute(json!({"agent": "target", "prompt": "inspect"})),
+                )
+                .await
+                .unwrap();
+            assert!(result.success, "{result:?}");
+            let requests = captured.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                1,
+                "delegate must preserve its single-call behavior"
+            );
+            let body = http_request_json(requests[0].as_bytes());
+            assert_eq!(
+                body["reasoning_effort"].as_str(),
+                Some(expected),
+                "{mode:?} native={native}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn native_thinking_delegate_workers_capture_context_before_spawn() {
         for agentic in [false, true] {
             for transport in ["background", "parallel"] {
@@ -22144,7 +22261,10 @@ command = "rm independent-delegate-marker"
                 level: AutonomyLevel::Supervised,
                 allowed_commands: vec!["rm".to_string()],
                 allowed_tools: vec!["shell".to_string()],
-                block_high_risk_commands: true,
+                // The hard block is off so the skill command reaches the
+                // approval gate this test exercises; with it on the command
+                // would fail at the high-risk block instead of the prompt.
+                block_high_risk_commands: false,
                 require_approval_for_medium_risk: true,
                 ..RiskProfileConfig::default()
             }),
@@ -22250,6 +22370,10 @@ command = "rm independent-delegate-marker"
             level: AutonomyLevel::Supervised,
             allowed_commands: vec!["rm".into()],
             allowed_tools: vec!["shell".into()],
+            // The hard block is off so the allowlisted command reaches the
+            // approval route this fixture exercises; with it on the command
+            // stops at the high-risk block instead of the prompt.
+            block_high_risk_commands: false,
             always_ask: if always_ask {
                 vec!["shell".into()]
             } else {

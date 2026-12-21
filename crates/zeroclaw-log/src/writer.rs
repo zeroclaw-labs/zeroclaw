@@ -1482,6 +1482,71 @@ pub fn flush_for_test() -> Result<()> {
     flush()
 }
 
+/// Opaque transport for already-scrubbed fields. Formatting must not reveal them:
+/// tracing subscribers other than the canonical capture layer see metadata only.
+#[derive(Clone)]
+pub struct ToolLogPayload(Option<Arc<PreparedToolFields>>);
+
+struct PreparedToolFields {
+    writer: std::sync::Weak<WriterState>,
+    fields: serde_json::Map<String, Value>,
+}
+
+impl std::fmt::Display for ToolLogPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tool I/O")
+    }
+}
+impl std::fmt::Debug for ToolLogPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+// tracing's typed error visitor allows our layer to recover the payload without ever
+// putting its text into a tracing field. This type has no error source or backtrace.
+impl std::error::Error for ToolLogPayload {}
+
+impl ToolLogPayload {
+    pub fn capture(tool: &str, requested: &str, scrubbed: impl FnOnce() -> Value) -> Self {
+        let Some(state) = current_state() else {
+            return Self(None);
+        };
+        let policy = &state.policy;
+        if !policy.tool_io.captures_io()
+            || policy.is_tool_denylisted(tool)
+            || policy.is_tool_denylisted(requested)
+        {
+            return Self(None);
+        }
+        let Value::Object(fields) = scrubbed() else {
+            return Self(None);
+        };
+        let mut result = serde_json::Map::new();
+        for (key, value) in fields {
+            let rendered = match &value {
+                Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                other => std::borrow::Cow::Owned(other.to_string()),
+            };
+            if let Some(capture) = crate::capture_tool_output(policy, tool, &rendered) {
+                if capture.truncated {
+                    result.insert(format!("{key}_truncated"), true.into());
+                    result.insert(
+                        format!("{key}_original_bytes"),
+                        capture.original_bytes.into(),
+                    );
+                    result.insert(key, capture.text.into());
+                } else {
+                    result.insert(key, value);
+                }
+            }
+        }
+        Self(Some(Arc::new(PreparedToolFields {
+            writer: Arc::downgrade(&state),
+            fields: result,
+        })))
+    }
+}
+
 /// Give the writer at most `limit` to handle everything queued for it.
 ///
 /// For a process that is about to exit. The worker is a detached thread, so
@@ -1626,24 +1691,92 @@ pub fn llm_request_payload_policy() -> Option<(LlmRequestPayloadPolicy, usize)> 
 /// code should go through the macro so the `tracing::event!` carries the
 /// correct `file:line` source info.
 pub fn record_event(event: LogEvent) {
+    let Some(value) = serialize_event(&event) else {
+        return;
+    };
+    observer_bridge::forward(&event);
+    crate::export_bridge::forward(&event);
+    broadcast_event(&event, &value, current_broadcast_hook());
+    hand_to_writer(value, WRITER_STALL_AFTER);
+}
+
+/// A reload must never move captured I/O to a different writer. Only the
+/// metadata path can use the reload buffer or the worker's own-row queue.
+pub(crate) fn record_tool_event(event: LogEvent, payload: ToolLogPayload) {
+    record_tool_event_with_wait(event, payload, || thread::sleep(QUEUE_WAIT_STEP));
+}
+
+fn record_tool_event_with_wait(event: LogEvent, payload: ToolLogPayload, mut wait: impl FnMut()) {
+    let Some(prepared) = payload.0.filter(|p| {
+        !WORKER_ROWS.with(|rows| rows.borrow().is_some())
+            && current_state().is_some_and(|s| p.writer.ptr_eq(&Arc::downgrade(&s)))
+    }) else {
+        return record_event(event);
+    };
+    // Prepare outside the handoff lock: full capture has no size bound.
+    let mut rich = event.clone();
+    let Some(attrs) = rich.attributes.as_object_mut() else {
+        return record_event(event);
+    };
+    attrs.extend(prepared.fields.clone());
+    let Some(frame) = serialize_event(&rich) else {
+        return record_event(event);
+    };
+    let mut disk = frame.clone();
+    let mut queue_wait = None;
+    loop {
+        // Recheck identity on *every* attempt. Never sleep, warn or
+        // invoke callbacks with the handoff lock held.
+        let handoff = handoff_buffer().lock();
+        let Some(writer) = current_state()
+            .filter(|s| handoff.is_none() && prepared.writer.ptr_eq(&Arc::downgrade(s)))
+        else {
+            drop(handoff);
+            return record_event(event);
+        };
+        let result = offer_to_queue(&writer, disk, &mut queue_wait, WRITER_STALL_AFTER);
+        if let Offer::Wait(back) = result {
+            drop(handoff);
+            drop(writer);
+            disk = back;
+            wait();
+            continue;
+        }
+        let observer = observer_bridge::current();
+        let exporter = crate::export_bridge::current();
+        let hook = current_broadcast_hook();
+        drop(handoff);
+        if matches!(result, Offer::DeclaredStall) {
+            warn_stalled_writer(&writer.policy.path, WRITER_STALL_AFTER);
+        }
+        drop(writer);
+        observer_bridge::forward_to(&rich, observer);
+        if let Some(exporter) = exporter {
+            exporter.emit(&rich);
+        }
+        broadcast_event(&rich, &frame, hook);
+        return;
+    }
+}
+
+fn serialize_event(event: &LogEvent) -> Option<Value> {
     // `serde(skip)` on `ephemeral_attributes` keeps this value — the one
     // that reaches disk — free of broadcast-only secrets.
-    let value = match serde_json::to_value(&event) {
-        Ok(v) => v,
+    match serde_json::to_value(event) {
+        Ok(v) => Some(v),
         Err(err) => {
             tracing::warn!(
                 target: "zeroclaw_log_internal",
                 error = ?err,
                 "log: event serialization failed"
             );
-            return;
+            None
         }
-    };
+    }
+}
 
-    observer_bridge::forward(&event);
-    crate::export_bridge::forward(&event);
-
-    if let Some(hook) = current_broadcast_hook() {
+fn broadcast_event(event: &LogEvent, value: &Value, hook: Option<crate::LogBroadcastSender>) {
+    if let Some(hook) = hook {
         let mut broadcast_value = value.clone();
         if !event.ephemeral_attributes.is_null() {
             merge_ephemeral_into_attributes(&mut broadcast_value, &event.ephemeral_attributes);
@@ -1656,8 +1789,6 @@ pub fn record_event(event: LogEvent) {
         }
         let _ = hook.send(broadcast_value);
     }
-
-    hand_to_writer(value, WRITER_STALL_AFTER);
 }
 
 /// Where one attempt to hand an event over left it.
@@ -1717,12 +1848,7 @@ fn hand_to_writer(value: Value, stall_after: Duration) {
         match hand_over_once(value, &mut queue_wait, &mut reload_wait, stall_after) {
             Handed::Done => return,
             Handed::WriterStalled(path) => {
-                tracing::warn!(
-                    target: "zeroclaw_log_internal",
-                    path = %path.display(),
-                    waited = ?stall_after,
-                    "log: writer did not move with its queue full; events are counted, not queued, until it does"
-                );
+                warn_stalled_writer(&path, stall_after);
                 return;
             }
             Handed::ReloadStalled => {
@@ -1739,6 +1865,15 @@ fn hand_to_writer(value: Value, stall_after: Duration) {
             }
         }
     }
+}
+
+fn warn_stalled_writer(path: &Path, stall_after: Duration) {
+    tracing::warn!(
+        target: "zeroclaw_log_internal",
+        path = %path.display(),
+        waited = ?stall_after,
+        "log: writer did not move with its queue full; events are counted, not queued, until it does"
+    );
 }
 
 /// One pass through the hand-off lock: hand the event over if there is room,
@@ -3588,6 +3723,166 @@ mod tests {
         let mut expected = vec!["event-10".to_string()];
         expected.extend(messages("event", 11..=17));
         assert_eq!(logged_messages(&path), expected);
+    }
+
+    #[test]
+    fn persisted_executor_fields_report_per_field_truncation() {
+        use tracing_subscriber::prelude::*;
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        let cfg = LogConfig {
+            log_tool_io: "redacted".into(),
+            log_tool_io_truncate_bytes: 8,
+            log_persistence_path: path.display().to_string(),
+            ..Default::default()
+        };
+        init_from_config(&cfg, tmp.path());
+        let subscriber = tracing_subscriber::registry().with(crate::LogCaptureLayer);
+        let input = serde_json::json!({"query": "synthetic"});
+        let output = "1234567é!";
+        tracing::subscriber::with_default(subscriber, || {
+            crate::record!(
+                WARN,
+                crate::Event::new(module_path!(), crate::Action::Fail)
+                    .with_attrs(serde_json::json!({"tool_call_id": "truncate"})),
+                "failed",
+                tool_io = ToolLogPayload::capture("example", "example", || serde_json::json!({
+                    "input": input, "output": output, "error": "at-limit"
+                }))
+            );
+        });
+        flush_for_test().unwrap();
+        let disk = fs::read_to_string(path).unwrap();
+        let mut attrs = disk
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|record| record["attributes"].clone())
+            .filter(|attrs| attrs["tool_call_id"] == "truncate");
+        let attrs_for_call = attrs.next().expect("persisted executor event");
+        assert!(attrs.next().is_none());
+        assert_eq!(attrs_for_call["input"], r#"{"query""#);
+        assert_eq!(attrs_for_call["input_truncated"], true);
+        assert_eq!(
+            attrs_for_call["input_original_bytes"],
+            input.to_string().len()
+        );
+        assert_eq!(attrs_for_call["output"], "1234567");
+        assert_eq!(attrs_for_call["output_truncated"], true);
+        assert_eq!(attrs_for_call["output_original_bytes"], output.len());
+        assert_eq!(attrs_for_call["error"], "at-limit");
+        assert!(attrs_for_call.get("error_truncated").is_none());
+        assert!(attrs_for_call.get("error_original_bytes").is_none());
+    }
+
+    #[test]
+    fn waiting_tool_event_drops_io_if_the_writer_changes() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let _hook = crate::broadcast::HOOK_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, _full) = private_writer(tmp.path(), 0);
+        let (new, rx) = private_writer(tmp.path(), QUEUE_CAPACITY);
+        *slot().write() = Some(old);
+        let (tx, mut frames) = tokio::sync::broadcast::channel(32);
+        crate::broadcast::set_broadcast_hook(tx);
+        let mut event = LogEvent::new(Severity::Info, "test", EventCategory::Tool);
+        let id = event.id.clone();
+        event.attributes = serde_json::json!({"tool_call_id":"backpressure"});
+        let payload = ToolLogPayload::capture(
+            "example",
+            "example",
+            || serde_json::json!({"input":"synthetic-marker"}),
+        );
+        let mut replacement = Some(new);
+        record_tool_event_with_wait(event, payload, || {
+            // A zero-capacity queue without a waiting receiver forces a retry.
+            let _lock = handoff_buffer().try_lock().expect("wait outside the lock");
+            *slot().write() = Some(replacement.take().expect("only one retry"));
+        });
+        slot().write().take();
+        crate::broadcast::clear_broadcast_hook();
+        assert!(replacement.is_none());
+        let disk: Vec<_> = rx
+            .try_iter()
+            .filter_map(|job| match job {
+                WriterJob::Write(row) if row["id"] == id => Some(row),
+                _ => None,
+            })
+            .collect();
+        let live: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok())
+            .filter(|row| row["id"] == id)
+            .collect();
+        assert_eq!(disk.len(), 1);
+        assert_eq!(disk, live);
+        assert_eq!(disk[0]["attributes"]["tool_call_id"], "backpressure");
+        assert!(!disk[0].to_string().contains("synthetic-marker"));
+    }
+
+    #[test]
+    fn tool_io_handoff_never_carries_a_prepared_query_to_the_replacement() {
+        use tracing_subscriber::prelude::*;
+        let _guard = WRITER_TEST_LOCK.lock();
+        let _hook = crate::broadcast::HOOK_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let subscriber = tracing_subscriber::registry().with(crate::LogCaptureLayer);
+        let _dispatch = tracing::subscriber::set_default(subscriber);
+        let (tx, mut rx) = tokio::sync::broadcast::channel(1024);
+        crate::broadcast::set_broadcast_hook(tx);
+        for (id, replacement) in [
+            ("same", None),
+            ("off", Some("off")),
+            ("deny", Some("full")),
+            ("new", Some("redacted")),
+        ] {
+            let mut cfg = LogConfig {
+                log_tool_io: "full".into(),
+                log_persistence_path: tmp.path().join(format!("{id}.jsonl")).display().to_string(),
+                ..Default::default()
+            };
+            init_from_config(&cfg, tmp.path());
+            let payload = ToolLogPayload::capture(
+                "web_search_tool",
+                "alias",
+                || serde_json::json!({"input": "synthetic-query-marker"}),
+            );
+            assert!(!format!("{payload:?} {payload}").contains("synthetic-query-marker"));
+            if let Some(mode) = replacement {
+                cfg.log_tool_io = mode.into();
+                if id == "deny" {
+                    cfg.log_tool_io_denylist = vec!["alias".into()];
+                }
+                init_from_config(&cfg, tmp.path());
+            }
+            crate::record!(
+                WARN,
+                crate::Event::new(module_path!(), crate::Action::Fail)
+                    .with_attrs(serde_json::json!({"tool_call_id":id})),
+                "tool failed",
+                tool_io = payload
+            );
+            flush_for_test().unwrap();
+            let disk = fs::read_to_string(&cfg.log_persistence_path).unwrap();
+            let matches_call = |v: &Value| v["attributes"]["tool_call_id"] == id;
+            let mut persisted = disk
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(matches_call);
+            let persisted_record = persisted.next().expect("persisted tool event");
+            assert!(persisted.next().is_none());
+            let mut frames = std::iter::from_fn(|| rx.try_recv().ok()).filter(matches_call);
+            let frame = frames.next().expect("broadcast tool event");
+            assert!(frames.next().is_none());
+            let persisted = persisted_record;
+            assert_eq!(frame["id"], persisted["id"]);
+            for record in [&frame, &persisted] {
+                assert_eq!(record["attributes"]["tool_call_id"], id);
+                assert_eq!(
+                    record.to_string().contains("synthetic-query-marker"),
+                    replacement.is_none()
+                );
+            }
+        }
+        crate::broadcast::clear_broadcast_hook();
     }
 
     #[test]

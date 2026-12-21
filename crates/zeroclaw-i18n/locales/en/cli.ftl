@@ -820,6 +820,8 @@ cli-quickstart-model-field-missing-warning = WARN: schema produced no `model` fi
 cli-quickstart-model-id-for = Model id for {$name}
 cli-quickstart-model-type-id = Type a model ID…
 cli-quickstart-risk-profile-prompt = Risk profile
+cli-quickstart-risk-locked-down-help = Tightest defaults. Workspace-only filesystem access, approval required for medium risk, high-risk commands blocked outright even when allowlisted, no shell environment passthrough.
+cli-quickstart-risk-balanced-help = Trusted daily driver for a personal dev box. Supervised, workspace-scoped with sensitive paths blocked and the sandbox on. Any command runs without an allowlist, but high-risk commands stay blocked even when allowlisted; set block_high_risk_commands = false to allow them under approval. Recommended for most users.
 cli-quickstart-memory-backend-prompt = Memory backend
 cli-quickstart-add-channel = + Add a channel
 cli-quickstart-channels-done = Done (channels selector counts as visited)
@@ -1084,6 +1086,7 @@ cli-no-dashboard-in-build = This ZeroClaw build has no dashboard or web gateway 
 cli-status-heartbeat = 💓 Heartbeat:      {$v}
 cli-status-heartbeat-every-minutes = every {$minutes}min
 cli-status-memory = 🧠 Memory:         {$backend} (auto-save: {$auto_save})
+cli-status-memory-invalid = invalid (see memory.backend)
 cli-status-security-noprofile = Security ({$alias}): <no risk_profile>
 cli-status-security = Security ({$alias}):
 cli-status-workspace-only = {"  "}Workspace only:    {$v}
@@ -1134,6 +1137,10 @@ cli-plugin-catalog-available = {"  "}○ {$name} v{$version} — available in ca
 cli-plugin-catalog-cache-failed = warning: could not read cached plugin registry: {$error}
 cli-plugin-search-none = No plugins matching '{$query}'.
 cli-plugin-search-results = Plugins matching '{$query}' ({$count}):
+cli-plugin-registry-origin = { $name } [{ $origin }]
+cli-plugin-registry-command = Install: { $command }
+cli-plugin-registry-selection-conflict = Select only one registry for each plugin name.
+cli-plugin-registry-ambiguous = Plugin { $name } is listed by multiple registries; select one with --registry <url>.
 cli-plugin-search-result =   {$name} v{$version} — {$description}
 cli-plugin-no-description = (no description)
 cli-plugin-install-resolving = Resolving '{$source}' from plugin registry...
@@ -1537,6 +1544,11 @@ turn-model-fallback-notice = ⚡ { $requested_model } ({ $requested_provider }) 
 turn-max-iterations-reached = *Turn stopped: reached maximum tool iterations ({ $max_iterations }).*
 turn-execution-tree-budget-reached = *Turn stopped: exhausted the execution-tree iteration budget.*
 turn-context-window-exceeded-error = This request exceeds the selected model's context window. Reduce the request or enabled tools, or choose a model with a larger context window.
+# Refusal returned when the request exceeds a context window that was assumed,
+# not configured: the model's real window is unknown, so ZeroClaw sized the
+# window from the operator's max_context_tokens and the actionable fix is to
+# raise that budget, not to switch models.
+turn-context-window-unconfigured-error = This request exceeds the context window assumed for the selected model. The model's context window is not configured, so raise [runtime_profiles.<name>] max_context_tokens or reduce the request or enabled tools.
 # Breadcrumb injected into history where older turns were dropped to fit the
 # context budget; user-visible across channels, WS, RPC, ACP.
 history-trim-breadcrumb = [earlier turns omitted to fit the context window]
@@ -1550,6 +1562,11 @@ history-compaction-summary-header = [Earlier conversation summarized to fit the 
 # meet or exceed the context budget, so no amount of conversation trimming can
 # fit the request (#5808).
 history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor} tokens) alone meet or exceed the context budget ({$budget} tokens); raise [runtime_profiles.<name>] max_context_tokens or reduce the tool surface by disabling unused integrations
+# Refusal returned to the user when the non-droppable system floor alone meets
+# or exceeds the context token budget, so the request is not sent to the model
+# at all (incident #11908: warning-only let a 563K-char system prompt reach
+# the provider against a 40K-token budget).
+turn-system-floor-exceeds-budget-error = This request was not sent: the system prompt and tool definitions alone ({$floor} tokens) exceed this agent's context budget ({$budget} tokens). Raise [runtime_profiles.<name>] max_context_tokens or shrink the system prompt (workspace bootstrap files, enabled tools, skills).
 # Refusal returned when the ingress policy layer (RFC #6971) drops an inbound
 # turn before it reaches the model. Unreachable under the default `Loop` policy
 # (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
@@ -2046,6 +2063,8 @@ turn-repeated-failure-recovery = The same tool call failed with the same result 
 turn-repeated-failure-exhausted = The recovery retry failed with the same result, so this turn has stopped. Completed tool results have been preserved. You can retry in a new turn.
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
 
+rpc-scoped-credentials-managed = Use the operator credential-management API to change credential records; no RPC configuration change was saved.
+
 tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
@@ -2071,6 +2090,13 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+cli-plugin-registry-command-unavailable = A copy-ready install command is unavailable. Use the original registry URL separately; the registry ID is not a URL.
+cli-quickstart-plugins-load-check-command-unavailable = {$name} was not installed: it does not load against this host: {$error}. No copy-ready retry command is available.
+cli-plugin-command-unavailable = No copy-ready command is available. Supply the original arguments separately for the intended source.
+cli-plugin-displaced-command-unavailable = An interrupted update left '{$name}' displaced. No copy-ready recovery command is available.
+cli-plugin-not-installed-command-unavailable = '{$name}' is not installed. No copy-ready install command is available.
+cli-plugin-interrupted-command-unavailable = Could not update '{$name}': {$error}. The previous version is preserved at {$preserved}. No copy-ready recovery command is available.
 
 cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.
 cli-channels-xmpp-account-live-required = XMPP delivery requires the running account {$account}. Start or reload the daemon and retry.
