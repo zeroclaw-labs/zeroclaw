@@ -68,6 +68,7 @@ mod tests {
     const FIRECRAWL_PROVIDER: &str = "firecrawl";
     const AUTOM_PROVIDER: &str = "autom";
     const SOFYA_PROVIDER: &str = "sofya";
+    const SEARCHAPI_PROVIDER: &str = "searchapi";
 
     #[test]
     fn resolve_aliases_to_duckduckgo() {
@@ -232,6 +233,16 @@ mod tests {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::Sofya);
             assert_eq!(resolved.canonical_provider, SOFYA_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_searchapi() {
+        for alias in ["searchapi", "searchapi-io", "searchapi_io", " SearchApi "] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::SearchApi);
+            assert_eq!(resolved.canonical_provider, SEARCHAPI_PROVIDER);
             assert!(!resolved.used_fallback);
         }
     }
