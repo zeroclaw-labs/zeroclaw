@@ -68107,9 +68107,16 @@ Done."#;
     async fn deliver_announcement_routes_msteams_to_msteams_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "msteams.default", "a:1T0cxxxx", None, "hi")
-            .await
-            .expect_err("expected msteams.default to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "msteams.default",
+            "a:1T0cxxxx",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected msteams.default to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
