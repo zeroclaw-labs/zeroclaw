@@ -544,6 +544,7 @@ cli-memory-aborted = 中止しました。
 cli-memory-deleted-key = 削除されたキー: {$key}
 cli-memory-key-ambiguous = キー '{$key}' は {$n} 個のエージェントに存在するため、エージェントセレクターなしでは削除しません。何も削除されませんでした。
 cli-memory-entry-unattributed = メモリエントリ '{$key}' はエージェント属性がないため削除できません。
+cli-memory-key-hidden = キー '{$key}' は存在しますが有効な行がありません。プレフィックス一致を拒否しました。何も削除されませんでした。
 cli-cron-none = スケジュールされたタスクはまだありません。
 cli-cron-usage = 使用方法:
 cli-cron-jobs-header = 🕒 スケジュールされたジョブ ({$count}):

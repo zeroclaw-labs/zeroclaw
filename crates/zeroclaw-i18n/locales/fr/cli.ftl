@@ -549,6 +549,7 @@ cli-memory-aborted = Abandonné.
 cli-memory-deleted-key = Clé supprimée : {$key}
 cli-memory-key-ambiguous = La clé '{$key}' existe pour {$n} agents ; suppression refusée sans sélecteur d'agent. Rien n'a été supprimé.
 cli-memory-entry-unattributed = Impossible d'effacer l'entrée mémoire '{$key}' : elle n'est attribuée à aucun agent.
+cli-memory-key-hidden = La clé '{$key}' existe mais n'a aucune ligne active ; correspondance par préfixe refusée. Rien n'a été supprimé.
 cli-cron-none = Aucune tâche planifiée pour l'instant.
 cli-cron-usage = Utilisation :
 cli-cron-jobs-header = 🕒 Tâches planifiées ({$count}) :

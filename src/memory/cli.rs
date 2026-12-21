@@ -413,6 +413,18 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
     let all = mem.list(None, None).await?;
     let exact: Vec<_> = all.iter().filter(|entry| entry.key == key).collect();
     let target = if exact.is_empty() {
+        // `list` hides superseded rows while `get` still returns them. Let an
+        // exact hidden key block a prefix fallback so clearing `plan` cannot
+        // delete an active `plan-new` row.
+        if let Some(hidden) = mem.get(key).await?
+            && hidden.key == key
+        {
+            bail!(mt_args(
+                "cli-memory-key-hidden",
+                &[("key", key)],
+                "Key exists but has no active rows; refusing to match a prefix. Nothing was deleted."
+            ));
+        }
         let matches: Vec<_> = all
             .iter()
             .filter(|entry| entry.key.starts_with(key))
@@ -755,6 +767,40 @@ mod tests {
         );
         assert_eq!(db.count().await?, 2);
         assert!(db.get_for_agent("plan", &peer).await?.is_some());
+        Ok(())
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    #[tokio::test]
+    async fn clear_by_superseded_key_refuses_before_prefix_match() -> Result<()> {
+        use zeroclaw_memory::SqliteMemory;
+
+        let tmp = TempDir::new()?;
+        let db = SqliteMemory::new("sqlite", tmp.path())?;
+        db.store("plan", "old", MemoryCategory::Core, None).await?;
+        db.store("plan-new", "active", MemoryCategory::Core, None)
+            .await?;
+        drop(db);
+
+        let conn = rusqlite::Connection::open(tmp.path().join("memory/brain.db"))?;
+        conn.execute(
+            "UPDATE memories SET superseded_by = 'replacement' WHERE key = 'plan'",
+            [],
+        )?;
+        drop(conn);
+
+        let mut config = Config::default();
+        config.data_dir = tmp.path().to_path_buf();
+        config.memory.backend = "sqlite".into();
+
+        let error = handle_clear(&config, Some("plan".into()), None, true)
+            .await
+            .expect_err("hidden exact key must not fall through to prefix match");
+        assert!(error.to_string().contains("plan"), "got: {error}");
+
+        let db = SqliteMemory::new("sqlite", tmp.path())?;
+        assert!(db.get("plan").await?.is_some());
+        assert!(db.get("plan-new").await?.is_some());
         Ok(())
     }
 
