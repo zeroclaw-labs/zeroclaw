@@ -73,6 +73,14 @@ tool-data-management = Shared data directory retention preview and storage stati
 
 tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; a target whose runtime profile is agentic can iterate with a filtered tool-call loop.
 
+tool-escalate-to-human = Escalate a situation to a human operator. Send a structured message to the active channel. High and critical urgency also notify the channels in `[escalation] alert_channels`, which can serve as a fallback if the active channel cannot deliver. The active channel never receives a duplicate alert. When alerts are requested without waiting, `alerted_to` lists the channels that accepted the alert. An empty list means only the active channel received it. Set `wait_for_response` to wait for a human reply. A successful wait returns only the reply. If only alternate channels accepted the escalation, the result lists them and no reply can be collected this turn. Do not resend the escalation in that case.
+tool-escalate-to-human-error-send-failed = Failed to send escalation to channel '{ $channel }': { $error }.
+tool-escalate-to-human-error-send-failed-alerts-failed = Failed to send escalation to channel '{ $channel }': { $error }. The configured `[escalation] alert_channels` could not deliver it either.
+tool-escalate-to-human-error-no-reply-origin-failed = Channel '{ $channel }' could not take the escalation ({ $error }), so it was sent to `[escalation] alert_channels` instead, and { $alerted } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
+tool-escalate-to-human-error-no-reply-undeliverable-origin = Channel '{ $channel }' cannot deliver an escalation message, so it was sent to `[escalation] alert_channels` instead, and { $delivered } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
+tool-escalate-to-human-note-delivered-via-alerts = Channel '{ $channel }' could not take the escalation; it was delivered to the configured alert channels instead.
+tool-escalate-to-human-note-no-alert-accepted = No configured `[escalation] alert_channels` accepted this alert; only the origin channel received it.
+
 tool-file-edit = Edit a file by replacing an exact string match with new content
 
 tool-file-download = Download a file from the configured remote endpoint and write it to the agent's workspace. Supply the identifier of the document to fetch and a workspace-relative destination path; the endpoint URL is fixed by host config and is never model-controlled. Bytes are streamed straight to disk and are not loaded into model context. Returns the HTTP status, the number of bytes written, and the destination path.
@@ -331,6 +339,14 @@ tool-web-search-tool-error-sofya-config-parse = Failed to parse config file { $p
 tool-web-search-tool-error-sofya-config-parse-line = , line={ $line }
 tool-web-search-tool-error-sofya-invalid-response = Invalid Sofya API response
 tool-web-search-tool-sofya-no-title = No title
+tool-web-search-tool-error-searchapi-api-key-not-configured = SearchApi API key not configured. Set [web_search] searchapi_api_key in config.toml (or ZEROCLAW_web_search__searchapi_api_key). Obtain one at https://www.searchapi.io
+tool-web-search-tool-error-searchapi-api-key-decrypted-empty = SearchApi API key not configured (decrypted value is empty)
+tool-web-search-tool-error-searchapi-config-read = Failed to read config file { $path } for SearchApi API key: { $error }
+tool-web-search-tool-error-searchapi-config-parse = Failed to parse config file { $path } for SearchApi API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
+tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
+tool-web-search-tool-searchapi-no-title = No title
 tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
 tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
 tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
@@ -377,6 +393,15 @@ tool-a2a-cancel = Cancel an in-flight A2A task on a peer. Returns the updated Ta
 tool-a2a-cancel-desc-peer = Configured peer name hosting the task.
 tool-a2a-cancel-desc-task-id = The task id to cancel.
 tool-a2a-cancel-desc-agent = Optional agent alias or tenant that created the task (from a2a_send). Helps route the cancel to the correct interface when discovery is re-run (the cached route is used first).
+
+# Task-owned SSH transport lifecycle
+tool-ssh-task-start-failed = Cannot start the task SSH owner
+tool-ssh-task-stderr-pipe = Task SSH owner has no diagnostic pipe
+tool-ssh-task-readiness-pipe = Task SSH owner has no readiness pipe
+tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
+tool-ssh-task-readiness-invalid = Invalid task SSH readiness
+tool-ssh-task-readiness-failed = Task SSH owner exited without readiness
+tool-ssh-task-state-directory = Task SSH owner omitted state directory
 
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 

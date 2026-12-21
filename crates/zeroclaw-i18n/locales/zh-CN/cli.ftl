@@ -203,6 +203,10 @@ cli-migrate-openclaw-agent-backend-incompatible = 智能体 '{$alias}' 使用 {$
 
 # migrate session-ownership（运维管理命令）
 cli-migrate-session-ownership-about = 为迁移前的会话回填所有权元数据
+cli-migrate-session-ownership-list-help = 列出尚无所有者的会话，不更改其归属
+cli-migrate-session-ownership-claim-help = 按会话键认领会话。必须使用 --agent-alias 指定新所有者
+cli-migrate-session-ownership-agent-alias-help = 将会话分配给此别名对应的智能体
+cli-migrate-session-ownership-yes-help = 跳过确认提示
 cli-migrate-session-ownership-err-open-backend = 打开会话后端
 cli-migrate-session-ownership-err-backend-unsupported = 会话后端未实现原子所有者声明；与其退化为非原子的「读后覆写」（可能悄无声息地覆盖并发写入的所有者），不如直接拒绝。请改用实现了原子声明的后端（如 sqlite），或先为该后端补上原子声明能力再重试。
 cli-migrate-session-ownership-err-missing-alias = --claim 必须配合 --agent-alias <alias> 来记录所有者；没有目标代理就拒绝写入，否则会话将永久不可访问
@@ -1464,6 +1468,8 @@ channel-zulip-unknown-user = 用户 { $id }
 channel-telegram-voice-drop-too-long = ⚠️ 已跳过音频消息：时长超过 { $limit_secs } 秒的上限。请发送更短的录音，或分段发送。
 channel-telegram-voice-drop-file-unavailable = ⚠️ 已跳过音频消息：无法从 Telegram 获取该文件——可能文件过大或已不可用。请尝试更小或更短的文件。
 channel-telegram-voice-drop-empty-transcript = ⚠️ 已跳过音频消息：未能从录音中识别出任何内容。请用更清晰的录音重试。
+channel-telegram-voice-drop-transcription-rejected = ⚠️ 已跳过音频消息：转写服务无法处理这段录音，可能过长或格式不受支持。请尝试更短的录音或其他格式。
+channel-telegram-voice-drop-retries-exhausted = ⚠️ 已跳过音频消息：多次尝试后，仍无法获取或转写这段录音。请稍后重新发送。
 channel-discord-approval-btn-allow-once = 仅本次允许
 channel-discord-approval-btn-allow-session = 本会话允许
 channel-discord-approval-btn-allow-always = 始终允许
@@ -1476,6 +1482,12 @@ channel-approval-opt-allow-always = 始终允许
 channel-approval-opt-reject = 拒绝
 channel-approval-opt-reject-with-edit = 编辑后拒绝
 tool-git-operations-error-docker-runtime-write-unsupported = Git 写入命令在 Docker 运行时中不可用，因为无法将其限制在其容器内。
+tool-spawn-subagent-model-hint-description = 可选。使用运维人员配置的路由所指定的模型运行子代理。例如，批量处理重复性任务时，可以选择更轻量的模型或推理强度更低的模型。省略此参数将使用当前代理的模型。
+tool-spawn-subagent-error-model-hint-invalid = spawn_subagent：model_hint 必须是指向已配置路由的非空字符串；省略它即可使用此代理自身的模型运行。
+tool-spawn-subagent-error-model-hint-unknown = spawn_subagent：未知的 model_hint“{ $hint }”；已配置的提示：{ $hints }
+tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent：未知的 model_hint“{ $hint }”；未配置任何 [[model_routes]]，因此子代理使用此代理自身的模型运行。
+tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent：model_hint 用于选择子代理的模型，但此代理的风险配置不允许切换模型（model_switch）；省略它即可使用此代理自身的模型运行。
+tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent：model_hint 用于选择子代理的模型，但此代理切换模型（model_switch）需要审批，而启动子代理无法授予该审批；省略它即可使用此代理自身的模型运行。
 
 turn-context-window-exceeded-error = 本次请求超过所选模型的上下文容量。请减少请求内容或启用的工具，或选择上下文容量更大的模型。
 cron-agent-job-failed = 定时任务未能完成，请重试或联系管理员查看日志。

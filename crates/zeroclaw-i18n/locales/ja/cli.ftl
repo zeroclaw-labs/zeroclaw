@@ -202,6 +202,10 @@ cli-migrate-openclaw-agent-backend-incompatible = エージェント '{$alias}' 
 
 # migrate session-ownership（オペレーター管理コマンド）
 cli-migrate-session-ownership-about = 移行前のセッションの所有権メタデータをバックフィルします
+cli-migrate-session-ownership-list-help = 所有者のいないセッションを、所有者を割り当てずに一覧表示します
+cli-migrate-session-ownership-claim-help = キーで指定したセッションの所有者を設定します。新しい所有者の指定には --agent-alias が必要です
+cli-migrate-session-ownership-agent-alias-help = このエイリアスのエージェントを所有者に設定します
+cli-migrate-session-ownership-yes-help = 確認を省略します
 cli-migrate-session-ownership-err-open-backend = セッションバックエンドを開く
 cli-migrate-session-ownership-err-backend-unsupported = セッションバックエンドがアトミックな所有者宣言を実装していないため、非アトミックな「読み取り→上書き」（並行書き込みの所有者を静かに上書きする可能性）にフォールバックするより、実行を拒否します。契約（例: sqlite など）を実装したバックエンドで再実行するか、このバックエンドにアトミック宣言のサポートを追加してから再試行してください。
 cli-migrate-session-ownership-err-missing-alias = --claim には所有者となる --agent-alias <alias> が必要です。所有者なしで書き込むとセッションが永久にアクセス不能になるため拒否します
@@ -1463,6 +1467,8 @@ channel-zulip-unknown-user = ユーザー { $id }
 channel-telegram-voice-drop-too-long = ⚠️ 音声メッセージをスキップしました: { $limit_secs }秒の上限を超えています。短い録音を送るか、分割して送ってください。
 channel-telegram-voice-drop-file-unavailable = ⚠️ 音声メッセージをスキップしました: Telegram からファイルを取得できませんでした。大きすぎるか、すでに利用できない可能性があります。より小さいか短いファイルでお試しください。
 channel-telegram-voice-drop-empty-transcript = ⚠️ 音声メッセージをスキップしました: 録音から何も認識できませんでした。より明瞭な録音でもう一度お試しください。
+channel-telegram-voice-drop-transcription-rejected = ⚠️ 音声メッセージをスキップしました: 文字起こしサービスでこの録音を処理できませんでした。長すぎるか、未対応の形式の可能性があります。短い録音か別の形式でお試しください。
+channel-telegram-voice-drop-retries-exhausted = ⚠️ 音声メッセージをスキップしました。何度か試みましたが、録音の取得または文字起こしに失敗しました。しばらくしてからもう一度お送りください。
 channel-discord-approval-btn-allow-once = 今回のみ許可
 channel-discord-approval-btn-allow-session = このセッションのみ許可
 channel-discord-approval-btn-allow-always = 常に許可
@@ -1475,6 +1481,12 @@ channel-approval-opt-allow-always = 常に許可
 channel-approval-opt-reject = 拒否
 channel-approval-opt-reject-with-edit = 編集して拒否
 tool-git-operations-error-docker-runtime-write-unsupported = Git の書き込みコマンドは Docker ランタイムでは利用できません。コンテナ内に閉じ込めることができないためです。
+tool-spawn-subagent-model-hint-description = 省略可能。運用者が定義したルートのモデルでサブエージェントを実行します。たとえば、大量の定型作業には軽量なモデルや推論の負荷が低いモデルを選べます。省略すると、このエージェントのモデルを使用します。
+tool-spawn-subagent-error-model-hint-invalid = spawn_subagent: model_hint は、設定済みのルートを指す空でない文字列である必要があります。このエージェント自身のモデルで実行するには省略してください。
+tool-spawn-subagent-error-model-hint-unknown = spawn_subagent: 不明な model_hint「{ $hint }」です。設定済みのヒント: { $hints }
+tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent: 不明な model_hint「{ $hint }」です。[[model_routes]] が設定されていないため、サブエージェントはこのエージェント自身のモデルで実行されます。
+tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent: model_hint はサブエージェントのモデルを選択しますが、このエージェントのリスクプロファイルではモデルの切り替え (model_switch) が許可されていません。このエージェント自身のモデルで実行するには省略してください。
+tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent: model_hint はサブエージェントのモデルを選択しますが、このエージェントではモデルの切り替え (model_switch) に承認が必要であり、サブエージェントの起動ではその承認を与えられません。このエージェント自身のモデルで実行するには省略してください。
 
 session-prompt-approval-description = この永続セッション指示の変更を一度だけ承認してください。この承認は記憶できません。
 session-prompt-approval-domain = SQLite のチャットセッション指示

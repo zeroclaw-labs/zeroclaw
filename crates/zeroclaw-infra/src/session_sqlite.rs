@@ -2294,7 +2294,11 @@ impl SessionBackend for SqliteSessionBackend {
 
     fn delete_session_key_set(&self, session_keys: &[&str]) -> std::io::Result<bool> {
         let mut conn = self.conn.lock();
-        let transaction = conn.transaction().map_err(std::io::Error::other)?;
+        // Reserve the writer before reading metadata. A concurrent adoption
+        // can otherwise invalidate the read snapshot before the first DELETE.
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
         let mut deleted = false;
         for session_key in session_keys {
             let exists: bool = transaction

@@ -30538,16 +30538,50 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(stored["stored"], true);
+                // A canonical id is untouched by sanitization and matches
+                // as-is before and after the reopen.
+                let stored = rpc
+                    .handle_memory_store(
+                        &json!({"key":"plain","content":"fixture","session_id":"project_2"}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(stored["stored"], true);
             }
-            let listed = rpc
-                .handle_memory_list(&json!({"session_id":"project.1"}))
+            // Both the original dotted id and the sanitized form hit the same
+            // entry: that is the documented folding of `sanitize_session_key`.
+            for session_id in ["project.1", "project_1"] {
+                let listed = rpc
+                    .handle_memory_list(&json!({"session_id": session_id}))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    listed["count"], 1,
+                    "memory/list {session_id:?} must find the dotted entry (first={first})"
+                );
+                assert_eq!(listed["entries"][0]["key"], "example");
+            }
+            let canonical = rpc
+                .handle_memory_list(&json!({"session_id": "project_2"}))
                 .await
                 .unwrap();
             assert_eq!(
-                listed["count"], 1,
-                "the dotted id must keep finding the entry (first={first})"
+                canonical["count"], 1,
+                "a canonical id must not change (first={first})"
             );
-            assert_eq!(listed["entries"][0]["key"], "example");
+            assert_eq!(canonical["entries"][0]["key"], "plain");
+            // memory/search takes the same session filter and must agree.
+            for session_id in ["project.1", "project_1"] {
+                let hits = rpc
+                    .handle_memory_search(&json!({"query": "fixture", "session_id": session_id}))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    hits["count"], 1,
+                    "memory/search {session_id:?} must see the dotted entry (first={first})"
+                );
+                assert_eq!(hits["entries"][0]["key"], "example");
+            }
         }
     }
 
@@ -36986,7 +37020,7 @@ mod tests {
     #[tokio::test]
     async fn cron_trigger_rpc_reports_degraded_status_and_broadcasts() {
         crate::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");
@@ -37018,6 +37052,8 @@ mod tests {
                 to: Some("123456".into()),
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
             true,
         )
@@ -37368,15 +37404,19 @@ mod tests {
                 generation,
                 token.clone(),
             );
-            let result = dispatcher
+            let error = dispatcher
                 .handle_session_delete(&json!({"session_id":"team.alpha"}))
-                .await;
+                .await
+                .expect_err("a dotted display ID must never delete the normalized queue");
+            assert!(!token.is_cancelled());
+            assert!(backend.session_exists("gw_team_alpha"));
             if ambiguous {
-                assert!(result.is_err());
-                assert!(!token.is_cancelled());
-                assert!(backend.session_exists("gw_team_alpha"));
                 assert!(backend.session_exists("gw_team.alpha"));
             } else {
+                assert_eq!(error.code, INVALID_PARAMS);
+                let result = dispatcher
+                    .handle_session_delete(&json!({"session_id":"team_alpha"}))
+                    .await;
                 assert_eq!(result.unwrap()["deleted"], true);
                 assert!(token.is_cancelled());
                 assert!(!backend.session_exists("gw_team_alpha"));
@@ -38097,12 +38137,10 @@ mod tests {
             Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
         Arc::get_mut(&mut fixture.ctx).unwrap().session_backend = Some(backend);
         let admin = scoped_dispatcher(&fixture.ctx, 4242).await;
-        admin
-            .handle_session_new_for_test(
-                &json!({"agent_alias":"test-agent", "session_id":"liveonly", "chat_mode":"chat"}),
-            )
-            .await
-            .unwrap();
+        // JSONL cannot claim new Chat sessions. Seed the live-only state
+        // directly so this test exercises the administrator's deletion path.
+        install_live_session_owned_by(&sessions, "liveonly", Some("user:alice"), ChatMode::Chat)
+            .await;
         assert!(sessions.get_agent("liveonly").await.is_some());
         assert_eq!(
             admin
@@ -38123,12 +38161,8 @@ mod tests {
         let backend =
             Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
         Arc::get_mut(&mut fixture.ctx).unwrap().session_backend = Some(backend.clone());
-        fixture
-            .handle_session_new_for_test(
-                &json!({"agent_alias":"test-agent", "session_id":"team.alpha", "chat_mode":"chat"}),
-            )
-            .await
-            .unwrap();
+        // Model a legacy live ID that session/new no longer admits.
+        install_live_session_owned_by(&sessions, "team.alpha", None, ChatMode::Chat).await;
         backend
             .append("rpc_team.alpha", &ChatMessage::user("history"))
             .unwrap();
@@ -51189,6 +51223,19 @@ mod tests {
         }
 
         impl zeroclaw_infra::session_backend::SessionBackend for PromptLoadFailingBackend {
+            fn supports_atomic_claim(&self) -> bool {
+                self.inner.supports_atomic_claim()
+            }
+
+            fn claim_session_agent_alias(
+                &self,
+                session_key: &str,
+                agent_alias: &str,
+            ) -> std::io::Result<zeroclaw_infra::session_backend::ClaimOutcome> {
+                self.inner
+                    .claim_session_agent_alias(session_key, agent_alias)
+            }
+
             fn admit_session_prompt_owner(
                 &self,
                 session_key: &str,

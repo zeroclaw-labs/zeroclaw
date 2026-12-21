@@ -9429,6 +9429,24 @@ fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
                 ))
             })
         });
+        let cmd = cmd.mut_subcommand("migrate", |cmd| {
+            cmd.mut_subcommand("session-ownership", |mut cmd| {
+                for (id, key) in [
+                    ("list", "cli-migrate-session-ownership-list-help"),
+                    ("claim", "cli-migrate-session-ownership-claim-help"),
+                    (
+                        "agent_alias",
+                        "cli-migrate-session-ownership-agent-alias-help",
+                    ),
+                    ("yes", "cli-migrate-session-ownership-yes-help"),
+                ] {
+                    cmd = cmd.mut_arg(id, |arg| {
+                        arg.help(crate::i18n::get_required_cli_string(key))
+                    });
+                }
+                cmd
+            })
+        });
         apply_cmd_translations(cmd, "cli")
     }
     #[cfg(not(feature = "agent-runtime"))]
@@ -10905,10 +10923,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     {
         zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
-            |config, channel, target, thread_id, output| {
+            |config, channel, target, thread_id, unfurl, output| {
                 Box::pin(async move {
                     zeroclaw_channels::orchestrator::deliver_announcement(
-                        &config, &channel, &target, thread_id, &output,
+                        &config, &channel, &target, thread_id, unfurl, &output,
                     )
                     .await
                 })

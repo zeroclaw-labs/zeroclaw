@@ -204,6 +204,10 @@ cli-migrate-openclaw-agent-backend-incompatible = L’agent '{$alias}' utilise l
 
 # migrate session-ownership (commande d'administration opérateur)
 cli-migrate-session-ownership-about = Complète les métadonnées de propriété des sessions antérieures à la migration
+cli-migrate-session-ownership-list-help = Lister les sessions sans propriétaire sans les attribuer
+cli-migrate-session-ownership-claim-help = Revendiquer une session par sa clé. L’option --agent-alias doit désigner le nouveau propriétaire
+cli-migrate-session-ownership-agent-alias-help = Attribuer la session à l’agent qui porte cet alias
+cli-migrate-session-ownership-yes-help = Ignorer la demande de confirmation
 cli-migrate-session-ownership-err-open-backend = ouvrir le backend de sessions
 cli-migrate-session-ownership-err-backend-unsupported = le backend de sessions n'implémente pas la réclamation atomique de propriétaire ; refus d'exécution plutôt que de retomber sur un « lecture puis écrasement » non atomique (risque d'écraser silencieusement un propriétaire concurrent). Relancez la commande sur un backend qui implémente le contrat (par ex. sqlite) ou ajoutez d'abord le support de la réclamation atomique à ce backend.
 cli-migrate-session-ownership-err-missing-alias = --claim requiert --agent-alias <alias> pour enregistrer un propriétaire ; refus d'écrire sans agent cible, car la session serait définitivement inaccessible
@@ -1468,6 +1472,8 @@ channel-zulip-unknown-user = utilisateur { $id }
 channel-telegram-voice-drop-too-long = ⚠️ Message audio ignoré : il dépasse la limite de { $limit_secs } s. Envoyez un enregistrement plus court ou découpez-le en plusieurs parties.
 channel-telegram-voice-drop-file-unavailable = ⚠️ Message audio ignoré : le fichier n'a pas pu être récupéré depuis Telegram — il est peut-être trop volumineux ou n'est plus disponible. Essayez un fichier plus petit ou plus court.
 channel-telegram-voice-drop-empty-transcript = ⚠️ Message audio ignoré : rien n'a pu être reconnu dans l'enregistrement. Réessayez avec un enregistrement plus clair.
+channel-telegram-voice-drop-transcription-rejected = ⚠️ Message audio ignoré : le service de transcription n'a pas pu traiter cet enregistrement - il est peut-être trop long ou dans un format non pris en charge. Essayez un enregistrement plus court ou un autre format.
+channel-telegram-voice-drop-retries-exhausted = ⚠️ Message audio ignoré : malgré plusieurs tentatives, il a été impossible de récupérer ou de transcrire cet enregistrement. Veuillez le renvoyer dans un instant.
 channel-discord-approval-btn-allow-once = Autoriser une fois
 channel-discord-approval-btn-allow-session = Autoriser pour cette session
 channel-discord-approval-btn-allow-always = Toujours autoriser
@@ -1480,6 +1486,12 @@ channel-approval-opt-allow-always = Toujours autoriser
 channel-approval-opt-reject = Rejeter
 channel-approval-opt-reject-with-edit = Rejeter avec modification
 tool-git-operations-error-docker-runtime-write-unsupported = Les commandes d’écriture Git ne sont pas disponibles avec l’environnement d’exécution Docker, car elles ne peuvent pas être confinées à son conteneur.
+tool-spawn-subagent-model-hint-description = Facultatif. Exécute le sous-agent avec le modèle d’une route définie par l’opérateur. Pour des tâches répétitives à grande échelle, choisissez par exemple un modèle plus léger ou qui consacre moins d’effort au raisonnement. Omettez ce paramètre pour utiliser le modèle de cet agent.
+tool-spawn-subagent-error-model-hint-invalid = spawn_subagent : model_hint doit être une chaîne non vide désignant une route configurée ; omettez-le pour utiliser le modèle propre à cet agent.
+tool-spawn-subagent-error-model-hint-unknown = spawn_subagent : model_hint inconnu « { $hint } » ; indications configurées : { $hints }
+tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent : model_hint inconnu « { $hint } » ; aucune [[model_routes]] n’est configurée, les sous-agents utilisent donc le modèle propre à cet agent.
+tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent : model_hint choisit le modèle du sous-agent, et le profil de risque de cet agent ne l’autorise pas à changer de modèle (model_switch) ; omettez-le pour utiliser le modèle propre à cet agent.
+tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent : model_hint choisit le modèle du sous-agent, et changer de modèle exige une approbation pour cet agent (model_switch), que le lancement d’un sous-agent ne peut pas accorder ; omettez-le pour utiliser le modèle propre à cet agent.
 
 session-prompt-approval-description = Approuvez cette modification des instructions persistantes de session une seule fois. Cette approbation ne peut pas être mémorisée.
 session-prompt-approval-domain = instructions de session de discussion dans SQLite
