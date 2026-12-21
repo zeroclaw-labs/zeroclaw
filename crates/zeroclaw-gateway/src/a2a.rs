@@ -10,23 +10,18 @@ use axum::{
 };
 use uuid::Uuid;
 
+use zeroclaw_a2a::a2a_server::A2aExecutor;
+use zeroclaw_a2a::a2a_server::protocol::{
+    A2A_PROTOCOL_VERSION, CATALOG_CARD_PATH, CATALOG_CARD_PREFIXED_PATH, CATALOG_PROTOCOL_BINDING,
+    WELL_KNOWN_AGENT_CARD_PATH,
+};
 use zeroclaw_config::schema::Config;
 use zeroclaw_runtime::skills::SkillsService;
 
 use crate::{AppState, api::require_auth, run_gateway_chat_with_tools};
 
-/// A2A protocol version advertised on per-alias interfaces.
-const A2A_PROTOCOL_VERSION: &str = "1.0";
 /// JSON-RPC is the spec-mandated baseline transport binding.
 const A2A_PROTOCOL_BINDING: &str = "JSONRPC";
-const CATALOG_CARD_PATH: &str = "/.well-known/agents-card.json";
-/// Prefixed alias of the catalog under the `/a2a/` namespace, serving the same
-/// card so the whole A2A surface lives under one prefix while the root path
-/// stays as a fallback for clients that probe the origin root first.
-const CATALOG_CARD_PREFIXED_PATH: &str = "/a2a/.well-known/agents-card.json";
-/// Spec well-known agent-card path (A2A §14.3, RFC 8615), used under each
-/// per-alias base where a conforming single-agent card is served.
-const WELL_KNOWN_AGENT_CARD_PATH: &str = "/.well-known/agent-card.json";
 
 // Card DTOs (`AgentInterface`/`AgentCapabilities`/`AgentSkill`/`AgentCard`)
 // and Task/Message DTOs live in the shared wire-model source
@@ -73,7 +68,7 @@ impl GatewayA2aExecutor {
 }
 
 #[async_trait::async_trait]
-impl zeroclaw_a2a::a2a_server::A2aExecutor for GatewayA2aExecutor {
+impl A2aExecutor for GatewayA2aExecutor {
     async fn execute(&self, message: zeroclaw_a2a::wire::Message) -> anyhow::Result<Task> {
         let prompt = message
             .parts
@@ -158,7 +153,7 @@ pub(crate) fn build_catalog_card_with_endpoint(
     let mut supported_interfaces = Vec::with_capacity(published.len() + 1);
     supported_interfaces.push(AgentInterface {
         url: format!("{base}{CATALOG_CARD_PATH}"),
-        protocol_binding: "catalog".to_string(),
+        protocol_binding: CATALOG_PROTOCOL_BINDING.to_string(),
         tenant: None,
         protocol_version: A2A_PROTOCOL_VERSION.to_string(),
     });
