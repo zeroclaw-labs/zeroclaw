@@ -1291,7 +1291,7 @@ cli-config-auth-reason-handshake = the daemon handshake failed ({$detail})
 cli-config-auth-reason-unreachable = a daemon may be running, but its endpoint could not be reached ({$detail})
 cli-config-auth-reason-other-daemon = the daemon answering at the socket is not the one for this configuration ({$detail})
 cli-config-auth-reason-owner-unconfirmed = another ZeroClaw process holds this configuration ({$detail}) but no daemon heartbeat confirms it; a daemon that is still starting may not see this edit until its next reload
-cli-config-auth-reason-unverified = the CLI does not verify which process serves the daemon's named pipe, so it did not send the edit
+cli-config-auth-reason-unverified = the CLI could not verify which process serves the daemon's named pipe ({$detail}), so it did not send the edit
 cli-config-auth-reason-offline = this command writes config.toml directly
 cli-config-auth-reason-not-replayable = this write is one the daemon's config methods do not take, so the CLI wrote config.toml itself
 cli-config-review-hint = Run `zeroclaw config list` to review, then set required fields.
@@ -1509,6 +1509,7 @@ history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor}
 # (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
+turn-session-prompt-list-result-too-large = Session prompt list exceeds the result limit.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.
 channel-runtime-malformed-tool-output = I generated an internal tool-call format error and could not complete this request. Please try again.
@@ -1528,6 +1529,7 @@ channel-runtime-progress-compacting-context = Compacting context
 channel-runtime-progress-finalizing-response = Finalizing response
 channel-runtime-matrix-progress-item-too-large = ⚠️ This line is too large to fit in a single Matrix message. ⚠️
 channel-runtime-new-session = Conversation history cleared. Starting fresh.
+channel-runtime-new-session-failed = Could not reset the conversation. Please try again.
 channel-runtime-stop-sent = Stop signal sent.
 channel-runtime-stop-no-task = No in-flight task for this sender scope.
 channel-runtime-stop-folded-followup = Nothing to stop here: this reply was merged into the earlier message it answers, which is still being processed. Send /stop in that conversation to cancel it.
@@ -1538,6 +1540,8 @@ channel-runtime-agent-scope-rejected = Sender `{ $sender }` is not authorized fo
 channel-runtime-task-deadline = ⚠️ The task reached its processing deadline. Some actions may have completed; verify their state before retrying.
 channel-runtime-no-reply-refused = 🚫 I can't help with that request.
 channel-runtime-no-reply-failed = ⚠️ I couldn't complete that request.
+channel-runtime-session-prompt-load-failed = ⚠️ I couldn't load the persistent session context, so this request was not sent to the model.
+channel-runtime-session-prompt-budget-exceeded = ⚠️ The persistent session context exceeds the system prompt budget, so this request was not sent to the model.
 channel-runtime-checkpoint-incomplete = ⚠️ Conversation results could not be fully saved. Check operation outcomes before retrying; completed actions may be missing from saved history.
 channel-runtime-current-model-status =
     Current model_provider: `{ $provider }`
@@ -1820,6 +1824,10 @@ tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+tool-shell-verification-missing-tests = No passing or failing tests were reported. Check the test runner's discovery configuration and test paths, then rerun a command that executes tests before claiming completion.
+tool-shell-verification-conflicting-result = The process exited successfully but its test summary reports failures. Investigate the discrepancy before claiming completion.
+tool-shell-verification-missing-proof = The Throng report did not establish independent proof. Inspect the local report and configure appropriate acceptance tests if needed.
+tool-shell-verification-failed-proof = Throng's independent proof tests failed. Inspect the reported failures, correct the change, and rerun local verification.
 
 # ── Tool arguments a tool's schema does not declare ──
 # Returned to the model when a call carries a top-level argument the tool does
@@ -1842,6 +1850,7 @@ tool-error-undeclared-arguments-none-declared =
 # The ASCII shortcut tokens stay aligned with the Rust-owned response parser.
 cli-approval-request = 🔧 Agent wants to execute: {$tool}
 cli-approval-prompt = { "   " }[Y]es / [N]o / [A]lways for {$tool}:{ " " }
+cli-approval-prompt-yesno = { "   " }[Y]es / [N]o:{ " " }
 
 # ── Tool approval (channels, #9409) ──
 # Human-visible copy for the operator-facing tool-approval prompt, shared
@@ -1864,6 +1873,8 @@ channel-approval-tap-instruction = Tap a button below:
 channel-approval-position = Tool call { $index } of { $total }
 channel-approval-reply-instruction-yesno = Reply: "{ $yes_command }", "{ $no_command }", or "{ $always_command }"
 channel-approval-reply-instruction-approve-deny = Reply `{ $approve_command }` / `{ $deny_command }` / `{ $always_command }`.
+channel-approval-reply-instruction-yesno-once = Reply: "{ $yes_command }" or "{ $no_command }"
+channel-approval-reply-instruction-approve-deny-once = Reply `{ $approve_command }` / `{ $deny_command }`.
 channel-approval-group-visibility-warning =
     This is a group chat, so everyone here can see this code and the tool arguments shown above. Only an authorized peer for this channel can answer.
 channel-telegram-approval-ack-approved = Approved
@@ -1872,6 +1883,17 @@ channel-telegram-approval-ack-denied = Denied
 channel-telegram-approval-ack-not-accepted = Approval not accepted
 channel-telegram-approval-ack-unknown = Unknown action
 channel-telegram-approval-ack-already-resolved = Approval already resolved
+channel-zulip-approval-approved = ✅ Approved.
+channel-zulip-approval-approved-session = ✅ Approved for this session.
+channel-zulip-approval-denied = ❌ Denied.
+channel-zulip-approval-expired = ⏱ Expired, denied.
+channel-zulip-approval-unreachable = ❌ Denied (no answer could be received).
+channel-zulip-approval-reminder = An approval is still waiting here ({ $tokens }). React with :{ $approve_emoji }: or :{ $deny_emoji }: on the prompt, or reply `{ $yes_command }` / `{ $no_command }`.
+channel-zulip-gate-choice-approve = approve
+channel-zulip-gate-choice-deny = deny
+channel-zulip-gate-details = Details
+channel-zulip-gate-reply-hint = Or reply `{ $approve_command }` / `{ $deny_command }`.
+channel-zulip-unknown-user = user { $id }
 channel-telegram-model-picker-provider-title = Current: { $provider } / { $model }
     Choose a provider:
 channel-telegram-model-picker-model-title = Choose a model from { $provider }:
@@ -1890,6 +1912,10 @@ channel-discord-approval-btn-allow-once = Allow once
 channel-discord-approval-btn-allow-session = Allow this session
 channel-discord-approval-btn-allow-always = Always allow
 channel-approval-title = Approve { $tool }?
+session-prompt-approval-heading = Approve persistent session-prompt mutation
+session-prompt-context-unavailable = Error: No active chat-session context. This tool is unavailable to auxiliary calls.
+session-prompt-approval-unavailable = the approval surface cannot present the exact session confirmation safely
+session-prompt-approval-delivery-failed = the runtime could not deliver the session confirmation
 channel-approval-opt-allow-once = Allow once
 channel-approval-opt-allow-always = Always allow
 channel-approval-opt-reject = Reject
@@ -1940,6 +1966,19 @@ cli-sop-run-unavailable = SOP run unavailable in this session.
 cli-sop-step-owner-principal-mismatch = SOP step refused: this run belongs to a different principal than the one this turn's capabilities act for.
 cli-sop-step-owner-memory-unavailable = SOP step failed: the memory of this run's owner is unavailable ({ $error }).
 
+session-prompt-required-context-over-budget = Persistent session prompts and required host context exceed max_system_prompt_chars ({ $limit }); refusing to dispatch without them
+session-prompt-system-message-missing = Required session prompts have no provider system message
+session-prompt-request-context-changed = Required session prompts are missing or changed in the provider request
+
+session-prompt-approval-description = Approve this one persistent session-prompt mutation. This approval cannot be remembered.
+session-prompt-approval-domain = sqlite chat session prompts
+session-prompt-approval-denied = Session prompt mutation not executed: { $reason }
+session-prompt-approval-binding-failed = the runtime could not bind an exact session confirmation
+session-prompt-approval-manager-unavailable = no approval manager is available
+session-prompt-approval-channel-unavailable = no approval-capable channel is available
+session-prompt-approval-runtime-denial = no operator decision was available, so the runtime denied it by policy. This was not a user's decision.
+session-prompt-approval-not-granted = a one-time operator approval was not granted
+
 channel-runtime-still-working = Still working on your request ({ $seconds } seconds elapsed). No final result yet.
 turn-loop-detected = Repeated tool calls were stopped. Completed work is retained; unresolved actions remain pending.
 
@@ -1950,6 +1989,8 @@ turn-repeated-success-advisory = The same tool call returned the same successful
 turn-repeated-failure-recovery = The same tool call failed with the same result repeatedly. Change the approach or explain the blocker. One further identical retry is available before this turn stops.
 turn-repeated-failure-exhausted = The recovery retry failed with the same result, so this turn has stopped. Completed tool results have been preserved. You can retry in a new turn.
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
+
+tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly

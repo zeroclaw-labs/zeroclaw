@@ -2804,6 +2804,48 @@ async fn safety_net_protocol_suppressed_tool_turn_emits_no_narration_chunk() {
 }
 
 #[tokio::test]
+async fn safety_net_only_visible_prose_gets_a_separator_before_retry() {
+    use zeroclaw_api::model_provider::StreamEvent;
+
+    let mut agent = build_agent(
+        Box::new(ScriptedStreamProvider::new(vec![
+            // A native call with only withheld markup must not open a blank line.
+            vec![
+                text_delta(r#"<tool_call>{"name":"echo","arguments":{}}</tool_call>"#),
+                Ok(StreamEvent::ToolCall(tool_call("tc-1", "echo"))),
+                Ok(StreamEvent::Final),
+            ],
+            // A malformed envelope forces a retry after visible prose.
+            vec![
+                text_delta("Checking.\n\n"),
+                text_delta(
+                    r#"{"toolcalls": [{"call_id": "call_1", "arguments": {"command": "ls"}}"#,
+                ),
+                Ok(StreamEvent::Final),
+            ],
+            vec![text_delta("All done."), Ok(StreamEvent::Final)],
+        ])),
+        vec![Box::new(CountingTool {
+            name: "echo",
+            calls: Arc::new(AtomicUsize::new(0)),
+        })],
+    );
+
+    let (tx, mut rx) = mpsc::channel(256);
+    agent
+        .turn_streamed_with_steering_state("check", tx, None, None)
+        .await
+        .expect("the malformed attempt should recover");
+    let mut shown = String::new();
+    while let Ok(event) = rx.try_recv() {
+        if let TurnEvent::Chunk { delta } = event {
+            shown.push_str(&delta);
+        }
+    }
+    assert_eq!(shown, "Checking.\nAll done.");
+}
+
+#[tokio::test]
 async fn safety_net_narration_reaches_both_draft_and_event_channels_once() {
     let exec_count = Arc::new(AtomicUsize::new(0));
     let provider = ScriptedProvider::new(vec![

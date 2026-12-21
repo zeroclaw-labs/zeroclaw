@@ -19,9 +19,9 @@ use zeroclaw_providers::ChatMessage;
 use zeroclaw_providers::{ChatRequest, ModelProvider, ProviderDispatch, ToolCall};
 
 /// Normalizes the visible text of one assistant round before it reaches a
-/// client. Leading whitespace is dropped and trailing whitespace is held until
-/// the round ends, where newline edges are discarded. The turn loop owns the
-/// one separator that closes a visible tool-call round.
+/// client. Drop initial line breaks but preserve indentation. Hold trailing
+/// whitespace until the round ends, then discard newline edges. The turn loop
+/// owns the separator between visible rounds.
 #[derive(Debug, Default)]
 struct RoundVisibleText {
     visible_sent: bool,
@@ -33,9 +33,9 @@ impl RoundVisibleText {
     /// means the delta held only edge whitespace so far.
     fn push(&mut self, delta: &str) -> String {
         let mut text = delta;
-        if !self.visible_sent {
-            // Drop leading blank lines, not indentation: a response that opens
-            // with an indented line must keep its spaces.
+        if !self.visible_sent && self.trailing.is_empty() {
+            // Once indentation is buffered, a later line break is no longer
+            // at the start of the round, even if it starts a new chunk.
             text = text.trim_start_matches(['\n', '\r']);
         }
         if text.is_empty() {
@@ -195,8 +195,8 @@ pub(crate) async fn consume_provider_streaming_response(
 }
 
 /// Consume one provider round and forward only visible text, normalized for a
-/// tool-call boundary. A round that produced visible text and a tool call ends
-/// with one newline; the next round starts without a prefix.
+/// tool-call boundary. The turn loop adds the separator after parsing the
+/// response and deciding whether to execute tools or retry.
 #[allow(
     clippy::too_many_arguments,
     reason = "Request exposure and protocol recognition need distinct tool projections"
@@ -263,7 +263,11 @@ async fn consume_provider_streaming_response_inner(
     let mut delta_sender = on_delta;
     let mut think_stripper = StreamThinkTagStripper::default();
     let mut marker_stripper = StreamTerminalMarkerStripper::new();
-    let mut text_guard = StreamTextGuard::new(guard_tools);
+    let mut text_guard = if strict_tool_parsing {
+        StreamTextGuard::for_strict_text()
+    } else {
+        StreamTextGuard::new(guard_tools)
+    };
     // Correlates PreExecutedToolCall events with their later results so both
     // TurnEvents share a stable id (FIFO per tool name).
     let mut pre_executed_ids: std::collections::HashMap<
@@ -591,11 +595,6 @@ async fn consume_provider_streaming_response_inner(
                 // Append the stripped text to response_text (single accumulation path)
                 outcome.response_text.push_str(&stripped);
 
-                if strict_tool_parsing {
-                    forward_visible!(stripped, true);
-                    continue;
-                }
-
                 let Some(forward_text) = text_guard.push(&stripped) else {
                     continue;
                 };
@@ -610,9 +609,7 @@ async fn consume_provider_streaming_response_inner(
     if !trailing_delta.is_empty() {
         let trailing_stripped = marker_stripper.push(&trailing_delta);
         outcome.response_text.push_str(&trailing_stripped);
-        if strict_tool_parsing {
-            forward_visible!(trailing_stripped, false);
-        } else if let Some(forward_text) = text_guard.push(&trailing_stripped) {
+        if let Some(forward_text) = text_guard.push(&trailing_stripped) {
             forward_visible!(forward_text, false);
         }
     }
@@ -621,14 +618,12 @@ async fn consume_provider_streaming_response_inner(
     let remaining = marker_stripper.finish();
     if !remaining.is_empty() {
         outcome.response_text.push_str(&remaining);
-        if strict_tool_parsing {
-            forward_visible!(remaining, false);
-        } else if let Some(forward_text) = text_guard.push(&remaining) {
+        if let Some(forward_text) = text_guard.push(&remaining) {
             forward_visible!(forward_text, false);
         }
     }
 
-    if let Some(forward_text) = text_guard.finish() {
+    if let Some(forward_text) = text_guard.finish_with_context(&outcome.response_text) {
         forward_visible!(forward_text, false);
     }
     if let Some(normalizer) = whitespace.as_mut() {
@@ -2157,6 +2152,18 @@ mod tests {
     fn round_visible_text_preserves_an_indented_first_line() {
         let mut text = RoundVisibleText::default();
         assert_eq!(text.push("\n\n  indented code"), "  indented code");
+    }
+
+    #[test]
+    fn round_visible_text_keeps_indentation_independent_of_chunk_boundaries() {
+        let input = "\r\n  \n    code";
+        for split in 0..=input.len() {
+            let mut text = RoundVisibleText::default();
+            let mut output = text.push(&input[..split]);
+            output.push_str(&text.push(&input[split..]));
+            output.push_str(&text.finish());
+            assert_eq!(output, "  \n    code", "split at byte {split}");
+        }
     }
 
     #[test]
