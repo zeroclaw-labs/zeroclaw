@@ -175,7 +175,7 @@ All four are closed enums defined in `crates/zeroclaw-log/src/event.rs`. Adding 
 
 ## Tool input/output propagation
 
-The central tool executor (`crates/zeroclaw-runtime/src/agent/tool_execution.rs::execute_one_tool`) wraps every `Tool::execute(args)` call with invoke/complete/fail events. Each event's name is `module_path!()` (the executor's own module), not a hardcoded string; the `Action` and severity distinguish them:
+The central tool executor (`crates/zeroclaw-runtime/src/agent/tool_execution.rs::execute_one_tool`) wraps ordinary `Tool::execute(args)` calls with invoke/complete/fail events. Each event's name is `module_path!()` (the executor's own module), not a hardcoded string; the `Action` and severity distinguish them:
 
 1. Before running: `record!(DEBUG, Event::new(module_path!(), Action::Invoke).with_category(EventCategory::Tool).with_attrs(...))` with `tool`, `tool_call_id`, and the full `input` in attrs.
 2. Runs `execute(args).await`.
@@ -184,6 +184,14 @@ The central tool executor (`crates/zeroclaw-runtime/src/agent/tool_execution.rs:
 5. On `Err` from `execute`: `record!(ERROR, ... Action::Fail)` with `Outcome::Failure`, the duration, and the debug-formatted error in attrs.
 
 These events are emitted inside a `scope!`-style span (`target = "zeroclaw_log_internal_scope"`, field `tool = <name>`) opened around the call, so the `tool` field rides on every descendant emission too. Per-tool `Tool::execute` impls add zero logging code.
+
+Session-prompt tools are a sensitive-I/O exception: their executor events retain
+tool identity, call ID, outcome and duration, but omit arguments, output and
+error text. The post-execution `tool_call_result` event, payload-bearing stream
+cards and receipts are suppressed. This keeps attachment content out of
+ordinary logs and captures; see
+[Tool execution lifecycle](./tool-execution-lifecycle.md) for the provider,
+explicit list-result and exact ephemeral approval-preview boundaries.
 
 ## `LogCaptureLayer` and the on-disk schema
 
@@ -206,7 +214,7 @@ The on-disk JSON shape (`LogEvent` in `event.rs`):
   "severity_number": 9,
   "severity_text": "INFO",
   "event": { "category": "channel", "action": "inbound", "outcome": "success" },
-  "service": { "name": "zeroclaw", "version": "0.9.0" },
+  "service": { "name": "zeroclaw", "version": "0.9.1" },
   "trace_id": "<turn id>",
   "span_id": "<sub-span id>",
   "zeroclaw": {
@@ -236,9 +244,9 @@ The on-disk JSON shape (`LogEvent` in `event.rs`):
 | Optional typed Observer bridge | `observer_bridge.rs` | `forward` is a no-op until an Observer is explicitly bound, and the current production bootstrap does not bind one. When bound, it forwards synchronously but projects only actions recognized by `project`; the current mapping may omit actions or default fields. Treat it as a selective metrics/tracing projection, not a complete event ledger, and inspect `project` for the current field mapping. |
 | Native OTLP logs | `export_bridge.rs` + `observability/otel_logs.rs` | Present only in an `observability-otel` build with `backend = "otel"`. Every canonical event is synchronously handed to the OpenTelemetry SDK's nonblocking batch queue, then exported as OTLP/HTTP protobuf. Queue/export failures do not block or disable JSONL/broadcast. Reconfiguration and Observer flush request a batch flush, but an abrupt process death can still lose queued records. Ephemeral broadcast attributes never reach this bridge. |
 | Live broadcast | `broadcast.rs` and its consumer | Sends the structured event to current in-process subscribers. A subscriber only sees events emitted after it subscribes, bounded receivers can lag, and the gateway SSE adapter skips lagged frames. Broadcast-only ephemeral attributes may appear in an authenticated live frame but are excluded from persisted JSONL. This is a live notification path, not replayable evidence. |
-| Persisted JSONL | `writer.rs` | Enqueues the serialized event without blocking the runtime. The bounded queue can drop an event when full, worker write failures are warnings, and periodic `sync_all` covers only the current active file. Daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. Persistence mode then decides whether the active file is trimmed, retained indefinitely, or rotated. This is best-effort operational history, not a transactional audit log. |
+| Persisted JSONL | `writer.rs` | Enqueues the serialized event without file I/O on the calling thread. When the bounded queue is full the caller waits for the writer to make room instead of dropping the event, for as long as the writer keeps moving, with no upper limit. If the writer does not move for 10 seconds, callers stop waiting until it does. An event that does not reach the file (a stalled writer, a stalled reload, a failed write, a writer thread that is gone) is counted, and the writer records the count in the log as a `system` warning row with `attributes.events_lost` once it can write again. The count is held in memory until then, so a process that ends first, or a file that stays unwritable, leaves no such row (see [Events that were not written](../ops/observability.md#events-that-were-not-written)). Periodic `sync_all` covers only the current active file. Daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. Persistence mode then decides whether the active file is trimmed, retained indefinitely, or rotated. Load alone does not lose a row, but this is still operational history, not a transactional audit log: a process that dies can lose what was queued or not yet synced. |
 
-Do not use Observer, OTLP, or SSE delivery to prove that every canonical event was retained. Conversely, do not assume a row absent from JSONL was never emitted: it may have reached OTLP or live broadcast, and the Observer bridge when bound, before the persistence queue dropped or failed it.
+Do not use Observer, OTLP, or SSE delivery to prove that every canonical event was retained. Conversely, do not assume a row absent from JSONL was never emitted: it may have reached OTLP or live broadcast, and the Observer bridge when bound, before persistence failed it. Such a row is counted in the next `events_lost` row when its loss is one the writer counts and the writer gets to write that row.
 
 ## Observer events share the same bus
 

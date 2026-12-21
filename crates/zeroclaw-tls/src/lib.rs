@@ -7,6 +7,8 @@
 //! consumer crate's configuration struct, keeping this crate free of upward
 //! dependencies on `zeroclaw-config` and friends.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 use anyhow::{Context, Result};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -283,9 +285,13 @@ pub fn enrollment_sas(pairing_code: &str, ca_fingerprint_hex: &str) -> String {
     hasher.update(pairing_code.trim().as_bytes());
     hasher.update([0u8]);
     hasher.update(ca_fingerprint_hex.trim().to_lowercase().as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    let s = digest[..8].to_uppercase();
-    format!("{}-{}", &s[..4], &s[4..8])
+    // Upper-case hex of the first four digest bytes, in two groups of two.
+    let digest = hasher.finalize();
+    format!(
+        "{}-{}",
+        hex::encode_upper(&digest[..2]),
+        hex::encode_upper(&digest[2..4])
+    )
 }
 
 /// A client certificate verifier that delegates to a base verifier and then
@@ -726,9 +732,7 @@ mod tests {
         std::fs::write(ca_file.path(), &ca_crt).unwrap();
         let crl = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(crl.path(), "").unwrap();
-        let fixed_mtime = filetime::FileTime::from_last_modification_time(
-            &std::fs::metadata(crl.path()).unwrap(),
-        );
+        let fixed_mtime = std::fs::metadata(crl.path()).unwrap().modified().unwrap();
         let verifier = build_client_verifier(&ClientAuthParams {
             ca_cert_path: ca_file.path().to_string_lossy().into_owned(),
             require_client_cert: true,
@@ -740,7 +744,13 @@ mod tests {
         assert!(verifier.verify_client_cert(&leaf_der, &[], now).is_ok());
 
         std::fs::write(crl.path(), format!("{fp}\n")).unwrap();
-        filetime::set_file_mtime(crl.path(), fixed_mtime).unwrap();
+        let times = std::fs::FileTimes::new().set_modified(fixed_mtime);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(crl.path())
+            .unwrap()
+            .set_times(times)
+            .unwrap();
         let err = verifier
             .verify_client_cert(&leaf_der, &[], now)
             .unwrap_err()
@@ -835,6 +845,15 @@ mod tests {
         assert!(tofu.observed_pin().is_none());
         assert!(tofu.verify_server_cert(&der, &[], &name, &[], now).is_ok());
         assert_eq!(tofu.observed_pin().as_deref(), Some(fp.as_str()));
+    }
+
+    #[test]
+    fn enrollment_sas_value_is_stable_across_releases() {
+        // Daemon and client compute the SAS independently, possibly from
+        // different releases, so the exact value is part of the contract.
+        assert_eq!(enrollment_sas("270391", "aa11bb22"), "6791-21FA");
+        assert_eq!(enrollment_sas(" 270391 ", "AA11BB22"), "6791-21FA");
+        assert_eq!(enrollment_sas("日本", "ÉCOLE"), "BE2F-D1D4");
     }
 
     #[test]

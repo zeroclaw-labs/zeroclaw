@@ -57,6 +57,20 @@ Do not include any text outside the JSON object."#;
 
 const MAX_TYPED_FACTS_PER_TURN: usize = 5;
 
+/// What one consolidation stored, by memory key. Keys only, never content,
+/// so a caller can log it as the record of which rows a turn produced.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConsolidationReport {
+    /// Key of the turn's daily summary row, once it is stored.
+    pub daily_key: Option<String>,
+    /// Keys of new core rows (`core_…` and `core_fact_…`).
+    pub core_keys: Vec<String>,
+    /// Keys of existing core rows that a new update was merged into.
+    pub merged_keys: Vec<String>,
+    /// Core updates dropped as duplicates of an existing row.
+    pub duplicates_skipped: usize,
+}
+
 pub async fn consolidate_turn(
     model_provider: &dyn ModelProvider,
     model: &str,
@@ -65,6 +79,32 @@ pub async fn consolidate_turn(
     memory_config: &MemoryConfig,
     user_message: &str,
     assistant_response: &str,
+) -> anyhow::Result<()> {
+    let mut report = ConsolidationReport::default();
+    consolidate_turn_reporting(
+        model_provider,
+        model,
+        temperature,
+        memory,
+        memory_config,
+        user_message,
+        assistant_response,
+        &mut report,
+    )
+    .await
+}
+
+/// [`consolidate_turn`], recording in `report` each key as it is stored.
+/// On an error, `report` still holds what was stored before the failure.
+pub async fn consolidate_turn_reporting(
+    model_provider: &dyn ModelProvider,
+    model: &str,
+    temperature: Option<f64>,
+    memory: &dyn Memory,
+    memory_config: &MemoryConfig,
+    user_message: &str,
+    assistant_response: &str,
+    report: &mut ConsolidationReport,
 ) -> anyhow::Result<()> {
     let turn_text = format!(
         "User: {}\nAssistant: {}",
@@ -81,7 +121,8 @@ pub async fn consolidate_turn(
             .take_while(|&i| i <= 4000)
             .last()
             .unwrap_or(0);
-        format!("{}…", &turn_text[..end])
+        let head = turn_text.split_at_checked(end).map_or("", |(head, _)| head);
+        format!("{head}…")
     } else {
         turn_text.clone()
     };
@@ -130,6 +171,7 @@ pub async fn consolidate_turn(
             )
             .await?;
     }
+    report.daily_key = Some(history_key);
 
     // Phase 2: extract atomic typed facts (gated; default off). Runs before
     // the primary Core update because that path exits early when the update
@@ -142,6 +184,7 @@ pub async fn consolidate_turn(
             memory_config,
             &result,
             result.memory_update.as_deref(),
+            report,
         )
         .await?;
     }
@@ -171,8 +214,7 @@ pub async fn consolidate_turn(
         }
 
         // A: write-time near-duplicate detection.
-        let candidates = memory.recall(update, 10, None, None, None).await?;
-        let candidates = dedup::core_candidates(candidates);
+        let candidates = consolidation_candidates(memory, update, memory_config).await?;
         match dedup::dedup_gate(&candidates, update, memory_config) {
             DedupAction::Insert => {}
             DedupAction::Reject { dup_of } => {
@@ -182,6 +224,7 @@ pub async fn consolidate_turn(
                         .with_attrs(::serde_json::json!({"duplicate_of": dup_of})),
                     "memory consolidation skipped duplicate core update"
                 );
+                report.duplicates_skipped += 1;
                 return Ok(());
             }
             DedupAction::Merge { into } => {
@@ -208,6 +251,7 @@ pub async fn consolidate_turn(
                             options,
                         )
                         .await?;
+                    report.merged_keys.push(survivor.key.clone());
                     return Ok(());
                 }
             }
@@ -247,6 +291,7 @@ pub async fn consolidate_turn(
         memory
             .store_with_options(&mem_key, update, MemoryCategory::Core, None, options)
             .await?;
+        report.core_keys.push(mem_key.clone());
 
         // A: reversible soft-hide of superseded rows (gated, default-on).
         if memory_config.conflict_supersede_enabled
@@ -265,6 +310,32 @@ pub async fn consolidate_turn(
     Ok(())
 }
 
+async fn consolidation_candidates(
+    memory: &dyn Memory,
+    text: &str,
+    config: &MemoryConfig,
+) -> anyhow::Result<Vec<MemoryEntry>> {
+    use zeroclaw_api::attribution::{MemoryKind as Backend, Role};
+    use zeroclaw_config::schema::MemoryDedupAction;
+
+    // A merge reuses the survivor's key on the bound writer. Read grants
+    // must not supply that key, even when the local row has unrelated content.
+    let entries = if config.dedup_on_write
+        && matches!(config.dedup_action, MemoryDedupAction::Merge)
+        && memory.principal_scope().is_none()
+        && matches!(
+            memory.role(),
+            Role::Memory(Backend::AgentScoped | Backend::AgentScopedMarkdown)
+        ) {
+        memory
+            .recall_for_agents(&[memory.alias()], text, 10, None, None, None)
+            .await?
+    } else {
+        memory.recall(text, 10, None, None, None).await?
+    };
+    Ok(dedup::core_candidates(entries))
+}
+
 /// Store atomic facts extracted from a turn as individual Core memories,
 /// reusing the same policy/dedup/merge/supersede path as the core update.
 /// Only called when `consolidation_extract_facts` is enabled; kind tagging
@@ -274,6 +345,7 @@ async fn store_typed_facts(
     memory_config: &MemoryConfig,
     result: &ConsolidationResult,
     primary_update: Option<&str>,
+    report: &mut ConsolidationReport,
 ) -> anyhow::Result<()> {
     let fact_kind = memory_config
         .types
@@ -311,8 +383,7 @@ async fn store_typed_facts(
         let mem_key = format!("core_fact_{}", uuid::Uuid::new_v4());
         let imp = importance::compute_importance(fact, &MemoryCategory::Core);
 
-        let candidates = memory.recall(fact, 10, None, None, None).await?;
-        let candidates = dedup::core_candidates(candidates);
+        let candidates = consolidation_candidates(memory, fact, memory_config).await?;
         match dedup::dedup_gate(&candidates, fact, memory_config) {
             DedupAction::Insert => {}
             DedupAction::Reject { dup_of } => {
@@ -322,6 +393,7 @@ async fn store_typed_facts(
                         .with_attrs(::serde_json::json!({"duplicate_of": dup_of})),
                     "memory fact skipped as duplicate"
                 );
+                report.duplicates_skipped += 1;
                 continue;
             }
             DedupAction::Merge { into } => {
@@ -342,6 +414,7 @@ async fn store_typed_facts(
                             },
                         )
                         .await?;
+                    report.merged_keys.push(survivor.key.clone());
                     continue;
                 }
             }
@@ -381,6 +454,7 @@ async fn store_typed_facts(
                 },
             )
             .await?;
+        report.core_keys.push(mem_key.clone());
 
         if memory_config.conflict_supersede_enabled
             && let Err(e) = memory.supersede(&superseded_ids, &mem_key).await
@@ -459,7 +533,10 @@ fn parse_consolidation_response(raw: &str, fallback_text: &str) -> Consolidation
                 .take_while(|&i| i <= 200)
                 .last()
                 .unwrap_or(0);
-            format!("{}…", &fallback_text[..end])
+            let head = fallback_text
+                .split_at_checked(end)
+                .map_or("", |(head, _)| head);
+            format!("{head}…")
         } else {
             fallback_text.to_string()
         };
@@ -842,6 +919,53 @@ mod tests {
             }
             other => panic!("expected store_with_options for the Core update, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn consolidation_respects_ownership_for_updates_and_facts() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(SqliteMemory::new("sqlite", dir.path())?);
+        let owner = db.ensure_agent_uuid("owner").await?;
+        let peer = db.ensure_agent_uuid("peer").await?;
+        let memory = AgentScopedMemory::new(db.clone(), &owner, [peer.clone()]);
+        let sibling = AgentScopedMemory::new(db.clone(), &peer, []);
+        let notes = [("project", "Cobalt", "Sapphire"), ("tree", "Elm", "Maple")];
+        for (key, local, shared) in notes {
+            memory.store(key, local, MemoryCategory::Core, None).await?;
+            sibling
+                .store(key, shared, MemoryCategory::Core, None)
+                .await?;
+            let hits = memory.recall(shared, 10, None, None, None).await?;
+            assert_eq!(hits[0].agent_id.as_deref(), Some(peer.as_str()));
+        }
+        let provider = ScriptedProvider::new(
+            r#"{"history_entry":"Summary","memory_update":"Sapphire","facts":["Maple"]}"#,
+        );
+        let config = MemoryConfig {
+            consolidation_extract_facts: true,
+            dedup_on_write: true,
+            dedup_action: MemoryDedupAction::Merge,
+            ..MemoryConfig::default()
+        };
+
+        run_consolidation(&provider, &memory, &config).await?;
+        for (key, local, shared) in notes {
+            assert_eq!(db.get_for_agent(key, &owner).await?.unwrap().content, local);
+            assert_eq!(db.get_for_agent(key, &peer).await?.unwrap().content, shared);
+        }
+
+        // Repeating the turn should merge into the newly written, owned rows.
+        run_consolidation(&provider, &memory, &config).await?;
+        let rows = db.list(Some(&MemoryCategory::Core), None).await?;
+        let owned: Vec<_> = rows
+            .iter()
+            .filter(|row| row.agent_id.as_deref() == Some(&owner))
+            .collect();
+        assert_eq!(owned.len(), 4);
+        for (_, _, shared) in notes {
+            assert!(owned.iter().any(|row| row.content == shared));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1416,6 +1540,107 @@ mod consolidate_turn_tests {
             importance.is_some(),
             "core writes carry a computed importance"
         );
+    }
+
+    async fn run_reporting(
+        provider: &ScriptedProvider,
+        memory: &SqliteMemory,
+        cfg: &MemoryConfig,
+    ) -> (ConsolidationReport, anyhow::Result<()>) {
+        let mut report = ConsolidationReport::default();
+        let result = consolidate_turn_reporting(
+            provider,
+            "test-model",
+            None,
+            memory,
+            cfg,
+            "user message",
+            "assistant response",
+            &mut report,
+        )
+        .await;
+        (report, result)
+    }
+
+    fn stored_keys(conn: &rusqlite::Connection, category: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT key FROM memories WHERE category = ?1 ORDER BY key")
+            .unwrap();
+        stmt.query_map(rusqlite::params![category], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn report_names_exactly_the_rows_a_turn_stored() {
+        let tmp = TempDir::new().unwrap();
+        let memory = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+        let provider = ScriptedProvider::update_reply("User tracks budgets in TOML files.");
+
+        let (report, result) = run_reporting(&provider, &memory, &MemoryConfig::default()).await;
+        result.unwrap();
+
+        let conn = open_db(tmp.path());
+        assert_eq!(
+            report.daily_key.as_slice(),
+            stored_keys(&conn, "daily").as_slice()
+        );
+        assert_eq!(report.core_keys, stored_keys(&conn, "core"));
+        assert!(report.merged_keys.is_empty());
+        assert_eq!(report.duplicates_skipped, 0);
+    }
+
+    #[tokio::test]
+    async fn report_counts_a_duplicate_core_update_it_did_not_store() {
+        let tmp = TempDir::new().unwrap();
+        let memory = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+        store_core_fact(&memory, "existing", "User tracks budgets in TOML files.").await;
+        let cfg = MemoryConfig {
+            dedup_on_write: true,
+            ..MemoryConfig::default()
+        };
+        let provider = ScriptedProvider::update_reply("User tracks budgets in TOML files.");
+
+        let (report, result) = run_reporting(&provider, &memory, &cfg).await;
+        result.unwrap();
+
+        assert!(report.daily_key.is_some());
+        assert!(report.core_keys.is_empty());
+        assert_eq!(report.duplicates_skipped, 1);
+    }
+
+    #[tokio::test]
+    async fn report_names_the_row_an_update_was_merged_into() {
+        let tmp = TempDir::new().unwrap();
+        let memory = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+        store_core_fact(&memory, "fact_rust", "User prefers Rust for systems work").await;
+        let cfg = MemoryConfig {
+            dedup_on_write: true,
+            dedup_action: MemoryDedupAction::Merge,
+            dedup_jaccard_threshold: 0.5,
+            ..MemoryConfig::default()
+        };
+        let provider =
+            ScriptedProvider::update_reply("User prefers Rust for systems programming work");
+
+        let (report, result) = run_reporting(&provider, &memory, &cfg).await;
+        result.unwrap();
+
+        assert!(report.core_keys.is_empty());
+        assert_eq!(report.merged_keys, vec!["fact_rust".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn report_is_empty_when_the_model_call_fails() {
+        let tmp = TempDir::new().unwrap();
+        let memory = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+        let provider = ScriptedProvider::failing();
+
+        let (report, result) = run_reporting(&provider, &memory, &MemoryConfig::default()).await;
+
+        assert!(result.is_err());
+        assert_eq!(report, ConsolidationReport::default());
     }
 
     #[tokio::test]

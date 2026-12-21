@@ -230,11 +230,11 @@ impl AgentSidebar {
         }
         self.area = area;
         frame.render_widget(Clear, area);
-        let block = theme::panel_block(&t("zc-sidebar-title")).style(theme::fill_style());
+        let block = theme::drawer_block(&t("zc-sidebar-title"));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        // The session controls live on the top border. `-` targets only the
+        // The session controls live in the heading. `-` targets only the
         // visibly focused session in the active pane; the shell still gates
         // both actions while disconnected.
         self.minus_target = rows
@@ -276,7 +276,7 @@ impl AgentSidebar {
             return;
         }
 
-        // Bottom of the panel: separator + Quickstart launcher row.
+        // Leave a row of breathing room before the Quickstart launcher.
         let quickstart_rows = u16::from(inner.height >= 1) + u16::from(inner.height >= 2);
         let rows_area = Rect {
             height: inner.height - quickstart_rows,
@@ -285,20 +285,6 @@ impl AgentSidebar {
 
         self.draw_session_rows(frame, rows_area, rows, ctx);
 
-        if quickstart_rows == 2 {
-            let sep = Rect {
-                y: inner.y + inner.height - 2,
-                height: 1,
-                ..inner
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "\u{2500}".repeat(inner.width as usize),
-                    theme::dim_style(),
-                )),
-                sep,
-            );
-        }
         if quickstart_rows >= 1 {
             let qs = Rect {
                 y: inner.y + inner.height - 1,
@@ -736,9 +722,13 @@ impl AgentSidebar {
                 if !picker.selectable() {
                     return None;
                 }
-                if let Some(idx) =
-                    mouse::list_click_index(row, picker.modal_rect, 0, picker.aliases.len())
-                {
+                if let Some(idx) = mouse::panel_list_click_index(
+                    col,
+                    row,
+                    picker.modal_rect,
+                    0,
+                    picker.aliases.len(),
+                ) {
                     picker.state.cursor = idx;
                     if picker.double_click.click(col, row) {
                         let event = Self::picker_confirm(picker);
@@ -844,6 +834,43 @@ mod tests {
             .iter()
             .map(|(_, sid, _)| sid.as_str())
             .collect()
+    }
+
+    #[test]
+    fn focused_session_is_a_recessed_fill_without_a_box_outline() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _guard = theme::set_active_for_test(theme::default_theme());
+        let mut sidebar = sidebar();
+        let rows = vec![
+            summary("focused-agent", "session-1", true),
+            summary("another-agent", "session-2", false),
+        ];
+        let ctx = SidebarCtx {
+            active_pane: Some(PaneKind::Chat),
+            quickstart_active: false,
+            connected: true,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(36, 10)).expect("test terminal");
+        terminal
+            .draw(|frame| sidebar.draw(frame, Rect::new(0, 0, 24, 8), &rows, &ctx))
+            .expect("draw session sidebar");
+
+        let row = sidebar.row_rects[0].2;
+        let buffer = terminal.backend().buffer();
+        let other = sidebar.row_rects[1].2;
+        assert_eq!(buffer[(row.x, row.y)].symbol(), "●");
+        assert_eq!(buffer[(row.x, row.y)].bg, theme::selection_bg());
+        assert_eq!(
+            Some(buffer[(other.x, other.y)].bg),
+            theme::panel_surface_style().bg
+        );
+        assert!(buffer.content().iter().all(|cell| {
+            !cell
+                .symbol()
+                .chars()
+                .any(|ch| ('\u{2500}'..='\u{257f}').contains(&ch))
+        }));
     }
 
     #[test]
