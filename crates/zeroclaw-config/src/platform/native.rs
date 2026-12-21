@@ -1453,11 +1453,6 @@ mod tests {
     #[test]
     #[cfg(all(unix, not(target_os = "android")))]
     fn native_with_shell_bash() {
-        // bash is not present in the minimal StageX container image; skip
-        // rather than failing on a host-tool absence.
-        if crate::platform::resolve_executable(std::ffi::OsStr::new("bash")).is_err() {
-            return;
-        }
         let runtime = NativeRuntime::with_shell("bash".into());
         let cwd = std::env::temp_dir();
         let bash_path = bash_test_path();
@@ -1525,11 +1520,6 @@ mod tests {
 
     #[test]
     fn native_with_shell_passes_c_flag() {
-        // bash is not present in the minimal StageX container image; skip
-        // rather than failing on a host-tool absence.
-        if crate::platform::resolve_executable(std::ffi::OsStr::new("bash")).is_err() {
-            return;
-        }
         let runtime = NativeRuntime::with_shell("bash".into());
         let cwd = std::env::temp_dir();
         let command = "echo test_command";
