@@ -136,13 +136,26 @@ async fn deliver(
                     &item.document_id,
                     None,
                     &zeroclaw_api::memory_traits::MemoryCategory::Conversation,
-                    crate::scanned::WriteOwner::Agent(Some(&stream.agent)),
+                    crate::scanned::WriteOwner::Principal(&scope),
                 )
                 .await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
         if let Err(error) = prepared {
+            // Only discard an unsubmitted head turn. A batch already bound to
+            // an operation may have been accepted remotely and must stay intact.
+            if members.is_empty()
+                && delivery.operation.is_none()
+                && error.is::<crate::scanned::ContentRejected>()
+            {
+                return ledger.delivery_state(
+                    &delivery.id,
+                    "skipped",
+                    None,
+                    Some("hindsight_content_rejected"),
+                );
+            }
             if delivery.operation.is_some() || members.is_empty() {
                 return Err(error);
             }

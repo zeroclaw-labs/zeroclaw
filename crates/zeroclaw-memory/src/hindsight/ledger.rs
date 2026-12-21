@@ -58,6 +58,9 @@ impl Ledger {
             CREATE TRIGGER IF NOT EXISTS release_queued_turn AFTER UPDATE OF status ON deliveries
                 WHEN NEW.status IN ('completed','erased')
                 BEGIN UPDATE queued_turns SET body=NULL WHERE terminal=NEW.terminal; END;
+            CREATE TRIGGER IF NOT EXISTS release_skipped_turn AFTER UPDATE OF status ON deliveries
+                WHEN NEW.status='skipped'
+                BEGIN UPDATE queued_turns SET body=NULL WHERE terminal=NEW.terminal; END;
             CREATE TABLE IF NOT EXISTS pending_consolidation(
                 bank_id TEXT PRIMARY KEY, receipt TEXT NOT NULL, changed INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS retention_control(id INTEGER PRIMARY KEY CHECK(id=1),intent TEXT NOT NULL);
@@ -299,7 +302,7 @@ impl Ledger {
             .map_err(|_| anyhow::Error::msg("hindsight_delivery_lock_poisoned"))?;
         // One outstanding append per stream, even while its predecessor is in
         // backoff or requires manual retry. Later appends must not overtake it.
-        let mut q = c.prepare("SELECT d.identity,d.stream,d.terminal,d.operation,d.status FROM deliveries d WHERE (d.status IN ('pending','processing','retry_requested') OR (d.status='failed' AND ?1)) AND d.next_attempt<=unixepoch() AND NOT EXISTS(SELECT 1 FROM deliveries previous WHERE previous.stream=d.stream AND previous.sequence<d.sequence AND previous.status NOT IN ('completed','erased')) ORDER BY d.sequence,d.rowid LIMIT ?2")?;
+        let mut q = c.prepare("SELECT d.identity,d.stream,d.terminal,d.operation,d.status FROM deliveries d WHERE (d.status IN ('pending','processing','retry_requested') OR (d.status='failed' AND ?1)) AND d.next_attempt<=unixepoch() AND NOT EXISTS(SELECT 1 FROM deliveries previous WHERE previous.stream=d.stream AND previous.sequence<d.sequence AND previous.status NOT IN ('completed','erased','skipped')) ORDER BY d.sequence,d.rowid LIMIT ?2")?;
         Ok(q.query_map(params![retry_failed, limit], |r| {
             Ok(Delivery {
                 id: r.get(0)?,
@@ -325,7 +328,7 @@ impl Ledger {
         let sql = if first.operation.is_some() {
             "SELECT identity,stream,terminal,operation,status,next_attempt<=unixepoch() FROM deliveries WHERE operation=?1 ORDER BY sequence,rowid LIMIT ?2"
         } else {
-            "SELECT identity,stream,terminal,operation,status,next_attempt<=unixepoch() FROM deliveries WHERE stream=(SELECT stream FROM deliveries WHERE identity=?1) AND sequence>=(SELECT sequence FROM deliveries WHERE identity=?1) AND status NOT IN ('completed','erased') ORDER BY sequence,rowid LIMIT ?2"
+            "SELECT identity,stream,terminal,operation,status,next_attempt<=unixepoch() FROM deliveries WHERE stream=(SELECT stream FROM deliveries WHERE identity=?1) AND sequence>=(SELECT sequence FROM deliveries WHERE identity=?1) AND status NOT IN ('completed','erased','skipped') ORDER BY sequence,rowid LIMIT ?2"
         };
         let key = first.operation.as_deref().unwrap_or(&first.id);
         let mut q = c.prepare(sql)?;
@@ -400,7 +403,7 @@ impl Ledger {
             .map_err(|_| anyhow::Error::msg("hindsight_delivery_lock_poisoned"))?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for id in ids {
-            let changed=tx.execute("UPDATE deliveries SET status='processing',operation=?1,error_key=NULL,next_attempt=unixepoch()+1 WHERE identity=?2 AND status NOT IN ('completed','erased') AND (operation IS NULL OR operation=?1)",params![operation,id])?;
+            let changed=tx.execute("UPDATE deliveries SET status='processing',operation=?1,error_key=NULL,next_attempt=unixepoch()+1 WHERE identity=?2 AND status NOT IN ('completed','erased','skipped') AND (operation IS NULL OR operation=?1)",params![operation,id])?;
             anyhow::ensure!(changed == 1, "hindsight_delivery_source_changed");
         }
         tx.commit()?;

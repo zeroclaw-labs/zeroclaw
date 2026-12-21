@@ -69,6 +69,18 @@ pub struct ScannedMemory<M: Memory> {
     policy: PolicySource,
 }
 
+/// A positive threat scan, distinct from a failure to evaluate the policy.
+#[derive(Debug)]
+pub(crate) struct ContentRejected(String);
+
+impl std::fmt::Display for ContentRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "memory write blocked by content scan: {}", self.0)
+    }
+}
+
+impl std::error::Error for ContentRejected {}
+
 enum PolicySource {
     Fixed(MemoryPolicyConfig),
     Live(zeroclaw_config::live::LiveConfigHandle),
@@ -102,7 +114,9 @@ impl<M: Memory> ScannedMemory<M> {
 
     #[cfg(test)]
     fn fixed_policy_mut(&mut self) -> &mut MemoryPolicyConfig {
-        let PolicySource::Fixed(policy) = &mut self.policy else { panic!("expected a fixed test policy") };
+        let PolicySource::Fixed(policy) = &mut self.policy else {
+            panic!("expected a fixed test policy")
+        };
         policy
     }
 
@@ -248,7 +262,7 @@ impl<M: Memory> ScannedMemory<M> {
                     "memory write flagged by content scan"
                 );
                 if matches!(on_hit, OnHit::Reject) {
-                    anyhow::bail!("memory write blocked by content scan: {kinds}");
+                    return Err(ContentRejected(kinds).into());
                 }
             }
         }
@@ -1034,7 +1048,9 @@ mod tests {
         write("plan", "free", MemoryCategory::Conversation).await?;
         assert_eq!(mem.count().await?, 3);
 
-        mem.fixed_policy_mut().read_only_namespaces.push("free".into());
+        mem.fixed_policy_mut()
+            .read_only_namespaces
+            .push("free".into());
         let error = mem
             .store_with_metadata(
                 "plan",

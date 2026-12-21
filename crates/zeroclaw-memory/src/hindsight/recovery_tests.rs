@@ -13,6 +13,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct ServerState {
     drop_ack: bool,
+    missing_as_404: bool,
     pub(crate) retain_posts: usize,
     pub(crate) retained: Vec<serde_json::Value>,
     retry_posts: usize,
@@ -127,7 +128,8 @@ impl FaultApi {
                         Some(id) if path.ends_with(id) => {
                             (200, serde_json::json!({"status":s.status}))
                         }
-                        _ => (404, serde_json::json!({})),
+                        _ if s.missing_as_404 => (404, serde_json::json!({})),
+                        _ => (200, serde_json::json!({"status":"not_found"})),
                     }
                 } else if path.ends_with("/operations") {
                     (200, serde_json::json!({"total":0,"operations":[]}))
@@ -291,32 +293,73 @@ async fn deferred_explicit_note_returns_without_extraction_and_existing_recall_r
 
 #[tokio::test]
 async fn missing_batch_receipt_reuses_ordered_membership_without_absorbing_new_turns() {
-    let server = FaultApi::start();
-    server.state.lock().unwrap().drop_ack = true;
-    let dir = tempfile::tempdir().unwrap();
-    let live = zeroclaw_config::live::LiveConfig::new(config(dir.path(), &server.url));
-    for i in 0..3 {
-        capture(&live.handle(), i, 0).await;
-    }
-    tick(&live.handle()).await.unwrap();
-    let original = server.state.lock().unwrap().operation.clone().unwrap();
-    let ledger = Ledger::open(dir.path()).unwrap();
-    capture(&live.handle(), 3, 0).await;
-    server.state.lock().unwrap().operation = None;
-    ledger.retry_pending().unwrap();
-    tick(&live.handle()).await.unwrap();
-    let state = server.state.lock().unwrap();
-    assert_eq!(state.retain_posts, 2);
-    for request in &state.retained {
-        assert_eq!(request["operation_id"], original);
-        let text = request["items"][0]["content"].as_str().unwrap();
-        assert!(
-            text.find("message-0").unwrap() < text.find("message-1").unwrap()
-                && text.find("message-1").unwrap() < text.find("message-2").unwrap()
-        );
-        assert!(!text.contains("message-3"));
+    for missing_as_404 in [true, false] {
+        let server = FaultApi::start();
+        server.state.lock().unwrap().drop_ack = true;
+        let dir = tempfile::tempdir().unwrap();
+        let live = zeroclaw_config::live::LiveConfig::new(config(dir.path(), &server.url));
+        for i in 0..3 {
+            capture(&live.handle(), i, 0).await;
+        }
+        tick(&live.handle()).await.unwrap();
+        let original = server.state.lock().unwrap().operation.clone().unwrap();
+        let ledger = Ledger::open(dir.path()).unwrap();
+        capture(&live.handle(), 3, 0).await;
+        server.state.lock().unwrap().missing_as_404 = missing_as_404;
+        server.state.lock().unwrap().operation = None;
+        ledger.retry_pending().unwrap();
+        tick(&live.handle()).await.unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.retain_posts, 2);
+        for request in &state.retained {
+            assert_eq!(request["operation_id"], original);
+            let text = request["items"][0]["content"].as_str().unwrap();
+            assert!(
+                text.find("message-0").unwrap() < text.find("message-1").unwrap()
+                    && text.find("message-1").unwrap() < text.find("message-2").unwrap()
+            );
+            assert!(!text.contains("message-3"));
+        }
     }
 }
+#[tokio::test]
+async fn rejected_turn_releases_body_and_does_not_block_later_turns() {
+    let server = FaultApi::start();
+    let dir = tempfile::tempdir().unwrap();
+    let live = zeroclaw_config::live::LiveConfig::new(config(dir.path(), &server.url));
+    let handle = live.handle();
+    let scope = PrincipalScope::new("fixture-owner").with_agent(Some("fixture".into()));
+    super::super::queue::enqueue(
+        &handle,
+        &scope,
+        "chat",
+        super::super::queue::CompletedTurn {
+            turn: "blocked",
+            user: "cat .env",
+            corrections: &[],
+            assistant: "Received",
+        },
+    )
+    .await
+    .unwrap();
+    capture(&handle, 1, 0).await;
+    capture(&handle, 2, 0).await;
+    tick(&handle).await.unwrap();
+    let ledger = Ledger::open(dir.path()).unwrap();
+    assert_eq!(ledger.delivery_counts().unwrap().get("skipped"), Some(&1));
+    let released: bool = ledger.queue_connection().unwrap().query_row(
+        "SELECT body IS NULL FROM queued_turns JOIN deliveries USING(terminal) WHERE status='skipped'",
+        [], |row| row.get(0)).unwrap();
+    assert!(released);
+    tick(&handle).await.unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.retain_posts, 1);
+    let text = state.retained[0]["items"][0]["content"].as_str().unwrap();
+    assert!(!text.contains("cat .env"));
+    assert!(text.find("message-1").unwrap() < text.find("message-2").unwrap());
+    assert_eq!(ledger.retry_pending().unwrap(), 2);
+}
+
 #[tokio::test]
 async fn batches_bound_turn_count_and_bytes() {
     for (count, padding, expected) in [

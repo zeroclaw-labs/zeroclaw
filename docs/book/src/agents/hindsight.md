@@ -122,6 +122,7 @@ The daemon must be running to process the queue.
   After expiry, the configured schedule applies again.
 - `zeroclaw memory resume` restores the configured schedule immediately.
 - `zeroclaw memory retry-pending` retries unfinished deliveries subject to the schedule.
+- A turn rejected by the content scan before submission is marked `skipped`. Its queued text is cleared and later turns can proceed. Retrying pending deliveries does not resend skipped turns.
 
 Deferred writes acknowledge a local durable receipt. They become searchable
 after remote processing. The worker batches compatible turns and admits one

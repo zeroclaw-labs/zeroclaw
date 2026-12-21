@@ -349,10 +349,18 @@ impl Client {
                 false,
             )
             .await?;
-        serde_json::from_value(value).map_err(|_| Error {
+        let operation: Operation = serde_json::from_value(value).map_err(|_| Error {
             kind: ErrorKind::Protocol,
             status: None,
-        })
+        })?;
+        // Hindsight 1.2 and 1.3 also report missing receipts in a 200 response.
+        if operation.status == "not_found" {
+            return Err(Error {
+                kind: ErrorKind::Rejected,
+                status: Some(404),
+            });
+        }
+        Ok(operation)
     }
     pub async fn ensure_bank(&self, bank: &str) -> Result<Value, Error> {
         self.request(
