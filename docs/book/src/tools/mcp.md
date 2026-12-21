@@ -209,16 +209,23 @@ A server is reached over one of three transports (the `transport` field):
 | `sse` | A remote server speaking MCP over HTTP + Server-Sent Events | `url`, optional `headers` |
 
 `env` (stdio) and `headers` (http/sse) are stored as secrets; `headers` commonly carries the `Authorization: Bearer …` token for the upstream server.
+For stdio, ZeroClaw copies only daemon variables on the shell tool's built-in allowlist (including `PATH`, home, locale, and temporary-directory variables), then applies the server's `env` entries.
+Nothing else in the daemon's environment reaches the server. A server that relied on an inherited proxy or certificate setting (`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`), on `DOCKER_HOST` or `XDG_RUNTIME_DIR`, or on a credential the daemon holds needs that variable listed in its `env`.
 
-For `sse`, advertised message endpoints and HTTP redirects must stay on the
-configured URL's origin: the same scheme, host and effective port. Relative
-endpoints and same-origin absolute endpoints are supported. Cross-origin
-endpoints, HTTPS downgrades and URLs containing credentials are refused before
-headers or request content reach that destination. Configure authentication in
+For `sse`, advertised message endpoints and redirects on the stream's GET
+request must stay on the configured URL's origin: the same scheme, host and
+effective port. Relative endpoints and same-origin absolute endpoints are
+supported. Cross-origin endpoints, HTTPS downgrades and URLs containing
+credentials are refused before headers or request content reach that
+destination. Configure authentication in
 `headers`, not URL userinfo. If a server uses a separate origin for messages,
 serve that endpoint through the configured origin instead. This check binds a
 destination to the configured origin; it does not restrict the operator's
 initial URL or pin DNS addresses.
+
+MCP POST requests for both `http` and `sse` return redirect responses without
+following them. Configure the server URL and advertised message endpoint to
+point directly to their final destinations.
 
 Add a server through the gateway, zerocode, or `zeroclaw config set` (for example `zeroclaw config set mcp.servers.filesystem.command npx`). A stdio server needs `command` plus optional `args`/`env`; an http/sse server needs `url` plus optional `headers`. The per-field commands are in the field table below.
 
@@ -309,6 +316,40 @@ agent context and may reach its model provider even with Sem's MCP cloud client
 and telemetry disabled. To disconnect, remove `"sem"` from the bundles granted
 to the agent and restart the session.
 
+### Example: public health & clinical lookup with Health Vietnam
+
+[Health Vietnam](https://github.com/healthvietnam/healthvietnam.com) hosts a
+zero-auth, read-only Streamable HTTP MCP server (`healthvn-medical-mcp`) exposing
+12 tools covering evidence-based medical guide search, WHO Asia-Pacific clinical
+calculators (`calculate_health_metric`), health hubs/knowledge graphs, medical
+directory lookup, and healthcare jobs across 15 languages. It uses ZeroClaw's
+`http` transport without API keys or headers:
+
+```toml
+[[mcp.servers]]
+name = "healthvietnam"
+transport = "http"
+url = "https://healthvietnam.com/mcp"
+
+[mcp_bundles.health]
+servers = ["healthvietnam"]
+
+[agents.assistant]
+mcp_bundles = ["health"]
+```
+
+Merge these entries into your existing `config.toml` and append `"health"` to
+the intended agent's `mcp_bundles` list, then restart the session.
+
+These tools are educational and non-diagnostic. Never send personally
+identifiable health information (PHI) or patient records over calls to a
+public MCP endpoint. Because the `mcp_bundles` grant exposes all 12 read-only
+tools on the server, review tool access with ZeroClaw's approval and
+[authorization controls](#authorization-allowed_tools--excluded_tools) if you
+want only specific `<server>__<tool>` calls auto-approved. To disconnect,
+remove `"health"` from the bundles granted to the agent and restart the
+session.
+
 ## Editing servers
 
 Three surfaces edit the same `[[mcp.servers]]` table:
@@ -360,7 +401,7 @@ default trust store. Stdio servers ignore it.
 
 ## Deferred loading
 
-`mcp.deferred_loading` is `false` by default, so configured MCP tools are included in the model context eagerly. Set it to `true` to place only MCP tool **names** in the system prompt; the LLM calls the built-in `tool_search` tool to fetch a tool's full schema before invoking it. This keeps the initial context window small when a server exposes many tools.
+`mcp.deferred_loading` is `false` by default, so configured MCP tools are included in the model context eagerly. Set it to `true` to place only MCP tool **names** in the system prompt; the LLM calls the built-in `tool_search` tool to fetch a tool's full schema before invoking it. This keeps the initial context window small when a server exposes many tools. Activated tools stay in that list, so activating a tool does not change the system prompt; the list changes only when the admitted tool catalog or access policy changes.
 
 ## Security and approval
 

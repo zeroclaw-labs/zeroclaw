@@ -3271,13 +3271,17 @@ fn validate_whatsapp_marker_target(
     let workspace_canon = std::fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))
         .map_err(WhatsAppMarkerError::Refused)?;
-    let target_path = Path::new(target);
-    let absolute = if target_path.is_absolute() {
-        target_path.to_path_buf()
-    } else {
-        workspace_canon.join(target_path)
-    };
-    let target_canon = match std::fs::canonicalize(&absolute) {
+    let (candidate, _) = crate::util::check_workspace_attachment_path(
+        Path::new(target),
+        workspace,
+        &workspace_canon,
+    )
+    .ok_or_else(|| {
+        WhatsAppMarkerError::Refused(anyhow::Error::msg(
+            "WhatsApp Web marker target resolves outside workspace_dir",
+        ))
+    })?;
+    let target_canon = match std::fs::canonicalize(&candidate) {
         Ok(path) => path,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             ::zeroclaw_log::record!(
@@ -4682,6 +4686,11 @@ impl Channel for WhatsAppWebChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> Result<Option<ChannelApprovalResponse>> {
+        // No verified literal renderer exists here. The attributed trait
+        // default also denies strict requests before invoking this legacy path.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         // Bind the token to the issuing alias AND the chat it is about to be
         // posted into, so a reply from anywhere else cannot answer it. The
         // alias matters because the map is process-wide: without it, a second
@@ -5180,6 +5189,45 @@ mod tests {
     use super::*;
     #[cfg(feature = "whatsapp-web")]
     use wacore_binary::jid::Jid;
+
+    #[cfg(feature = "whatsapp-web")]
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let channel = WhatsAppWebChannel::new(
+            &approval_cfg(30),
+            "strict-denial-test",
+            Arc::new(Vec::new),
+            Arc::new(Vec::new),
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("1@s.whatsapp.net", &request)
+                .await
+                .expect("attributed strict denial")
+                .is_none()
+        );
+        assert!(
+            channel
+                .request_approval("1@s.whatsapp.net", &request)
+                .await
+                .expect("legacy strict denial")
+                .is_none()
+        );
+        assert!(
+            !PENDING_APPROVALS
+                .lock()
+                .await
+                .values()
+                .any(|pending| pending.binding.alias == "strict-denial-test")
+        );
+    }
 
     // ── Outgoing image previews ──
 
@@ -6103,16 +6151,19 @@ mod tests {
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn validate_marker_target_rejects_workspace_escape() {
-        let workspace = tempfile::tempdir().expect("tempdir");
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
         let outside = tempfile::NamedTempFile::new().expect("outside file");
 
-        let err = validate_whatsapp_marker_target(
+        for target in [
             outside.path().to_str().expect("utf8 path"),
-            Some(workspace.path()),
-        )
-        .expect_err("outside workspace must be refused");
-
-        assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+            "../missing.png",
+        ] {
+            let err = validate_whatsapp_marker_target(target, Some(&workspace))
+                .expect_err("outside workspace must be refused");
+            assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+        }
     }
 
     #[test]
@@ -8551,6 +8602,7 @@ mod tests {
         let channel =
             WhatsAppWebChannel::new(&cfg, "alias-a", Arc::new(Vec::new), Arc::new(Vec::new));
         let request = ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
@@ -8614,6 +8666,7 @@ mod tests {
             }));
 
             let request = ChannelApprovalRequest {
+                strict_session_prompt_approval: false,
                 tool_name: "shell".to_string(),
                 arguments_summary: "ls -la".to_string(),
                 raw_arguments: None,
@@ -9008,6 +9061,7 @@ mod tests {
             }));
 
             let request = ChannelApprovalRequest {
+                strict_session_prompt_approval: false,
                 tool_name: "shell".to_string(),
                 arguments_summary: format!("echo {word}"),
                 raw_arguments: None,
@@ -9147,6 +9201,7 @@ mod tests {
         }));
 
         let request = ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
@@ -10197,6 +10252,7 @@ mod tests {
                 }));
 
         let request = ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
@@ -10275,6 +10331,7 @@ mod tests {
             }));
 
             let request = ChannelApprovalRequest {
+                strict_session_prompt_approval: false,
                 tool_name: "shell".to_string(),
                 arguments_summary: "ls".to_string(),
                 raw_arguments: None,
