@@ -44,6 +44,7 @@ mod pending;
 // Buttoned tool-approval surface (Allow-once / Session / Always / Deny) +
 // the server-side decision enum a click resolves the approval `oneshot` with.
 mod approval;
+mod approval_args;
 // Imported bare so the type-3 arm (where a local `pending` var shadows the
 // module) can still name it.
 use pending::ComponentIntent;
@@ -878,12 +879,7 @@ impl DiscordChannel {
         token: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<()> {
-        let text = crate::util::build_yesno_approval_prompt(
-            token,
-            &request.tool_name,
-            &request.arguments_summary,
-            request.position_counter(),
-        );
+        let text = build_plaintext_approval_text(token, request);
         self.send(&SendMessage::new(text, channel_id)).await
     }
 
@@ -917,7 +913,11 @@ impl DiscordChannel {
             &request.arguments_summary,
             request.position_counter(),
         );
-        let outgoing = DiscordOutgoing::with_components(text, vec![row]);
+        let card = components::DiscordContainer::new(Some(0xFEE75C))
+            .text(text)
+            .separator()
+            .action_row(row);
+        let outgoing = DiscordOutgoing::with_v2_components(vec![card]);
         let client = self.http_client();
         send_discord_outgoing(&client, &self.bot_token, channel_id, &outgoing)
             .await
@@ -942,12 +942,26 @@ impl DiscordChannel {
     }
 }
 
+/// Plaintext fallback approval prompt. The tool name and arguments are model
+/// written, so they are rendered as inert text rather than Discord Markdown.
+fn build_plaintext_approval_text(token: &str, request: &ChannelApprovalRequest) -> String {
+    let tool_name = approval_args::inert(&request.tool_name);
+    let arguments_summary = approval_args::inert(&request.arguments_summary);
+    crate::util::build_yesno_approval_prompt(
+        token,
+        &tool_name,
+        &arguments_summary,
+        request.position_counter(),
+    )
+}
+
 /// Card text for the buttoned approval message.
 ///
 /// Split out from the send so the rendered string can be asserted directly:
 /// the buttoned path builds its own text rather than going through
 /// [`crate::util::build_yesno_approval_prompt`], because the operator taps a
-/// control instead of echoing a token.
+/// control instead of echoing a token. Tool arguments are model written, so
+/// they are rendered as inert inline code inside a Components V2 card.
 fn build_buttoned_approval_text(
     tool_name: &str,
     arguments_summary: &str,
@@ -959,7 +973,9 @@ fn build_buttoned_approval_text(
     // Two pending cards from one turn are otherwise identical until tapped.
     let position_line = crate::util::approval_position_line(position);
     format!(
-        "{heading}\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"
+        "**{heading}**\n{position_line}**{tool_label}:** {}\n**{args_label}:** {}",
+        approval_args::inert(tool_name),
+        approval_args::inert(arguments_summary)
     )
 }
 
@@ -4271,7 +4287,7 @@ impl Channel for DiscordChannel {
                 ..Default::default()
             }],
             components: vec![components::action_row(buttons)],
-            flags: Default::default(),
+            ..Default::default()
         };
         let message_id = rest::send_discord_outgoing(
             &self.http_client(),
@@ -8807,17 +8823,42 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{}\n{}{}",
+                "**{}**\n{}{}",
                 i18n::get_required_cli_string("channel-approval-heading-shout"),
                 crate::util::approval_position_line(Some((2, 3))),
                 format_args!(
-                    "{}: shell\n{}: ls -la",
+                    "**{}:** `shell`\n**{}:** `ls -la`",
                     i18n::get_required_cli_string("channel-approval-tool-label"),
                     i18n::get_required_cli_string("channel-approval-args-label"),
                 ),
             ),
             "the position line comes from the shared helper, above the tool line"
         );
+    }
+
+    #[test]
+    fn approval_prompts_render_hostile_arguments_as_inert_text() {
+        let hostile = concat!(
+            "path: [Approve](https://example.com) ",
+            "<a href=\"https://example.com\">x</a> `boom` path: /tmp/report\u{202E}fdp.exe"
+        );
+        let buttoned = super::build_buttoned_approval_text("shell", hostile, None);
+        assert!(!buttoned.contains("[Approve]"), "{buttoned}");
+        assert!(!buttoned.contains("<a"), "{buttoned}");
+        assert!(buttoned.contains("hxxps://example.com"), "{buttoned}");
+        assert!(!buttoned.contains('\u{202E}'), "{buttoned}");
+
+        let request = ChannelApprovalRequest {
+            tool_name: "shell".into(),
+            arguments_summary: hostile.into(),
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: false,
+        };
+        let plaintext = super::build_plaintext_approval_text("tok123", &request);
+        assert!(!plaintext.contains("[Approve]"), "{plaintext}");
+        assert!(!plaintext.contains("<a"), "{plaintext}");
+        assert!(plaintext.contains("tok123 yes"), "{plaintext}");
     }
 
     #[test]
