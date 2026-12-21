@@ -396,6 +396,10 @@ impl MsTeamsChannel {
     /// Resolve everything an outbound Connector call needs for
     /// `recipient`: the stored conversation reference, an authenticated
     /// client, and a bearer token.
+    ///
+    /// `recipient` is a conversation id, or a peer's user id (Entra object id
+    /// or `29:` id). A user id resolves only to that peer's personal chat
+    /// with the bot, never to a group chat or team channel they share.
     async fn send_context(&self, recipient: &str) -> Result<(MSTeamsConfig, SendContext)> {
         let cfg = self.config().with_context(|| {
             format!(
@@ -403,18 +407,24 @@ impl MsTeamsChannel {
                 self.alias, self.alias
             )
         })?;
-        let (base_id, _) = activity::split_conversation_id(recipient);
-        let reference = self.conversations.get(base_id).with_context(|| {
-            format!(
-                "no conversation reference for '{base_id}': references are in-memory only, \
-                 so the peer must message the bot (again) after a daemon restart before \
-                 proactive sends can reach them"
-            )
-        })?;
+        let (recipient_id, _) = activity::split_conversation_id(recipient);
+        let reference = self
+            .conversations
+            .get(recipient_id)
+            .or_else(|| self.conversations.personal_for_peer(recipient_id))
+            .with_context(|| {
+                format!(
+                    "no conversation reference for '{recipient_id}' on Microsoft Teams channel \
+                     '{}': a peer id resolves only to that peer's personal chat with the bot, so \
+                     the peer must message the bot directly first. References are in-memory \
+                     only, so this is needed again after a daemon restart",
+                    self.alias
+                )
+            })?;
         let provider = self.connector_provider(&cfg.tenant_id).await;
         let token = provider.token(&cfg.app_id, &cfg.app_password).await?;
         let client = self.http_client(cfg.proxy_url.as_deref());
-        let base_id = base_id.to_string();
+        let base_id = reference.conversation_id.clone();
         Ok((
             cfg,
             SendContext {
@@ -876,6 +886,17 @@ async fn process_activity(
             "dropping Teams message from sender outside peer allowlist"
         );
         return StatusCode::OK;
+    }
+
+    // An admitted sender in a personal chat: either of their ids now resolves
+    // to this conversation for peer-addressed sends. Group chats and team
+    // channels are never recorded, so they cannot stand in for a private
+    // destination.
+    if personal && let Some(conversation) = &activity.conversation {
+        let (base_id, _) = activity::split_conversation_id(&conversation.id);
+        for identity in &identities {
+            state.conversations.record_personal_peer(identity, base_id);
+        }
     }
 
     // Strip only the bot's own @mention; other mentioned users' names are
@@ -1533,6 +1554,109 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[tokio::test]
+    async fn an_admitted_personal_sender_resolves_to_their_personal_chat_by_either_id() {
+        let auth_server = MockServer::start().await;
+        mock_jwks(&auth_server).await;
+        let ch = channel_with(test_config(), vec!["*".to_string()], &auth_server);
+        let (url, mut rx) = spawn_listener(&ch).await;
+
+        let token = mint_service_token();
+        assert_eq!(
+            post_activity(&url, &token, &personal_activity("hi")).await,
+            200
+        );
+        assert!(rx.recv().await.is_some());
+        for peer_id in ["00000000-0000-0000-0000-00000000FEED", "29:User-X"] {
+            assert_eq!(
+                ch.conversations
+                    .personal_for_peer(peer_id)
+                    .map(|reference| reference.conversation_id)
+                    .as_deref(),
+                Some("a:1conv"),
+                "{peer_id} must resolve to the sender's personal chat"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_conversations_never_become_a_peers_private_destination() {
+        let auth_server = MockServer::start().await;
+        mock_jwks(&auth_server).await;
+        let ch = channel_with(test_config(), vec!["*".to_string()], &auth_server);
+        let (url, mut rx) = spawn_listener(&ch).await;
+        let token = mint_service_token();
+
+        // Shared conversations alone resolve nothing ...
+        let mut group = personal_activity("<at>ZeroClaw</at> hi");
+        group["id"] = serde_json::json!("1712346");
+        group["conversation"] =
+            serde_json::json!({ "id": "19:group@thread.v2", "conversationType": "groupChat" });
+        group["entities"] = serde_json::json!([
+            { "type": "mention", "mentioned": { "id": "28:bot", "name": "ZeroClaw" } }
+        ]);
+        assert_eq!(post_activity(&url, &token, &group).await, 200);
+        assert!(rx.recv().await.is_some());
+        assert_eq!(
+            post_activity(
+                &url,
+                &token,
+                &channel_activity("<at>ZeroClaw</at> hi", true)
+            )
+            .await,
+            200
+        );
+        assert!(rx.recv().await.is_some());
+
+        assert!(ch.conversations.personal_for_peer("29:user-x").is_none());
+        assert!(
+            ch.conversations
+                .personal_for_peer("00000000-0000-0000-0000-00000000feed")
+                .is_none()
+        );
+
+        // ... and once the peer has a personal chat, later group or channel
+        // messages do not displace it.
+        assert_eq!(
+            post_activity(&url, &token, &personal_activity("hi")).await,
+            200
+        );
+        assert!(rx.recv().await.is_some());
+        group["id"] = serde_json::json!("1712347");
+        assert_eq!(post_activity(&url, &token, &group).await, 200);
+        assert!(rx.recv().await.is_some());
+        for peer_id in ["29:user-x", "00000000-0000-0000-0000-00000000feed"] {
+            assert_eq!(
+                ch.conversations
+                    .personal_for_peer(peer_id)
+                    .map(|reference| reference.conversation_id)
+                    .as_deref(),
+                Some("a:1conv"),
+                "a later group message must not displace {peer_id}'s personal chat"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_personal_sender_is_not_resolvable_as_a_peer() {
+        let auth_server = MockServer::start().await;
+        mock_jwks(&auth_server).await;
+        let ch = channel_with(
+            test_config(),
+            vec!["29:someone-else".to_string()],
+            &auth_server,
+        );
+        let (url, mut rx) = spawn_listener(&ch).await;
+
+        let token = mint_service_token();
+        assert_eq!(
+            post_activity(&url, &token, &personal_activity("hi")).await,
+            200
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(ch.conversations.personal_for_peer("29:user-x").is_none());
+    }
+
     fn channel_activity(text: &str, mention_bot: bool) -> serde_json::Value {
         let entities = if mention_bot {
             serde_json::json!([{ "type": "mention", "mentioned": { "id": "28:bot", "name": "ZeroClaw" } }])
@@ -1954,6 +2078,61 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no conversation reference"));
+    }
+
+    #[tokio::test]
+    async fn a_send_to_a_peer_id_posts_to_their_personal_chat() {
+        let connector = MockServer::start().await;
+        mock_token_endpoint(&connector).await;
+        Mock::given(method("POST"))
+            .and(path("/teams/v3/conversations/a:1conv/activities"))
+            .and(body_partial_json(
+                serde_json::json!({ "type": "message", "text": "hello" }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(2)
+            .mount(&connector)
+            .await;
+
+        let ch = connected_channel(test_config(), &connector);
+        ch.conversations.record(ConversationReference {
+            service_url: format!("{}/teams/", connector.uri()),
+            conversation_id: "a:1conv".to_string(),
+            conversation_type: Some("personal".to_string()),
+        });
+        ch.conversations
+            .record_personal_peer("00000000-0000-0000-0000-00000000feed", "a:1conv");
+        ch.conversations
+            .record_personal_peer("29:user-x", "a:1conv");
+
+        for peer_id in ["00000000-0000-0000-0000-00000000feed", "29:user-x"] {
+            ch.send(&SendMessage::new("hello", peer_id)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_to_a_peer_without_a_personal_chat_fails_clearly() {
+        let ch = MsTeamsChannel::new(
+            "default",
+            Arc::new(|| Some(test_config())),
+            Arc::new(Vec::new),
+        );
+        ch.conversations.record(ConversationReference {
+            service_url: "https://smba.trafficmanager.net/teams/".to_string(),
+            conversation_id: "19:group@thread.v2".to_string(),
+            conversation_type: Some("groupChat".to_string()),
+        });
+
+        let err = ch
+            .send(&SendMessage::new("hello", "29:user-x"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no conversation reference for '29:user-x'"),
+            "{err}"
+        );
+        assert!(err.contains("message the bot directly first"), "{err}");
     }
 
     async fn mock_token_endpoint(server: &MockServer) {
