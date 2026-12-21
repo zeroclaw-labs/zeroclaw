@@ -600,6 +600,18 @@ pub struct EmailConfig {
     /// `smtp.office365.com`). Takes precedence over `smtp_tls`.
     #[serde(default)]
     pub smtp_starttls: bool,
+    /// Absolute path to a PEM-encoded CA certificate or bundle to trust in
+    /// addition to the bundled web PKI roots, for IMAP and for SMTP over TLS
+    /// (a mail server signed by a private CA). Shell expansion (e.g. `~`) is
+    /// not performed.
+    ///
+    /// Certificate and hostname verification remain enabled. The path must
+    /// name a regular file no larger than 1 MiB; a missing, unreadable,
+    /// empty, oversized, non-regular, or invalid file fails the connection
+    /// rather than falling back to the default roots. Plain-text SMTP
+    /// (`smtp_tls = false` and `smtp_starttls = false`) does not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_cert_path: Option<String>,
     #[serde(default)]
     pub smtp_username: Option<String>,
     #[secret]
@@ -679,6 +691,7 @@ impl Default for EmailConfig {
             smtp_port: default_smtp_port(),
             smtp_tls: true,
             smtp_starttls: false,
+            tls_ca_cert_path: None,
             smtp_username: None,
             smtp_password: None,
             username: String::new(),
