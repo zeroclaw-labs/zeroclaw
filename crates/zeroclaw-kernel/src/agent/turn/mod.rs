@@ -1171,7 +1171,7 @@ fn record_tool_context_collapse(
 
 fn record_reported_budget_trim(
     reported_input_tokens: usize,
-    projected_input_tokens: usize,
+    projected_input_tokens: u64,
     context_token_budget: usize,
     dropped_messages: usize,
     kept_turns: usize,
@@ -1502,7 +1502,7 @@ async fn enforce_reported_budget<'policy>(
         result.kept_turns = crate::agent::history_trim::count_turns(&trimmed).saturating_sub(1);
         record_reported_budget_trim(
             reported_input_tokens,
-            projected_pre_trim,
+            projected_pre_trim as u64,
             decision_budget,
             result.dropped_messages,
             result.kept_turns,
