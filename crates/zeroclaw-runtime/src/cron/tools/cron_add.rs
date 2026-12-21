@@ -1329,6 +1329,8 @@ mod tests {
         assert!(channel.is_match("email"));
         assert!(channel.is_match("xmpp"));
         assert!(channel.is_match("xmpp.work"));
+        assert!(channel.is_match("zulip"));
+        assert!(channel.is_match("zulip.work"));
         assert!(!channel.is_match("xmpp."));
         assert!(!channel.is_match("xmpp.work.extra"));
 
