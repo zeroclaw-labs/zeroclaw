@@ -87,7 +87,9 @@ async fn token_response_body_is_capped() -> Result<()> {
         if route == "/under" {
             assert_eq!(result?.header, "Bearer synthetic-token");
         } else {
-            let error = result.expect_err("a body past the cap is not a token response");
+            let error = result
+                .err()
+                .expect("a body past the cap is not a token response");
             assert!(error.to_string().contains("Invalid Azure"), "{error:#}");
         }
     }
