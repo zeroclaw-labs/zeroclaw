@@ -3851,13 +3851,22 @@ mod streaming_fallback_tests {
         final_usage: bool,
         recover: bool,
     ) -> Vec<zeroclaw_providers::dispatch::AccountedAttempt> {
+        check_goal_native_output_limit_with_suffix(final_usage, recover, "", final_usage).await
+    }
+
+    async fn check_goal_native_output_limit_with_suffix(
+        final_usage: bool,
+        recover: bool,
+        suffix: &str,
+        expected_complete: bool,
+    ) -> Vec<zeroclaw_providers::dispatch::AccountedAttempt> {
         let cap = if final_usage {
             LIMIT_TAIL
         } else {
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n"
         };
         let (primary, calls, server) = native_limit_provider_from_sse(
-            [LIMIT_OPEN, cap, LIMIT_CLOSE].concat(),
+            [LIMIT_OPEN, cap, suffix, LIMIT_CLOSE].concat(),
             LimitFixtureReply::Success,
         )
         .await;
@@ -3904,7 +3913,7 @@ mod streaming_fallback_tests {
         assert_eq!(settled.len(), 1);
         assert_eq!(
             settled[0].accounting_state,
-            if final_usage {
+            if expected_complete {
                 GoalAccountingState::Complete
             } else {
                 GoalAccountingState::OutcomeUnknown
@@ -3936,11 +3945,23 @@ mod streaming_fallback_tests {
         use std::collections::HashMap;
         use zeroclaw_goal::{accounting::GoalOperationAccountingFactory, task::GoalTaskRegistry};
 
-        for (final_usage, expected_tokens, expected_state) in [
-            (true, 30, GoalAccountingState::Complete),
-            (false, 28, GoalAccountingState::OutcomeUnknown),
+        for (final_usage, suffix, expected_tokens, expected_state) in [
+            (true, "", 30, GoalAccountingState::Complete),
+            (false, "", 28, GoalAccountingState::OutcomeUnknown),
+            (
+                true,
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":\"4\"}}\n\n",
+                30,
+                GoalAccountingState::OutcomeUnknown,
+            ),
         ] {
-            let attempts = check_goal_native_output_limit(final_usage, true).await;
+            let attempts = check_goal_native_output_limit_with_suffix(
+                final_usage,
+                true,
+                suffix,
+                expected_state == GoalAccountingState::Complete,
+            )
+            .await;
             let (store, _fixture_factory, tracker, scope, _dir) =
                 crate::goal_accounting::tests::fixture().await;
             let pricing = Arc::new(HashMap::from([(
@@ -3982,7 +4003,7 @@ mod streaming_fallback_tests {
             let next = accountant
                 .admit(GoalOperationRequest::new("primary", "requested-model"))
                 .await;
-            if final_usage {
+            if expected_state == GoalAccountingState::Complete {
                 next.unwrap();
                 accountant.release_unstarted().await.unwrap();
             } else {

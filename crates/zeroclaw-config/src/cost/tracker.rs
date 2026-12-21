@@ -1519,12 +1519,28 @@ impl CostStorage {
     where
         F: FnMut(CostRecord) -> Result<()>,
     {
-        if !self.path.exists() {
-            return Ok(());
-        }
-
-        let file = File::open(&self.path)
-            .with_context(|| format!("Failed to read cost storage from {}", self.path.display()))?;
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&self.path) {
+                    Err(metadata_error)
+                        if metadata_error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(error).with_context(|| {
+                            format!("Failed to read cost storage from {}", self.path.display())
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to read cost storage from {}", self.path.display())
+                });
+            }
+        };
         for (line_number, line) in BufReader::new(file).lines().enumerate() {
             let raw_line = line.with_context(|| {
                 format!(
@@ -1827,7 +1843,7 @@ impl CostStorage {
                 .context("task usage total overflow while aggregating ledger records")?;
             cost_usd += record.usage.cost_usd;
             anyhow::ensure!(cost_usd.is_finite(), "task usage cost total is not finite");
-            if !record.usage.pricing_available {
+            if !record.usage.pricing_available || record.usage.unpriced_tokens > 0 {
                 pricing_available = false;
             }
             Ok(())
@@ -2238,6 +2254,117 @@ mod tests {
                 .get_strict_usage_totals_for_task_with_pricing("goal-a")
                 .is_err(),
             "Goal admission must fail closed rather than treating malformed JSONL as no usage"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_task_usage_totals_reject_inaccessible_ledger() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        tracker
+            .record_usage_with_task_attribution(
+                TokenUsage::new("test/model", 2, 1, 0, 1.0, 1.0, 0.0),
+                Some("agent-a"),
+                Some("goal-a"),
+            )
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(path.file_name().unwrap(), &path).unwrap();
+
+        assert!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                .is_err(),
+            "an unreadable ledger must not be treated as an empty ledger"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_task_usage_totals_reject_dangling_ledger_link() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("missing-ledger", &path).unwrap();
+        assert!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn strict_task_usage_totals_mark_unpriced_tokens_without_flag_as_incomplete() {
+        let tmp = TempDir::new().unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut usage = TokenUsage::new("test/model", 2, 1, 0, 0.0, 0.0, 0.0);
+        usage.unpriced_tokens = 3;
+        let record = CostRecord::with_attribution(
+            "session-a",
+            Some("agent-a".into()),
+            Some("goal-a".into()),
+            usage,
+        );
+        let row = serde_json::to_value(record).unwrap();
+        for omit_flag in [false, true] {
+            let mut row = row.clone();
+            if omit_flag {
+                row["usage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("pricing_available");
+            }
+            fs::write(&path, format!("{row}\n")).unwrap();
+            let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                    .unwrap(),
+                (3, 0.0, false),
+                "explicit unpriced tokens must override the compatibility pricing flag"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_task_usage_totals_accept_a_pristine_absent_ledger() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                .unwrap(),
+            (0, 0.0, true)
+        );
+    }
+
+    #[test]
+    fn strict_task_usage_totals_preserve_legacy_pricing_defaults() {
+        let tmp = TempDir::new().unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let record = CostRecord::with_attribution(
+            "session-a",
+            Some("agent-a".into()),
+            Some("goal-a".into()),
+            TokenUsage::new("test/model", 2, 1, 0, 0.0, 0.0, 0.0),
+        );
+        let mut row = serde_json::to_value(record).unwrap();
+        let usage = row["usage"].as_object_mut().unwrap();
+        usage.remove("unpriced_tokens");
+        usage.remove("pricing_available");
+        fs::write(&path, format!("{row}\n")).unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                .unwrap(),
+            (3, 0.0, true)
         );
     }
 

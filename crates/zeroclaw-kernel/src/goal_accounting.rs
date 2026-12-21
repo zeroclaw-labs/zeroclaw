@@ -2904,6 +2904,78 @@ pub(crate) mod tests {
         assert_eq!(goal.pending_call_epoch, Some(scope.execution_epoch()));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inaccessible_ledger_does_not_admit_another_goal_operation() {
+        let (store, factory, _tracker, scope, directory) = fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".to_owned(),
+                    model: "model".to_owned(),
+                    usage: usage(2, 1),
+                    priceable: true,
+                }],
+            })
+            .await
+            .unwrap();
+        let ledger = directory.path().join("state/costs.jsonl");
+        std::fs::remove_file(&ledger).unwrap();
+        std::os::unix::fs::symlink(ledger.file_name().unwrap(), &ledger).unwrap();
+
+        assert!(
+            accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
+                .await
+                .is_err()
+        );
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn unpriced_ledger_tokens_do_not_admit_cost_budgeted_goal_work() {
+        let (store, factory, _tracker, scope, directory) = fixture().await;
+        assert_eq!(
+            store
+                .update_session_goal_limits(scope.task_id(), scope.session_id(), 1, None, Some(1.0))
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let mut usage = CostTokenUsage::new("model", 2, 1, 0, 0.0, 0.0, 0.0);
+        usage.unpriced_tokens = 3;
+        let record = zeroclaw_config::cost::types::CostRecord::with_attribution(
+            "session-a",
+            Some("main".into()),
+            Some(scope.task_id().into()),
+            usage,
+        );
+        let mut row = serde_json::to_value(record).unwrap();
+        row["usage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pricing_available");
+        let ledger = directory.path().join("state/costs.jsonl");
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        std::fs::write(&ledger, format!("{row}\n")).unwrap();
+
+        let error = factory
+            .for_scope(scope.clone())
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("pricing"));
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+    }
+
     #[tokio::test]
     async fn unstarted_operation_release_clears_pending_without_usage() {
         let (store, factory, _tracker, scope, directory) = fixture().await;

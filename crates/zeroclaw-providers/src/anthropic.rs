@@ -762,8 +762,24 @@ struct AnthropicUsage {
 impl AnthropicUsage {
     // A delta supplies snapshots, not increments. Missing fields do not
     // erase snapshots from the opening event or an earlier delta.
-    fn observe_sse(&mut self, usage: Option<&serde_json::Value>) {
-        let Some(usage) = usage else { return };
+    // Return whether a supplied snapshot is malformed. Omitted fields retain
+    // their earlier values, but a present invalid counter must never make those
+    // older values appear to be a trustworthy final snapshot.
+    fn observe_sse(&mut self, usage: Option<&serde_json::Value>) -> bool {
+        let Some(usage) = usage else { return false };
+        let malformed = !usage.is_object()
+            || [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ]
+            .iter()
+            .any(|name| {
+                usage
+                    .get(name)
+                    .is_some_and(|value| value.as_u64().is_none())
+            });
         let observed = |name| usage.get(name).and_then(serde_json::Value::as_u64);
         self.input_tokens = observed("input_tokens").or(self.input_tokens);
         self.output_tokens = observed("output_tokens").or(self.output_tokens);
@@ -771,6 +787,7 @@ impl AnthropicUsage {
             observed("cache_read_input_tokens").or(self.cache_read_input_tokens);
         self.cache_creation_input_tokens =
             observed("cache_creation_input_tokens").or(self.cache_creation_input_tokens);
+        malformed
     }
 }
 
@@ -3474,7 +3491,7 @@ impl AnthropicModelProvider {
                         .and_then(|m| m.as_str())
                         .unwrap_or("unknown");
                     let usage = event.get("message").and_then(|m| m.get("usage"));
-                    incomplete_usage.observe_sse(usage);
+                    usage_untrusted |= incomplete_usage.observe_sse(usage);
                     let observed_input = usage
                         .and_then(|u| u.get("input_tokens"))
                         .and_then(|t| t.as_u64());
@@ -3660,7 +3677,7 @@ impl AnthropicModelProvider {
                     }
                 }
                 "message_delta" => {
-                    incomplete_usage.observe_sse(event.get("usage"));
+                    usage_untrusted |= incomplete_usage.observe_sse(event.get("usage"));
                     let delta_output = event
                         .pointer("/usage/output_tokens")
                         .and_then(serde_json::Value::as_u64)
@@ -12262,6 +12279,65 @@ data: {\"type\":\"message_stop\"}\n\n";
                 false,
                 false,
                 Some((true, 12, 3)),
+            ),
+            (
+                "malformed final input",
+                format!(
+                    "{open}{}{stop}",
+                    frame(delta(
+                        "max_tokens",
+                        Some(json!({"input_tokens":"20","output_tokens":3}))
+                    ))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "malformed final cache count",
+                format!(
+                    "{open}{}{stop}",
+                    frame(delta(
+                        "max_tokens",
+                        Some(json!({"cache_read_input_tokens":-1,"output_tokens":3}))
+                    ))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "fractional cache creation count",
+                format!(
+                    "{open}{}{stop}",
+                    frame(delta(
+                        "max_tokens",
+                        Some(json!({"cache_creation_input_tokens":1.5,"output_tokens":3}))
+                    ))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "malformed usage object after cap",
+                format!(
+                    "{open}{limit}{}{stop}",
+                    frame(delta("max_tokens", Some(json!("invalid"))))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "malformed later delta",
+                format!(
+                    "{open}{limit}{}{stop}",
+                    frame(delta("max_tokens", Some(json!({"input_tokens":null}))))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
             ),
             (
                 "cached",
