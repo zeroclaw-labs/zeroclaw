@@ -15219,6 +15219,10 @@ fn estop_standalone_command(command: &Commands) -> Option<&'static str> {
             | ChannelCommands::BindTelegram { .. }
             // An operator's one-off message; it does not start the agent loop.
             | ChannelCommands::Send { .. } => None,
+            // Offline administration of the XMPP inbox store, with the
+            // daemon stopped; it runs no agent turn, tool or process.
+            #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+            ChannelCommands::XmppInbox { .. } => None,
         },
         // Runs a skill's `TEST.sh` with `sh -c` in this process: code the skill
         // author wrote, started outside the daemon that owns the stop.
