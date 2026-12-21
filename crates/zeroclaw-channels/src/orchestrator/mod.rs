@@ -27175,11 +27175,6 @@ temperature = 0.3
         tokio::fs::create_dir(&config_dir).await.unwrap();
 
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path("/v1/messages"))
-            .respond_with(wiremock::ResponseTemplate::new(200))
-            .mount(&server)
-            .await;
         tokio::fs::write(
             config_dir.join("config.toml"),
             format!(
