@@ -23,11 +23,11 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::channel::ChannelApprovalResponse;
-use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass, TurnOrigin};
 use zeroclaw_channels::orchestrator::consolidation::build_consolidation_model as ws_consolidation_model;
 #[cfg(test)]
 use zeroclaw_providers::turn_accounting::resolve_done_context_limits;
@@ -61,6 +61,93 @@ const ASK_USER_CAPABILITY: &str = "ask_user";
 /// or, worse, tools route to an arbitrary seeded channel.
 const WS_CHANNEL_KEY: &str = "wss";
 
+/// Scope the durable-session capability and its best-effort prompt-budget
+/// snapshot around one WebSocket primary turn. Keeping this together prevents
+/// the WebSocket transport from silently diverging from RPC/channel admission.
+async fn scope_websocket_session_prompt_context<T>(
+    session_prompt_tools_allowed: bool,
+    session_backend: Option<Arc<dyn zeroclaw_infra::session_backend::SessionBackend>>,
+    session_prompt_budget: Option<zeroclaw_infra::session_backend::SessionPromptBudget>,
+    session_prompt_owner: Option<zeroclaw_infra::session_backend::SessionPromptOwner>,
+    session_key: Option<String>,
+    future: impl Future<Output = T>,
+) -> T {
+    use zeroclaw_infra::session_backend::SessionPromptTurn;
+    let context = session_backend.map(|backend| SessionPromptTurn {
+        backend,
+        owner: session_prompt_owner,
+        budget: session_prompt_budget,
+    });
+    SessionPromptTurn::scope(
+        session_prompt_tools_allowed,
+        context,
+        zeroclaw_runtime::agent::loop_::scope_session_key(session_key, future),
+    )
+    .await
+}
+
+/// Derive WebSocket admission evidence under the same capability scope the
+/// primary turn later uses to advertise and execute session-prompt tools.
+fn websocket_session_prompt_budget<T, E>(
+    session_prompt_tools_allowed: bool,
+    derive: impl FnOnce() -> Result<T, E>,
+) -> Result<Option<T>, E> {
+    if session_prompt_tools_allowed {
+        zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+            .sync_scope(true, derive)
+            .map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Registration owned by one admitted WebSocket turn.
+///
+/// The gateway token registry is the canonical cancellation authority. Create
+/// this immediately after the queue admission's generation check, before any
+/// fallible setup or provider work. A REST DELETE can then cancel the exact
+/// admitted turn instead of waiting behind it and missing the token.
+struct GatewayCancelTokenRegistration<'a> {
+    state: &'a AppState,
+    cancel_key: String,
+    token: Arc<tokio_util::sync::CancellationToken>,
+}
+
+impl<'a> GatewayCancelTokenRegistration<'a> {
+    fn register(
+        state: &'a AppState,
+        session_key: &str,
+        session_id: &str,
+        session_generation: u64,
+    ) -> Self {
+        debug_assert_eq!(gateway_cancel_key(session_id), session_key);
+        let cancel_key = gateway_cancel_key(session_id);
+        let token = Arc::new(tokio_util::sync::CancellationToken::new());
+        register_cancel_token(
+            &state.cancel_tokens,
+            &cancel_key,
+            session_key,
+            session_generation,
+            Arc::clone(&token),
+        );
+        Self {
+            state,
+            cancel_key,
+            token,
+        }
+    }
+
+    fn token(&self) -> tokio_util::sync::CancellationToken {
+        self.token.as_ref().clone()
+    }
+}
+
+impl Drop for GatewayCancelTokenRegistration<'_> {
+    fn drop(&mut self) {
+        remove_cancel_token_if_current(&self.state.cancel_tokens, &self.cancel_key, &self.token);
+    }
+}
+
 /// Write the latest effective context trim into a WebSocket done frame.
 pub(crate) fn add_trim_to_done(display: &ContextDisplay, done: &mut serde_json::Value) {
     if let Some((input, source)) = display.trimmed_input() {
@@ -82,6 +169,7 @@ pub(crate) fn approval_request_frame(
     arguments_summary: &str,
     arguments: Option<serde_json::Value>,
     timeout_secs: u64,
+    allow_always: bool,
 ) -> serde_json::Value {
     let mut frame = serde_json::json!({
         "type": "approval_request",
@@ -89,6 +177,7 @@ pub(crate) fn approval_request_frame(
         "tool": tool_name,
         "arguments_summary": arguments_summary,
         "timeout_secs": timeout_secs,
+        "allow_always": allow_always,
     });
     if let (Some(arguments), Some(map)) = (arguments, frame.as_object_mut()) {
         map.insert("arguments".to_string(), arguments);
@@ -97,15 +186,7 @@ pub(crate) fn approval_request_frame(
 }
 
 fn gateway_steering_input(content: String) -> SteeringInput {
-    SteeringInput::new(content).with_ingress(IngressContext {
-        message_id: None,
-        source_class: SourceClass::External,
-        sender: None,
-        transport: Transport::Gateway,
-        trust: TrustClass::Untrusted,
-        origin: TurnOrigin::Interactive,
-        internal_principal: None,
-    })
+    SteeringInput::new(content).with_ingress(crate::external_gateway_ingress())
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +228,12 @@ pub struct WsQuery {
     pub cwd: Option<String>,
     #[serde(default, alias = "workspaceDir", alias = "workspace_dir")]
     pub workspace_dir: Option<String>,
+    /// `false` keeps this connection's turns out of memory consolidation, for
+    /// clients such as test harnesses and measurement jobs whose turns are
+    /// not the user's. Absent means the `memory.auto_save` setting decides.
+    /// Explicit memory tool calls are not affected.
+    #[serde(default)]
+    pub consolidate_memory: Option<bool>,
 }
 
 fn extract_ws_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
@@ -303,6 +390,7 @@ pub async fn handle_ws_chat(
     let session_id = params.session_id;
     let session_name = params.name;
     let session_cwd = params.cwd.or(params.workspace_dir);
+    let consolidate_memory = params.consolidate_memory.unwrap_or(true);
     if let Some(watch) = &session_watch {
         ::zeroclaw_log::record!(
             INFO,
@@ -327,6 +415,7 @@ pub async fn handle_ws_chat(
             session_id,
             session_name,
             session_cwd,
+            consolidate_memory,
             caller,
         )
     })
@@ -660,6 +749,7 @@ async fn handle_socket(
     session_id: Option<String>,
     session_name: Option<String>,
     session_cwd: Option<String>,
+    consolidate_memory: bool,
     caller: SocketCaller,
 ) {
     let SocketCaller {
@@ -678,6 +768,15 @@ async fn handle_socket(
     // existing persisted histories and metadata rows stay resumable across
     // reconnects.
     let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+    // Keep the generation tombstone until this socket exits. A WebSocket
+    // carries its observed generation across idle periods, so reclaiming that
+    // value while it remains connected would let it mistake a later ID reuse
+    // for its original session.
+    let _session_lifecycle_lease = state.session_queue.retain(&session_key).await;
+    // DELETE advances this queue-owned value while holding the same queue.
+    // This connection can therefore never write into a successor that reuses
+    // its caller-selected session ID.
+    let session_generation = state.session_queue.lifecycle_generation(&session_key).await;
     // Match the sanitized form persisted by memory backend migrations.
     let mut memory_session_id = zeroclaw_api::session_keys::sanitize_session_key(&session_id);
 
@@ -685,20 +784,32 @@ async fn handle_socket(
     // construction is deferred until after the optional `connect` frame so the
     // client can provide a per-session cwd for the security sandbox root.
     let config = state.config.read().clone();
-    let ws_memory = match resolve_ws_memory_handle(&config, &agent_alias).await {
-        Ok(memory) => memory,
-        Err(e) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "agent": &agent_alias,
-                        "error": format!("{e:#}"),
-                    })),
-                "WS per-agent memory resolution failed; consolidation disabled for connection"
-            );
-            None
+    // The handle is used only to consolidate turns, so a connection that
+    // opted out never resolves it.
+    let ws_memory = if !consolidate_memory {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"agent": &agent_alias})),
+            "WS connection opted out of memory consolidation"
+        );
+        None
+    } else {
+        match resolve_ws_memory_handle(&config, &agent_alias).await {
+            Ok(memory) => memory,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "agent": &agent_alias,
+                            "error": format!("{e:#}"),
+                        })),
+                    "WS per-agent memory resolution failed; consolidation disabled for connection"
+                );
+                None
+            }
         }
     };
     let mut resumed = false;
@@ -854,6 +965,39 @@ async fn handle_socket(
     let turn_generation = state.agent_lifecycle.alias_generation(&agent_alias);
     let config = state.config.read().clone();
     if let Some(ref backend) = state.session_backend {
+        // Construction is delayed until the first client frame. Deletion may
+        // have committed while this socket was idle; attribution setters can
+        // create metadata, so they need the same fence as transcript writers.
+        // This wait can also outlast dashboard approval authority, before
+        // the socket reaches the ordinary turn-admission loop.
+        let acquired = match acquire_turn_permit(&state, &session_key, &mut session_watch).await {
+            Ok(acquired) => acquired,
+            Err(code) => {
+                close_with(&mut sender, &mut receiver, code, "dashboard session ended").await;
+                return;
+            }
+        };
+        let _session_guard = match acquired {
+            Ok(guard) => guard,
+            Err(error) => {
+                let err = serde_json::json!({
+                    "type": "error",
+                    "message": error.to_string(),
+                    "code": session_queue_ws_error_code(&error)
+                });
+                let _ = sender.send(Message::Text(err.to_string().into())).await;
+                return;
+            }
+        };
+        if state.session_queue.lifecycle_generation(&session_key).await != session_generation {
+            let err = serde_json::json!({
+                "type": "error",
+                "message": "Session not found",
+                "code": "SESSION_NOT_FOUND"
+            });
+            let _ = sender.send(Message::Text(err.to_string().into())).await;
+            return;
+        }
         if let Some(ref name) = session_name
             && !name.is_empty()
         {
@@ -938,12 +1082,14 @@ async fn handle_socket(
     // How much of the persisted transcript this connection's history reflects.
     // Read the generation before seeding so a write landing in between shows
     // up as a changed generation on the next turn, which is the safe direction.
-    let connect_generation = state.session_queue.generation(&session_key);
+    let connect_generation = state.session_queue.transcript_generation(&session_key);
+    let session_prompts_enabled = state.config.read().channels.session_prompts_enabled;
     let restored = match restore_agent_history(
         state.session_backend.as_deref(),
         &mut agent,
         &session_key,
         &stored_messages,
+        session_prompts_enabled,
     ) {
         Ok(restored) => restored,
         Err(()) => {
@@ -1016,7 +1162,10 @@ async fn handle_socket(
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
             if parsed["type"].as_str() == Some("message") {
                 if let Some(content) = first_chat_message_content(text) {
-                    if !live_agent_takes_turns(&state, &agent_alias) {
+                    let trim_context = chat_message_trim_context(&parsed);
+                    if let Err(frame) = &trim_context {
+                        let _ = sender.send(Message::Text(frame.to_string().into())).await;
+                    } else if !live_agent_takes_turns(&state, &agent_alias) {
                         let _ = sender
                             .send(Message::Text(
                                 agent_not_dispatchable_frame(&agent_alias)
@@ -1068,6 +1217,17 @@ async fn handle_socket(
                                     return;
                                 }
                             };
+                            if state.session_queue.lifecycle_generation(&session_key).await
+                                != session_generation
+                            {
+                                let err = serde_json::json!({
+                                    "type": "error",
+                                    "message": "Session not found",
+                                    "code": "SESSION_NOT_FOUND"
+                                });
+                                let _ = sender.send(Message::Text(err.to_string().into())).await;
+                                return;
+                            }
                             // The wait for the permit is unbounded, so the agent
                             // can be disabled while this prompt is parked. Judge
                             // it again now, with nothing awaited in between.
@@ -1081,6 +1241,12 @@ async fn handle_socket(
                                     .await;
                                 return;
                             }
+                            let cancellation = GatewayCancelTokenRegistration::register(
+                                &state,
+                                &session_key,
+                                &session_id,
+                                session_generation,
+                            );
                             let client_gone = process_chat_message(
                                 &state,
                                 &mut agent,
@@ -1095,8 +1261,10 @@ async fn handle_socket(
                                 &mut persisted_watermark,
                                 &mut title_settled,
                                 &content,
+                                trim_context.ok().flatten(),
                                 &session_key,
                                 &session_id,
+                                cancellation.token(),
                                 auth_subject.as_deref(),
                                 &mut session_watch,
                             )
@@ -1224,10 +1392,24 @@ async fn handle_socket(
                         let _ = sender.send(Message::Text(err.to_string().into())).await;
                         continue;
                     }
-                    if let Some(tx) = pending_approvals.lock().remove(request_id) {
-                        let _ = tx.send(decision.expect("checked above"));
-                    } else {
-                        ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"request_id": request_id})), "approval_response with no matching pending request");
+                    let resolution = crate::ws_approval::resolve_pending_approval(
+                        &pending_approvals,
+                        request_id,
+                        decision.expect("checked above"),
+                    );
+                    match resolution {
+                        crate::ws_approval::ApprovalResolution::RejectedPersistentAction => {
+                            let err = serde_json::json!({
+                                "type": "error",
+                                "message": "This approval accepts only the one-time approve action",
+                                "code": "APPROVAL_ACTION_UNAVAILABLE"
+                            });
+                            let _ = sender.send(Message::Text(err.to_string().into())).await;
+                        }
+                        crate::ws_approval::ApprovalResolution::Unknown => {
+                            ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"request_id": request_id})), "approval_response with no matching pending request");
+                        }
+                        crate::ws_approval::ApprovalResolution::Resolved => {}
                     }
                     continue;
                 }
@@ -1263,6 +1445,13 @@ async fn handle_socket(
                     let _ = sender.send(Message::Text(err.to_string().into())).await;
                     continue;
                 }
+                let trim_context = match chat_message_trim_context(&parsed) {
+                    Ok(trim_context) => trim_context,
+                    Err(frame) => {
+                        let _ = sender.send(Message::Text(frame.to_string().into())).await;
+                        continue;
+                    }
+                };
 
                 if !live_agent_takes_turns(&state, &agent_alias) {
                     let _ = sender
@@ -1307,6 +1496,22 @@ async fn handle_socket(
                         continue;
                     }
                 };
+                if state.session_queue.lifecycle_generation(&session_key).await != session_generation
+                {
+                    let err = serde_json::json!({
+                        "type": "error",
+                        "message": "Session not found",
+                        "code": "SESSION_NOT_FOUND"
+                    });
+                    let _ = sender.send(Message::Text(err.to_string().into())).await;
+                    continue;
+                }
+                let cancellation = GatewayCancelTokenRegistration::register(
+                    &state,
+                    &session_key,
+                    &session_id,
+                    session_generation,
+                );
 
                 // The wait for the permit is unbounded, so the agent can be
                 // disabled while this prompt is parked. Judge it again now,
@@ -1336,8 +1541,10 @@ async fn handle_socket(
                     &mut persisted_watermark,
                     &mut title_settled,
                     &content,
+                    trim_context,
                     &session_key,
                     &session_id,
+                    cancellation.token(),
                     auth_subject.as_deref(),
                     &mut session_watch,
                 )
@@ -1388,7 +1595,7 @@ async fn handle_socket(
                 // Forward the runtime-produced summary and redacted arguments as
                 // built by the approval channel; nothing is reconstructed here
                 // from the raw argument object.
-                let frame = event.frame();
+                let frame = event.frame(&pending_approvals);
                 match send_unless_lost(
                     &mut sender,
                     Message::Text(frame.to_string().into()),
@@ -1521,8 +1728,17 @@ fn replace_conversation_state_unless_deleted(
     session_key: &str,
     durable: &[zeroclaw_providers::ChatMessage],
     breadcrumb_present: bool,
+    session_prompts_enabled: bool,
 ) -> bool {
-    match backend.replace_conversation_state_if_exists(session_key, durable, breadcrumb_present) {
+    // The canonical in-memory history remains provider-visible, but durable
+    // transcripts always honor host-marked sensitivity, even after a live
+    // disable. Only unmarked invocation inference is feature-gated, preserving
+    // ordinary disabled-mode conversation without rebuilding provider history.
+    let redacted = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+        durable,
+        session_prompts_enabled,
+    );
+    match backend.replace_conversation_state_if_exists(session_key, &redacted, breadcrumb_present) {
         Ok(_) => true,
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -1550,6 +1766,7 @@ fn persist_agent_conversation_state(
     backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
     session_key: &str,
     agent: &zeroclaw_runtime::agent::Agent,
+    session_prompts_enabled: bool,
 ) -> bool {
     let durable = zeroclaw_providers::durable_chat_messages(agent.history());
     replace_conversation_state_unless_deleted(
@@ -1557,6 +1774,7 @@ fn persist_agent_conversation_state(
         session_key,
         &durable,
         agent.history_has_trim_breadcrumb(),
+        session_prompts_enabled,
     )
 }
 
@@ -1597,6 +1815,7 @@ fn restore_agent_history(
     agent: &mut zeroclaw_runtime::agent::Agent,
     session_key: &str,
     messages: &[zeroclaw_providers::ChatMessage],
+    session_prompts_enabled: bool,
 ) -> Result<RestoredHistory, ()> {
     if messages.is_empty() {
         return Ok(RestoredHistory {
@@ -1648,7 +1867,7 @@ fn restore_agent_history(
         && let Some(backend) = backend
         && backend.session_exists(session_key)
     {
-        if !persist_agent_conversation_state(backend, session_key, agent) {
+        if !persist_agent_conversation_state(backend, session_key, agent, session_prompts_enabled) {
             return Err(());
         }
         persisted = true;
@@ -1672,8 +1891,9 @@ fn refresh_history_if_advanced(
     agent: &mut zeroclaw_runtime::agent::Agent,
     session_key: &str,
     persisted_watermark: &mut PersistedWatermark,
+    session_prompts_enabled: bool,
 ) -> Result<Option<zeroclaw_api::agent::TurnEvent>, ()> {
-    let generation = queue.generation(session_key);
+    let generation = queue.transcript_generation(session_key);
     let persisted = backend.load(session_key);
     let current = PersistedWatermark {
         generation,
@@ -1696,7 +1916,13 @@ fn refresh_history_if_advanced(
         "session transcript moved since this connection synced; rebuilding execution history"
     );
     agent.clear_history();
-    let restored = restore_agent_history(Some(backend), agent, session_key, &persisted)?;
+    let restored = restore_agent_history(
+        Some(backend),
+        agent,
+        session_key,
+        &persisted,
+        session_prompts_enabled,
+    )?;
     *persisted_watermark = if restored.persisted {
         note_own_transcript_write(queue, session_key, agent)
     } else {
@@ -1878,6 +2104,36 @@ fn needs_onboarding_ws_error(
     }))
 }
 
+/// Largest `trim_context` a chat message may carry. It rides in the trim
+/// breadcrumb of every request after a trim, so it must stay small next to
+/// the context window it is meant to survive.
+const MAX_TRIM_CONTEXT_BYTES: usize = 16 * 1024;
+
+/// The optional `trim_context` of a chat message frame: text the client wants
+/// kept in front of the model when this turn trims history. Absent, null or
+/// blank is `Ok(None)`; a non-string or oversized value is the error frame
+/// to send instead of running the turn.
+fn chat_message_trim_context(
+    parsed: &serde_json::Value,
+) -> Result<Option<Arc<str>>, serde_json::Value> {
+    match parsed.get("trim_context") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) if text.len() <= MAX_TRIM_CONTEXT_BYTES => {
+            Ok((!text.trim().is_empty()).then(|| Arc::from(text.as_str())))
+        }
+        Some(serde_json::Value::String(_)) => Err(serde_json::json!({
+            "type": "error",
+            "message": format!("trim_context exceeds {MAX_TRIM_CONTEXT_BYTES} bytes"),
+            "code": "TRIM_CONTEXT_TOO_LARGE"
+        })),
+        Some(_) => Err(serde_json::json!({
+            "type": "error",
+            "message": "trim_context must be a string",
+            "code": "INVALID_TRIM_CONTEXT"
+        })),
+    }
+}
+
 pub(crate) fn first_chat_message_content(text: &str) -> Option<String> {
     let parsed = serde_json::from_str::<serde_json::Value>(text).ok()?;
     (parsed["type"].as_str() == Some("message"))
@@ -1924,6 +2180,45 @@ struct DoneFrameMeta<'a> {
     last_serving_model: Option<&'a str>,
 }
 
+/// Log the one record of what a turn's memory consolidation stored: the
+/// session, the turn (`trace_id`, the same id the `done` frame carries as
+/// `turn_id`), and the memory keys. Keys only, never memory content, so the
+/// record can sit in an INFO-level trace and link each row to its turn.
+fn record_consolidation(
+    session_key: &str,
+    turn_id: &str,
+    report: &zeroclaw_memory::consolidation::ConsolidationReport,
+    error: Option<anyhow::Error>,
+) {
+    let mut attrs = serde_json::json!({
+        "session_key": session_key,
+        "trace_id": turn_id,
+        "daily_key": report.daily_key,
+        "core_keys": report.core_keys,
+        "merged_keys": report.merged_keys,
+        "duplicates_skipped": report.duplicates_skipped,
+    });
+    match error {
+        None => ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                .with_attrs(attrs),
+            "WS memory consolidation stored"
+        ),
+        Some(e) => {
+            attrs["error"] = serde_json::Value::String(format!("{e}"));
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(attrs),
+                "WS memory consolidation failed"
+            );
+        }
+    }
+}
+
 /// Build the `done`-frame JSON.
 /// `provider` carries the full configured `<type>.<alias>` ref, matching the
 /// long-standing wire semantic; `provider_ref` carries the serving identity
@@ -1959,6 +2254,24 @@ fn build_done_frame_json(
         done["model_context_window"] = serde_json::Value::from(window);
     }
     done
+}
+
+/// Attribute pre-turn storage failures without holding a span across an await.
+fn record_session_prompt_load_failure(session_key: &str, error: &std::io::Error) {
+    let span = ::zeroclaw_log::info_span!(
+        target: "zeroclaw_log_internal_scope",
+        "zeroclaw_scope",
+        session_key = %session_key,
+        channel = WS_CHANNEL_KEY,
+    );
+    let _guard = span.entered();
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({"error": error.to_string()})),
+        "Failed to load persistent session prompts"
+    );
 }
 
 /// After a completed turn, ask for a generated title for an unnamed, untitled
@@ -2052,8 +2365,11 @@ async fn process_chat_message(
     // or found it named or titled already, so each socket asks at most once.
     title_settled: &mut bool,
     content: &str,
+    // Kept in the trim breadcrumb if this turn trims history.
+    trim_context: Option<Arc<str>>,
     session_key: &str,
     session_id: &str,
+    cancel_token: tokio_util::sync::CancellationToken,
     // Transport-authenticated approval subject (paired-token hash), threaded so a
     // mid-turn SOP approval frame carries the same identity as the top-level path.
     auth_subject: Option<&str>,
@@ -2069,12 +2385,14 @@ async fn process_chat_message(
     // history from a transcript that has since moved; rebuild from the
     // persisted transcript before running on the stale snapshot.
     if let Some(ref backend) = state.session_backend {
+        let session_prompts_enabled = state.config.read().channels.session_prompts_enabled;
         match refresh_history_if_advanced(
             backend.as_ref(),
             &state.session_queue,
             agent,
             session_key,
             persisted_watermark,
+            session_prompts_enabled,
         ) {
             Ok(trim_event) => {
                 if let Some(frame) = trim_event.and_then(history_trimmed_frame_for) {
@@ -2092,6 +2410,69 @@ async fn process_chat_message(
             }
         }
     }
+    let session_prompts_enabled = state.config.read().channels.session_prompts_enabled;
+    let mut session_prompt_owner = None;
+    let attachments = if session_prompts_enabled {
+        let Some(backend) = state.session_backend.as_ref() else {
+            let _ = sender
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": "error",
+                        "message": "Persistent session prompts are enabled but the chat session backend is unavailable.",
+                        "code": "SESSION_PROMPT_LOAD_FAILED",
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            return false;
+        };
+        let snapshot = zeroclaw_infra::session_prompts::admit_session_prompt_snapshot(
+            backend.as_ref(),
+            session_key,
+        );
+        match snapshot {
+            Ok(snapshot) => {
+                session_prompt_owner = Some(snapshot.owner);
+                snapshot.rendered
+            }
+            Err(error) => {
+                record_session_prompt_load_failure(session_key, &error);
+                let _ = sender
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "type": "error",
+                            "message": "Failed to load persistent session prompts; the turn was not started.",
+                            "code": "SESSION_PROMPT_LOAD_FAILED",
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+                return false;
+            }
+        }
+    } else {
+        String::new()
+    };
+    // Refresh once before the primary turn. Changes made by a prompt tool in
+    // this turn are deliberately picked up only by the next turn.
+    agent.set_session_prompt_attachments(attachments);
+
+    // Derive the best-effort admission snapshot before this function marks a
+    // turn running. Its caller already published the cancellation handle after
+    // queue admission; a construction error still leaves no started turn.
+    let session_prompt_tools_allowed = session_prompts_enabled && state.session_backend.is_some();
+    let session_prompt_budget =
+        match websocket_session_prompt_budget(session_prompt_tools_allowed, || {
+            agent.session_prompt_budget()
+        }) {
+            Ok(budget) => budget,
+            Err(error) => {
+                let _ = send_ws_turn_failure(sender, &error, None).await;
+                return false;
+            }
+        };
 
     let (turn_alias, turn_provider, turn_model) = agent.attribution_fields();
     let provider_label = turn_provider.clone();
@@ -2117,24 +2498,11 @@ async fn process_chat_message(
         "model": turn_model,
     }));
 
-    // Set session state to running
+    // Admission already registered the token so Stop cannot settle this turn as stale.
     let turn_id = uuid::Uuid::new_v4().to_string();
     if let Some(ref backend) = state.session_backend {
-        let _ = backend.set_session_state(session_key, "running", Some(&turn_id));
+        let _ = backend.record_session_state(session_key, "running", Some(&turn_id));
     }
-
-    // ── Cancellation token lifecycle ─────────────────────────────
-    // Create a token before the turn starts so the abort endpoint
-    // can cancel it. Remove it after the turn completes regardless
-    // of outcome (normal, error, or cancelled). Registration uses the
-    // process-local cancellation key shared with the webhook SSE transport,
-    // while persistence stays on the raw transcript key.
-    let cancel_token = Arc::new(tokio_util::sync::CancellationToken::new());
-    register_cancel_token(
-        &state.cancel_tokens,
-        &gateway_cancel_key(session_id),
-        Arc::clone(&cancel_token),
-    );
 
     // Channel for streaming turn events from the agent.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
@@ -2143,6 +2511,7 @@ async fn process_chat_message(
 
     let content_owned = content.to_string();
     let session_key_owned = session_key.to_string();
+    let canonical_session_backend = state.session_backend.clone();
     // The shared Agent turn boundary owns safeguard attribution and returns it
     // alongside the undecorated transcript. This transport only renders the
     // typed result as a standalone WS frame.
@@ -2157,20 +2526,27 @@ async fn process_chat_message(
             model = %turn_model,
             channel = WS_CHANNEL_KEY,
         );
-        zeroclaw_runtime::agent::loop_::scope_session_key(
+        scope_websocket_session_prompt_context(
+            session_prompt_tools_allowed,
+            canonical_session_backend,
+            session_prompt_budget,
+            session_prompt_owner,
             Some(session_key_owned.clone()),
-            zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
-                turn_usage.clone(),
-                zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                    cost_tracking_context.clone(),
-                    agent
-                        .turn_streamed_with_steering_state(
-                            &content_owned,
-                            event_tx,
-                            Some(cancel_token.as_ref().clone()),
-                            Some(&mut steering_rx),
-                        )
-                        .instrument(span),
+            zeroclaw_runtime::agent::history_trim::scope_breadcrumb_context(
+                trim_context,
+                zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+                    turn_usage.clone(),
+                    zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        cost_tracking_context.clone(),
+                        agent
+                            .turn_streamed_for_bridge(
+                                &content_owned,
+                                event_tx,
+                                Some(cancel_token.clone()),
+                                Some(&mut steering_rx),
+                            )
+                            .instrument(span),
+                    ),
                 ),
             ),
         )
@@ -2321,10 +2697,24 @@ async fn process_chat_message(
                                         if request_id.is_empty() || decision.is_none() {
                                             continue;
                                         }
-                                        if let Some(tx) = pending_approvals.lock().remove(request_id) {
-                                            let _ = tx.send(decision.expect("checked above"));
-                                        } else {
-                                            ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"request_id": request_id})), "approval_response with no matching pending request (mid-turn)");
+                                        let resolution = crate::ws_approval::resolve_pending_approval(
+                                            pending_approvals,
+                                            request_id,
+                                            decision.expect("checked above"),
+                                        );
+                                        match resolution {
+                                            crate::ws_approval::ApprovalResolution::RejectedPersistentAction => {
+                                                let err = serde_json::json!({
+                                                    "type": "error",
+                                                    "message": "This approval accepts only the one-time approve action",
+                                                    "code": "APPROVAL_ACTION_UNAVAILABLE"
+                                                });
+                                                let _ = sender.send(Message::Text(err.to_string().into())).await;
+                                            }
+                                            crate::ws_approval::ApprovalResolution::Unknown => {
+                                                ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"request_id": request_id})), "approval_response with no matching pending request (mid-turn)");
+                                            }
+                                            crate::ws_approval::ApprovalResolution::Resolved => {}
                                         }
                                     }
                                     Some("message") => {
@@ -2374,7 +2764,7 @@ async fn process_chat_message(
                                     event.discard(pending_approvals, pending_asks);
                                     continue;
                                 }
-                                let frame = event.frame();
+                                let frame = event.frame(pending_approvals);
                                 send_to_viewer!(Message::Text(frame.to_string().into()));
                                 if !client_gone {
                                     event.delivered();
@@ -2428,6 +2818,7 @@ async fn process_chat_message(
                                             &arguments_summary,
                                             arguments,
                                             timeout_secs,
+                                            crate::ws_approval::allow_always(pending_approvals, &request_id),
                                         )
                                     }
                                     TurnEvent::HistoryTrimmed {
@@ -2472,13 +2863,6 @@ async fn process_chat_message(
 
     let (result, client_gone) = tokio::join!(turn_fut, forward_fut);
 
-    // ── Remove cancel token (turn finished) ──────────────────────
-    remove_cancel_token_if_current(
-        &state.cancel_tokens,
-        &gateway_cancel_key(session_id),
-        &cancel_token,
-    );
-
     // Check if this turn was cancelled. `turn_streamed` propagates
     // `ToolLoopCancelled` through anyhow, so we detect it here.
     let was_cancelled = match &result {
@@ -2520,6 +2904,7 @@ async fn process_chat_message(
                 session_key,
                 &durable,
                 crumb,
+                session_prompts_enabled,
             );
             *persisted_watermark = PersistedWatermark {
                 generation: state.session_queue.advance_generation(session_key),
@@ -2534,7 +2919,7 @@ async fn process_chat_message(
         if let Some(ref backend) = state.session_backend
             && backend.session_exists(session_key)
         {
-            let _ = backend.set_session_state(session_key, "idle", None);
+            let _ = backend.record_session_state(session_key, "idle", None);
         }
 
         // Broadcast agent_end event
@@ -2574,14 +2959,20 @@ async fn process_chat_message(
     match result {
         Ok(outcome) => {
             if let Some(ref backend) = state.session_backend {
-                persist_agent_conversation_state(backend.as_ref(), session_key, agent);
+                persist_agent_conversation_state(
+                    backend.as_ref(),
+                    session_key,
+                    agent,
+                    session_prompts_enabled,
+                );
                 *persisted_watermark =
                     note_own_transcript_write(&state.session_queue, session_key, agent);
             }
 
             // Fire-and-forget memory consolidation so facts from WS sessions
             // are extracted to long-term memory (Daily + Core categories).
-            if state.auto_save {
+            // Short messages are skipped, as on the channel path.
+            if state.auto_save && zeroclaw_memory::meets_autosave_min_length(content) {
                 if let Some(mem) = ws_memory.clone() {
                     // Read the live provider/model AFTER the turn: a
                     // mid-session model switch replaces the agent's active
@@ -2599,22 +2990,31 @@ async fn process_chat_message(
                     let user_msg = content.to_string();
                     let assistant_resp = outcome.response.clone();
                     let live_config = state.config.clone();
+                    let record_session_key = session_key.to_string();
+                    let record_turn_id = turn_id.clone();
                     zeroclaw_spawn::spawn!(async move {
                         let config = live_config.read().clone();
                         let Some((model_provider, model, temperature)) =
                             ws_consolidation_model(&config, &live_provider_ref, &live_model)
                         else {
                             ::zeroclaw_log::record!(
-                                DEBUG,
+                                INFO,
                                 ::zeroclaw_log::Event::new(
                                     module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                ),
+                                    ::zeroclaw_log::Action::Skip
+                                )
+                                .with_attrs(::serde_json::json!({
+                                    "session_key": record_session_key,
+                                    "trace_id": record_turn_id,
+                                    "reason": "no consolidation model",
+                                })),
                                 "WS memory consolidation skipped"
                             );
                             return;
                         };
-                        if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
+                        let mut report =
+                            zeroclaw_memory::consolidation::ConsolidationReport::default();
+                        let result = zeroclaw_memory::consolidation::consolidate_turn_reporting(
                             model_provider.as_ref(),
                             &model,
                             temperature,
@@ -2622,19 +3022,15 @@ async fn process_chat_message(
                             &memory_config,
                             &user_msg,
                             &assistant_resp,
+                            &mut report,
                         )
-                        .await
-                        {
-                            ::zeroclaw_log::record!(
-                                DEBUG,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                                "WS memory consolidation skipped"
-                            );
-                        }
+                        .await;
+                        record_consolidation(
+                            &record_session_key,
+                            &record_turn_id,
+                            &report,
+                            result.err(),
+                        );
                     });
                 } else {
                     ::zeroclaw_log::record!(
@@ -2701,6 +3097,9 @@ async fn process_chat_message(
             let safeguard_notice = outcome.safeguard_fallback.as_ref();
             let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
             add_trim_to_done(&context_display, &mut done);
+            // The turn's id, also the `trace_id` of its log events, so a
+            // client can match its own turn record to them.
+            done["turn_id"] = serde_json::Value::String(turn_id.clone());
             for frame in success_terminal_ws_frames(safeguard_notice, done) {
                 let _ = sender.send(Message::Text(frame.to_string().into())).await;
             }
@@ -2719,7 +3118,7 @@ async fn process_chat_message(
 
             // Set session state to idle
             if let Some(ref backend) = state.session_backend {
-                let _ = backend.set_session_state(session_key, "idle", None);
+                let _ = backend.record_session_state(session_key, "idle", None);
             }
 
             // Broadcast agent_end event
@@ -2753,14 +3152,19 @@ async fn process_chat_message(
         }
         Err(e) => {
             if let Some(ref backend) = state.session_backend {
-                persist_agent_conversation_state(backend.as_ref(), session_key, agent);
+                persist_agent_conversation_state(
+                    backend.as_ref(),
+                    session_key,
+                    agent,
+                    session_prompts_enabled,
+                );
                 *persisted_watermark =
                     note_own_transcript_write(&state.session_queue, session_key, agent);
             }
 
             // Set session state to error
             if let Some(ref backend) = state.session_backend {
-                let _ = backend.set_session_state(session_key, "error", Some(&turn_id));
+                let _ = backend.record_session_state(session_key, "error", Some(&turn_id));
             }
 
             ::zeroclaw_log::record!(
@@ -2848,6 +3252,37 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_prompt_load_failure_uses_span_attribution() {
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut receiver = zeroclaw_log::subscribe_or_install();
+        while receiver.try_recv().is_ok() {}
+
+        let key = "gw_load_failure_test";
+        super::record_session_prompt_load_failure(
+            key,
+            &std::io::Error::other("synthetic storage failure"),
+        );
+        let event = loop {
+            match receiver.try_recv() {
+                Ok(value)
+                    if value["message"].as_str()
+                        == Some("Failed to load persistent session prompts") =>
+                {
+                    break value;
+                }
+                Ok(_) => continue,
+                Err(error) => panic!("load failure log was not broadcast: {error}"),
+            }
+        };
+        zeroclaw_log::clear_broadcast_hook();
+        assert_eq!(event["zeroclaw"]["session_key"], key);
+        assert_eq!(event["zeroclaw"]["channel_type"], WS_CHANNEL_KEY);
+        assert!(event["attributes"].get("session_key").is_none());
+        assert_eq!(event["attributes"]["error"], "synthetic storage failure");
+    }
+
     use super::*;
     use axum::{
         Json, Router,
@@ -2855,6 +3290,116 @@ mod tests {
         routing::{get, post},
     };
     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
+    #[tokio::test]
+    async fn websocket_session_prompt_context_rejects_an_over_budget_write() {
+        use serde_json::json;
+        use zeroclaw_api::tool::Tool;
+        use zeroclaw_infra::{
+            session_backend::SessionBackend, session_prompts::render_session_prompts,
+            session_sqlite::SqliteSessionBackend,
+        };
+        use zeroclaw_runtime::tools::SessionPromptSetTool;
+
+        let temp = tempfile::TempDir::new().expect("temporary SQLite backend");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(temp.path()).expect("session backend"));
+        backend
+            .set_session_prompt("gw-budget", "task", "keep current")
+            .expect("initial prompt");
+        let rendered = render_session_prompts(
+            &backend
+                .list_session_prompts("gw-budget")
+                .expect("initial prompt list"),
+        );
+        let host_prompt_chars = 100;
+        let budget = zeroclaw_infra::session_backend::SessionPromptBudget::new(
+            host_prompt_chars,
+            host_prompt_chars + 2 + rendered.chars().count(),
+        );
+
+        let result = scope_websocket_session_prompt_context(
+            true,
+            Some(backend.clone()),
+            Some(budget),
+            Some(
+                backend
+                    .admit_session_prompt_owner("gw-budget")
+                    .expect("admitted owner"),
+            ),
+            Some("gw-budget".to_string()),
+            SessionPromptSetTool::new(Arc::new(zeroclaw_config::policy::SecurityPolicy::default()))
+                .execute(json!({
+                    "id": "task",
+                    "content": "this replacement exceeds the current WebSocket turn budget"
+                })),
+        )
+        .await
+        .expect("tool execution");
+
+        assert!(
+            !result.success,
+            "WebSocket must reject an over-budget write"
+        );
+        let prompts = backend
+            .list_session_prompts("gw-budget")
+            .expect("prompt list after rejection");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].content, "keep current");
+    }
+
+    #[test]
+    fn websocket_budget_derivation_enables_session_prompt_tool_visibility() {
+        let budget = websocket_session_prompt_budget(true, || {
+            assert!(
+                zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+                    .try_with(|allowed| *allowed)
+                    .unwrap_or(false),
+                "WebSocket admission must render the same session-prompt tools as its turn"
+            );
+            Ok::<_, ()>(zeroclaw_infra::session_backend::SessionPromptBudget::new(
+                0, 0,
+            ))
+        })
+        .expect("scoped WebSocket budget derivation should succeed");
+        assert!(budget.is_some());
+
+        let disabled = websocket_session_prompt_budget(false, || -> Result<(), ()> {
+            panic!("disabled WebSocket session prompts must not derive a budget")
+        })
+        .expect("disabled WebSocket session prompts should skip budget derivation");
+        assert!(disabled.is_none());
+    }
+
+    #[tokio::test]
+    async fn websocket_session_prompt_context_keeps_the_admitted_owner_after_reset() {
+        use zeroclaw_api::tool::Tool;
+        use zeroclaw_infra::session_backend::SessionBackend;
+        let temp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(temp.path()).unwrap(),
+        );
+        let owner = backend.admit_session_prompt_owner("gw-owner").unwrap();
+        let result = scope_websocket_session_prompt_context(
+            true,
+            Some(backend.clone()),
+            None,
+            Some(owner),
+            Some("gw-owner".to_owned()),
+            async {
+                backend.reset_session("gw-owner").unwrap();
+                zeroclaw_runtime::tools::SessionPromptSetTool::new(Arc::new(
+                    zeroclaw_config::policy::SecurityPolicy::default(),
+                ))
+                .execute(serde_json::json!({"id":"task","content":"stale"}))
+                .await
+                .unwrap()
+            },
+        )
+        .await;
+        assert!(!result.success);
+        assert!(backend.list_session_prompts("gw-owner").unwrap().is_empty());
+    }
 
     #[test]
     fn approval_request_frame_adds_arguments_only_when_present() {
@@ -2864,15 +3409,18 @@ mod tests {
             "steps: …",
             Some(serde_json::json!({"steps": ["a", "b"]})),
             30,
+            true,
         );
         assert_eq!(with["type"], "approval_request");
         assert_eq!(with["arguments_summary"], "steps: …");
+        assert_eq!(with["allow_always"], true);
         assert_eq!(with["arguments"]["steps"], serde_json::json!(["a", "b"]));
 
-        let without = approval_request_frame("r2", "file_write", "path: a", None, 30);
+        let without = approval_request_frame("r2", "file_write", "path: a", None, 30, false);
         assert!(without.get("arguments").is_none());
         assert_eq!(without["tool"], "file_write");
         assert_eq!(without["timeout_secs"], 30);
+        assert_eq!(without["allow_always"], false);
     }
 
     #[test]
@@ -3109,18 +3657,40 @@ mod tests {
 
     #[test]
     fn websocket_handler_projects_anthropic_empty_terminal_stream_as_user_error() {
+        run_anthropic_ws_regression(
+            "ws-empty-terminal-regression",
+            websocket_handler_projects_anthropic_empty_terminal_stream_as_user_error_inner,
+        );
+    }
+
+    #[test]
+    fn websocket_handler_projects_anthropic_output_limit_as_user_error() {
+        run_anthropic_ws_regression(
+            "ws-output-limit-regression",
+            websocket_handler_projects_anthropic_output_limit_as_user_error_inner,
+        );
+    }
+
+    fn run_anthropic_ws_regression<F: std::future::Future<Output = ()>>(
+        name: &str,
+        run: impl FnOnce() -> F + Send + 'static,
+    ) {
         // This production-shaped fixture exceeds the Linux test harness's
         // default stack; isolate only this test instead of weakening CI-wide
         // stack limits or dropping the real WebSocket boundary coverage.
         std::thread::Builder::new()
-            .name("ws-empty-terminal-regression".to_string())
+            .name(name.to_owned())
             .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
+            .spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("test runtime")
-                    .block_on(websocket_handler_projects_anthropic_empty_terminal_stream_as_user_error_inner());
+                    .block_on(async {
+                        tokio::time::timeout(Duration::from_secs(25), run())
+                            .await
+                            .expect("WebSocket regression deadline");
+                    });
             })
             .expect("spawn WebSocket regression thread")
             .join()
@@ -3160,6 +3730,151 @@ data: {\"type\":\"message_stop\"}\n\n",
                 }
             }),
         );
+        let (mut client, gateway_server, mock_server, _workspace) =
+            start_anthropic_ws_fixture(mock_app).await;
+        send_chat(&mut client, "test").await;
+        let mut terminal_error = None;
+        for _ in 0..8 {
+            let frame = next_text_frame(&mut client).await;
+            if frame["type"] == "error" {
+                terminal_error = Some(frame);
+                break;
+            }
+        }
+
+        let error = terminal_error.expect("empty terminal response reaches WebSocket client");
+        assert_eq!(error["code"], "PROVIDER_ERROR");
+        assert_eq!(
+            error["message"],
+            zeroclaw_runtime::agent::semantic_empty_terminal_completion_message(None),
+        );
+        assert_ne!(
+            error["message"], "provider completed without final text or tool calls",
+            "stable diagnostic must not leak into the user-facing WebSocket frame"
+        );
+
+        gateway_server.abort();
+        mock_server.abort();
+    }
+
+    async fn websocket_handler_projects_anthropic_output_limit_as_user_error_inner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const FIRST: &str = "request the capped answer";
+        const SECOND: &str = "request the completed control";
+        const PARTIAL: &str = "This is the visible partial answer.";
+        const CONTROL: &str = "This answer completed normally.";
+        let streamed = Arc::new(AtomicUsize::new(0));
+        let buffered = Arc::new(AtomicUsize::new(0));
+        let seen_streamed = Arc::clone(&streamed);
+        let seen_buffered = Arc::clone(&buffered);
+        let mock_app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(request): Json<serde_json::Value>| {
+                let streamed = Arc::clone(&seen_streamed);
+                let buffered = Arc::clone(&seen_buffered);
+                async move {
+                    if request["stream"].as_bool() != Some(true) {
+                        buffered.fetch_add(1, Ordering::Relaxed);
+                        return (axum::http::StatusCode::BAD_GATEWAY, "unexpected buffered request").into_response();
+                    }
+                    streamed.fetch_add(1, Ordering::Relaxed);
+                    let messages = provider_messages(&request);
+                    // The normal agent path prefixes the user text with the
+                    // current date/time. Match the actual final user line.
+                    let latest_user_line = messages
+                        .last()
+                        .filter(|(role, _)| role == "user")
+                        .and_then(|(_, text)| text.lines().last());
+                    let (text, reason) = match latest_user_line {
+                        Some(FIRST) => (PARTIAL, "max_tokens"),
+                        Some(SECOND) => (CONTROL, "end_turn"),
+                        _ => panic!("unexpected fixture request"),
+                    };
+                    let events = [
+                        serde_json::json!({"type":"message_start","message":{
+                            "id":"msg_test","role":"assistant","model":"claude-test","content":[],
+                            "usage":{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}
+                        }}),
+                        serde_json::json!({"type":"content_block_start","index":0,
+                            "content_block":{"type":"text","text":""}}),
+                        serde_json::json!({"type":"content_block_delta","index":0,
+                            "delta":{"type":"text_delta","text":text}}),
+                        serde_json::json!({"type":"content_block_stop","index":0}),
+                        serde_json::json!({"type":"message_delta","delta":{"stop_reason":reason},
+                            "usage":{"output_tokens":3}}),
+                        serde_json::json!({"type":"message_stop"}),
+                    ];
+                    let body: String = events
+                        .iter()
+                        .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+                        .collect();
+                    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+                }
+            }),
+        );
+        let (mut client, gateway_server, mock_server, _workspace) =
+            start_anthropic_ws_fixture(mock_app).await;
+        send_chat(&mut client, FIRST).await;
+        let mut partial = String::new();
+        let mut terminal_error = None;
+        for _ in 0..16 {
+            let frame = next_text_frame(&mut client).await;
+            match frame["type"].as_str() {
+                Some("chunk") => partial.push_str(frame["content"].as_str().unwrap()),
+                Some("done" | "safeguard_fallback") => panic!("rejected turn sent {frame}"),
+                Some("error") => {
+                    terminal_error = Some(frame);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let error = terminal_error.expect("capped turn reaches WebSocket client as an error");
+        assert_eq!(error["code"], "PROVIDER_ERROR");
+        assert_eq!(
+            error["message"],
+            zeroclaw_runtime::i18n::get_required_cli_string(
+                "cli-agent-error-provider-output-limit"
+            ),
+        );
+        assert!(!error.to_string().contains(PARTIAL));
+        assert_eq!(partial, PARTIAL);
+        assert_eq!(streamed.load(Ordering::Relaxed), 1);
+        assert_eq!(buffered.load(Ordering::Relaxed), 0);
+
+        // The next success on the same socket fences off a stale completion
+        // from the first turn, without assuming a fixed frame latency.
+        send_chat(&mut client, SECOND).await;
+        let mut terminal_done = None;
+        for _ in 0..16 {
+            let frame = next_text_frame(&mut client).await;
+            match frame["type"].as_str() {
+                Some("error" | "safeguard_fallback") => panic!("unexpected frame: {frame}"),
+                Some("done") => {
+                    terminal_done = Some(frame);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let done = terminal_done.expect("control turn completes on the same socket");
+        assert_eq!(done["full_response"], CONTROL);
+        assert_eq!(streamed.load(Ordering::Relaxed), 2);
+        assert_eq!(buffered.load(Ordering::Relaxed), 0);
+
+        gateway_server.abort();
+        mock_server.abort();
+    }
+
+    async fn start_anthropic_ws_fixture(
+        mock_app: Router,
+    ) -> (
+        WsClient,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
         let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local Anthropic fixture");
@@ -3256,41 +3971,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .expect("text connected")
                 .contains("connected")
         );
-        client
-            .send(ClientMessage::Text(
-                r#"{"type":"message","content":"test"}"#.into(),
-            ))
-            .await
-            .expect("chat message");
-
-        let mut terminal_error = None;
-        for _ in 0..8 {
-            let frame = tokio::time::timeout(Duration::from_secs(3), client.next())
-                .await
-                .expect("gateway response deadline")
-                .expect("gateway stays connected")
-                .expect("gateway frame");
-            let text = frame.into_text().expect("text gateway frame");
-            let json: serde_json::Value = serde_json::from_str(&text).expect("JSON gateway frame");
-            if json["type"] == "error" {
-                terminal_error = Some(json);
-                break;
-            }
-        }
-
-        let error = terminal_error.expect("empty terminal response reaches WebSocket client");
-        assert_eq!(error["code"], "PROVIDER_ERROR");
-        assert_eq!(
-            error["message"],
-            zeroclaw_runtime::agent::semantic_empty_terminal_completion_message(None),
-        );
-        assert_ne!(
-            error["message"], "provider completed without final text or tool calls",
-            "stable diagnostic must not leak into the user-facing WebSocket frame"
-        );
-
-        gateway_server.abort();
-        mock_server.abort();
+        (client, gateway_server, mock_server, tmp)
     }
 
     #[test]
@@ -3313,7 +3994,9 @@ data: {\"type\":\"message_stop\"}\n\n",
                     .build()
                     .expect("test runtime")
                     .block_on(
-                        websocket_connect_persists_a_restore_time_trim_before_going_live_inner(),
+                        websocket_connect_persists_a_restore_time_trim_before_going_live_inner(
+                            false,
+                        ),
                     );
             })
             .expect("spawn WebSocket regression thread")
@@ -3321,7 +4004,18 @@ data: {\"type\":\"message_stop\"}\n\n",
             .expect("WebSocket regression thread must not panic");
     }
 
-    async fn websocket_connect_persists_a_restore_time_trim_before_going_live_inner() {
+    #[test]
+    fn websocket_restore_time_trim_keeps_created_at_of_retained_sqlite_rows() {
+        // The restore-time trim replaces the stored transcript. With
+        // the SQLite backend the retained rows must keep the time they were
+        // first persisted, which only holds when the agent's breadcrumb flag
+        // reaches the backend together with the replacement.
+        run_ws_regression("ws-restore-trim-sqlite-times", || {
+            websocket_connect_persists_a_restore_time_trim_before_going_live_inner(true)
+        });
+    }
+
+    async fn websocket_connect_persists_a_restore_time_trim_before_going_live_inner(sqlite: bool) {
         use zeroclaw_infra::session_backend::SessionBackend;
 
         let tmp = tempfile::tempdir().expect("temporary gateway workspace");
@@ -3373,8 +4067,11 @@ data: {\"type\":\"message_stop\"}\n\n",
             },
         );
 
-        let backend: Arc<dyn SessionBackend> =
-            Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
+        let backend: Arc<dyn SessionBackend> = if sqlite {
+            Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap())
+        } else {
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap())
+        };
         let session_id = "restore-trim-session";
         let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
         let over_cap = vec![
@@ -3385,9 +4082,20 @@ data: {\"type\":\"message_stop\"}\n\n",
             zeroclaw_providers::ChatMessage::user("turn three request"),
             zeroclaw_providers::ChatMessage::assistant("turn three answer"),
         ];
-        backend
-            .replace_conversation_state(&session_key, &over_cap, false)
-            .unwrap();
+        if sqlite {
+            // One prefix at a time, so every seeded row has its own time.
+            for end in 1..=over_cap.len() {
+                backend
+                    .replace_conversation_state(&session_key, &over_cap[..end], false)
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        } else {
+            backend
+                .replace_conversation_state(&session_key, &over_cap, false)
+                .unwrap();
+        }
+        let seeded = backend.load_with_timestamps(&session_key);
 
         let mut state = crate::api::tests::test_state(config);
         state.session_backend = Some(backend.clone());
@@ -3466,6 +4174,32 @@ data: {\"type\":\"message_stop\"}\n\n",
             Some(true),
             "restore-time trim must persist the corrected breadcrumb"
         );
+
+        if sqlite {
+            let stored = backend.load_with_timestamps(&session_key);
+            let newest_seeded = seeded.iter().filter_map(|m| m.created_at).max().unwrap();
+            let mut retained = 0;
+            for (i, row) in stored.iter().enumerate() {
+                let original = seeded
+                    .iter()
+                    .find(|m| m.message.content == row.message.content);
+                match original {
+                    Some(original) => {
+                        retained += 1;
+                        assert_eq!(
+                            row.created_at, original.created_at,
+                            "retained row {:?} must keep its original time",
+                            row.message.content
+                        );
+                    }
+                    None => assert!(
+                        i == 0 && row.created_at.unwrap() > newest_seeded,
+                        "only the breadcrumb is new: {row:?}"
+                    ),
+                }
+            }
+            assert!(retained > 0, "the trim must retain some rows: {stored:?}");
+        }
 
         gateway_server.abort();
     }
@@ -3591,6 +4325,19 @@ data: {{\"type\":\"message_stop\"}}\n\n"
 
         async fn spawn_with_context(context: Option<(u64, usize, usize)>) -> Self {
             Self::spawn_with(None, context, |_| {}).await
+        }
+
+        /// The same gateway with the fixture agent's history capped at
+        /// `max_history_messages`, so a turn trims what it replays.
+        async fn spawn_with_history_cap(max_history_messages: Option<usize>) -> Self {
+            Self::spawn_with(None, None, move |config| {
+                config
+                    .runtime_profiles
+                    .get_mut("fixture")
+                    .expect("fixture runtime profile")
+                    .max_history_messages = max_history_messages;
+            })
+            .await
         }
 
         /// The same gateway with dashboard sign-in offering `corp` at
@@ -3936,9 +4683,19 @@ data: {\"type\":\"message_stop\"}\n\n",
         /// Open a chat socket on `session_id` and return it with the
         /// `session_start` frame the gateway greets it with.
         async fn connect(&self, session_id: &str) -> (WsClient, serde_json::Value) {
+            self.connect_with_query(session_id, "").await
+        }
+
+        /// [`Self::connect`] with extra query parameters, each starting
+        /// with `&`.
+        async fn connect_with_query(
+            &self,
+            session_id: &str,
+            extra_query: &str,
+        ) -> (WsClient, serde_json::Value) {
             let (mut client, _) = connect_async(format!(
                 // This URL connects only to the test's loopback listener.
-                "ws://{}/ws/chat?agent=web&session_id={session_id}", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+                "ws://{}/ws/chat?agent=web&session_id={session_id}{extra_query}", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
                 self.gateway_addr
             ))
             .await
@@ -3983,6 +4740,20 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .get_session_state(session_key)
                 .expect("session state")
                 .map(|state| state.state)
+        }
+
+        /// Run one turn to completion and return the stored transcript with
+        /// the time each row was persisted.
+        async fn complete_turn(
+            &mut self,
+            client: &mut WsClient,
+            session_key: &str,
+            prompt: &str,
+        ) -> Vec<zeroclaw_infra::session_backend::TimestampedMessage> {
+            self.start_parked_turn(client, prompt).await;
+            self.release_next();
+            self.wait_for_turn_to_settle(session_key).await;
+            self.backend.load_with_timestamps(session_key)
         }
 
         /// Let the next parked completion finish with `PARKED_TURN_RESPONSE`.
@@ -4285,7 +5056,13 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .start_parked_turn(&mut client, "What did we decide about deploying?")
                 .await;
             fixture.release_next();
-            next_frame_of(&mut client, "done").await;
+            let done = next_frame_of(&mut client, "done").await;
+            // The done frame names the turn, so a client can match the
+            // consolidation record (logged with that id as `trace_id`).
+            let turn_id = done["turn_id"]
+                .as_str()
+                .expect("done frame carries turn_id");
+            assert!(uuid::Uuid::parse_str(turn_id).is_ok(), "{turn_id}");
 
             let config = fixture.state.config.read().clone();
             let memory = resolve_ws_memory_handle(&config, "web")
@@ -4329,6 +5106,74 @@ data: {\"type\":\"message_stop\"}\n\n",
                 assert_eq!(entry.kind, Some(kind));
                 assert_eq!(entry.agent_alias.as_deref(), Some("web"));
             }
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn websocket_consolidation_skips_opted_out_connections_and_short_messages() {
+        use zeroclaw_api::memory_traits::MemoryCategory;
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        run_ws_regression("ws-consolidation-gates", || async {
+            let mut fixture = ParkedTurnFixture::spawn_with(None, None, |config| {
+                config.memory.backend = "sqlite.default".into();
+                config.memory.auto_save = true;
+                config.agents.get_mut("web").unwrap().memory.backend = MemoryBackendKind::Sqlite;
+            })
+            .await;
+
+            // A connection that opts out writes nothing, however long the
+            // message.
+            let (mut harness, _) = fixture
+                .connect_with_query("opted-out-session", "&consolidate_memory=false")
+                .await;
+            fixture
+                .start_parked_turn(&mut harness, "What did we decide about deploying?")
+                .await;
+            fixture.release_next();
+            next_frame_of(&mut harness, "done").await;
+
+            // A message under the length floor writes nothing either.
+            let (mut client, _) = fixture.connect("ordinary-session").await;
+            fixture.start_parked_turn(&mut client, "ok, thanks").await;
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+
+            // An ordinary turn still writes its daily row. It runs last, so
+            // once its row is there the earlier turns' background work has
+            // had its chance to run.
+            fixture
+                .start_parked_turn(&mut client, "And what about the rollback plan?")
+                .await;
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+
+            let config = fixture.state.config.read().clone();
+            let memory = resolve_ws_memory_handle(&config, "web")
+                .await
+                .unwrap()
+                .unwrap();
+            let daily_rows = || async {
+                memory
+                    .list(Some(&MemoryCategory::Daily), None)
+                    .await
+                    .unwrap()
+                    .len()
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while daily_rows().await == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the ordinary turn is consolidated");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                daily_rows().await,
+                1,
+                "only the ordinary turn may be consolidated"
+            );
             fixture.shutdown();
         });
     }
@@ -4685,6 +5530,118 @@ data: {\"type\":\"message_stop\"}\n\n",
             !follow_up.contains("steer after sign-out"),
             "steering sent after sign-out reached the model"
         );
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn signed_in_chat_preserves_approved_prompts_when_sign_out_refuses_a_replacement() {
+        run_ws_regression(
+            "ws-signin-session-prompts",
+            signed_in_chat_preserves_approved_prompts_when_sign_out_refuses_a_replacement_inner,
+        );
+    }
+
+    /// Dashboard sign-out ends approval authority, not durable Chat ownership.
+    /// Exercise both an approved next-turn prompt and a later refused replacement
+    /// through the signed-in socket, then reconnect to the same durable session.
+    async fn signed_in_chat_preserves_approved_prompts_when_sign_out_refuses_a_replacement_inner() {
+        const APPROVED: &str = "retain the synthetic inventory task";
+        const UNAPPROVED: &str = "replace with an unapproved synthetic task";
+        let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+        let mut fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+            config.channels.session_prompts_enabled = true;
+            config.gateway.session_persistence = true;
+        })
+        .await;
+        fixture.script_tool_call(
+            1,
+            "session_prompt_set",
+            serde_json::json!({"id": "task", "content": APPROVED}),
+        );
+        let (cookie, csrf) = fixture.sign_in(3600).await;
+        let session_id = "signin-session-prompts";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
+        let first = fixture
+            .start_parked_turn(&mut client, "keep this session focused")
+            .await;
+        assert!(!first["system"].to_string().contains(APPROVED));
+        fixture.release_next();
+        let approval = next_frame_of(&mut client, "approval_request").await;
+        assert_eq!(approval["tool"], "session_prompt_set");
+        assert_eq!(approval["allow_always"], false);
+        assert!(approval.get("arguments").is_none());
+        assert!(approval.to_string().contains(APPROVED));
+        send_raw(
+            &mut client,
+            serde_json::json!({
+                "type": "approval_response",
+                "request_id": approval["request_id"],
+                "decision": "approve"
+            }),
+        )
+        .await;
+        fixture.next_provider_request().await;
+        fixture.release_next();
+        fixture.wait_for_turn_to_settle(&session_key).await;
+        let prompts = fixture.backend.list_session_prompts(&session_key).unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].content, APPROVED);
+
+        fixture.script_tool_call(
+            3,
+            "session_prompt_set",
+            serde_json::json!({"id": "task", "content": UNAPPROVED}),
+        );
+        let next = fixture
+            .start_parked_turn(&mut client, "review the current task")
+            .await;
+        assert!(next["system"].to_string().contains(APPROVED));
+        fixture.release_next();
+        let replacement = next_frame_of(&mut client, "approval_request").await;
+        assert_eq!(replacement["allow_always"], false);
+        assert!(replacement.to_string().contains(UNAPPROVED));
+        assert_eq!(
+            crate::dashboard_session::test_support::sign_out_over_http(
+                fixture.gateway_addr,
+                &cookie,
+                &csrf,
+            )
+            .await,
+            204,
+        );
+        send_raw(
+            &mut client,
+            serde_json::json!({
+                "type": "approval_response",
+                "request_id": replacement["request_id"],
+                "decision": "approve"
+            }),
+        )
+        .await;
+        let (code, _) = crate::dashboard_session::test_support::until_closed(
+            &mut client,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(code, Some(4401));
+        fixture.next_provider_request().await;
+        fixture.release_next();
+        fixture.wait_for_turn_to_settle(&session_key).await;
+        let prompts = fixture.backend.list_session_prompts(&session_key).unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].content, APPROVED);
+
+        let (new_cookie, _) = fixture.sign_in(3600).await;
+        let (mut reconnected, _) = fixture.connect_signed_in(session_id, &new_cookie).await;
+        let restored = fixture
+            .start_parked_turn(&mut reconnected, "continue the approved task")
+            .await;
+        let system = restored["system"].to_string();
+        assert!(system.contains(APPROVED));
+        assert!(!system.contains(UNAPPROVED));
+        fixture.release_next();
+        fixture.wait_for_turn_to_settle(&session_key).await;
         fixture.shutdown();
     }
 
@@ -5197,6 +6154,108 @@ data: {\"type\":\"message_stop\"}\n\n",
     }
 
     #[test]
+    fn websocket_turn_end_keeps_created_at_of_earlier_turns_in_sqlite() {
+        run_ws_regression(
+            "ws-turn-end-times",
+            websocket_turn_end_keeps_created_at_of_earlier_turns_in_sqlite_inner,
+        );
+    }
+
+    async fn websocket_turn_end_keeps_created_at_of_earlier_turns_in_sqlite_inner() {
+        // Every turn ends by replacing the stored transcript with the agent's
+        // own history. The rows of earlier turns must keep the time they were
+        // first persisted, and only the new turn's rows take a later time.
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let session_id = "turn-end-times";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let (mut client, _) = fixture.connect(session_id).await;
+
+        let first = fixture
+            .complete_turn(&mut client, &session_key, "first prompt")
+            .await;
+        assert_eq!(first.len(), 2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second = fixture
+            .complete_turn(&mut client, &session_key, "second prompt")
+            .await;
+        assert_eq!(second.len(), 4);
+
+        for (index, row) in first.iter().enumerate() {
+            assert_eq!(
+                second[index].created_at, row.created_at,
+                "row {index} of the first turn must keep the time it was first persisted"
+            );
+        }
+        assert!(
+            second[2].created_at > first[1].created_at
+                && second[3].created_at >= second[2].created_at,
+            "the second turn's rows take later times: {second:?}"
+        );
+        drop(client);
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn websocket_turn_end_trim_keeps_created_at_of_retained_sqlite_rows() {
+        run_ws_regression(
+            "ws-turn-end-trim-times",
+            websocket_turn_end_trim_keeps_created_at_of_retained_sqlite_rows_inner,
+        );
+    }
+
+    async fn websocket_turn_end_trim_keeps_created_at_of_retained_sqlite_rows_inner() {
+        // With a history cap the agent trims older turns while a turn runs,
+        // so the transcript written at the end of the turn both drops its
+        // start and gains the new turn. A user prompt that is still stored
+        // keeps the time it was first seen with.
+        let mut fixture = ParkedTurnFixture::spawn_with_history_cap(Some(2)).await;
+        let session_id = "turn-end-trim-times";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let (mut client, _) = fixture.connect(session_id).await;
+
+        let mut first_seen = std::collections::HashMap::new();
+        let mut compared = 0;
+        let mut last_len = 0;
+        for turn in 1..=5 {
+            let prompt = format!("prompt number {turn}");
+            let rows = fixture
+                .complete_turn(&mut client, &session_key, &prompt)
+                .await;
+            last_len = rows.len();
+            for row in rows.iter().filter(|row| {
+                row.message.role == "user" && row.message.content.contains("prompt number")
+            }) {
+                let time = row.created_at.expect("RFC 3339 created_at");
+                match first_seen.entry(row.message.content.clone()) {
+                    std::collections::hash_map::Entry::Occupied(seen) => {
+                        compared += 1;
+                        assert_eq!(
+                            *seen.get(),
+                            time,
+                            "turn {turn}: {:?} must keep the time it was first persisted",
+                            row.message.content
+                        );
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(time);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            last_len < 10,
+            "the history cap trimmed the stored transcript"
+        );
+        assert!(
+            compared > 0,
+            "some prompt must survive a trim and be compared with its first time"
+        );
+        drop(client);
+        fixture.shutdown();
+    }
+
+    #[test]
     fn reconnect_during_detached_turn_refreshes_history_before_the_follow_up() {
         run_ws_regression(
             "ws-detach-reconnect-history",
@@ -5516,18 +6575,17 @@ data: {\"type\":\"message_stop\"}\n\n",
     }
 
     #[test]
-    fn stale_socket_rebuilds_after_delete_and_equal_length_recreate() {
+    fn stale_socket_cannot_join_after_delete_and_equal_length_recreate() {
         run_ws_regression(
             "ws-delete-recreate",
-            stale_socket_rebuilds_after_delete_and_equal_length_recreate_inner,
+            stale_socket_cannot_join_after_delete_and_equal_length_recreate_inner,
         );
     }
 
-    async fn stale_socket_rebuilds_after_delete_and_equal_length_recreate_inner() {
-        // An idle socket keeps the history it loaded. If its session is
-        // deleted and recreated under the same id with a transcript of the
-        // same length, its next turn must run on the new transcript, not send
-        // the deleted conversation to the provider.
+    async fn stale_socket_cannot_join_after_delete_and_equal_length_recreate_inner() {
+        // An idle socket keeps the history it loaded. Deletion invalidates
+        // that socket's session incarnation even if a later session reuses
+        // the id with a transcript of the same length.
         let mut fixture = ParkedTurnFixture::spawn().await;
         let session_id = "delete-recreate";
         let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
@@ -5568,24 +6626,17 @@ data: {\"type\":\"message_stop\"}\n\n",
         );
 
         send_chat(&mut old, "follow-up on the old socket").await;
-        let request = fixture.next_provider_request().await;
-        let texts: Vec<String> = provider_messages(&request)
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect();
+        let frame = next_text_frame(&mut old).await;
+        assert_eq!(frame["code"], "SESSION_NOT_FOUND");
         assert!(
-            !texts
-                .iter()
-                .any(|text| text.contains("deleted conversation prompt")),
-            "the old socket must not send the deleted conversation: {texts:?}"
+            fixture.request_seen.try_recv().is_err(),
+            "the deleted socket must not reach the provider for the successor"
         );
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("recreated conversation prompt")),
-            "the old socket runs on the recreated transcript: {texts:?}"
+        assert_eq!(
+            fixture.backend.load(&session_key).len(),
+            old_len,
+            "the deleted socket must not change the recreated transcript"
         );
-        fixture.release_next();
         drop(old);
         drop(new);
         fixture.shutdown();
@@ -5610,7 +6661,10 @@ data: {\"type\":\"message_stop\"}\n\n",
         fixture
             .start_parked_turn(&mut client, "work in progress")
             .await;
-        let before = fixture.state.session_queue.generation(&session_key);
+        let before = fixture
+            .state
+            .session_queue
+            .transcript_generation(&session_key);
 
         let response = crate::api::handle_api_session_delete(
             axum::extract::State(fixture.state.clone()),
@@ -5633,7 +6687,13 @@ data: {\"type\":\"message_stop\"}\n\n",
             fixture.backend.load(&session_key).is_empty(),
             "nothing the turn persisted outlived the delete"
         );
-        assert!(fixture.state.session_queue.generation(&session_key) > before);
+        assert!(
+            fixture
+                .state
+                .session_queue
+                .transcript_generation(&session_key)
+                > before
+        );
         fixture.release_next();
         drop(client);
         fixture.shutdown();
@@ -5689,6 +6749,660 @@ data: {\"type\":\"message_stop\"}\n\n",
         );
         fixture.release_next();
         fixture.shutdown();
+    }
+
+    #[cfg(unix)]
+    async fn rpc_delete_websocket_fixture(
+        session_prompts_enabled: bool,
+        http_first: Option<bool>,
+        storage_failure: bool,
+    ) {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        let tmp = tempfile::TempDir::new().expect("temporary gateway workspace");
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("gateway data directory");
+        config.memory.backend = "none".to_string();
+        config.channels.session_prompts_enabled = session_prompts_enabled;
+        config.providers.models.anthropic.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::AnthropicModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    api_key: Some("test-key".to_string()),
+                    uri: Some("http://127.0.0.1:9".to_string()),
+                    model: Some("claude-test".to_string()),
+                    ..Default::default()
+                },
+                server_fallback_models: Vec::new(),
+            },
+        );
+        config.risk_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        config.runtime_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RuntimeProfileConfig::default(),
+        );
+        config.agents.insert(
+            "web".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "anthropic.fixture".into(),
+                risk_profile: "fixture".into(),
+                runtime_profile: "fixture".into(),
+                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(config.data_dir.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_delete-race",
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let mut state =
+            crate::api::tests::test_state_with_session_backend(config.clone(), backend.clone());
+        let coordination =
+            zeroclaw_infra::gateway_session::GatewaySessionCoordination::for_gateway();
+        state.session_queue = Arc::clone(coordination.queue());
+        state.cancel_tokens = Arc::clone(coordination.cancellations());
+        let sessions = Arc::new(zeroclaw_runtime::rpc::session::SessionStore::new(
+            16,
+            Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+                32, 30, 600,
+            )),
+        ));
+        let ctx = zeroclaw_runtime::rpc::context::RpcContext::for_authority_with_session_backend(
+            &state.config_authority,
+            sessions,
+            backend.clone(),
+            Some(coordination.clone()),
+        );
+        let rpc_cancel = tokio_util::sync::CancellationToken::new();
+        let server_cancel = rpc_cancel.clone();
+        let rpc_server = zeroclaw_spawn::spawn!(async move {
+            zeroclaw_runtime::rpc::local::run_local_listener(
+                ctx,
+                server_cancel,
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                None,
+            )
+            .await
+        });
+        let rpc_path = zeroclaw_runtime::rpc::local::socket_path(&config);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !rpc_path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("local RPC bind");
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test gateway server");
+        });
+
+        let request = axum::http::Uri::builder()
+            .scheme("ws")
+            .authority(address.to_string())
+            .path_and_query("/ws/chat?agent=web&session_id=delete-race")
+            .build()
+            .expect("test WebSocket URI");
+        let (mut socket, _) = connect_async(request.clone())
+            .await
+            .expect("chat WebSocket upgrade");
+        let _ = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .expect("session_start timeout")
+            .expect("session_start frame")
+            .expect("session_start transport");
+
+        let delete_params = serde_json::json!({"session_id": "delete-race"});
+        if storage_failure {
+            let key = "gw_delete-race";
+            let generation = coordination.queue().lifecycle_generation(key).await;
+            let transcript_generation = coordination.queue().transcript_generation(key);
+            backend
+                .set_session_prompt(key, "task", "retain this task")
+                .unwrap();
+            let db = rusqlite::Connection::open(tmp.path().join("sessions/sessions.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER reject_gateway_delete BEFORE DELETE ON session_metadata
+                 WHEN OLD.session_key = 'gw_delete-race'
+                 BEGIN SELECT RAISE(ABORT, 'injected gateway delete failure'); END;",
+            )
+            .unwrap();
+            let error =
+                zeroclaw_runtime::rpc::local::call_local(&config, "session/delete", delete_params)
+                    .await
+                    .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Failed to delete persistent session"),
+                "deletion must fail at the injected storage boundary: {error}"
+            );
+            assert!(backend.session_exists(key));
+            let prompts = backend.list_session_prompts(key).unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0].content, "retain this task");
+            assert_eq!(
+                coordination.queue().lifecycle_generation(key).await,
+                generation
+            );
+            assert_eq!(
+                coordination.queue().transcript_generation(key),
+                transcript_generation
+            );
+            assert!(
+                coordination
+                    .cancellations()
+                    .lock()
+                    .unwrap()
+                    .pending_deletions()
+                    .is_empty()
+            );
+            socket
+                .send(ClientMessage::Text(
+                    serde_json::json!({"type": "message", "content": "turn after rollback"})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    let frame: serde_json::Value =
+                        serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+                    if frame["type"] == "error" {
+                        assert_eq!(frame["code"], "PROVIDER_ERROR");
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the existing socket must reach execution after rollback");
+            server.abort();
+            rpc_cancel.cancel();
+            rpc_server.await.unwrap().unwrap();
+            return;
+        }
+        if let Some(http_first) = http_first {
+            use axum::{
+                extract::{Path, State},
+                response::IntoResponse,
+            };
+            let held = coordination
+                .queue()
+                .acquire("gw_delete-race")
+                .await
+                .unwrap();
+            let http_delete = crate::api::handle_api_session_delete(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                // GET /api/sessions returns the exact persisted key.
+                Path("gw_delete-race".into()),
+            );
+            let rpc_delete = zeroclaw_runtime::rpc::local::call_local(
+                &config,
+                "session/delete",
+                delete_params.clone(),
+            );
+            tokio::pin!(http_delete, rpc_delete);
+            if http_first {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), &mut http_delete)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), &mut rpc_delete)
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), &mut rpc_delete)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), &mut http_delete)
+                        .await
+                        .is_err()
+                );
+            }
+            drop(held);
+            let (http_result, rpc_result) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(&mut http_delete, &mut rpc_delete)
+            })
+            .await
+            .expect("cross-surface deletion must not deadlock");
+            let status = http_result.into_response().status();
+            if http_first {
+                assert_eq!(status, axum::http::StatusCode::OK);
+                assert!(
+                    rpc_result.is_err(),
+                    "RPC must reject the HTTP-invalidated generation"
+                );
+            } else {
+                assert_eq!(rpc_result.unwrap()["deleted"], true);
+                assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+            }
+        } else {
+            let deleted =
+                zeroclaw_runtime::rpc::local::call_local(&config, "session/delete", delete_params)
+                    .await
+                    .expect("RPC deletion");
+            assert_eq!(deleted["deleted"], true);
+        }
+        assert!(!backend.session_exists("gw_delete-race"));
+        socket
+            .send(ClientMessage::Text(
+                serde_json::json!({"type": "message", "content": "stale idle write"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let idle_frame = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let idle_frame: serde_json::Value =
+            serde_json::from_str(&idle_frame.into_text().unwrap()).unwrap();
+        assert_eq!(idle_frame["code"], "SESSION_NOT_FOUND");
+        assert!(
+            !backend.session_exists("gw_delete-race"),
+            "a deleted socket must not recreate its owner"
+        );
+        // A fresh same-ID connection is a successor, not a permanently banned ID.
+        backend
+            .append(
+                "gw_delete-race",
+                &zeroclaw_providers::ChatMessage::assistant("successor"),
+            )
+            .unwrap();
+        let (mut successor, _) = connect_async(request).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), successor.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        successor
+            .send(ClientMessage::Text(
+                serde_json::json!({"type": "message", "content": "successor turn"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("successor connection can send its frame");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = successor.next().await.unwrap().unwrap();
+                let frame: serde_json::Value =
+                    serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+                if frame["type"] == "error" {
+                    // The deliberately unreachable fixture provider proves
+                    // admission reached execution, rather than the stale fence.
+                    assert_eq!(frame["code"], "PROVIDER_ERROR");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("successor turn admission");
+        server.abort();
+        rpc_cancel.cancel();
+        rpc_server.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_delete_fences_idle_websocket_with_session_prompts() {
+        rpc_delete_websocket_fixture(true, None, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_delete_fences_idle_websocket_without_session_prompts() {
+        rpc_delete_websocket_fixture(false, None, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_delete_concurrent_http_first_is_fenced_without_deadlock() {
+        rpc_delete_websocket_fixture(true, Some(true), false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_delete_concurrent_rpc_first_is_fenced_without_deadlock() {
+        rpc_delete_websocket_fixture(true, Some(false), false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_delete_storage_rollback_keeps_existing_websocket_usable() {
+        rpc_delete_websocket_fixture(true, None, true).await;
+    }
+
+    #[tokio::test]
+    async fn deleted_websocket_cannot_write_into_a_same_id_successor() {
+        use axum::extract::Path;
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        let tmp = tempfile::TempDir::new().expect("temporary gateway workspace");
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("gateway data directory");
+        config.memory.backend = "none".to_string();
+        config.providers.models.anthropic.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::AnthropicModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    api_key: Some("test-key".to_string()),
+                    uri: Some("http://127.0.0.1:9".to_string()),
+                    model: Some("claude-test".to_string()),
+                    ..Default::default()
+                },
+                server_fallback_models: Vec::new(),
+            },
+        );
+        config.risk_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        config.runtime_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RuntimeProfileConfig::default(),
+        );
+        config.agents.insert(
+            "web".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "anthropic.fixture".into(),
+                risk_profile: "fixture".into(),
+                runtime_profile: "fixture".into(),
+                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(config.data_dir.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_delete-race",
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let state = crate::api::tests::test_state_with_session_backend(config, backend.clone());
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test gateway server");
+        });
+
+        let request = axum::http::Uri::builder()
+            .scheme("ws")
+            .authority(address.to_string())
+            .path_and_query("/ws/chat?agent=web&session_id=delete-race")
+            .build()
+            .expect("test WebSocket URI");
+        let (mut socket, _) = connect_async(request)
+            .await
+            .expect("chat WebSocket upgrade");
+        let _ = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .expect("session_start timeout")
+            .expect("session_start frame")
+            .expect("session_start transport");
+
+        let deleted = crate::api::handle_api_session_delete(
+            axum::extract::State(state),
+            HeaderMap::new(),
+            Path("delete-race".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(deleted.status(), axum::http::StatusCode::OK);
+        assert!(!backend.session_exists("gw_delete-race"));
+
+        // Simulate a fresh connection creating the same caller-selected ID.
+        backend
+            .append(
+                "gw_delete-race",
+                &zeroclaw_providers::ChatMessage::assistant("successor"),
+            )
+            .unwrap();
+        socket
+            .send(ClientMessage::Text(
+                serde_json::json!({"type": "message", "content": "stale write"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("stale connection can send its frame");
+        let frame = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .expect("deletion rejection deadline")
+            .expect("stale connection remains readable")
+            .expect("rejection frame");
+        let frame: serde_json::Value =
+            serde_json::from_str(&frame.into_text().expect("text rejection frame"))
+                .expect("JSON rejection frame");
+        assert_eq!(frame["code"], "SESSION_NOT_FOUND");
+        let messages = backend.load("gw_delete-race");
+        assert_eq!(
+            messages.len(),
+            1,
+            "predecessor must not contaminate successor"
+        );
+        assert_eq!(messages[0].content, "successor");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_delete_cancels_websocket_turn_registered_at_admission() {
+        use axum::extract::Path;
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        let tmp = tempfile::TempDir::new().expect("temporary gateway workspace");
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("gateway data directory");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).expect("SQLite session backend"));
+        backend
+            .append(
+                "gw_delete-admission",
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .expect("durable session");
+        backend
+            .set_session_prompt("gw_delete-admission", "task", "keep this task")
+            .expect("durable prompt attachment");
+
+        let state = crate::api::tests::test_state_with_session_backend(config, backend.clone());
+        let session_key = "gw_delete-admission";
+        let session_guard = state
+            .session_queue
+            .acquire(session_key)
+            .await
+            .expect("WebSocket turn admission");
+        let generation = state.session_queue.lifecycle_generation(session_key).await;
+        let cancellation = GatewayCancelTokenRegistration::register(
+            &state,
+            session_key,
+            "delete-admission",
+            generation,
+        );
+        let token = cancellation.token();
+
+        let delete = crate::api::handle_api_session_delete(
+            axum::extract::State(state.clone()),
+            HeaderMap::new(),
+            Path("delete-admission".to_string()),
+        );
+        tokio::pin!(delete);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut delete)
+                .await
+                .is_err(),
+            "DELETE must wait for the admitted WebSocket turn to finalize"
+        );
+        assert!(
+            token.is_cancelled(),
+            "DELETE must find the token registered immediately after WebSocket admission"
+        );
+
+        // Match the WebSocket handler's exit order: remove its registration
+        // before it releases the queue, then let DELETE own the lifecycle
+        // boundary and delete the durable session and attached prompts.
+        drop(cancellation);
+        drop(session_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), delete)
+            .await
+            .expect("DELETE completes after cancelled turn finalization")
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(!backend.session_exists(session_key));
+        assert!(
+            backend
+                .list_session_prompts(session_key)
+                .expect("deleted session prompt query")
+                .is_empty(),
+            "deletion must remove attachments after cancelling the admitted turn"
+        );
+        assert!(
+            !state
+                .cancel_tokens
+                .lock()
+                .expect("cancel token lock")
+                .contains_key(session_key),
+            "a completed deletion must not leave an admission token behind"
+        );
+    }
+
+    /// DELETE can reach the lifecycle signal after queue admission but before
+    /// the WebSocket handler has installed its cancellation token. That exact
+    /// interleaving must not let the turn start uncancelled.
+    #[tokio::test]
+    async fn websocket_registration_consumes_pending_delete_at_admission() {
+        let state = crate::api::test_state(zeroclaw_config::schema::Config::default());
+        let session_key = "gw_pending-delete";
+        let session_guard = state
+            .session_queue
+            .acquire(session_key)
+            .await
+            .expect("WebSocket turn admission");
+        let generation = state.session_queue.lifecycle_generation(session_key).await;
+
+        let delete =
+            crate::api::signal_gateway_deletion_at_generation(&state, session_key, generation);
+        assert!(
+            !delete.cancelled_active_turn,
+            "the token does not exist yet, so DELETE must latch its generation"
+        );
+        let registration = GatewayCancelTokenRegistration::register(
+            &state,
+            session_key,
+            session_key.strip_prefix("gw_").expect("gateway key"),
+            generation,
+        );
+        assert!(
+            registration.token().is_cancelled(),
+            "registration must atomically observe the retained DELETE claim"
+        );
+        assert!(
+            state
+                .cancel_tokens
+                .lock()
+                .expect("cancel token lock")
+                .pending_deletions()
+                .contains_key(session_key),
+            "DELETE keeps the latch until its lifecycle operation finishes"
+        );
+
+        drop(registration);
+        drop(delete);
+        assert!(
+            !state
+                .cancel_tokens
+                .lock()
+                .expect("cancel token lock")
+                .pending_deletions()
+                .contains_key(session_key),
+            "the completed DELETE must not leak its latch to a later session"
+        );
+        drop(session_guard);
+    }
+
+    #[tokio::test]
+    async fn dotted_websocket_registration_consumes_pending_delete_at_admission() {
+        let state = crate::api::test_state(zeroclaw_config::schema::Config::default());
+        let session_key = "gw_pending.delete";
+        let session_guard = state
+            .session_queue
+            .acquire(session_key)
+            .await
+            .expect("dotted WebSocket turn admission");
+        let generation = state.session_queue.lifecycle_generation(session_key).await;
+        let delete =
+            crate::api::signal_gateway_deletion_at_generation(&state, session_key, generation);
+        let registration = GatewayCancelTokenRegistration::register(
+            &state,
+            session_key,
+            "pending.delete",
+            generation,
+        );
+
+        assert!(
+            registration.token().is_cancelled(),
+            "a pending delete must cancel a raw dotted session before its provider turn"
+        );
+        drop(registration);
+        drop(delete);
+        drop(session_guard);
     }
 
     #[tokio::test]
@@ -5813,6 +7527,46 @@ data: {\"type\":\"message_stop\"}\n\n",
             first_chat_message_content(&text).as_deref(),
             Some("hello after an idle keepalive")
         );
+    }
+
+    #[test]
+    fn chat_message_trim_context_accepts_text_and_ignores_absent_or_blank() {
+        let frame = |value: serde_json::Value| serde_json::json!({"type": "message", "content": "hi", "trim_context": value});
+        let ledger = chat_message_trim_context(&frame(serde_json::json!("sources: a")));
+        assert_eq!(ledger.ok().flatten().as_deref(), Some("sources: a"));
+
+        let absent = serde_json::json!({"type": "message", "content": "hi"});
+        assert_eq!(chat_message_trim_context(&absent), Ok(None));
+        assert_eq!(
+            chat_message_trim_context(&frame(serde_json::Value::Null)),
+            Ok(None)
+        );
+        assert_eq!(
+            chat_message_trim_context(&frame(serde_json::json!(" \n"))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn chat_message_trim_context_rejects_non_strings_and_oversized_text() {
+        let frame = |value: serde_json::Value| serde_json::json!({"type": "message", "content": "hi", "trim_context": value});
+        let code = |value| {
+            chat_message_trim_context(&frame(value))
+                .expect_err("must be rejected")
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            code(serde_json::json!(["a"])).as_deref(),
+            Some("INVALID_TRIM_CONTEXT")
+        );
+        assert_eq!(
+            code(serde_json::json!("x".repeat(MAX_TRIM_CONTEXT_BYTES + 1))).as_deref(),
+            Some("TRIM_CONTEXT_TOO_LARGE")
+        );
+        let at_limit = "x".repeat(MAX_TRIM_CONTEXT_BYTES);
+        assert!(chat_message_trim_context(&frame(serde_json::json!(at_limit))).is_ok());
     }
 
     #[test]
@@ -6717,6 +8471,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .cancel_tokens
                 .lock()
                 .expect("cancel_tokens lock")[&session_key]
+                .token
                 .cancel();
 
             fixture.wait_for_turn_to_settle(&session_key).await;
@@ -6761,7 +8516,13 @@ data: {\"type\":\"message_stop\"}\n\n",
     fn detach_mid_turn_drops_parked_approvals_so_they_fail_closed() {
         let pending = new_pending_approvals();
         let (tx, rx) = tokio::sync::oneshot::channel::<ChannelApprovalResponse>();
-        pending.lock().insert("req-1".to_string(), tx);
+        pending.lock().insert(
+            "req-1".to_string(),
+            crate::ws_approval::PendingApproval {
+                sender: tx,
+                strict_session_prompt_approval: false,
+            },
+        );
 
         detach_mid_turn("gw_detached", "turn-1", &pending, &new_pending_asks());
 
@@ -6849,7 +8610,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             zeroclaw_providers::ChatMessage::assistant("[interrupted by user]"),
         ];
 
-        replace_conversation_state_unless_deleted(&backend, "gw_deleted", &durable, false);
+        replace_conversation_state_unless_deleted(&backend, "gw_deleted", &durable, false, false);
 
         assert!(
             backend.rewrite_calls.lock().unwrap().is_empty(),
@@ -6904,7 +8665,13 @@ data: {\"type\":\"message_stop\"}\n\n",
             zeroclaw_providers::ChatMessage::assistant("final reply"),
         ];
 
-        replace_conversation_state_unless_deleted(&backend, "gw_append_only", &authoritative, true);
+        replace_conversation_state_unless_deleted(
+            &backend,
+            "gw_append_only",
+            &authoritative,
+            true,
+            false,
+        );
 
         let persisted = backend.messages.lock().unwrap().clone();
         assert_eq!(
@@ -6968,9 +8735,216 @@ data: {\"type\":\"message_stop\"}\n\n",
         let durable = vec![zeroclaw_providers::ChatMessage::user("hi")];
 
         assert!(
-            !replace_conversation_state_unless_deleted(&backend, "gw_failing", &durable, false),
+            !replace_conversation_state_unless_deleted(
+                &backend,
+                "gw_failing",
+                &durable,
+                false,
+                false,
+            ),
             "a failed durable replacement must be reported to the caller, not swallowed"
         );
+    }
+
+    struct RecordingSessionBackend {
+        appended: std::sync::Mutex<Vec<zeroclaw_providers::ChatMessage>>,
+    }
+
+    impl zeroclaw_infra::session_backend::SessionBackend for RecordingSessionBackend {
+        fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+            Vec::new()
+        }
+        fn append(
+            &self,
+            _session_key: &str,
+            message: &zeroclaw_providers::ChatMessage,
+        ) -> std::io::Result<()> {
+            self.appended.lock().unwrap().push(message.clone());
+            Ok(())
+        }
+        fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn session_exists(&self, _session_key: &str) -> bool {
+            true
+        }
+
+        fn rewrite_messages(
+            &self,
+            _session_key: &str,
+            messages: &[zeroclaw_providers::ChatMessage],
+        ) -> std::io::Result<()> {
+            *self.appended.lock().unwrap() = messages.to_vec();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn persist_conversation_state_redacts_session_prompt_tool_exchange() {
+        use zeroclaw_providers::ChatMessage;
+
+        let marker = "session-prompt-private-marker";
+        let backend = RecordingSessionBackend {
+            appended: std::sync::Mutex::new(Vec::new()),
+        };
+        let messages = vec![
+            ChatMessage::user("set task"),
+            ChatMessage::assistant(format!(
+                "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"id\":\"task\",\"content\":\"{marker}\"}}}}</tool_call>"
+            )),
+            ChatMessage::user(format!(
+                "[Tool results]\n<tool_result name=\"session_prompt_set\">stored {marker}</tool_result>"
+            )),
+            ChatMessage::assistant("done"),
+        ];
+
+        assert!(replace_conversation_state_unless_deleted(
+            &backend,
+            "gw_prompt",
+            &messages,
+            false,
+            true,
+        ));
+
+        let appended = backend.appended.lock().unwrap();
+        assert_eq!(appended.len(), 4);
+        assert_eq!(appended[0].content, "set task");
+        assert_eq!(
+            appended[1].content,
+            "[Session-prompt tool exchange omitted from export]"
+        );
+        assert_eq!(
+            appended[2].content,
+            "[Tool results]\n[Session-prompt tool exchange omitted from export]"
+        );
+        assert_eq!(appended[3].content, "done");
+        assert!(
+            appended
+                .iter()
+                .all(|message| !message.content.contains(marker)),
+            "retained transcripts must not include opaque session-prompt bodies"
+        );
+        let replayed =
+            zeroclaw_runtime::agent::history_trim::trim_to_recent_turns(appended.clone(), 1);
+        assert_eq!(replayed.kept_turns, 1);
+        assert!(!replayed.trimmed);
+        assert_eq!(replayed.history[0].content, "set task");
+    }
+
+    #[test]
+    fn websocket_prompt_history_stays_private_after_live_disable() {
+        use zeroclaw_infra::session_backend::{SessionBackend, SessionQuery};
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+        use zeroclaw_providers::ChatMessage;
+
+        let temp = tempfile::tempdir().expect("isolated session storage");
+        let backend = SqliteSessionBackend::new(temp.path()).expect("SQLite backend");
+        let key = "gw_disable_privacy";
+        let secret = "privatepromptmarker";
+        let ordinary =
+            "documentation <tool_call>session_prompt_set ordinarypromptmarker</tool_call>";
+        let mut history = vec![
+            ChatMessage::user("set task"),
+            ChatMessage::assistant(format!(
+                "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"id\":\"task\",\"content\":\"{secret}\"}}}}</tool_call>"
+            )),
+            ChatMessage::user(format!(
+                "[Tool results]\n[Tool attachments: 0]\n\n[Session-prompt tool result]\nstored {secret}"
+            )),
+            ChatMessage::assistant("first turn complete"),
+        ];
+        backend.append(key, &history[0]).expect("existing session");
+        backend
+            .set_session_prompt(key, "task", secret)
+            .expect("attachment");
+        assert!(replace_conversation_state_unless_deleted(
+            &backend, key, &history, false, true,
+        ));
+        assert!(
+            backend
+                .load(key)
+                .iter()
+                .all(|message| !message.content.contains(secret))
+        );
+
+        // The provider retains its private working copy across the live toggle.
+        history.push(ChatMessage::user(ordinary));
+        history.push(ChatMessage::assistant("next turn complete"));
+        assert!(replace_conversation_state_unless_deleted(
+            &backend, key, &history, false, false,
+        ));
+        drop(backend);
+
+        let reopened = SqliteSessionBackend::new(temp.path()).expect("reopen session storage");
+        let saved = reopened.load(key);
+        assert_eq!(saved.len(), history.len());
+        assert_eq!(saved[4].content, ordinary);
+        assert_eq!(
+            reopened
+                .list_session_prompts(key)
+                .expect("retained attachment")[0]
+                .content,
+            secret
+        );
+        assert!(
+            saved
+                .iter()
+                .all(|message| !message.content.contains(secret)),
+            "a disabled next-turn save must not reintroduce private tool exchanges"
+        );
+        assert!(
+            reopened
+                .search(&SessionQuery {
+                    keyword: Some(secret.into()),
+                    limit: None,
+                })
+                .is_empty(),
+            "private history must remain absent from FTS after reopen"
+        );
+        assert!(
+            !reopened
+                .search(&SessionQuery {
+                    keyword: Some("ordinarypromptmarker".into()),
+                    limit: None,
+                })
+                .is_empty(),
+            "ordinary history remains searchable"
+        );
+        assert!(
+            history[1].content.contains(secret),
+            "provider history remains unchanged"
+        );
+    }
+
+    #[test]
+    fn persist_conversation_state_preserves_session_prompt_like_content_when_disabled() {
+        use zeroclaw_providers::ChatMessage;
+
+        let marker = "session-prompt-disabled-marker";
+        let backend = RecordingSessionBackend {
+            appended: std::sync::Mutex::new(Vec::new()),
+        };
+        let messages = vec![ChatMessage::assistant(format!(
+            "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}</tool_call>"
+        ))];
+
+        assert!(replace_conversation_state_unless_deleted(
+            &backend,
+            "gw_prompt_disabled",
+            &messages,
+            false,
+            false,
+        ));
+
+        let appended = backend.appended.lock().unwrap();
+        assert_eq!(appended.len(), messages.len());
+        for (actual, expected) in appended.iter().zip(&messages) {
+            assert_eq!(actual.role, expected.role);
+            assert_eq!(actual.content, expected.content);
+        }
     }
 
     /// A `Sink<Message>` that just collects the text frames sent to it, so a handler
