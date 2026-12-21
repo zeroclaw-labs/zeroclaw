@@ -494,6 +494,22 @@ pub struct SendMessage {
     /// derive uploads from it: markers stay literal text and there is no
     /// bare-path or `file://` fallback. Explicit `attachments` are unaffected.
     pub inline_attachments: bool,
+    /// Link-preview choice for this message. Only Slack's `send` reads it;
+    /// other channels, and Slack's streaming drafts, ignore it.
+    pub unfurl: LinkUnfurl,
+}
+
+/// Whether the platform should generate link and media previews for one
+/// outbound message, mirroring Slack's `unfurl_links` and `unfurl_media`.
+///
+/// `None` leaves the platform's own default in place, so a channel sends
+/// nothing for an unset field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkUnfurl {
+    /// Previews of linked web pages.
+    pub links: Option<bool>,
+    /// Previews of linked media, such as images and video.
+    pub media: Option<bool>,
 }
 
 /// What happens when someone votes on a poll this channel posted.
@@ -680,6 +696,7 @@ impl SendMessage {
             suppress_voice: false,
             force_voice: false,
             inline_attachments: true,
+            unfurl: LinkUnfurl::default(),
         }
     }
 
@@ -713,6 +730,7 @@ impl SendMessage {
             suppress_voice: false,
             force_voice: false,
             inline_attachments: true,
+            unfurl: LinkUnfurl::default(),
         }
     }
 
@@ -750,6 +768,12 @@ impl SendMessage {
     /// [`SendMessage::inline_attachments`].
     pub fn with_inline_attachments(mut self, inline_attachments: bool) -> Self {
         self.inline_attachments = inline_attachments;
+        self
+    }
+
+    /// Set the link-preview choice for this message.
+    pub fn with_unfurl(mut self, unfurl: LinkUnfurl) -> Self {
+        self.unfurl = unfurl;
         self
     }
 }

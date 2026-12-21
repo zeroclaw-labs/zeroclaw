@@ -2934,6 +2934,18 @@ pub struct LowRefusalModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+/// Canonical Hopscotch OpenAI-compatible API base URL.
+pub const HOPSCOTCH_DEFAULT_URL: &str = "https://api.hopscotchlabs.ai/v1";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.hopscotch"]
+pub struct HopscotchModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Obscurify.ai ──
 
 #[derive(
@@ -4328,6 +4340,7 @@ impl_default_family_endpoint! {
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
     LowRefusalModelProviderConfig,
+    HopscotchModelProviderConfig,
     ObscurifyModelProviderConfig,
     InferenceNetModelProviderConfig,
     MartllmModelProviderConfig,
@@ -5835,6 +5848,41 @@ impl Config {
                     "agents",
                 ));
             }
+        }
+    }
+
+    /// One warning per declared cron job that sets `delivery.unfurl_links` or
+    /// `delivery.unfurl_media` for a channel other than Slack. Only Slack reads
+    /// them, so the setting would have no effect, and saying so here reaches
+    /// the operator once instead of on every run.
+    fn collect_cron_unfurl_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        let mut ids: Vec<&String> = self.cron.keys().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(delivery) = self.cron[id].delivery.as_ref() else {
+                continue;
+            };
+            if delivery.unfurl_links.is_none() && delivery.unfurl_media.is_none() {
+                continue;
+            }
+            let Some(channel) = delivery.channel.as_deref() else {
+                continue;
+            };
+            let channel_type = channel.split_once('.').map_or(channel, |(kind, _)| kind);
+            if channel_type.eq_ignore_ascii_case("slack") {
+                continue;
+            }
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                "cron_delivery_unfurl_ignored",
+                format!(
+                    "cron job `{id}` sets unfurl_links or unfurl_media for channel `{channel}`; \
+                     only Slack reads them, so they have no effect there."
+                ),
+                format!("cron.{id}.delivery"),
+            ));
         }
     }
 
@@ -10181,7 +10229,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "perplexity" (requires API key), or "deepseek" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), "deepseek" (requires API key), or "contextdev" (keyless, rate limited). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -10253,6 +10301,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub sofya_api_key: Option<String>,
+    /// SearchApi API key (required if search_provider is `"searchapi"`). Obtain at <https://www.searchapi.io>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub searchapi_api_key: Option<String>,
     /// Perplexity Search API key (required if search_provider is `"perplexity"`). Obtain at <https://console.perplexity.ai>.
     #[serde(default)]
     #[secret]
@@ -10312,6 +10366,7 @@ impl Default for WebSearchConfig {
             autom_api_key: None,
             autom_engine: None,
             sofya_api_key: None,
+            searchapi_api_key: None,
             perplexity_api_key: None,
             deepseek_api_key: None,
             searxng_instance_url: None,
@@ -16988,7 +17043,9 @@ pub struct SchedulerConfig {
     /// Maximum number of persisted scheduled tasks per polling cycle.
     #[serde(default = "default_scheduler_max_tasks")]
     pub max_tasks: usize,
-    /// Maximum tasks executed in parallel within a single polling cycle.
+    /// Maximum jobs the scheduler runs at once. The limit holds across
+    /// polling cycles: polling continues while jobs run, and a cycle starts
+    /// due jobs only in free slots, so one long job holds one slot.
     #[serde(default = "default_scheduler_max_concurrent")]
     pub max_concurrent: usize,
     /// Run all overdue jobs at scheduler startup. Default: `true`.
@@ -17443,6 +17500,19 @@ pub struct DeliveryConfigDecl {
     /// Best-effort delivery. Default: `true`.
     #[serde(default = "default_true")]
     pub best_effort: bool,
+    /// Slack only: whether Slack previews web pages linked in this job's
+    /// messages, sent as `chat.postMessage`'s `unfurl_links`. Set this and
+    /// `unfurl_media` to `false` to turn previews off. Unset leaves Slack's
+    /// default. Other channels ignore it, and validation warns when a job sets
+    /// it for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfurl_links: Option<bool>,
+    /// Slack only: whether Slack previews media linked in this job's
+    /// messages, sent as `chat.postMessage`'s `unfurl_media`. Unset leaves
+    /// Slack's default. Other channels ignore it, and validation warns when a
+    /// job sets it for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfurl_media: Option<bool>,
 }
 
 impl Default for DeliveryConfigDecl {
@@ -17453,6 +17523,8 @@ impl Default for DeliveryConfigDecl {
             to: None,
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         }
     }
 }
@@ -26305,6 +26377,7 @@ impl Config {
         self.collect_knowledge_bundles_ignored_warnings(&mut warnings);
         self.collect_verifiable_intent_warnings(&mut warnings);
         self.collect_cron_claim_warnings(&mut warnings);
+        self.collect_cron_unfurl_warnings(&mut warnings);
         self.collect_compiled_out_tool_warnings(&mut warnings);
         self.collect_removed_tool_warnings(&mut warnings);
         self.collect_dead_delegate_grant_warnings(&mut warnings);
@@ -36640,11 +36713,14 @@ enabled = true
         for name in [
             "keenable",
             "Keenable",
+            "contextdev",
+            "Context.dev",
             "perplexity",
             " ddg ",
             "default",
             "",
             "sofya",
+            "searchapi",
         ] {
             config.web_search.search_provider = name.into();
             config
@@ -49339,6 +49415,44 @@ group_policy = "disabled"
             "in-memory command must not leak past a wrong-kind bail; \
              got:\n{written}"
         );
+    }
+
+    #[test]
+    async fn collect_warnings_flags_unfurl_on_a_non_slack_cron_delivery() {
+        let config: Config = toml::from_str(
+            r#"
+[cron.digest]
+job_type = "agent"
+prompt = "summarize"
+schedule = { kind = "cron", expr = "0 * * * *" }
+delivery = { mode = "announce", channel = "telegram.ops", to = "1", unfurl_links = false }
+
+[cron.slack-digest]
+job_type = "agent"
+prompt = "summarize"
+schedule = { kind = "cron", expr = "0 * * * *" }
+delivery = { mode = "announce", channel = "slack.default", to = "U1", unfurl_media = false }
+
+[cron.plain]
+job_type = "agent"
+prompt = "summarize"
+schedule = { kind = "cron", expr = "0 * * * *" }
+delivery = { mode = "announce", channel = "telegram.ops", to = "1" }
+"#,
+        )
+        .expect("cron decls parse");
+
+        let unfurl: Vec<_> = config
+            .collect_warnings()
+            .into_iter()
+            .filter(|w| w.code == "cron_delivery_unfurl_ignored")
+            .collect();
+        assert_eq!(
+            unfurl.len(),
+            1,
+            "only the telegram job that sets unfurl warns"
+        );
+        assert_eq!(unfurl[0].path, "cron.digest.delivery");
     }
 
     #[test]

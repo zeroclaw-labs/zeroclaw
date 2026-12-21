@@ -327,6 +327,14 @@ tool-web-search-tool-error-sofya-config-parse = Failed to parse config file { $p
 tool-web-search-tool-error-sofya-config-parse-line = , line={ $line }
 tool-web-search-tool-error-sofya-invalid-response = Invalid Sofya API response
 tool-web-search-tool-sofya-no-title = No title
+tool-web-search-tool-error-searchapi-api-key-not-configured = SearchApi API key not configured. Set [web_search] searchapi_api_key in config.toml (or ZEROCLAW_web_search__searchapi_api_key). Obtain one at https://www.searchapi.io
+tool-web-search-tool-error-searchapi-api-key-decrypted-empty = SearchApi API key not configured (decrypted value is empty)
+tool-web-search-tool-error-searchapi-config-read = Failed to read config file { $path } for SearchApi API key: { $error }
+tool-web-search-tool-error-searchapi-config-parse = Failed to parse config file { $path } for SearchApi API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
+tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
+tool-web-search-tool-searchapi-no-title = No title
 tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
 tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
 tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
@@ -373,6 +381,15 @@ tool-a2a-cancel = Cancel an in-flight A2A task on a peer. Returns the updated Ta
 tool-a2a-cancel-desc-peer = Configured peer name hosting the task.
 tool-a2a-cancel-desc-task-id = The task id to cancel.
 tool-a2a-cancel-desc-agent = Optional agent alias or tenant that created the task (from a2a_send). Helps route the cancel to the correct interface when discovery is re-run (the cached route is used first).
+
+# Task-owned SSH transport lifecycle
+tool-ssh-task-start-failed = Cannot start the task SSH owner
+tool-ssh-task-stderr-pipe = Task SSH owner has no diagnostic pipe
+tool-ssh-task-readiness-pipe = Task SSH owner has no readiness pipe
+tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
+tool-ssh-task-readiness-invalid = Invalid task SSH readiness
+tool-ssh-task-readiness-failed = Task SSH owner exited without readiness
+tool-ssh-task-state-directory = Task SSH owner omitted state directory
 
 tool-send-via-param-attachments = Workspace file paths to attach to an immediate send. Only accepted together with body and target; refused for routing instructions. Paths follow the same read policy as file_read. The target channel must support attachments and the recipient's peer group must enable them. At most { $max_attachments } files, { $max_attachment_bytes } bytes per file, { $max_total_attachment_bytes } bytes in total; any refused file means nothing is sent.
 tool-send-via-error-attachments-not-array = `attachments` must be an array of file path strings

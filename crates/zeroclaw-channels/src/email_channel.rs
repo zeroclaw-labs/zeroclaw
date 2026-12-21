@@ -3695,6 +3695,7 @@ mod tests {
             suppress_voice: false,
             force_voice: false,
             inline_attachments: true,
+            unfurl: Default::default(),
         }
     }
 

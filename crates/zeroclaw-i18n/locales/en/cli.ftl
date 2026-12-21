@@ -1824,6 +1824,10 @@ tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+tool-shell-verification-missing-tests = No passing or failing tests were reported. Check the test runner's discovery configuration and test paths, then rerun a command that executes tests before claiming completion.
+tool-shell-verification-conflicting-result = The process exited successfully but its test summary reports failures. Investigate the discrepancy before claiming completion.
+tool-shell-verification-missing-proof = The Throng report did not establish independent proof. Inspect the local report and configure appropriate acceptance tests if needed.
+tool-shell-verification-failed-proof = Throng's independent proof tests failed. Inspect the reported failures, correct the change, and rerun local verification.
 
 # ── Tool arguments a tool's schema does not declare ──
 # Returned to the model when a call carries a top-level argument the tool does
@@ -1988,6 +1992,8 @@ turn-repeated-success-advisory = The same tool call returned the same successful
 turn-repeated-failure-recovery = The same tool call failed with the same result repeatedly. Change the approach or explain the blocker. One further identical retry is available before this turn stops.
 turn-repeated-failure-exhausted = The recovery retry failed with the same result, so this turn has stopped. Completed tool results have been preserved. You can retry in a new turn.
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
+
+tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly

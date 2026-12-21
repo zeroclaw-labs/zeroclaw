@@ -5142,6 +5142,7 @@ mod tests {
             force_voice: false,
             suppress_voice: false,
             inline_attachments: true,
+            unfurl: Default::default(),
         };
         let err = ch.send(&msg).await.unwrap_err();
         assert!(err.to_string().contains("unknown or expired"));

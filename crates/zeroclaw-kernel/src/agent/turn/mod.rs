@@ -1967,30 +1967,26 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     bridge_profile_effort: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
-        Box::pin(run_tool_call_loop_impl(
-            p,
-            Some(subject),
-            reported_usage,
-            repetition_guard,
-            bridge_profile_effort,
-        )),
+        Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
+            run_tool_call_loop_impl(
+                p,
+                Some(subject),
+                reported_usage,
+                repetition_guard,
+                bridge_profile_effort,
+            ),
+        ))),
     ))
 }
 
-/// Non-streamed Agent turns own the guard without steering ingress.
-/// Low-level and nested SOP callers use the public wrapper without a guard.
 pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
-        Box::pin(run_tool_call_loop_impl(
-            p,
-            None,
-            None,
-            repetition_guard,
-            false,
-        )),
+        Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
+            run_tool_call_loop_impl(p, None, None, repetition_guard, false),
+        ))),
     ))
 }
 
@@ -1998,7 +1994,9 @@ pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
-        Box::pin(run_tool_call_loop_impl(p, None, None, None, false)),
+        Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
+            run_tool_call_loop_impl(p, None, None, None, false),
+        ))),
     ))
 }
 

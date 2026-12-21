@@ -19,6 +19,28 @@ recorded in the inventory's
 [Replacement-First Policy](../developing/tool-inventory.md#replacement-first-policy)
 section.
 
+## Test and verification results
+
+Direct Cargo, pytest, Python unittest, Jest and Vitest shell runs can return
+structured test counts in `output_data.test_summary`. The sibling
+`output_data.verification` object describes the evidence from those counts.
+An empty or contradicted test result includes a local explanation. A passing
+test result is evidence about the reported tests, not proof that the requested
+task is complete. The actual exit status still decides shell success.
+
+When a user has explicitly chosen Throng 0.6.0's local headless JSON mode
+(`throng -p ... --json`), the shell also extracts its reported independent
+proof gate, outcome and counts. It checks those fields against the process
+exit code and ignores incomplete or malformed reports. No extra command,
+model call, account or network connection is started by ZeroClaw.
+
+An empty suite's explanation points to local test discovery. When an explicitly
+selected Throng run fails independent proof, inspect the reported acceptance test
+failures, correct the change and rerun local verification.
+
+The unittest parser and verification evidence handling follow the
+[Throng 0.6.0 runner and verdict contract](https://github.com/Mattbusel/throng/tree/v0.6.0).
+
 ## Minimal and full tools
 
 To decide between full, minimal and shell-only setups, and what each costs per model call, see [Choosing a tool set](choosing-a-tool-set.md).
@@ -144,7 +166,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, Perplexity, or DeepSeek |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, or Context.dev (no key required) |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -162,6 +184,37 @@ where they may be retained and used to train Parallel's models under its
 [Privacy Policy](https://parallel.ai/privacy-policy). Searches return source
 links and excerpts. Anonymous access is rate limited and requires no API key or
 MCP bundle. The built-in tool calls only `web_search`.
+
+### Context.dev provider
+
+To look up public references without provisioning an API key, select
+[Context.dev web search](https://docs.context.dev/api-reference/web-scraping/search)
+in `config.toml` on a build with `tools-external`.
+
+```toml
+[web_search]
+enabled = true
+search_provider = "contextdev"
+max_results = 3
+```
+
+Restart ZeroClaw and ask it to search for the Rust standard library documentation.
+Each `web_search_tool` call sends the first 500 characters of the trimmed query and
+the result limit to Context.dev. Keep private information out of queries.
+The tool returns links, titles and available descriptions without fetching the
+linked pages. [Anonymous access](https://docs.context.dev/keyless) is rate limited
+and supports up to ten web results. A rate limit surfaces as a search error.
+ZeroClaw does not retry the query with a different provider.
+
+This example runs one public search from a source checkout without starting an agent.
+
+```sh
+cargo test -p zeroclaw-tools --features tools-external --lib contextdev_live -- --ignored --nocapture
+```
+
+The output should include `(via Context.dev)` and a numbered list of sources.
+To switch back, restore your previous `search_provider` or remove the setting
+to use DuckDuckGo.
 
 ### Keenable provider
 
@@ -249,6 +302,7 @@ to a third-party service under SpecStream's
 [Terms](https://specstream.ai/terms) and
 [Privacy Policy](https://specstream.ai/privacy). It does not change the default
 provider and is not used as an automatic fallback.
+
 ### Autom provider
 
 [Autom](https://autom.dev) is an explicit, opt-in backend for `web_search_tool`
@@ -297,6 +351,25 @@ logs kept up to 30 days ([privacy policy](https://sofya.co/privacy)). Selecting
 this provider sends search queries to a third-party service. It does not change
 the default provider and is not used as an automatic fallback.
 
+### SearchApi provider
+
+[SearchApi](https://www.searchapi.io/docs/google) is an explicit, opt-in backend for
+`web_search_tool` that returns Google web results as structured JSON:
+
+```toml
+[web_search]
+search_provider = "searchapi"
+searchapi_api_key = "..."
+```
+
+Search queries and the configured result limit (`num`, at most 10) are sent to
+`https://www.searchapi.io/api/v1/search` with `engine=google`. ZeroClaw sends
+the key only as a Bearer authorization header. Each result is the title, link,
+and snippet of an organic Google result; some links are Google redirect URLs
+(`google.com/goto?url=...`) and are returned as SearchApi reports them. A query
+Google has no results for is reported as no results, not as an error. Selecting
+this provider sends search queries to a third-party service. It does not change
+the default provider and is not used as an automatic fallback.
 ### Perplexity provider
 
 Perplexity is an explicit, opt-in backend for `web_search_tool`:
