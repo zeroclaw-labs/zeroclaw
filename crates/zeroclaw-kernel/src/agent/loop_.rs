@@ -284,6 +284,32 @@ fn effort_turn_route(
     }))
 }
 
+/// The effort policy a run routes by. A child whose inherited allowlist
+/// excludes the cloud route's provider routes as if escalation were off, so a
+/// detailed subtask from a local-only turn runs locally instead of failing.
+/// The cloud route is found as `resolve_effort_route` finds it: last exact hint.
+fn effort_policy_within(
+    config: &Config,
+    policy: Option<&zeroclaw_config::scattered_types::EffortRoutingConfig>,
+    inherited: Option<&Arc<HashSet<String>>>,
+) -> Option<zeroclaw_config::scattered_types::EffortRoutingConfig> {
+    let mut policy = policy?.clone();
+    if let Some(inherited) = inherited {
+        let cloud_hint = policy.cloud_hint.trim();
+        let cloud_allowed = config
+            .model_routes
+            .iter()
+            .rev()
+            .find(|route| route.hint == cloud_hint)
+            .is_some_and(|route| inherited.contains(&route.model_provider));
+        if !cloud_allowed {
+            policy.cloud_escalation =
+                zeroclaw_config::scattered_types::CloudEscalationPolicy::Never;
+        }
+    }
+    Some(policy)
+}
+
 pub(super) fn effort_scoped_provider_config(
     config: &Config,
     allowed_provider_refs: &HashSet<String>,
@@ -324,10 +350,6 @@ pub use super::history::{
     truncate_tool_result,
 };
 
-/// Minimum user-message length (in chars) for auto-save to memory.
-/// Matches the channel-side constant in `channels/mod.rs`.
-const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
-
 fn interactive_context_recovery_budget(
     context_limits: zeroclaw_config::schema::ResolvedContextLimits,
 ) -> usize {
@@ -350,7 +372,7 @@ fn should_autosave_user_message(
 ) -> bool {
     auto_save
         && zeroclaw_memory::should_autosave_origin(origin)
-        && content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+        && zeroclaw_memory::meets_autosave_min_length(content)
         && !zeroclaw_memory::should_skip_autosave_content(content)
 }
 
@@ -454,7 +476,7 @@ fn run_approval_manager(
     } else if headless_sop_step {
         ApprovalManager::for_non_interactive(risk_profile)
     } else {
-        ApprovalManager::for_bounded_non_interactive(risk_profile)
+        ApprovalManager::for_bounded_non_interactive(risk_profile, &[])
     }
 }
 
@@ -1354,20 +1376,18 @@ async fn agent_turn_with_sop_reassembly(
     // `snapshot_turn_usage` prefers the caller-scoped task-local and may
     // report the parent turn's cumulative usage — pre-existing cost
     // attribution semantics, kept as-is.
-    let tokens_used = TOOL_LOOP_COST_TRACKING_CONTEXT
+    let turn_usage = TOOL_LOOP_COST_TRACKING_CONTEXT
         .try_with(std::clone::Clone::clone)
         .ok()
         .flatten()
-        .and_then(|ctx| {
-            let usage = ctx.snapshot_turn_usage();
-            (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(
-                zeroclaw_api::observability_traits::TurnTokenUsage {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                },
-            )
-        });
-    turn_guard.set_usage(tokens_used, None);
+        .map(|ctx| ctx.snapshot_turn_usage())
+        .filter(|usage| !usage.is_zero());
+    let tokens_used = turn_usage.map(|usage| zeroclaw_api::observability_traits::TurnTokenUsage {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+    });
+    let turn_cost_usd = turn_usage.and_then(|usage| usage.complete_cost());
+    turn_guard.set_usage(tokens_used, turn_cost_usd);
     turn_guard.finish();
     result
 }
@@ -1522,6 +1542,23 @@ pub struct AgentRunOverrides {
     /// inherits the step's boundary rather than rebuilding the agent's full
     /// surface. `None` for every ordinary agent run.
     pub sop_step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
+    /// Provider profiles the parent turn may attempt, for a child run started
+    /// from inside it. Every provider attempt of the child, including fallbacks
+    /// and its own effort routing, stays inside this set. `None` for a run
+    /// with no enclosing provider restriction.
+    pub provider_allowlist: Option<Arc<HashSet<String>>>,
+}
+
+/// Narrow a run's own provider allowlist by the one it inherited, so a child
+/// never attempts a provider its parent turn could not.
+fn narrow_provider_allowlist(
+    own: Arc<HashSet<String>>,
+    inherited: Option<&Arc<HashSet<String>>>,
+) -> Arc<HashSet<String>> {
+    match inherited {
+        Some(inherited) => Arc::new(own.intersection(inherited).cloned().collect()),
+        None => own,
+    }
 }
 
 fn agent_provider_composite(
@@ -2080,14 +2117,18 @@ async fn run_inner(
         };
         let mut effort_provider_config = None;
         let mut active_effort_provider_refs: Option<Arc<HashSet<String>>> = None;
+        let inherited_provider_allowlist = overrides.provider_allowlist.clone();
+        let effort_policy = effort_policy_within(
+            &config,
+            agent.resolved.effort_routing.as_ref(),
+            inherited_provider_allowlist.as_ref(),
+        );
         if automatic_model_routing && let Some(initial_message) = message.as_deref() {
             let effective_message =
                 crate::agent::thinking::strip_thinking_directive(initial_message);
-            if let Some(selection) = effort_turn_route(
-                &config,
-                agent.resolved.effort_routing.as_ref(),
-                effective_message.as_ref(),
-            )? {
+            if let Some(selection) =
+                effort_turn_route(&config, effort_policy.as_ref(), effective_message.as_ref())?
+            {
                 provider_name = selection.model_provider;
                 model_name = selection.model;
                 effort_provider_config = Some(effort_scoped_provider_config(
@@ -2096,6 +2137,21 @@ async fn run_inner(
                 ));
                 active_effort_provider_refs = Some(selection.allowed_provider_refs);
             }
+        }
+        let allowed = match active_effort_provider_refs.take() {
+            Some(own) => Some(narrow_provider_allowlist(
+                own,
+                inherited_provider_allowlist.as_ref(),
+            )),
+            None => inherited_provider_allowlist.clone(),
+        };
+        if let Some(allowed) = allowed {
+            anyhow::ensure!(
+                allowed.contains(&provider_name),
+                "model provider `{provider_name}` is outside the enclosing turn's provider allowlist"
+            );
+            effort_provider_config = Some(effort_scoped_provider_config(&config, &allowed));
+            active_effort_provider_refs = Some(allowed);
         }
         let mut context_limits =
             config.resolved_context_limits_for_route(agent_alias, &provider_name, &model_name);
@@ -2505,7 +2561,8 @@ async fn run_inner(
             // ingress origin (agent::memory_inject). Hardware RAG context
             // stays site-built; the engine prepends the memory block above
             // it, preserving the legacy mem -> hw -> [now] msg order.
-            let rag_limit = if eff_compact_context { 2 } else { 5 };
+            let rag_limit =
+                crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
             let hw_context = hardware_rag
                 .as_ref()
                 .map(|r| {
@@ -2957,21 +3014,20 @@ async fn run_inner(
                 });
 
                 if automatic_model_routing
-                    && let Some(selection) = effort_turn_route(
-                        &config,
-                        agent.resolved.effort_routing.as_ref(),
-                        &effective_input,
-                    )?
+                    && let Some(selection) =
+                        effort_turn_route(&config, effort_policy.as_ref(), &effective_input)?
                 {
+                    let allowed_provider_refs = narrow_provider_allowlist(
+                        selection.allowed_provider_refs,
+                        inherited_provider_allowlist.as_ref(),
+                    );
                     if provider_name != selection.model_provider
                         || model_name != selection.model
                         || active_effort_provider_refs.as_deref()
-                            != Some(selection.allowed_provider_refs.as_ref())
+                            != Some(allowed_provider_refs.as_ref())
                     {
-                        let scoped_config = effort_scoped_provider_config(
-                            &config,
-                            selection.allowed_provider_refs.as_ref(),
-                        );
+                        let scoped_config =
+                            effort_scoped_provider_config(&config, allowed_provider_refs.as_ref());
                         model_provider =
                             capabilities.model_provider(&crate::composition::ProviderRequest {
                                 config: &scoped_config,
@@ -2989,7 +3045,7 @@ async fn run_inner(
                         );
                         turn_guard.set_model_route(provider_name.clone(), model_name.clone());
                     }
-                    active_effort_provider_refs = Some(selection.allowed_provider_refs);
+                    active_effort_provider_refs = Some(allowed_provider_refs);
                 }
 
                 // Compute per-turn excluded MCP tools from tool_filter_groups
@@ -3077,7 +3133,8 @@ async fn run_inner(
                 // the ingress origin (agent::memory_inject). Hardware RAG
                 // stays site-built; the engine prepends the memory block
                 // above it.
-                let rag_limit = if eff_compact_context { 2 } else { 5 };
+                let rag_limit =
+                    crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
                 let hw_context = hardware_rag
                     .as_ref()
                     .map(|r| {
@@ -3561,17 +3618,18 @@ async fn run_inner(
             }
         }
 
-        let tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
-            let usage = ctx.snapshot_turn_usage();
-            (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(
-                zeroclaw_api::observability_traits::TurnTokenUsage {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                },
-            )
-        });
+        let turn_usage = cost_tracking_context
+            .as_ref()
+            .map(|ctx| ctx.snapshot_turn_usage())
+            .filter(|usage| !usage.is_zero());
+        let tokens_used =
+            turn_usage.map(|usage| zeroclaw_api::observability_traits::TurnTokenUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+            });
+        let turn_cost_usd = turn_usage.and_then(|usage| usage.complete_cost());
         turn_guard.set_model_route(provider_name.clone(), model_name.clone());
-        turn_guard.set_usage(tokens_used, None);
+        turn_guard.set_usage(tokens_used, turn_cost_usd);
         turn_guard.finish();
 
         Ok(final_output)
@@ -4449,7 +4507,7 @@ async fn process_message_inner(
         // root span (it runs before AgentStart) but carries the matching
         // zeroclaw.turn_id attribute; nesting it is a tracked follow-up.
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let rag_limit = if eff_compact_context { 2 } else { 5 };
+        let rag_limit = crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
         let hw_context = hardware_rag
             .as_ref()
             .map(|r| {
@@ -5685,6 +5743,22 @@ mod tests {
         fn with_native_tool_support(mut self) -> Self {
             self.capabilities.native_tool_calling = true;
             self
+        }
+
+        /// Build a provider whose single plain-text response reports the
+        /// given token usage, so cost recording runs through the production
+        /// recorder path in `parse_response`.
+        fn from_text_with_usage(text: &str, usage: zeroclaw_providers::traits::TokenUsage) -> Self {
+            let scripted = vec![ChatResponse {
+                text: Some(text.to_string()),
+                tool_calls: Vec::new(),
+                usage: Some(usage),
+                reasoning_content: None,
+            }];
+            Self {
+                responses: Arc::new(Mutex::new(scripted.into())),
+                capabilities: ProviderCapabilities::default(),
+            }
         }
 
         /// Build a native-tool-calling provider: one turn of structured
@@ -22938,6 +23012,140 @@ This is an example, not an invocation."#;
         // the full (channel, agent_alias, turn_id) triple — the same
         // expectation every other bracketed entry point is held to.
         assert_all_events_share_turn_id(&events, Some("test-agent"), Some("daemon"));
+    }
+
+    /// `agent_turn` must forward the turn's cost into `AgentEnd` only when
+    /// pricing is complete: known pricing emits the total, fully priced free
+    /// usage emits `Some(0.0)`, and missing or partial pricing emits `None`.
+    /// Drives one real turn through the production recorder (`parse_response`
+    /// → `record_tool_loop_cost_usage`) and the real `AgentTurnGuard`.
+    #[tokio::test]
+    async fn agent_turn_forwards_complete_cost_to_agent_end() {
+        use crate::agent::cost::ModelProviderPricing;
+        use crate::cost::CostTracker;
+        use std::collections::HashMap;
+
+        type Case = (
+            &'static str,
+            &'static str,
+            Vec<(&'static str, f64)>,
+            Option<f64>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "known",
+                "known-model",
+                vec![
+                    ("known-model.input", 2.0),
+                    ("known-model.cached_input", 0.0),
+                    ("known-model.output", 5.0),
+                ],
+                Some((100.0 * 2.0 + 20.0 * 5.0) / 1_000_000.0),
+            ),
+            (
+                "free",
+                "free-model",
+                vec![
+                    ("free-model.input", 0.0),
+                    ("free-model.cached_input", 0.0),
+                    ("free-model.output", 0.0),
+                ],
+                Some(0.0),
+            ),
+            ("missing", "missing-model", vec![], None),
+            (
+                "partial",
+                "partial-model",
+                vec![("partial-model.input", 2.0)],
+                None,
+            ),
+        ];
+
+        for (provider_name, model, rates, expected_cost) in cases {
+            let workspace = tempfile::TempDir::new().unwrap();
+            let cost_config = zeroclaw_config::schema::CostConfig {
+                enabled: true,
+                ..zeroclaw_config::schema::CostConfig::default()
+            };
+            let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
+            let model_pricing: HashMap<String, f64> = rates
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect();
+            let pricing: ModelProviderPricing =
+                HashMap::from([(provider_name.to_string(), model_pricing)]);
+            let ctx = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(pricing));
+
+            let usage = zeroclaw_providers::traits::TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cached_input_tokens: Some(0),
+                cache_creation_input_tokens: None,
+            };
+            let model_provider = ScriptedModelProvider::from_text_with_usage("done", usage);
+            let tools_registry =
+                crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+            let capturing = Arc::new(CapturingObserver::default());
+            let mut history = vec![ChatMessage::system("test"), ChatMessage::user("hello")];
+
+            let result = TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(ctx),
+                    agent_turn(
+                        None,
+                        &model_provider,
+                        &mut history,
+                        &mut false,
+                        &mut None,
+                        &tools_registry,
+                        capturing.as_ref(),
+                        provider_name,
+                        model,
+                        Some(0.0),
+                        true,
+                        "daemon",
+                        None,
+                        &zeroclaw_config::schema::MultimodalConfig::default(),
+                        4,
+                        None,
+                        None,
+                        &[],
+                        &[],
+                        None,
+                        None,
+                        false,
+                        false,
+                        0,
+                        2,
+                        0,
+                        None,
+                        TurnOrigin::SubTurn,
+                        None,
+                        Some("test-agent"),
+                        None,
+                    ),
+                )
+                .await
+                .expect("agent_turn should complete");
+
+            assert_eq!(result, "done");
+
+            let events = capturing.events.lock();
+            let cost = events.iter().find_map(|event| match event {
+                ObserverEvent::AgentEnd { cost_usd, .. } => *cost_usd,
+                _ => None,
+            });
+            match (cost, expected_cost) {
+                (Some(actual), Some(expected)) => assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "{provider_name}/{model}: {actual} != {expected}"
+                ),
+                (None, None) => {}
+                (actual, expected) => {
+                    panic!("{provider_name}/{model}: got {actual:?}, expected {expected:?}")
+                }
+            }
+        }
     }
 
     /// When the caller pre-mints a turn id (`process_message` does, so its

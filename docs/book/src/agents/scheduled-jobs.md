@@ -228,6 +228,8 @@ pushed.
 A result that is only `NO_REPLY`, or that starts with `NO_REPLY:` or
 `NO_REPLY[INFO]:`, is treated as nothing to report: it is recorded in the run
 history but neither announced nor pushed to the dashboard.
+For prompt jobs, a reply consisting solely of `HEARTBEAT_OK` is also quiet.
+Shell jobs can still report that literal text.
 
 ## Running a job by hand
 
