@@ -751,7 +751,11 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                     plan.step_scope.clone(),
                     zeroclaw_spawn::scope_plugin_wake_depth(
                         plan.depth,
-                        run_wake_turn_with_panic_recovery(cost_ctx.clone(), turn_usage, turn),
+                        run_wake_turn_with_panic_recovery(
+                            cost_ctx.clone(),
+                            turn_usage,
+                            run_wake_turn_unless_stopped(&package, &turn_alias, turn),
+                        ),
                     ),
                 )
                 .await;
@@ -1090,6 +1094,37 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "unknown panic payload".to_string())
 }
 
+/// Whether the emergency stop refuses a woken turn. A wake is work a plugin
+/// starts with no person waiting on its answer, so the stop refuses it whole.
+fn wake_turn_refusal() -> std::result::Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+    zeroclaw_api::dispatch_gate::check_work("plugin wake turn")
+}
+
+/// Run `turn` unless the emergency stop refuses it. Asked when the turn
+/// begins, so the first turn and every coalesced follow-up ask on their own.
+/// A refused turn makes no model call; its `Err` settles the turn's durable
+/// record as failed with the refusal, and the slot drains as after any turn.
+async fn run_wake_turn_unless_stopped<F>(package: &str, agent: &str, turn: F) -> Result<String>
+where
+    F: Future<Output = Result<String>>,
+{
+    if let Err(denied) = wake_turn_refusal() {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "plugin": package,
+                    "agent": agent,
+                    "reason": denied.to_string(),
+                })),
+            "plugin wake turn refused: the emergency stop is engaged"
+        );
+        return Err(anyhow::Error::new(denied));
+    }
+    turn.await
+}
+
 /// Run one woken turn under its cost scope, converting a panic into a failure.
 ///
 /// A panicking woken turn must not take the process down and must not leave the
@@ -1148,6 +1183,44 @@ mod tests {
         PluginEntryConfig, RiskProfileConfig,
     };
     use zeroclaw_plugins::{PluginCapability, PluginManifest};
+
+    /// The wake worker runs every turn, the first and each coalesced
+    /// follow-up, through this; this pins what it asks and that a refused
+    /// turn never starts.
+    #[tokio::test]
+    async fn a_woken_turn_is_refused_while_the_stop_refuses_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let turn = |started: Arc<AtomicBool>| async move {
+            started.store(true, Ordering::SeqCst);
+            Ok("answered".to_string())
+        };
+
+        let started = Arc::new(AtomicBool::new(false));
+        let refused = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            run_wake_turn_unless_stopped("waker", "recipient", turn(Arc::clone(&started))),
+        )
+        .await
+        .expect_err("a refusing gate refuses the woken turn");
+        assert!(
+            refused.to_string().contains("plugin wake turn refused"),
+            "{refused}"
+        );
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "a refused turn makes no model call"
+        );
+
+        let started = Arc::new(AtomicBool::new(false));
+        let answered = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            Arc::new(crate::test_gates::FrozenTools::every()),
+            run_wake_turn_unless_stopped("waker", "recipient", turn(Arc::clone(&started))),
+        )
+        .await
+        .expect("a tool freeze alone does not refuse the turn");
+        assert_eq!(answered, "answered");
+        assert!(started.load(Ordering::SeqCst));
+    }
 
     /// A manifest that requests exactly the permission a waking tool needs.
     fn manifest() -> PluginManifest {
