@@ -1967,11 +1967,8 @@ impl DelegateTool {
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
-        // Delegates use a fixed route. Remove the switch before pipelines and
-        // elevated skill tools can capture it from the factory's indirect view.
-        built
-            .tools
-            .retain(|tool| tool.name() != super::ModelSwitchTool::NAME);
+        // Delegates use a fixed route. Remove the switch from the indirect
+        // tool list before pipelines and elevated skill tools capture it.
         built
             .unfiltered_tool_arcs
             .retain(|tool| tool.name() != super::ModelSwitchTool::NAME);
@@ -2028,10 +2025,9 @@ impl DelegateTool {
             activated_handle,
             ..
         } = assembled;
-        // Strip the delegate tool from the ALREADY-sealed registry via the
-        // `retain` mutator - no unseal/reseal round-trip through a raw `Vec`.
-        // Same set removed as before (`tool.name() != Self::NAME`).
-        registry.retain(|tool| tool.name() != Self::NAME);
+        // Narrow the sealed registry so tools added by a ToolSource obey the
+        // same fixed-route restriction as native tools.
+        registry.retain(|tool| !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME));
         if self.withholds_unrestricted_tools() {
             // Tools that cannot carry the caller's principal, and the skill
             // aliases and builders that would restore them, must not be
@@ -20537,22 +20533,22 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
-        // Parent registry intentionally contains only EchoTool. Independent
-        // agentic delegation must ignore that parent ceiling and build the
-        // child loop from the target agent's own allowed tool registry.
+    fn independent_agentic_registry_fixture(tmp: &TempDir) -> DelegateTool {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
         use zeroclaw_config::schema::{
             AliasedAgentConfig, Config, RiskProfileConfig, RuntimeProfileConfig,
         };
 
-        let tmp = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: tmp.path().join("data"),
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         };
+        let pipeline = super::super::PipelineTool::NAME;
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        config.tools.optional.push(pipeline.into());
+        config.pipeline.enabled = true;
+        config.pipeline.allowed_tools = vec![model_switch.into()];
         config.risk_profiles.insert(
             "caller".to_string(),
             RiskProfileConfig {
@@ -20567,8 +20563,10 @@ mod tests {
             "target".to_string(),
             RiskProfileConfig {
                 allowed_tools: vec![
-                    "shell".to_string(),
-                    super::super::ModelSwitchTool::NAME.to_string(),
+                    "shell".into(),
+                    "echo_tool".into(),
+                    pipeline.into(),
+                    model_switch.into(),
                 ],
                 ..RiskProfileConfig::default()
             },
@@ -20604,11 +20602,17 @@ mod tests {
         let config = Arc::new(config);
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-        let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
+        DelegateTool::new(config.agents.clone(), None, caller_policy)
             .with_root_config(Arc::clone(&config))
             .with_caller_alias("caller")
             .with_runtime(Arc::new(DelegateTestRuntime))
-            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])))
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
+        let tmp = TempDir::new().unwrap();
+        let tool = independent_agentic_registry_fixture(&tmp);
         let target_policy = tool
             .policy_for_target("target")
             .expect("independent target policy resolves");
@@ -20636,6 +20640,58 @@ mod tests {
             !tool_names.contains(&"echo_tool"),
             "independent target must not inherit parent-only tools"
         );
+
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        let pipeline = tools
+            .iter()
+            .find(|tool| tool.name() == super::super::PipelineTool::NAME)
+            .expect("the target permits the pipeline");
+        let result = pipeline
+            .execute(json!({"steps": [{"tool": model_switch, "args": {"action": "get"}}]}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.error,
+            Some(format!(
+                "Unknown tool '{model_switch}' is not on the allowed list"
+            )),
+            "the pipeline must reject the switch before invoking it"
+        );
+    }
+
+    struct SuppliedModelSwitchTools;
+
+    impl crate::composition::ToolSource for SuppliedModelSwitchTools {
+        fn tools(
+            &self,
+            request: &crate::composition::ToolRequest<'_>,
+        ) -> anyhow::Result<Vec<Box<dyn Tool>>> {
+            Ok(vec![
+                Box::new(super::super::ModelSwitchTool::new(
+                    Arc::clone(request.security),
+                    Arc::clone(request.config),
+                )),
+                Box::new(EchoTool),
+            ])
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_reject_source_supplied_model_switch() {
+        let tmp = TempDir::new().unwrap();
+        let mut capabilities = crate::composition::RuntimeCapabilities::config_backed_unobserved();
+        capabilities.tools = Arc::new(SuppliedModelSwitchTools);
+        let tool = independent_agentic_registry_fixture(&tmp).with_capabilities(capabilities, None);
+        let target_policy = tool.policy_for_target("target").unwrap();
+
+        let tools = tool
+            .independent_agentic_tools_for_target("target", target_policy)
+            .await
+            .unwrap()
+            .tools;
+        let tool_names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
+        assert_eq!(tool_names, ["echo_tool"]);
     }
 
     /// A parent build-list entry. With `nested` it stands in for a tool that
