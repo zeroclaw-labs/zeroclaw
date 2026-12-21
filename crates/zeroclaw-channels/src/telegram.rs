@@ -5694,8 +5694,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         &self,
         chat_id: &str,
         thread_id: Option<&str>,
+        passive_context: bool,
         reason: VoiceDropReason,
     ) {
+        if passive_context {
+            return;
+        }
         let notice = reason.notice();
         let attempt = self.send_text_chunks(&notice, chat_id, thread_id, 0);
         match tokio::time::timeout(self.voice_drop_notice_timeout, attempt).await {
@@ -5732,10 +5736,9 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// disabled, or the message exceeds duration limits; `RetryTransient` if download or
     /// transcription I/O fails.
     ///
-    /// Every permanent drop that reaches an allowed sender is announced to them
-    /// (see [`VoiceDropReason`]): silence is indistinguishable from a bot that
-    /// never received the recording. Transient failures stay silent — the same
-    /// update is retried, and a notice per attempt would be spam.
+    /// Announce permanent drops to allowed senders unless the recording was
+    /// admitted only as passive group context. Transient failures stay silent
+    /// because the same update is retried.
     async fn try_parse_voice_message(&self, update: &serde_json::Value) -> UpdateDisposition {
         let Some(config) = self.transcription.as_ref() else {
             return UpdateDisposition::SkipPermanent;
@@ -5811,6 +5814,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             self.notify_voice_drop(
                 &chat_id,
                 thread_id.as_deref(),
+                passive_context,
                 VoiceDropReason::TooLong {
                     limit_secs: config.max_duration_secs,
                 },
@@ -5840,6 +5844,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                         self.notify_voice_drop(
                             &chat_id,
                             thread_id.as_deref(),
+                            passive_context,
                             VoiceDropReason::FileUnavailable,
                         )
                         .await;
@@ -5893,6 +5898,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             self.notify_voice_drop(
                 &chat_id,
                 thread_id.as_deref(),
+                passive_context,
                 VoiceDropReason::EmptyTranscript,
             )
             .await;
@@ -19673,6 +19679,34 @@ mod tests {
             message.passive_context,
             "the unmentioned recording must be recorded as passive context"
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_passive_voice_is_skipped_without_notifying_the_group() {
+        let server = wiremock::MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            true,
+        )
+        .with_passive_group_context(true)
+        .with_mock_api_base(server.uri())
+        .with_transcription(zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            max_duration_secs: 5,
+            ..Default::default()
+        });
+        let mut update = telegram_voice_update(1, 10, -100_200_300, "alice", "voice_file");
+        update["message"]["chat"]["type"] = serde_json::json!("supergroup");
+        update["message"]["voice"]["duration"] = serde_json::json!(30);
+
+        assert!(matches!(
+            ch.try_parse_voice_message(&update).await,
+            UpdateDisposition::SkipPermanent
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
