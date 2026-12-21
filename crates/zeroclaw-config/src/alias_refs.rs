@@ -16,13 +16,21 @@ pub enum AliasKind {
 }
 
 /// Which typed provider section the alias lives in. Selects which referrer
-/// fields can point at it (model refs vs TTS vs transcription).
+/// fields can point at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderCategory {
     ImageGen,
     Models,
     Tts,
     Transcription,
+}
+
+impl ProviderCategory {
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Models, Self::Tts, Self::Transcription, Self::ImageGen]
+            .into_iter()
+            .find(|category| provider_section(*category) == name)
+    }
 }
 
 #[must_use]
@@ -36,13 +44,10 @@ pub fn alias_kind_for_map_path(path: &str) -> Option<AliasKind> {
         if family.is_empty() || family.contains('.') {
             return None;
         }
-        let category = match cat {
-            "image_gen" if family == "openai" => ProviderCategory::ImageGen,
-            "models" => ProviderCategory::Models,
-            "tts" => ProviderCategory::Tts,
-            "transcription" => ProviderCategory::Transcription,
-            _ => return None,
-        };
+        let category = ProviderCategory::parse(cat)?;
+        if category == ProviderCategory::ImageGen && family != "openai" {
+            return None;
+        }
         return Some(AliasKind::Provider {
             category,
             family: family.to_string(),
@@ -613,6 +618,31 @@ pub fn create_map_key_checked(
     cfg.create_map_key(path, key).map_err(CreateError::Invalid)
 }
 
+/// Apply a map deletion and track the paths to persist. Model and image
+/// profiles require reference checks even for a single-key configuration edit.
+/// Agent lifecycle operations must be handled separately by the caller.
+pub fn delete_map_key_checked(cfg: &mut Config, path: &str, key: &str) -> Result<bool, String> {
+    if let Some(
+        kind @ AliasKind::Provider {
+            category: ProviderCategory::Models | ProviderCategory::ImageGen,
+            ..
+        },
+    ) = alias_kind_for_map_path(path)
+    {
+        let report = delete_with_cascade(cfg, &kind, key, CascadePolicy::RefuseOnHard)
+            .map_err(|error| error.to_string())?;
+        for dirty in report.dirty_paths() {
+            cfg.mark_dirty(&dirty);
+        }
+        return Ok(report.deleted_entry.is_some());
+    }
+    let deleted = cfg.delete_map_key(path, key)?;
+    if deleted {
+        cfg.mark_dirty(&format!("{path}.{key}"));
+    }
+    Ok(deleted)
+}
+
 /// Outcome of a successful [`rename_with_cascade`].
 #[derive(Debug, Clone)]
 pub struct RenameReport {
@@ -728,7 +758,7 @@ pub fn rename_with_cascade(
 
 /// The map-key section path for a kind — the `section_path` argument to
 /// `Config::rename_map_key` / `Config::delete_map_key`.
-fn section_path(kind: &AliasKind) -> String {
+pub fn section_path(kind: &AliasKind) -> String {
     match kind {
         AliasKind::Agent => "agents".to_string(),
         AliasKind::Provider { category, family } => {

@@ -11713,99 +11713,42 @@ impl RpcDispatcher {
             is_channel_generation_map_path(&req.path),
             &old_config,
         )?;
-        use zeroclaw_config::alias_refs::{AliasKind, ProviderCategory};
-        let provider_alias_kind = zeroclaw_config::alias_refs::alias_kind_for_map_path(&req.path)
-            .filter(|k| {
-                matches!(
-                    k,
-                    AliasKind::Provider {
-                        category: ProviderCategory::Models | ProviderCategory::ImageGen,
-                        ..
-                    }
-                )
-            });
-
-        let delete_plain = |config: &mut Config| -> Result<bool, JsonRpcError> {
-            let deleted = config
-                .delete_map_key(&req.path, &req.key)
-                .map_err(|e| rpc_err(INVALID_PARAMS, e))?;
-            if deleted {
-                config.mark_dirty(&format!("{}.{}", req.path, req.key));
-            }
-            Ok(deleted)
+        use zeroclaw_config::alias_refs::{
+            AliasKind, ProviderCategory, alias_kind_for_map_path, delete_map_key_checked,
         };
-
+        // Model aliases and routes share the live-session refresh transaction.
+        let refresh_routes = touches_model_routes(&req.path)
+            || matches!(
+                alias_kind_for_map_path(&req.path),
+                Some(AliasKind::Provider {
+                    category: ProviderCategory::Models,
+                    ..
+                })
+            );
         let effects = RpcConfigCommitEffects {
             channel_generation: channel_generation_revocation,
             ..RpcConfigCommitEffects::default()
         };
-        let mut revision = None;
-        let deleted = if touches_model_routes(&req.path) {
-            let mut working = self.ctx.config.read().clone();
-            let deleted = delete_plain(&mut working)?;
-            if deleted {
-                revision = Some(
-                    Box::pin(self.commit_config_with_live_session_refresh(
-                        working,
-                        config_commit,
-                        &LiveSessionRefreshScope::ModelRoutes,
-                        effects,
-                    ))
-                    .await?,
-                );
-            }
-            deleted
-        } else if let Some(kind) = provider_alias_kind {
-            // Use delete_with_cascade so referrer fields are scrubbed and hard
-            // references refuse the delete, then run the live-session rebuild
-            // transactionally so sessions observe one consistent generation.
-            let mut working = self.ctx.config.read().clone();
-            let cascade = zeroclaw_config::alias_refs::delete_with_cascade(
-                &mut working,
-                &kind,
-                &req.key,
-                zeroclaw_config::alias_refs::CascadePolicy::RefuseOnHard,
+        let mut working = old_config;
+        let deleted = delete_map_key_checked(&mut working, &req.path, &req.key)
+            .map_err(|e| rpc_err(INVALID_PARAMS, e))?;
+        let revision = if !deleted {
+            None
+        } else if refresh_routes {
+            Some(
+                Box::pin(self.commit_config_with_live_session_refresh(
+                    working,
+                    config_commit,
+                    &LiveSessionRefreshScope::ModelRoutes,
+                    effects,
+                ))
+                .await?,
             )
-            .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
-            let deleted = cascade.deleted_entry.is_some();
-            if deleted {
-                for path in cascade.dirty_paths() {
-                    working.mark_dirty(&path);
-                }
-                // Image profiles have no live chat routes to rebuild. Model aliases
-                // are already gone, so refresh all routes on the same generation.
-                revision = Some(
-                    if matches!(
-                        kind,
-                        AliasKind::Provider {
-                            category: ProviderCategory::Models,
-                            ..
-                        }
-                    ) {
-                        Box::pin(self.commit_config_with_live_session_refresh(
-                            working,
-                            config_commit,
-                            &LiveSessionRefreshScope::ModelRoutes,
-                            effects,
-                        ))
-                        .await?
-                    } else {
-                        self.save_and_publish_config(config_commit, working, effects)
-                            .await?
-                    },
-                );
-            }
-            deleted
         } else {
-            let mut working = old_config;
-            let deleted = delete_plain(&mut working)?;
-            if deleted {
-                revision = Some(
-                    self.save_and_publish_config(config_commit, working, effects)
-                        .await?,
-                );
-            }
-            deleted
+            Some(
+                self.save_and_publish_config(config_commit, working, effects)
+                    .await?,
+            )
         };
         to_result(ConfigMapKeyDeleteResult {
             path: req.path,

@@ -366,18 +366,18 @@ pub enum AgentsCommands {
 }
 
 /// Alias CRUD for providers (`[providers.<category>.<family>.<alias>]`).
-/// `category` is one of `models`, `tts`, `transcription`.
+/// `category` is one of `models`, `tts`, `transcription`, `image_gen`.
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ProvidersCommands {
     /// List provider aliases (optionally filtered by category)
     List {
-        /// Category: models | tts | transcription
+        /// Category: models | tts | transcription | image_gen
         #[arg(long)]
         category: Option<String>,
     },
     /// Create a new provider alias with default config
     Create {
-        /// Category: models | tts | transcription
+        /// Category: models | tts | transcription | image_gen
         category: String,
         /// Provider family (e.g. anthropic, openai, elevenlabs)
         family: String,

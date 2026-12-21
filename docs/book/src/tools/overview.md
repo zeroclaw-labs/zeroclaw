@@ -383,7 +383,11 @@ can contain at most 16,777,216 pixels and occupy at most 20 MiB after base64
 decoding. The tool bounds JSON before parsing and validates the PNG pixel data
 before saving the attachment under the workspace `images/` directory.
 URL responses, multiple images, edits, and streaming are not supported.
-Renaming the selected profile through the gateway or RPC also updates
+
+Run `zeroclaw providers list --category image_gen` to list image profiles.
+For example, `zeroclaw providers rename image_gen openai local studio`
+renames the example profile to `openai.studio`.
+Renaming the selected profile through the CLI, gateway or RPC also updates
 `image_gen.provider`. To delete it, select another profile first or clear
 `image_gen.provider` to return to fal.ai. Clearing the setting changes where
 future image prompts are sent.
