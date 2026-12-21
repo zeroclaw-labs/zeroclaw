@@ -1407,6 +1407,28 @@ fn record_tool_context_collapse(
     );
 }
 
+fn record_reported_budget_trim(
+    reported_input_tokens: usize,
+    projected_input_tokens: u64,
+    context_token_budget: usize,
+    dropped_messages: usize,
+    kept_turns: usize,
+) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_category(::zeroclaw_log::EventCategory::Agent)
+            .with_attrs(::serde_json::json!({
+                "reported_input_tokens": reported_input_tokens,
+                "projected_input_tokens": projected_input_tokens,
+                "context_token_budget": context_token_budget,
+                "dropped_messages": dropped_messages,
+                "kept_turns": kept_turns,
+            })),
+        "context_budget_trim: dropped history; reported usage is measured, projected usage is estimated before trimming"
+    );
+}
+
 fn record_dispatch_trim(
     (provider_name, model): (&str, &str),
     trim: &PreDispatchTrimResult,
@@ -1716,6 +1738,13 @@ async fn enforce_reported_budget<'policy>(
                 .saturating_sub(1),
         );
         result.kept_turns = crate::agent::history_trim::count_turns(&trimmed).saturating_sub(1);
+        record_reported_budget_trim(
+            reported_input_tokens,
+            projected_pre_trim as u64,
+            decision_budget,
+            result.dropped_messages,
+            result.kept_turns,
+        );
         // The emitted `tokens_after` describes the durable retained context that
         // is persisted and re-dispatched next — a calibrated estimate of the
         // prepared retained population (breadcrumb included, schemas included),
@@ -2953,6 +2982,13 @@ async fn run_tool_call_loop_scoped<'a>(
         // Reuse a report only for the route that produced it. A model switch
         // must not inherit another model's token calibration. Keep the existing
         // raw-estimate dispatch guard as a lower bound even if usage was lower.
+        let reported_for_route = pending_reported_usage
+            .as_ref()
+            .filter(|usage| {
+                usage.provider_name == active_model_provider_name
+                    && usage.model == provider_request_model
+            })
+            .map(|usage| usage.reported_tokens);
         let token_counter = DispatchTokenCounter::for_route(
             pending_reported_usage.take(),
             active_model_provider_name,
@@ -3122,6 +3158,17 @@ async fn run_tool_call_loop_scoped<'a>(
                 trim_budget
             };
             trim_result.dropped_messages = total_dropped_messages;
+            if trim_result.dropped_messages > 0
+                && let Some(reported) = reported_for_route
+            {
+                record_reported_budget_trim(
+                    reported,
+                    tokens_before_dispatch,
+                    trim_budget,
+                    trim_result.dropped_messages,
+                    trim_result.kept_turns,
+                );
+            }
             record_dispatch_trim(
                 (active_model_provider_name, provider_request_model),
                 &trim_result,
@@ -3572,6 +3619,23 @@ async fn run_tool_call_loop_scoped<'a>(
                 });
             }
         };
+
+        if let Some(reported) = reported_input_tokens {
+            let reported_input_tokens = reported as usize;
+            let context_token_budget = ctx.context_limits.context_token_budget;
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Agent)
+                    .with_attrs(::serde_json::json!({
+                        "reported_input_tokens": reported_input_tokens,
+                        "context_token_budget": context_token_budget,
+                        "over_budget": context_token_budget > 0
+                            && reported_input_tokens > context_token_budget,
+                    })),
+                "context_usage"
+            );
+        }
 
         let display_text = resolve_display_text(
             &response_text,
