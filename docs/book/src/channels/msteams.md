@@ -147,6 +147,11 @@ traffic, and this one receives Bot Framework activities.
 Multiple aliases (`[channels.msteams.<alias>]`) each run their own listener
 and must use distinct ports.
 
+`path` is a literal route: letters, digits and `-._~/` only, with the leading
+`/` added if it is missing. A value with anything else, such as `{` or `*`, is
+refused at startup like a missing credential, because the web framework would
+read it as a route pattern rather than a path.
+
 An enabled channel missing `app_id`, `tenant_id`, or `app_password` refuses to
 start and names the field in the daemon log. All three are load-bearing, but on
 different paths: `app_id` is the audience every inbound activity's token is

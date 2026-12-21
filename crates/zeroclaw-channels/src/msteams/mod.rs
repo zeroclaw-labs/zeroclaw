@@ -804,6 +804,24 @@ fn service_url_matches(signed: &str, activity: &str) -> bool {
     signed.trim_end_matches('/') == activity.trim_end_matches('/')
 }
 
+/// Normalize the configured webhook route, or `None` when it contains anything
+/// but a literal path. axum panics on a malformed route pattern (`{`, `}`, a
+/// leading `*`), and release builds abort on panic, so a typo here would take
+/// down the whole daemon; `{id}`-style captures would also widen the route.
+fn listener_path(raw: &str) -> Option<String> {
+    let literal = raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '/'));
+    if !literal {
+        return None;
+    }
+    Some(if raw.starts_with('/') {
+        raw.to_string()
+    } else {
+        format!("/{raw}")
+    })
+}
+
 /// Everything after authentication: reference recording, gating, and
 /// `ChannelMessage` construction. All drops return 200 so Teams does not
 /// retry delivery.
@@ -1055,10 +1073,13 @@ impl Channel for MsTeamsChannel {
                 self.alias, self.alias,
             ))));
         }
-        let path = if cfg.path.starts_with('/') {
-            cfg.path.clone()
-        } else {
-            format!("/{}", cfg.path)
+        let Some(path) = listener_path(&cfg.path) else {
+            return Err(anyhow::Error::new(MsTeamsListenerFatalError::new(format!(
+                "Microsoft Teams channel '{}' has an invalid `path` {:?}: use only letters, \
+                 digits and `-._~/` (for example \"/api/messages\"); set it under \
+                 [channels.msteams.{}]",
+                self.alias, cfg.path, self.alias,
+            ))));
         };
         let app = self.router(&path, tx);
 
@@ -1398,6 +1419,67 @@ mod tests {
             !ch.health_check().await,
             "a channel that refused to start must not report ready"
         );
+    }
+
+    /// A route axum cannot parse panics inside `Router::route`, which aborts a
+    /// release build; the listener has to refuse it before building the router.
+    #[tokio::test]
+    async fn listen_refuses_a_path_that_is_not_a_literal_route() {
+        for bad in [
+            "/api/{messages",
+            "/api/messages}",
+            "/api/*rest",
+            "/api/{id}",
+        ] {
+            let ch = MsTeamsChannel::new(
+                "default",
+                Arc::new(move || {
+                    Some(MSTeamsConfig {
+                        path: bad.to_string(),
+                        ..test_config()
+                    })
+                }),
+                Arc::new(Vec::new),
+            );
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let err = ch.listen(tx).await.unwrap_err();
+            assert!(
+                err.to_string().contains("invalid `path`"),
+                "{bad}: unexpected error: {err}"
+            );
+            assert!(
+                err.downcast_ref::<MsTeamsListenerFatalError>().is_some(),
+                "{bad}: no retry fixes a typo in the config, so this must be fatal: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn listener_path_accepts_literal_routes_and_adds_the_leading_slash() {
+        for (raw, expected) in [
+            ("/api/messages", "/api/messages"),
+            ("api/messages", "/api/messages"),
+            ("/teams/v1.bot_hook-2~x/", "/teams/v1.bot_hook-2~x/"),
+        ] {
+            let path = listener_path(raw).unwrap();
+            assert_eq!(path, expected);
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let ch = MsTeamsChannel::new(
+                "default",
+                Arc::new(|| Some(test_config())),
+                Arc::new(Vec::new),
+            );
+            let _ = ch.router(&path, tx);
+        }
+        for bad in [
+            "/api/{messages",
+            "/api/messages}",
+            "/api/*rest",
+            "/a b",
+            "/api/ü",
+        ] {
+            assert!(listener_path(bad).is_none(), "{bad} must be refused");
+        }
     }
 
     #[tokio::test]

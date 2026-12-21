@@ -377,7 +377,7 @@ crates/zeroclaw-channels/src/msteams/
 | Method | Behavior |
 | --- | --- |
 | `name()` | `"msteams"` |
-| `listen()` | axum server on `0.0.0.0:{port}`, route `POST {path}`. Refuses to start when `app_id`, `tenant_id`, or `app_password` is empty: `app_id` is the audience inbound tokens are validated against, while `tenant_id` and `app_password` are the endpoint and secret Entra mints every Connector token from, so a channel missing any of them would bind, report itself ready, and fail one reply at a time instead of once at startup. The refusal is a typed `MsTeamsListenerFatalError`, which the orchestrator's supervisor recognises as non-retryable: it records the failure once and parks the listener instead of restarting it on a backoff every attempt of which fails identically. Modelled on Discord's `DiscordListenerFatalError`, and deliberately narrow — a bind conflict or an unreachable Entra endpoint stays on the retry path |
+| `listen()` | axum server on `0.0.0.0:{port}`, route `POST {path}`. Refuses to start when `path` is not a literal route (letters, digits, `-._~/`): axum panics on a malformed pattern and release builds abort on panic, so a typo would otherwise stop the whole daemon. Also refuses to start when `app_id`, `tenant_id`, or `app_password` is empty: `app_id` is the audience inbound tokens are validated against, while `tenant_id` and `app_password` are the endpoint and secret Entra mints every Connector token from, so a channel missing any of them would bind, report itself ready, and fail one reply at a time instead of once at startup. The refusal is a typed `MsTeamsListenerFatalError`, which the orchestrator's supervisor recognises as non-retryable: it records the failure once and parks the listener instead of restarting it on a backoff every attempt of which fails identically. Modelled on Discord's `DiscordListenerFatalError`, and deliberately narrow — a bind conflict or an unreachable Entra endpoint stays on the retry path |
 | `send()` | proactive Connector API POST |
 | `self_handle()` | bot id from `activity.recipient.id` (set on first inbound) — self-loop guard |
 | `self_addressed_mention()` | `<at>BotName</at>` form for the per-channel system prompt |
@@ -585,6 +585,9 @@ Unit tests (no live Azure):
   case-insensitively; group-chat and team-channel messages never create or
   displace the mapping; a refused sender is not recorded; a peer with only
   a shared conversation gets the clear error.
+- Listener path: a malformed route (`{`, `}`, `*`) or a capture (`{id}`)
+  is refused with the non-retryable listener error, and every accepted
+  path builds a router.
 - Health check: a Connector token issued → healthy; Entra rejecting the
   credentials or a missing id or secret → unhealthy.
 
