@@ -21,6 +21,8 @@ section.
 
 ## Minimal and full tools
 
+To decide between full, minimal and shell-only setups, and what each costs per model call, see [Choosing a tool set](choosing-a-tool-set.md).
+
 Configurations use **full** unless they select minimal: every built-in carried
 by this binary and allowed by its existing configuration, prerequisites and
 permission rules. Setup and config generation write `optional = ["*"]`. A file
@@ -135,19 +137,58 @@ The following built-in capabilities are available when compiled and selected, wh
 | Tool | What it does |
 |---|---|
 | `shell` | Execute a shell command in the workspace directory. Subject to command allow/deny lists |
-| `file_read` | Read a file with line numbers; supports partial reads and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise) |
+| `file_read` | Read a file with line numbers; supports partial reads and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise). Image files are rejected; use `read_image` to view them |
+| `read_image` | Load a png, jpeg, webp, gif, or tiff into visual context. png, jpeg, webp, and gif are attached directly. tiff is transcoded to png first, because the vision path does not accept it. The image is declared as an attachment on the tool result and sent to vision-capable models on the next call of this turn. Direct images and transcoded PNGs must fit the shared provider payload ceiling (7.5 MiB raw); TIFF input remains capped at 10 MiB. TIFF conversion stays in bounded turn-local memory and creates no scratch file. Use `image_info` for metadata only |
 | `file_write` | Write a file (same path constraint) |
 | `file_edit` | Replace an exact string match in a file with new content |
-| `glob_search` | List files matching a glob pattern within the workspace |
+| `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, or Keenable (no key required; optional key lifts rate limits) |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, or DeepSeek |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
 | `memory_store` | Store a fact, preference, or note in long-term memory |
 | `ask_user` | Send a question to the active channel and wait for a reply. Supports optional `choices` for structured responses (inline keyboard on Telegram, numbered list on CLI). On ACP, `choices` are required: free-form ask awaits the ACP elicitation RFD. Parameters: `question` (required), `choices` (optional list), `timeout_secs` (default 600). |
 | `escalate_to_human` | Send a structured escalation message with urgency routing. `high` / `critical` urgency additionally notifies any channels listed in `[escalation] alert_channels`. Parameters: `summary` (required), `context` (optional), `urgency` (`low`/`medium`/`high`/`critical`, default `medium`), `wait_for_response` (bool, default false), `timeout_secs` (default 600). On ACP, `wait_for_response: true` fails immediately if the channel cannot receive free-form replies (awaits ACP elicitation RFD). |
+
+### Parallel provider
+
+To use [Parallel Unified MCP](https://docs.parallel.ai/integrations/mcp) for
+`web_search_tool`, set `search_provider = "parallel"` under `[web_search]`
+in `config.toml`. ZeroClaw sends queries to Parallel's keyless MCP endpoint,
+where they may be retained and used to train Parallel's models under its
+[Customer Terms](https://parallel.ai/customer-terms) and
+[Privacy Policy](https://parallel.ai/privacy-policy). Searches return source
+links and excerpts. Anonymous access is rate limited and requires no API key or
+MCP bundle. The built-in tool calls only `web_search`.
+
+### Keenable provider
+
+Keenable is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "keenable"
+# Optional; omit to use Keenable's keyless endpoint, rate limited per IP address.
+keenable_api_key = "..."
+```
+
+Search queries, the configured result limit and a fixed
+`X-Keenable-Title: zeroclaw` header are sent to
+`https://api.keenable.ai/v1/search/public`. When `keenable_api_key` is
+configured, ZeroClaw sends them to `https://api.keenable.ai/v1/search` instead,
+with the key in an `X-API-Key` header. Keenable
+[logs every request](https://docs.keenable.ai/data-privacy), with or without a
+key, including the query, the results, and the caller's IP address and user
+agent, and sets no fixed retention period. Queries may be retained and used to
+improve Keenable's service and train its models under its
+[Terms of Service](https://keenable.ai/terms) and
+[Privacy Policy](https://keenable.ai/privacy). Keenable's zero data retention
+option is an Enterprise agreement tied to an API key, so keyless requests are
+never covered by it. Selecting this provider sends search queries to a
+third-party service. It does not change the default provider and is not used as
+an automatic fallback.
 
 ### AnySearch provider
 
@@ -167,6 +208,160 @@ ZeroClaw sends it only as a Bearer authorization header; without a key, no
 queries to a third-party service even in anonymous mode. It does not change the
 default provider and is not used as an automatic fallback.
 
+### Firecrawl provider
+
+Firecrawl is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "firecrawl"
+firecrawl_api_key = "..."
+```
+
+Search queries, the configured result limit and a fixed `origin` identifier
+(`zeroclaw`) are sent to `https://api.firecrawl.dev/v2/search`. ZeroClaw sends
+the key only as a Bearer authorization header, and the request asks for web
+results only, so each result is a title, URL, and short description like the
+other providers. Use `web_fetch` to read a full page; its optional Firecrawl
+fallback is configured separately under `[web_fetch.firecrawl]` and uses its own
+key. Selecting this provider
+sends search queries to a third-party service. It does not change the default
+provider and is not used as an automatic fallback.
+
+### SpecStream provider
+
+[SpecStream](https://specstream.ai/docs) is an explicit, opt-in backend for
+`web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "specstream"
+specstream_api_key = "..."
+```
+
+The key can also come from `ZEROCLAW_web_search__specstream_api_key`. Search
+queries and the configured result limit are sent to
+`https://api.specstream.ai/v1/web-search` with the fast speed tier, which costs
+$1 per 1,000 searches. ZeroClaw sends the key only as a Bearer authorization
+header and does not follow redirects. Each result is a title, URL, and short
+snippet like the other providers. Selecting this provider sends search queries
+to a third-party service under SpecStream's
+[Terms](https://specstream.ai/terms) and
+[Privacy Policy](https://specstream.ai/privacy). It does not change the default
+provider and is not used as an automatic fallback.
+### Autom provider
+
+[Autom](https://autom.dev) is an explicit, opt-in backend for `web_search_tool`
+that returns search engine results as structured JSON, with one key for several
+engines:
+
+```toml
+[web_search]
+search_provider = "autom"
+autom_api_key = "..."
+# Optional: google (default), google_news, bing, brave, duckduckgo, or yahoo.
+autom_engine = "google"
+```
+
+Search queries are sent to the engine's endpoint under `https://api.autom.dev/v1/`
+(for example `/v1/google/search` or `/v1/bing/search`). ZeroClaw sends the key
+only in the `x-api-key` header, and the request carries only the query: no
+paging or locale parameters. Each result is the title, link, and snippet of an
+organic result, plus the publication date when the engine reports one (Google
+News). `autom_engine` and `autom_api_key` are read from `config.toml` on each
+search, so an accepted config edit takes effect on the next search without a
+restart; a `ZEROCLAW_web_search__autom_engine` or
+`ZEROCLAW_web_search__autom_api_key` override wins over the file. An unknown
+`autom_engine` value fails the search instead of falling back to another
+engine. Selecting this provider sends search queries to a third-party
+service. It does not change the default provider and is not used as an
+automatic fallback.
+
+### Sofya provider
+
+Sofya is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "sofya"
+sofya_api_key = "..."
+```
+
+Create a key at <https://sofya.co/dashboard>; the API is documented at
+<https://sofya.co/docs>. Search queries and the configured result limit are sent
+to `https://sofya.co/v1/search`. ZeroClaw sends the key only as a Bearer
+authorization header, and the request asks for snippets only, so each result is
+a title, URL, and short description like the other providers. Sofya uses the
+query to answer the request and does not keep it afterwards, except in request
+logs kept up to 30 days ([privacy policy](https://sofya.co/privacy)). Selecting
+this provider sends search queries to a third-party service. It does not change
+the default provider and is not used as an automatic fallback.
+
+### SearchApi provider
+
+[SearchApi](https://www.searchapi.io/docs/google) is an explicit, opt-in backend for
+`web_search_tool` that returns Google web results as structured JSON:
+
+```toml
+[web_search]
+search_provider = "searchapi"
+searchapi_api_key = "..."
+```
+
+Search queries and the configured result limit (`num`, at most 10) are sent to
+`https://www.searchapi.io/api/v1/search` with `engine=google`. ZeroClaw sends
+the key only as a Bearer authorization header. Each result is the title, link,
+and snippet of an organic Google result; some links are Google redirect URLs
+(`google.com/goto?url=...`) and are returned as SearchApi reports them. A query
+Google has no results for is reported as no results, not as an error. Selecting
+this provider sends search queries to a third-party service. It does not change
+the default provider and is not used as an automatic fallback.
+### Perplexity provider
+
+Perplexity is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "perplexity"
+perplexity_api_key = "..."
+```
+
+Search queries and the configured result limit are sent to
+`https://api.perplexity.ai/search`, the
+[Perplexity Search API](https://docs.perplexity.ai/api-reference/search-post).
+ZeroClaw sends the key only as a Bearer authorization header. Each result has a
+title and URL. A snippet appears when available. A query longer than 8192
+bytes is shortened to at most 8192 UTF-8 bytes.
+
+The
+[Search Addendum](https://www.perplexity.ai/hub/legal/perplexity-api-terms-of-service-search)
+to the Perplexity API terms governs this endpoint. It defines Search Data as
+"Input and Output". It says that Perplexity "may retain, copy, distribute and
+otherwise use Search Data". The stated purpose is "its lawful business
+purposes, including the improvement and development of products and
+services". It also says that
+the customer "shall not submit Personal Data" without written authorization
+from Perplexity. Do not put personal data in queries when this provider is
+selected.
+
+Selecting this provider sends search queries to a third-party service. It does
+not change the default provider and is not used as an automatic fallback. This
+key is separate from any `[providers.models.perplexity.<alias>]` model
+provider key.
+
+### DeepSeek provider
+
+Select the provider in `config.toml`. If you list optional tools individually, include `web_search_tool` in `[tools].optional`.
+
+```toml
+[web_search]
+search_provider = "deepseek"
+```
+
+Set `[web_search].deepseek_api_key` through ZeroClaw's secret configuration or inject it with `ZEROCLAW_web_search__deepseek_api_key`. Reload a running daemon to apply the provider selection.
+
+ZeroClaw sends search queries of up to 128 Unicode characters to DeepSeek, which charges for successful searches that return results. See the [DeepSeek Search and Fetch guide](https://api-docs.deepseek.com/guides/search/) for billing details.
+
 Additional first-party built-ins, included in full but not in minimal:
 
 | Tool | Notes |
@@ -175,6 +370,8 @@ Additional first-party built-ins, included in full but not in minimal:
 | `schedule` | Shell-only one-shot/recurring scheduling |
 | `memory_export`, `memory_purge` | Long-term memory management |
 | `spawn_subagent`, `delegate` | Run a subtask in a child agent |
+
+When you supply both `namespace` and `session_id`, `memory_purge` deletes matching memories in the namespace first, then any remaining memories in the session. If the session purge fails, the first deletion still takes effect. The error includes the namespace, the number of memories already removed and the session failure.
 
 Selected tools also retain these prerequisites:
 
@@ -189,7 +386,7 @@ Selected tools also retain these prerequisites:
 
 Enable `deferred_builtin_tools` on the agent's runtime profile through the ZeroCode Config editor to reduce the built-in tool catalog sent to the model. It defaults to `false`, which preserves eager schema loading. The setting is independent of MCP's `deferred_loading` option.
 
-When enabled, permitted `shell`, `file_read`, `file_write`, `file_edit`, `memory_recall`, and `memory_store` schemas remain visible. Other enabled built-ins appear in a compact discovery list. The model uses `tool_search` with keywords or `select:<tool_name>` to retrieve full definitions. Selected schemas appear in subsequent native-tool requests; text providers receive the definition in the search result.
+When enabled, permitted `shell`, `file_read`, `file_write`, `file_edit`, `memory_recall`, and `memory_store` schemas remain visible. Other enabled built-ins appear in a compact discovery list. The model uses `tool_search` with keywords or `select:<tool_name>` to retrieve full definitions. Selected schemas appear in subsequent native-tool requests; text providers receive the definition in the search result. A selected tool stays in the discovery list, so selection alone does not change the system prompt; the list changes only when the admitted catalog or access policy changes.
 
 Discovery never grants permission or changes tool approval. Agent policy, principal restrictions, and caller allowlists still apply, including after a session narrows its tools. Built-in executables stay in the existing scoped registry, so memory routing does not retain a separate stale tool instance. If policy does not admit `tool_search`, remaining built-in schemas stay eager. Tool-listing endpoints still list the complete admitted registry.
 
@@ -221,7 +418,7 @@ Register via the runtime's tool factory. See [Developing → Plugin protocol](..
 
 Tool descriptions are [Mozilla Fluent](https://projectfluent.org/) strings: one per tool, localised per locale. This keeps tool descriptions terse in the model's context window while allowing UI localisation.
 
-Source of truth: `crates/zeroclaw-runtime/locales/en/tools.ftl`. Translations are generated and maintained via `cargo fluent fill --locale <code>` (see [Maintainers → Docs & Translations](../maintainers/docs-and-translations.md)).
+Source of truth: `crates/zeroclaw-i18n/locales/en/tools.ftl`. Translations are generated and maintained via `cargo fluent fill --locale <code>` (see [Maintainers → Docs & Translations](../maintainers/docs-and-translations.md)).
 
 ## Risk and approval
 

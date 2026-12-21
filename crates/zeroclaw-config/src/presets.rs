@@ -82,6 +82,7 @@ fn locked_down_risk() -> RiskProfileConfig {
         shell_env_passthrough: vec![],
         auto_approve: vec![],
         always_ask: vec![],
+        session_prompt_approval: None,
         allowed_roots: vec![],
         delegation_policy: DelegationPolicy::default(),
         approval_route: None,
@@ -93,6 +94,7 @@ fn locked_down_risk() -> RiskProfileConfig {
         sandbox_image: None,
         firejail_args: vec![],
         sandbox_policy: SandboxPolicyConfig::default(),
+        file_read_allowed_patterns: vec![],
     }
 }
 
@@ -107,6 +109,7 @@ fn balanced_risk() -> RiskProfileConfig {
         shell_env_passthrough: vec![],
         auto_approve: vec![],
         always_ask: vec![],
+        session_prompt_approval: None,
         allowed_roots: vec![],
         delegation_policy: DelegationPolicy {
             mode: DelegationMode::Allow,
@@ -120,6 +123,7 @@ fn balanced_risk() -> RiskProfileConfig {
         sandbox_image: None,
         firejail_args: vec![],
         sandbox_policy: SandboxPolicyConfig::default(),
+        file_read_allowed_patterns: vec![],
     }
 }
 
@@ -134,6 +138,7 @@ fn yolo_risk() -> RiskProfileConfig {
         shell_env_passthrough: vec![],
         auto_approve: vec!["*".to_string()],
         always_ask: vec![],
+        session_prompt_approval: None,
         allowed_roots: vec![],
         delegation_policy: DelegationPolicy {
             mode: DelegationMode::Allow,
@@ -147,6 +152,7 @@ fn yolo_risk() -> RiskProfileConfig {
         sandbox_image: None,
         firejail_args: vec![],
         sandbox_policy: SandboxPolicyConfig::default(),
+        file_read_allowed_patterns: vec![],
     }
 }
 

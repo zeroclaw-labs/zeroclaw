@@ -123,7 +123,9 @@ fn test_state(config: Config) -> AppState {
         canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),
         #[cfg(feature = "webauthn")]
         webauthn: None,
-        cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        cancel_tokens: Arc::new(std::sync::Mutex::new(
+            gateway::GatewayCancellationRegistry::default(),
+        )),
         pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         tui_registry: None,
         sop_engine: None,
@@ -275,6 +277,132 @@ fn config_patch_json_success_emits_envelope_and_persists_change() {
         std::fs::read_to_string(config_dir.path().join("config.toml")).expect("read saved config");
     let parsed: Config = toml::from_str(&saved).expect("saved config should parse");
     assert_eq!(parsed.gateway.host, "127.0.0.2");
+}
+
+fn run_cli_set_output(config_dir: &std::path::Path, prop: &str, value: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
+        .env("ZEROCLAW_CONFIG_DIR", config_dir)
+        .env("RUST_LOG", "off")
+        .args(["config", "set", "--no-interactive", "--", prop, value])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run zeroclaw config set")
+}
+
+#[test]
+fn config_set_and_patch_persist_a2a_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        r#"schema_version = 4
+[[a2a.client.peers]]
+name = "existing"
+base_url = "http://localhost:9000"
+"#,
+    )
+    .unwrap();
+
+    for (name, port) in [("existing", 9001), ("from_set", 9002)] {
+        let output = run_cli_set_output(
+            dir.path(),
+            &format!("a2a.client.peers.{name}.base_url"),
+            &format!("http://localhost:{port}"),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    run_cli_patch_success(
+        dir.path(),
+        br#"[{"op":"add","path":"/a2a/client/peers/from_patch/base_url","value":"http://localhost:9003"}]"#,
+    );
+
+    let invalid = run_cli_set_output(dir.path(), "a2a.client.peers.typo.unknown_field", "value");
+    assert!(!invalid.status.success());
+
+    let saved: Config = toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+    let peers: Vec<_> = saved
+        .a2a
+        .client
+        .peers
+        .iter()
+        .map(|peer| (peer.name.as_str(), peer.base_url.as_str()))
+        .collect();
+    assert_eq!(
+        peers,
+        [
+            ("existing", "http://localhost:9001"),
+            ("from_set", "http://localhost:9002"),
+            ("from_patch", "http://localhost:9003"),
+        ]
+    );
+}
+
+fn saved_vector_weight(config_dir: &std::path::Path) -> f64 {
+    let saved = std::fs::read_to_string(config_dir.join("config.toml")).expect("read saved config");
+    let parsed: Config = toml::from_str(&saved).expect("saved config should parse");
+    parsed.memory.vector_weight
+}
+
+/// `zeroclaw config set` and `zeroclaw config patch` refuse text that reads
+/// as infinity or NaN for a float field: the command fails and the value in
+/// the file stays. A finite value still stores.
+#[test]
+fn config_set_and_patch_refuse_non_finite_float_text() {
+    let config_dir = tempfile::tempdir().expect("temp config dir");
+    run_cli_patch_success(
+        config_dir.path(),
+        br#"[{"op":"replace","path":"/memory/vector_weight","value":0.6}]"#,
+    );
+    assert_eq!(saved_vector_weight(config_dir.path()), 0.6);
+
+    for text in [
+        "inf", "+inf", "-inf", "Infinity", "infinity", "NaN", "nan", "1e999", "-1e999",
+    ] {
+        let output = run_cli_set_output(config_dir.path(), "memory.vector_weight", text);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "config set {text}: {stderr}");
+        assert!(
+            stderr.contains("Invalid float value"),
+            "config set {text}: {stderr}"
+        );
+        assert_eq!(
+            saved_vector_weight(config_dir.path()),
+            0.6,
+            "config set {text}"
+        );
+
+        let patch = serde_json::json!([
+            {"op": "replace", "path": "/memory/vector_weight", "value": text}
+        ]);
+        let envelope = run_cli_patch(config_dir.path(), patch.to_string().as_bytes());
+        assert_eq!(
+            envelope["code"], "value_type_mismatch",
+            "config patch {text}: {envelope}"
+        );
+        assert_eq!(
+            envelope["path"], "memory.vector_weight",
+            "config patch {text}: {envelope}"
+        );
+        assert_eq!(
+            saved_vector_weight(config_dir.path()),
+            0.6,
+            "config patch {text}"
+        );
+    }
+
+    let output = run_cli_set_output(config_dir.path(), "memory.vector_weight", "0.65");
+    assert!(
+        output.status.success(),
+        "config set 0.65: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(saved_vector_weight(config_dir.path()), 0.65);
 }
 
 #[cfg(feature = "gateway")]
@@ -434,6 +562,152 @@ fn config_patch_json_missing_value_field_emits_structured_error_envelope() {
             .expect("message")
             .contains("missing `value` field"),
         "message should describe the missing `value` field: {envelope}"
+    );
+}
+
+/// The rejection is recorded just before the process exits with status 1. It
+/// has to be in the trace log afterwards: the exit waits for the log writer
+/// instead of ending with the event still queued for it.
+#[test]
+fn config_patch_json_rejection_is_in_the_trace_log_after_the_exit() {
+    let config_dir = tempfile::tempdir().expect("temp config dir");
+    let out = Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
+        .env("ZEROCLAW_CONFIG_DIR", config_dir.path())
+        .env_remove("RUST_LOG")
+        .args(["config", "patch", "--json", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .expect("child stdin")
+                    .write_all(br#"[{"op":"add","path":"/gateway/host"}]"#)?;
+            }
+            child.wait_with_output()
+        })
+        .expect("run zeroclaw config patch");
+    assert_eq!(out.status.code(), Some(1), "the patch should be rejected");
+
+    let log = config_dir.path().join("data/state/runtime-trace.jsonl");
+    let text = std::fs::read_to_string(&log)
+        .unwrap_or_else(|err| panic!("no trace log at {}: {err}", log.display()));
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("every trace row is one JSON object"))
+        .collect();
+    assert!(
+        rows.iter().any(|row| {
+            row["message"] == "config patch op rejected: missing `value` field"
+                && row["attributes"]["op_index"] == 0
+        }),
+        "the rejection is not in the trace log:\n{text}"
+    );
+}
+
+/// A config whose trace log cannot be written: a directory sits where the
+/// file should be. `verifiable_intent` is enabled so that start-up records an
+/// event, which then fails to write and gives the exit something to report.
+fn config_dir_with_unwritable_trace_log() -> tempfile::TempDir {
+    let config_dir = tempfile::tempdir().expect("temp config dir");
+    let blocked_log = config_dir.path().join("blocked-runtime-log");
+    std::fs::create_dir(&blocked_log).expect("occupy the log destination with a directory");
+    let log_path = toml::Value::String(blocked_log.to_string_lossy().into_owned());
+    std::fs::write(
+        config_dir.path().join("config.toml"),
+        format!(
+            "schema_version = 4\n\n[observability]\nlog_persistence = \"rolling\"\n\
+             log_persistence_path = {log_path}\n\n[verifiable_intent]\nenabled = true\n"
+        ),
+    )
+    .expect("write config.toml");
+    config_dir
+}
+
+/// Run `zeroclaw config <args>` with `patch_doc` on stdin. `RUST_LOG=warn`,
+/// unlike the `off` the other helpers here use, lets the start-up warning be
+/// recorded, so that there is a write to fail.
+fn run_config_with_warnings_recorded(
+    config_dir: &std::path::Path,
+    args: &[&str],
+    patch_doc: &[u8],
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
+        .env("ZEROCLAW_CONFIG_DIR", config_dir)
+        .env("RUST_LOG", "warn")
+        .arg("config")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .expect("child stdin")
+                    .write_all(patch_doc)?;
+            }
+            child.wait_with_output()
+        })
+        .expect("run zeroclaw config")
+}
+
+/// With `--json` the caller reads stderr as one JSON document. A trace log
+/// that could not be written must not add a warning line to it.
+#[test]
+fn config_patch_json_rejection_stays_one_json_document_when_the_trace_log_is_unwritable() {
+    let config_dir = config_dir_with_unwritable_trace_log();
+    let out = run_config_with_warnings_recorded(
+        config_dir.path(),
+        &["patch", "--json", "-"],
+        br#"[{"op":"add","path":"/gateway/host"}]"#,
+    );
+    assert_eq!(out.status.code(), Some(1), "the patch should be rejected");
+    let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+    let envelope: serde_json::Value = serde_json::from_str(&stderr)
+        .unwrap_or_else(|err| panic!("stderr is not one JSON document ({err}):\n{stderr}"));
+    assert_eq!(envelope["op_index"], 0, "{envelope}");
+}
+
+/// The same for `config get --json` on a property that does not exist.
+#[test]
+fn config_get_json_error_stays_one_json_document_when_the_trace_log_is_unwritable() {
+    let config_dir = config_dir_with_unwritable_trace_log();
+    let out = run_config_with_warnings_recorded(
+        config_dir.path(),
+        &["get", "no.such.property", "--json"],
+        b"",
+    );
+    assert_eq!(out.status.code(), Some(1), "the property does not exist");
+    let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+    let envelope: serde_json::Value = serde_json::from_str(&stderr)
+        .unwrap_or_else(|err| panic!("stderr is not one JSON document ({err}):\n{stderr}"));
+    assert_eq!(envelope["path"], "no.such.property", "{envelope}");
+}
+
+/// Without `--json` the same failure is said on stderr, with its cause.
+#[test]
+fn an_unwritable_trace_log_is_reported_when_the_command_exits() {
+    let config_dir = config_dir_with_unwritable_trace_log();
+    let out = run_config_with_warnings_recorded(
+        config_dir.path(),
+        &["patch", "-"],
+        br#"[{"op":"add","path":"/gateway/host"}]"#,
+    );
+    assert_eq!(out.status.code(), Some(1), "the patch should be rejected");
+    let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+    assert!(
+        stderr.contains("warning: the trace log may be missing events:")
+            && stderr.contains("opening log file")
+            && stderr.contains("blocked-runtime-log"),
+        "the exit did not say the trace log could not be written:\n{stderr}"
     );
 }
 

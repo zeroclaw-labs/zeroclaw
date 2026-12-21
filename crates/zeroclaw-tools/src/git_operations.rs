@@ -2691,8 +2691,12 @@ impl GitOperationsTool {
 
         let branch_name = &sanitized[0];
 
-        // Block dangerous branch names
-        if branch_name.contains('@') || branch_name.contains('^') || branch_name.contains('~') {
+        // Block dangerous branch names and leading-dash option injection
+        if branch_name.starts_with('-')
+            || branch_name.contains('@')
+            || branch_name.contains('^')
+            || branch_name.contains('~')
+        {
             anyhow::bail!("Branch name contains invalid characters");
         }
 
@@ -2924,10 +2928,9 @@ impl GitOperationsTool {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let pathspec: Vec<String> = paths_raw
-                    .split_whitespace()
-                    .map(ToString::to_string)
-                    .collect();
+                // Sanitize once so the preflight checks exactly the pathspec
+                // that execution passes to Git.
+                let pathspec = self.sanitize_git_args(&paths_raw)?;
                 // `stash push` reverts tracked modifications (and removes
                 // untracked files with `-u`), so its mutation set is checked
                 // against `deny_write` first, like `checkout`.
@@ -2946,11 +2949,9 @@ impl GitOperationsTool {
                 if include_untracked {
                     cmd.push("-u".into());
                 }
-                if !paths_raw.is_empty() {
+                if !pathspec.is_empty() {
                     cmd.push("--".into());
-                    for p in paths_raw.split_whitespace() {
-                        cmd.push(p.to_string());
-                    }
+                    cmd.extend(pathspec);
                 }
                 let cmd_refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
                 self.run_git_command(&cmd_refs, working_dir).await
@@ -3143,7 +3144,10 @@ impl GitOperationsTool {
                     self.resolve_worktree_omitted_reference(&worktree_path, working_dir)
                         .await?
                 } else {
-                    self.sanitize_git_args(branch)?;
+                    let sanitized_branch = self.sanitize_git_args(branch)?;
+                    if sanitized_branch.len() != 1 || sanitized_branch[0].starts_with('-') {
+                        anyhow::bail!("Invalid branch specification for worktree add");
+                    }
                     Some(
                         self.resolve_supplied_git_reference(branch, working_dir, true)
                             .await?,
@@ -8084,15 +8088,18 @@ mod tests {
             .unwrap();
 
         let tool = test_tool(&root);
-        let result = tool
+        // Branch validation may refuse the name outright (an `Err`) or the
+        // per-file listing may fail on it (a refused result); either way it
+        // must not be checked out.
+        let refused = match tool
             .execute(json!({"operation": "checkout", "branch": "--orphan"}))
             .await
-            .unwrap();
+        {
+            Ok(result) => !result.success,
+            Err(_) => true,
+        };
 
-        assert!(
-            !result.success,
-            "an option-like ref must not be checked out"
-        );
+        assert!(refused, "an option-like ref must not be checked out");
         let head_after = std::process::Command::new("git")
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
             .current_dir(&root)

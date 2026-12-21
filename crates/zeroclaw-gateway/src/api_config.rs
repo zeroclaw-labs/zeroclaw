@@ -389,7 +389,7 @@ fn scoped_validate(
 /// Map a config-commit admission/allocate failure (generation closing,
 /// exhausted revision space) to the HTTP error surface. Refused before
 /// any disk state changed, so the message says exactly that.
-fn config_commit_admission_error(
+pub(crate) fn config_commit_admission_error(
     error: zeroclaw_runtime::live_config_authority::ConfigCommitError,
 ) -> ConfigApiError {
     ConfigApiError::new(
@@ -450,7 +450,13 @@ pub(crate) struct RetainedConfigWrite {
 ///
 /// The retained job owns the admitted commit through save, publication,
 /// channel retirement and annotation writes even if the request is dropped.
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 pub(crate) async fn persist_and_swap(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
@@ -468,7 +474,13 @@ pub(crate) async fn persist_and_swap(
     .await
 }
 
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 async fn persist_and_swap_retaining(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
@@ -608,7 +620,13 @@ mod test_pre_save_pause_gate {
 ///
 /// On a pre-commit save error the disk state is rolled back and the live
 /// snapshot is left untouched. The caller must hold the config write lock.
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 async fn persist_and_swap_prepared(
     commit: &ConfigWriteGuard,
     pending_reload: Arc<std::sync::atomic::AtomicBool>,
@@ -660,16 +678,38 @@ async fn persist_and_swap_prepared(
 
     // Snapshot pre-write disk state (used for revert on save failure). Only
     // NotFound means the file was absent. Any other read failure must stop
-    // before the save because treating an unreadable file as absent would
-    // let the rollback path delete an existing canonical config.
+    // before fencing or saving because treating an unreadable file as absent
+    // would let the rollback path delete an existing canonical config.
     let snapshot = read_config_snapshot(&config_path)
         .await
         .map_err(error_response)?;
+
+    let refresh_fence = authorization
+        .prepare_device_refresh_fence(&new_config)
+        .map_err(|e| {
+            error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                format!(
+                    "provider binding change refused; device refresh grants could not be fenced: {e:#}"
+                ),
+            ))
+        })?;
 
     #[cfg(test)]
     test_pre_save_pause_gate::pause(&config_path).await;
 
     if let Err(e) = new_config.save_dirty().await {
+        if let Some(fence) = refresh_fence
+            && let Err(abort_error) = authorization.abort_device_refresh_fence(fence)
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({ "error": format!("{abort_error:#}") })),
+                "device refresh fence could not be cleared after a failed config save; affected refresh stays unavailable"
+            );
+        }
         if let Some(prev) = snapshot {
             let _ = tokio::fs::write(&config_path, prev).await;
         }
@@ -682,7 +722,19 @@ async fn persist_and_swap_prepared(
         )));
     }
 
-    authorization.publish_persisted(&new_config);
+    let published = authorization.publish_persisted_result(&new_config);
+    if published.is_ok()
+        && let Some(fence) = refresh_fence
+        && let Err(error) = authorization.finalize_device_refresh_fence(fence, &new_config)
+    {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+            "device refresh fence could not be finalized; affected refresh stays unavailable"
+        );
+    }
     commit
         .publish(revision, new_config)
         .map_err(|e| error_response(config_commit_publish_error(e)))?;
@@ -730,13 +782,9 @@ fn reject_masked_secret_value(
     value: &str,
 ) -> Result<(), ConfigApiError> {
     if is_sensitive
-        && (value == zeroclaw_config::traits::MASKED_SECRET || value == "****" || value.is_empty())
+        && let Some(refusal) = zeroclaw_config::helpers::secret_api_write_refusal(path, value)
     {
-        return Err(ConfigApiError::new(
-            ConfigApiCode::ValidationFailed,
-            format!("Refusing to overwrite secret `{path}` with a masked or empty value"),
-        )
-        .with_path(path));
+        return Err(ConfigApiError::new(ConfigApiCode::ValidationFailed, refusal).with_path(path));
     }
     Ok(())
 }
@@ -753,11 +801,25 @@ pub struct ChannelBindBody {
     pub identity: String,
 }
 
+/// The path a `POST /api/channels/bind` persists for `group`, and the verb its
+/// authorization pins. A bind that creates the group writes the whole entry
+/// (`channel`, `external_peers` and the rest), authorized as a creation; a
+/// bind into an existing group writes only its peer list, classified by its
+/// effect.
+fn channel_bind_write(group: &str, creates_group: bool) -> (String, Option<Verb>) {
+    if creates_group {
+        (format!("peer_groups.{group}"), Some(Verb::Create))
+    } else {
+        (format!("peer_groups.{group}.external_peers"), None)
+    }
+}
+
 /// POST /api/channels/bind — add an inbound identity to a pairing channel's
 /// allowlist. Shares the exact bind core the CLI uses
-/// (`bind_channel_identity_into`), writes ONLY to
-/// `peer_groups.<type>_<alias>.external_peers`, and is gated by the same
-/// bearer auth as every other config write. Publishes the shared config,
+/// (`bind_channel_identity_into`), writes ONLY the target group's
+/// `external_peers`, or the whole group when the bind creates it (see
+/// `channel_bind_write`), and is gated by the same bearer auth as every
+/// other config write. Publishes the shared config,
 /// drains the supervised channel generation and schedules daemon reload
 /// without requiring an in-chat `/bind` message.
 pub async fn handle_api_channel_bind(
@@ -812,6 +874,8 @@ pub async fn handle_api_channel_bind(
         ));
     }
 
+    let groups_before: std::collections::HashSet<String> =
+        working.peer_groups.keys().cloned().collect();
     let target = match zeroclaw_channels::orchestrator::bind_channel_identity_into(
         &mut working,
         channel_type,
@@ -863,20 +927,25 @@ pub async fn handle_api_channel_bind(
     // dirty-tracked, so the explicit `mark_dirty` is what makes `save_dirty`
     // write it at all, and it materializes a brand-new table the same way.
     // Then swap the shared in-memory config so the channel authorizes live.
-    // The bind writes exactly one path; a peer group that did not exist
-    // before is the creation it is. Authorized before the save below.
+    // The bind writes exactly one path. Into a group that exists, that is
+    // its peer list. A group the bind creates is written whole: written as
+    // its peer list alone it reached the file without `channel`, so after a
+    // reload it admitted nobody while this handler reported it saved. The
+    // creation is authorized as one, so a principal whose selectors reach
+    // only a group's peer list cannot create the group. Authorized before
+    // the save below.
+    let (write_path, pinned_verb) = channel_bind_write(&group, !groups_before.contains(&group));
     let before = state.config.read().clone();
-    let external_peers = format!("peer_groups.{group}.external_peers");
-    let authorization = match authorize_config_write(
-        &principal,
-        ConfigWriteSet::by_effect(&before, &working, [external_peers.as_str()]),
-        &_cfg_guard,
-    ) {
+    let mut writes = ConfigWriteSet::by_effect(&before, &working, [write_path.as_str()]);
+    if let Some(verb) = pinned_verb {
+        writes = writes.with(write_path.clone(), verb);
+    }
+    let authorization = match authorize_config_write(&principal, writes, &_cfg_guard) {
         Ok(authorization) => authorization,
         Err(denied) => return denied.into_response(),
     };
 
-    working.mark_dirty(&external_peers);
+    working.mark_dirty(&write_path);
     if let Err(error) = persist_and_swap(&state, authorization, working, _cfg_guard).await {
         return error;
     }
@@ -900,6 +969,67 @@ fn is_gateway_managed_field(name: &str) -> bool {
     matches!(name, "gateway.paired_tokens")
 }
 
+/// Load the on-disk form the way the daemon loads it, for value-by-value
+/// comparison: through the migration chain (older schema versions, retired
+/// and capped keys), skipping a broken section as boot does. A plain typed
+/// parse fails on a file the daemon is serving from, or reads values the
+/// loader changes. `None` for a file the loader cannot read at all: there is
+/// nothing to compare with.
+///
+/// Out of line and boxed on purpose. `Config` is large, and the loader's
+/// intermediate values held inline in the caller's future overflowed the
+/// stack of an unoptimized build.
+#[inline(never)]
+fn load_on_disk_for_drift(raw: &str) -> Option<Box<zeroclaw_config::schema::Config>> {
+    match zeroclaw_config::migration::migrate_to_current(raw) {
+        Ok(config) => Some(Box::new(config)),
+        // Not TOML: nothing to salvage, and the salvaging loader would log
+        // the parser's message, which quotes the offending line.
+        Err(_) if toml::from_str::<toml::Value>(raw).is_err() => None,
+        Err(_) => {
+            let load = Box::new(zeroclaw_config::migration::migrate_to_current_salvaged(raw));
+            if load
+                .dropped_security
+                .iter()
+                .any(|path| path == zeroclaw_config::migration::WHOLE_CONFIG_SENTINEL)
+            {
+                return None;
+            }
+            Some(Box::new(load.config))
+        }
+    }
+}
+
+/// The on-disk config the drift check compares with, from its loading task.
+/// A task that did not finish (a panic in the loader, a runtime shutting
+/// down) says nothing about the file, so it is not reported as malformed.
+/// The panic payload stays out of the message: it is shown to the dashboard.
+fn on_disk_for_drift(
+    loaded: Result<Option<Box<zeroclaw_config::schema::Config>>, tokio::task::JoinError>,
+) -> Result<Box<zeroclaw_config::schema::Config>, ConfigApiError> {
+    match loaded {
+        Ok(Some(config)) => Ok(config),
+        Ok(None) => Err(ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "cannot compare changes because the canonical config is malformed",
+        )),
+        Err(join_error) => {
+            let how = if join_error.is_panic() {
+                "panicked"
+            } else {
+                "was cancelled"
+            };
+            Err(ConfigApiError::new(
+                ConfigApiCode::ConfigChangedExternally,
+                format!(
+                    "cannot compare changes because loading the canonical config did not \
+                     finish (the loading task {how})"
+                ),
+            ))
+        }
+    }
+}
+
 pub async fn compute_drift(in_memory: &zeroclaw_config::schema::Config) -> Vec<DriftEntry> {
     try_compute_drift(in_memory).await.unwrap_or_default()
 }
@@ -919,13 +1049,11 @@ pub(crate) async fn try_compute_drift(
         }
     };
 
-    // Re-parse the on-disk form into a fresh Config for value-by-value comparison.
-    let mut on_disk = toml::from_str::<zeroclaw_config::schema::Config>(&raw).map_err(|_| {
-        ConfigApiError::new(
-            ConfigApiCode::ConfigChangedExternally,
-            "cannot compare changes because the canonical config is malformed",
-        )
-    })?;
+    // The loader's call chain is deep and its frames are large in an
+    // unoptimized build, so it runs on a blocking thread's own stack instead
+    // of on top of the request handler's.
+    let loaded = tokio::task::spawn_blocking(move || load_on_disk_for_drift(&raw)).await;
+    let mut on_disk = on_disk_for_drift(loaded)?;
     on_disk.config_path = path.clone();
 
     let in_memory_props: std::collections::HashMap<String, zeroclaw_config::traits::PropFieldInfo> =
@@ -1000,6 +1128,348 @@ pub(crate) async fn try_compute_drift(
 }
 
 // ── Handlers ────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct PluginTlsCredential {
+    instance: String,
+    property: String,
+    configured: bool,
+    profiles: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+type PluginTlsSlots = std::collections::HashMap<(String, String), serde_json::Value>;
+
+async fn admitted_plugin_tls_slots(
+    config: &zeroclaw_config::schema::Config,
+    only_instance: Option<&str>,
+) -> Option<PluginTlsSlots> {
+    #[cfg(not(feature = "plugins-wasm"))]
+    {
+        let _ = (config, only_instance);
+        Some(PluginTlsSlots::new())
+    }
+    #[cfg(feature = "plugins-wasm")]
+    {
+        use zeroclaw_plugins::{host::PluginHost, instance::PluginInstanceId};
+
+        static DISCOVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(2), DISCOVERY.acquire())
+            .await
+            .ok()?
+            .ok()?;
+        let directory = config.plugins.resolved_plugins_dir();
+        let mode = PluginHost::resolve_signature_mode(&config.plugins.security.signature_mode);
+        let keys = config.plugins.security.trusted_publisher_keys.clone();
+        let instances: Vec<_> = config
+            .plugins
+            .entries
+            .iter()
+            .filter(|entry| {
+                !entry.tls_profiles.is_empty() && only_instance.is_none_or(|key| key == entry.name)
+            })
+            .filter_map(|entry| {
+                Some((
+                    entry.name.clone(),
+                    PluginInstanceId::from_config_entry_key(&entry.name)?,
+                ))
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if instances.is_empty() || !directory.try_exists().ok()? {
+                return Some(PluginTlsSlots::new());
+            }
+            let packages = instances.iter().map(|(_, id)| id.package()).collect();
+            let host = PluginHost::from_selected_plugins(&directory, mode, keys, &packages).ok()?;
+            let mut slots = PluginTlsSlots::new();
+            for (key, id) in instances {
+                let Some(manifest) = host.manifest(id.package()) else {
+                    continue;
+                };
+                if !matches!(
+                    id.capability(),
+                    zeroclaw_plugins::PluginCapability::Tool
+                        | zeroclaw_plugins::PluginCapability::Channel
+                ) || !manifest.capabilities.contains(&id.capability())
+                {
+                    continue;
+                }
+                if let Some(properties) = manifest
+                    .config_schema
+                    .as_ref()
+                    .and_then(|schema| schema.get("properties"))
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (name, schema) in properties {
+                        if schema.get("x-secret").and_then(serde_json::Value::as_bool) == Some(true)
+                        {
+                            slots.insert(
+                                (key.clone(), name.clone()),
+                                manifest.config_schema.clone()?,
+                            );
+                        }
+                    }
+                }
+            }
+            Some(slots)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+fn plugin_tls_credentials(
+    config: &zeroclaw_config::schema::Config,
+    slots: &PluginTlsSlots,
+) -> Vec<PluginTlsCredential> {
+    let mut credentials = std::collections::BTreeMap::new();
+    for entry in &config.plugins.entries {
+        for profile in &entry.tls_profiles {
+            for property in [
+                &profile.custom_ca_secret,
+                &profile.client_certificate_secret,
+                &profile.client_private_key_secret,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !slots.contains_key(&(entry.name.clone(), property.clone())) {
+                    continue;
+                }
+                let credential = credentials
+                    .entry((&entry.name, property))
+                    .or_insert_with(|| PluginTlsCredential {
+                        instance: entry.name.clone(),
+                        property: property.clone(),
+                        configured: entry
+                            .config
+                            .get(property)
+                            .is_some_and(|value| !value.is_empty()),
+                        profiles: Default::default(),
+                    });
+                credential
+                    .profiles
+                    .insert(profile.name.clone(), profile.hosts.clone());
+            }
+        }
+    }
+    credentials.into_values().collect()
+}
+
+fn credential_no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub async fn list_plugin_tls_credentials(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+) -> Response {
+    let response = async {
+        let Ok(guard) = state.begin_config_commit().await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard) {
+            return denied.into_response();
+        }
+        let config = guard.current_config();
+        let revision = guard.published_revision();
+        drop(guard);
+        let Some(slots) = admitted_plugin_tls_slots(&config, None).await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(guard) = state.begin_config_commit().await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if guard.published_revision() != revision {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard) {
+            return denied.into_response();
+        }
+        Json(serde_json::json!({
+            "encryption_enabled": config.secrets.encrypt,
+            "credentials": plugin_tls_credentials(&config, &slots)
+        }))
+        .into_response()
+    }
+    .await;
+    credential_no_store(response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginTlsCredentialMutation {
+    instance: String,
+    property: String,
+    operation: PluginTlsCredentialOperation,
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PluginTlsCredentialOperation {
+    Create,
+    Replace,
+    Delete,
+}
+
+pub async fn mutate_plugin_tls_credential(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+    body: axum::body::Bytes,
+) -> Response {
+    let response = mutate_plugin_tls_credential_inner(&state, &principal, &body).await;
+    credential_no_store(response)
+}
+
+async fn mutate_plugin_tls_credential_inner(
+    state: &AppState,
+    principal: &RequestPrincipal,
+    body: &[u8],
+) -> Response {
+    let Ok(guard) = state.begin_config_commit().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if let Err(denied) = crate::principal_gate::require_config_operator(principal, &guard) {
+        return denied.into_response();
+    }
+    let Ok(mutation) = serde_json::from_slice::<PluginTlsCredentialMutation>(body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut config = guard.current_config();
+    if !config.secrets.encrypt {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    let revision = guard.published_revision();
+    drop(guard);
+    let Some(slots) = admitted_plugin_tls_slots(&config, Some(&mutation.instance)).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(guard) = state.begin_config_commit().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if let Err(denied) = crate::principal_gate::require_config_operator(principal, &guard) {
+        return denied.into_response();
+    }
+    if guard.published_revision() != revision {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let Some(_schema) = slots.get(&(mutation.instance.clone(), mutation.property.clone())) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(entry) = config
+        .plugins
+        .entries
+        .iter_mut()
+        .find(|entry| entry.name == mutation.instance)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let bound = entry.tls_profiles.iter().any(|profile| {
+        [
+            profile.custom_ca_secret.as_deref(),
+            profile.client_certificate_secret.as_deref(),
+            profile.client_private_key_secret.as_deref(),
+        ]
+        .contains(&Some(mutation.property.as_str()))
+    });
+    if !bound {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let present = entry
+        .config
+        .get(&mutation.property)
+        .is_some_and(|value| !value.is_empty());
+    let (operation, value, configured, verb) = match (mutation.operation, mutation.value) {
+        (PluginTlsCredentialOperation::Create, Some(value)) if !present => {
+            ("create", Some(value), true, Verb::Create)
+        }
+        (PluginTlsCredentialOperation::Replace, Some(value)) if present => {
+            ("replace", Some(value), true, Verb::Update)
+        }
+        (PluginTlsCredentialOperation::Delete, None) if present => {
+            ("delete", None, false, Verb::Delete)
+        }
+        (PluginTlsCredentialOperation::Delete, Some(_))
+        | (PluginTlsCredentialOperation::Create | PluginTlsCredentialOperation::Replace, None) => {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        _ => return StatusCode::CONFLICT.into_response(),
+    };
+    // A single dirty leaf preserves neighboring values and their references.
+    if mutation.instance.contains('.') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = format!(
+        "plugins.entries.{}.config.{}",
+        mutation.instance, mutation.property
+    );
+    if let Some(value) = value {
+        if value.trim().is_empty()
+            || value.len() > 32 * 1024
+            || reject_masked_secret_value("", true, &value).is_err()
+            || zeroclaw_config::secrets::SecretStore::is_encrypted(&value)
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        #[cfg(feature = "plugins-wasm")]
+        if !zeroclaw_plugins::config::validate_secret_property(_schema, &mutation.property, &value)
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        entry.config.insert(mutation.property.clone(), value);
+    } else {
+        entry.config.remove(&mutation.property);
+    }
+    // Keep key provisioning out of the credential editor. Recreating a missing
+    // key here would orphan ciphertext already stored under the old key.
+    let Some(config_dir) = config.config_path.parent() else {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    };
+    if !tokio::fs::metadata(config_dir.join(".secret_key"))
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    if config.validate().is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    config.mark_dirty(&path);
+    let authorization = match authorize_config_write(
+        principal,
+        ConfigWriteSet::default().with(path, verb),
+        &guard,
+    ) {
+        Ok(authorization) => authorization,
+        Err(denied) => return denied.into_response(),
+    };
+    let saved = persist_and_swap(state, authorization, config, guard)
+        .await
+        .is_ok();
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+            serde_json::json!({
+                "actor": crate::principal_gate::request_principal_id(principal),
+                "consumer": mutation.instance,
+                "credential": mutation.property,
+                "operation": operation,
+                "saved": saved
+            })
+        ),
+        "Plugin TLS credential mutation"
+    );
+    if saved {
+        Json(serde_json::json!({ "configured": configured })).into_response()
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    }
+}
 
 pub async fn handle_prop_get(
     State(state): State<AppState>,
@@ -1821,7 +2291,7 @@ pub async fn handle_map_key(
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                     &format!(
                         "skill-bundle '{key}' directory creation failed at {}: {e}",
-                        dir.display().to_string()
+                        dir.display()
                     )
                 );
             }
@@ -1913,12 +2383,6 @@ pub async fn handle_delete_plan(
         })
         .into_response();
     };
-    if let Some(message) = unsupported_delete_cascade_message(&kind) {
-        return error_response(
-            ConfigApiError::new(ConfigApiCode::OpNotSupported, message)
-                .with_path(format!("{}.{}", q.path, q.key)),
-        );
-    }
     let plan = zeroclaw_config::alias_refs::plan_delete(&config, &kind, &q.key);
     let is_agent = matches!(kind, zeroclaw_config::alias_refs::AliasKind::Agent);
     // For agents the live-ACP gate also blocks; it fails closed (an error
@@ -1949,19 +2413,6 @@ pub async fn handle_delete_plan(
         cascades_owned_state: is_agent,
     })
     .into_response()
-}
-
-fn unsupported_delete_cascade_message(
-    kind: &zeroclaw_config::alias_refs::AliasKind,
-) -> Option<&'static str> {
-    use zeroclaw_config::alias_refs::{AliasKind, ProviderCategory};
-    match kind {
-        AliasKind::Provider {
-            category: ProviderCategory::Tts | ProviderCategory::Transcription,
-            ..
-        } => Some("TTS/transcription provider delete-with-cascade is not yet implemented"),
-        _ => None,
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -3034,10 +3485,7 @@ pub async fn handle_migrate(
                 None => {
                     return error_response(ConfigApiError::new(
                         ConfigApiCode::InternalError,
-                        format!(
-                            "config path has no parent: {}",
-                            config_path.display().to_string()
-                        ),
+                        format!("config path has no parent: {}", config_path.display()),
                     ));
                 }
             };
@@ -3046,10 +3494,7 @@ pub async fn handle_migrate(
                 None => {
                     return error_response(ConfigApiError::new(
                         ConfigApiCode::InternalError,
-                        format!(
-                            "config path has no file name: {}",
-                            config_path.display().to_string()
-                        ),
+                        format!("config path has no file name: {}", config_path.display()),
                     ));
                 }
             };
@@ -3091,6 +3536,18 @@ pub async fn handle_migrate(
                 Err(e) => return error_response(config_commit_admission_error(e)),
             };
 
+            let refresh_fence = match authorization.prepare_device_refresh_fence(&prepared) {
+                Ok(fence) => fence,
+                Err(e) => {
+                    return error_response(ConfigApiError::new(
+                        ConfigApiCode::ValidationFailed,
+                        format!(
+                            "provider binding change refused; device refresh grants could not be fenced: {e:#}"
+                        ),
+                    ));
+                }
+            };
+
             // The replacement dance (temp write, backup, atomic rename)
             // plus the publication run retained on the admitted commit: a
             // dropped request cannot leave a replaced file without its
@@ -3101,6 +3558,27 @@ pub async fn handle_migrate(
             let pending_reload = Arc::clone(&state.pending_reload);
             let task = zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(
                 Box::pin(async move {
+                    let abort_fence = |fence: Option<
+                        zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+                    >| {
+                        if let Some(fence) = fence
+                            && let Err(abort_error) =
+                                authorization.abort_device_refresh_fence(fence)
+                        {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(
+                                    ::serde_json::json!({ "error": format!("{abort_error:#}") })
+                                ),
+                                "device refresh fence could not be cleared after a failed config migration; affected refresh stays unavailable"
+                            );
+                        }
+                    };
                     // 1. Write migrated content to temp + fsync.
                     match tokio::fs::OpenOptions::new()
                         .create_new(true)
@@ -3112,6 +3590,7 @@ pub async fn handle_migrate(
                             use tokio::io::AsyncWriteExt;
                             if let Err(e) = temp.write_all(new_content.as_bytes()).await {
                                 let _ = tokio::fs::remove_file(&temp_path).await;
+                                abort_fence(refresh_fence);
                                 return Err(ConfigApiError::new(
                                     ConfigApiCode::InternalError,
                                     format!("failed to write migrated config to temp: {e}"),
@@ -3119,6 +3598,7 @@ pub async fn handle_migrate(
                             }
                             if let Err(e) = temp.sync_all().await {
                                 let _ = tokio::fs::remove_file(&temp_path).await;
+                                abort_fence(refresh_fence);
                                 return Err(ConfigApiError::new(
                                     ConfigApiCode::InternalError,
                                     format!("failed to fsync migrated config temp: {e}"),
@@ -3126,6 +3606,7 @@ pub async fn handle_migrate(
                             }
                         }
                         Err(e) => {
+                            abort_fence(refresh_fence);
                             return Err(ConfigApiError::new(
                                 ConfigApiCode::InternalError,
                                 format!("failed to create temp config file: {e}"),
@@ -3142,6 +3623,7 @@ pub async fn handle_migrate(
                         .await
                     {
                         let _ = tokio::fs::remove_file(&temp_path).await;
+                        abort_fence(refresh_fence);
                         return Err(ConfigApiError::new(
                             ConfigApiCode::InternalError,
                             format!("{e:#}"),
@@ -3149,6 +3631,7 @@ pub async fn handle_migrate(
                     }
                     if let Err(e) = tokio::fs::copy(&replace_config_path, &backup_path).await {
                         let _ = tokio::fs::remove_file(&temp_path).await;
+                        abort_fence(refresh_fence);
                         return Err(ConfigApiError::new(
                             ConfigApiCode::InternalError,
                             format!("failed to write backup: {e}"),
@@ -3161,6 +3644,7 @@ pub async fn handle_migrate(
                         if backup_path.exists() {
                             let _ = tokio::fs::copy(&backup_path, &replace_config_path).await;
                         }
+                        abort_fence(refresh_fence);
                         return Err(ConfigApiError::new(
                             ConfigApiCode::InternalError,
                             format!("failed to atomically replace config: {e}"),
@@ -3181,7 +3665,23 @@ pub async fn handle_migrate(
                     // The prepared value now represents the file successfully replaced
                     // above, so later full saves retain that target's load provenance.
                     prepared.loaded_from = Some(replace_config_path.clone());
-                    authorization.publish_persisted(&prepared);
+                    let published = authorization.publish_persisted_result(&prepared);
+                    if published.is_ok()
+                        && let Some(fence) = refresh_fence
+                        && let Err(error) =
+                            authorization.finalize_device_refresh_fence(fence, &prepared)
+                    {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+                            "device refresh fence could not be finalized; affected refresh stays unavailable"
+                        );
+                    }
                     commit
                         .publish(revision, prepared)
                         .map_err(config_commit_publish_error)?;
@@ -3497,7 +3997,9 @@ mod tests {
             canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),
             #[cfg(feature = "webauthn")]
             webauthn: None,
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(
+                crate::GatewayCancellationRegistry::default(),
+            )),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -4001,6 +4503,164 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(!state.config.read().agents.contains_key("recreated"));
+    }
+
+    /// One secret of each kind, with the value it holds: a plain secret and
+    /// a secret inside a per-alias table.
+    const HTTP_REPLAY_SECRETS: &[(&str, &str)] = &[
+        ("gateway.webhook_secret", "http-replay-plain-secret"),
+        (
+            "channels.gmail_push.review.webhook_secret",
+            "http-replay-alias-secret",
+        ),
+    ];
+
+    /// The value stored at a dotted config path, read from the serialized
+    /// config rather than through a getter, which would mask it.
+    fn stored_config_value(
+        config: &zeroclaw_config::schema::Config,
+        path: &str,
+    ) -> Option<toml::Value> {
+        let mut node = toml::Value::try_from(config).ok()?;
+        for segment in path.split('.') {
+            node = node.as_table()?.get(segment)?.clone();
+        }
+        Some(node)
+    }
+
+    /// Whether a config API error body is the placeholder refusal.
+    fn is_placeholder_refusal(status: StatusCode, body: &serde_json::Value) -> bool {
+        status == StatusCode::BAD_REQUEST
+            && body["code"] == "validation_failed"
+            && body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("placeholder"))
+    }
+
+    /// A client that sends back what a read showed for a secret must not
+    /// store that text as the secret. The property GET shows no value; the
+    /// whole-config GET, the single-property RPC read (`get_prop`) and the
+    /// property row (`config list`) each show a placeholder. Replayed
+    /// through a property PUT and a PATCH `replace`, for one secret of each
+    /// kind, each is refused as a placeholder and neither the live config
+    /// nor the file changes.
+    #[tokio::test]
+    async fn prop_put_and_patch_refuse_the_reply_of_each_read_for_each_kind_of_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .create_map_key("channels.gmail_push", "review")
+            .unwrap();
+        for (path, value) in HTTP_REPLAY_SECRETS {
+            config.set_prop(path, value).unwrap();
+        }
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let disk_before = tokio::fs::read(&config_path).await.unwrap();
+        let before: Vec<Option<toml::Value>> = HTTP_REPLAY_SECRETS
+            .iter()
+            .map(|(path, _)| stored_config_value(&config, path))
+            .collect();
+        assert!(before.iter().all(Option::is_some));
+        let state = test_state(config);
+        let mut override_drift = HeaderMap::new();
+        override_drift.insert(
+            "x-zeroclaw-override-drift",
+            axum::http::HeaderValue::from_static("true"),
+        );
+
+        let (status, whole) = response_json(handle_config_get(State(state.clone())).await).await;
+        assert_eq!(status, StatusCode::OK);
+        for (path, _) in HTTP_REPLAY_SECRETS {
+            let (status, prop) = response_json(
+                handle_prop_get(
+                    State(state.clone()),
+                    Query(PropQuery {
+                        path: path.to_string(),
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                prop.get("value").is_none(),
+                "{path}: the property GET shows no value"
+            );
+            assert_eq!(prop["populated"], true);
+
+            let live = state.config.read().clone();
+            let row = live
+                .prop_fields()
+                .into_iter()
+                .find(|field| field.name == *path)
+                .map(|field| field.display_value)
+                .unwrap_or_default();
+            let mut snapshot_leaf = whole.clone();
+            for segment in path.split('.') {
+                snapshot_leaf = snapshot_leaf[segment].clone();
+            }
+            for (read, reply) in [
+                ("whole-config GET", snapshot_leaf),
+                (
+                    "single-property RPC read",
+                    serde_json::json!(live.get_prop(path).unwrap()),
+                ),
+                ("property row", serde_json::json!(row)),
+            ] {
+                let reply_len = reply.as_str().map_or(0, str::len);
+                assert!(reply_len > 0, "{path}: the {read} reply must be a string");
+
+                let (status, body) = response_json(
+                    handle_prop_put(
+                        State(state.clone()),
+                        None,
+                        axum::Json(PropPutBody {
+                            path: path.to_string(),
+                            value: reply.clone(),
+                            comment: None,
+                        }),
+                    )
+                    .await,
+                )
+                .await;
+                assert!(
+                    is_placeholder_refusal(status, &body),
+                    "{path}: PUT must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+
+                let (status, body) = response_json(
+                    handle_patch(
+                        State(state.clone()),
+                        None,
+                        override_drift.clone(),
+                        axum::Json(serde_json::json!([{
+                            "op": "replace",
+                            "path": format!("/{}", path.replace('.', "/")),
+                            "value": reply,
+                        }])),
+                    )
+                    .await,
+                )
+                .await;
+                assert!(
+                    is_placeholder_refusal(status, &body),
+                    "{path}: PATCH must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+            }
+        }
+
+        let live_after = state.config.read().clone();
+        for ((path, _), before) in HTTP_REPLAY_SECRETS.iter().zip(&before) {
+            assert!(
+                stored_config_value(&live_after, path) == *before,
+                "{path}: replaying a read reply changed the live secret"
+            );
+        }
+        assert!(
+            tokio::fs::read(&config_path).await.unwrap() == disk_before,
+            "replaying a read reply changed config.toml"
+        );
     }
 
     #[tokio::test]
@@ -4694,6 +5354,10 @@ mod tests {
                 .is_some_and(|message| message.contains("strict validation")),
             "the refusal must come from strict validation, not parse or hydration: {body}"
         );
+        assert!(
+            body["message"].as_str().unwrap().contains("input_per_mtok"),
+            "{body}"
+        );
         // The original file is untouched — no replacement happened.
         assert_eq!(
             std::fs::read(&config_path).unwrap(),
@@ -4768,7 +5432,11 @@ mod tests {
     async fn patch_enabling_an_opt_in_tool_follows_whether_the_build_carries_it() {
         use zeroclaw_config::opt_in_tools::OptInTool;
         let tmp = tempfile::tempdir().unwrap();
-        let config = temp_config(&tmp);
+        let mut config = temp_config(&tmp);
+        // `[web_search]` defaults to enabled and reports its own
+        // tool_compiled_out line in lean builds; this test counts the
+        // microsoft365 warning only.
+        config.web_search.enabled = false;
         config.save().await.unwrap();
         let state = test_state(config);
         let (status, json) = response_json(
@@ -4805,6 +5473,133 @@ mod tests {
                 .collect();
             assert_eq!(compiled_out.len(), 1, "{json}");
             assert_eq!(compiled_out[0]["path"], "microsoft365.enabled");
+        }
+    }
+
+    /// A string that `str::parse` reads as infinity or NaN is refused for a
+    /// float field with the field named, the whole patch is refused (an
+    /// earlier op in it is not applied), and the stored values are unchanged
+    /// in memory and on disk. A finite string still stores. Covers a plain
+    /// float (`memory.vector_weight`) and an optional one
+    /// (`runtime.docker.cpu_limit`).
+    #[tokio::test]
+    async fn patch_refuses_non_finite_float_text_and_keeps_the_stored_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = temp_config(&tmp);
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        let (vector_weight, keyword_weight, cpu_limit) = (
+            config.memory.vector_weight,
+            config.memory.keyword_weight,
+            config.runtime.docker.cpu_limit,
+        );
+        let state = test_state(config);
+        let patch = |ops: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                response_json(
+                    handle_patch(State(state), None, HeaderMap::new(), axum::Json(ops)).await,
+                )
+                .await
+            }
+        };
+
+        for text in [
+            "inf", "+inf", "-inf", "Infinity", "infinity", "NaN", "nan", "1e999", "-1e999",
+        ] {
+            for (pointer, prop) in [
+                ("/memory/vector_weight", "memory.vector_weight"),
+                ("/runtime/docker/cpu_limit", "runtime.docker.cpu_limit"),
+            ] {
+                let (status, json) = patch(serde_json::json!([
+                    {"op": "replace", "path": "/memory/keyword_weight", "value": 0.5},
+                    {"op": "replace", "path": pointer, "value": text}
+                ]))
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{text} {prop}: {json}");
+                assert_eq!(json["code"], "value_type_mismatch", "{text} {prop}: {json}");
+                assert_eq!(json["path"], prop, "{text}: {json}");
+                assert_eq!(json["op_index"], 1, "{text} {prop}: {json}");
+                {
+                    let live = state.config.read();
+                    assert_eq!(
+                        live.memory.vector_weight.to_bits(),
+                        vector_weight.to_bits(),
+                        "{text} {prop}"
+                    );
+                    assert_eq!(
+                        live.memory.keyword_weight.to_bits(),
+                        keyword_weight.to_bits(),
+                        "{text} {prop}"
+                    );
+                    assert_eq!(live.runtime.docker.cpu_limit, cpu_limit, "{text} {prop}");
+                }
+                assert_eq!(
+                    std::fs::read_to_string(&config_path).unwrap(),
+                    saved,
+                    "{text} {prop}"
+                );
+            }
+        }
+
+        let (status, json) = patch(serde_json::json!([
+            {"op": "replace", "path": "/memory/vector_weight", "value": "0.6"},
+            {"op": "replace", "path": "/runtime/docker/cpu_limit", "value": "2.5"}
+        ]))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(state.config.read().memory.vector_weight, 0.6);
+        assert_eq!(state.config.read().runtime.docker.cpu_limit, Some(2.5));
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(written.contains("vector_weight = 0.6"), "{written}");
+        assert!(written.contains("cpu_limit = 2.5"), "{written}");
+    }
+
+    /// `energy_threshold` is an `f32`. `1e39` is finite as an `f64`, so it
+    /// passes coercion, but the field would store infinity. As a JSON string
+    /// or a JSON number it is refused with the same code as other text that
+    /// is not a usable number, and the stored value is kept.
+    #[tokio::test]
+    async fn patch_refuses_a_value_too_large_for_an_f32_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.channels.voice_wake.insert(
+            "test".to_string(),
+            zeroclaw_config::schema::VoiceWakeConfig::default(),
+        );
+        config.save().await.unwrap();
+        let before = config.channels.voice_wake["test"].energy_threshold;
+        let state = test_state(config);
+
+        for value in [serde_json::json!("1e39"), serde_json::json!(1e39)] {
+            let (status, json) = response_json(
+                handle_patch(
+                    State(state.clone()),
+                    None,
+                    HeaderMap::new(),
+                    axum::Json(serde_json::json!([{
+                        "op": "replace",
+                        "path": "/channels/voice_wake/test/energy_threshold",
+                        "value": value
+                    }])),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{value}: {json}");
+            assert_eq!(json["code"], "value_type_mismatch", "{value}: {json}");
+            assert_eq!(
+                json["path"], "channels.voice_wake.test.energy_threshold",
+                "{value}: {json}"
+            );
+            assert_eq!(
+                state.config.read().channels.voice_wake["test"]
+                    .energy_threshold
+                    .to_bits(),
+                before.to_bits(),
+                "{value}"
+            );
         }
     }
 
@@ -5008,73 +5803,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_plan_rejects_unsupported_tts_provider_delete() {
+    async fn delete_unused_tts_provider_preserves_selected_alias() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
-        config
-            .create_map_key("providers.tts.elevenlabs", "default")
-            .unwrap();
+        let path = "providers.tts.openai";
+        config.create_map_key(path, "default").unwrap();
+        config.create_map_key(path, "selected").unwrap();
         config.agents.insert(
             "voice".to_string(),
             zeroclaw_config::schema::AliasedAgentConfig {
-                tts_provider: "elevenlabs.default".into(),
+                tts_provider: "openai.selected".into(),
                 ..Default::default()
             },
         );
-
+        config.save().await.unwrap();
         let state = test_state(config);
-        let (status, json) = response_json(
-            handle_delete_plan(
-                axum::extract::State(state),
-                axum::extract::Query(MapKeyQuery {
-                    path: "providers.tts.elevenlabs".to_string(),
-                    key: "default".to_string(),
-                }),
-            )
-            .await,
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(json["code"], "op_not_supported");
-        assert_eq!(json["path"], "providers.tts.elevenlabs.default");
+        let query = || {
+            Query(MapKeyQuery {
+                path: path.into(),
+                key: "default".into(),
+            })
+        };
+        let (status, plan) =
+            response_json(handle_delete_plan(State(state.clone()), query()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(plan["allowed"], true);
+        assert_eq!(plan["scrubs"], serde_json::json!([]));
+        let (status, _) =
+            response_json(handle_delete_map_key(State(state.clone()), None, query()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        let cfg = state.config.read();
+        assert_eq!(cfg.get_map_keys(path).unwrap(), ["selected"]);
+        assert_eq!(cfg.agents["voice"].tts_provider.as_str(), "openai.selected");
     }
 
     #[tokio::test]
-    async fn delete_map_key_handler_rejects_unsupported_tts_without_raw_delete() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut config = temp_config(&tmp);
-        config
-            .create_map_key("providers.tts.elevenlabs", "default")
-            .unwrap();
-        config.save().await.unwrap();
-
-        let state = test_state(config);
-        let (status, json) = response_json(
-            handle_delete_map_key(
-                axum::extract::State(state.clone()),
-                None,
-                axum::extract::Query(MapKeyQuery {
-                    path: "providers.tts.elevenlabs".to_string(),
-                    key: "default".to_string(),
-                }),
-            )
-            .await,
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(json["code"], "op_not_supported");
-        assert!(
-            state
-                .config
-                .read()
-                .get_map_keys("providers.tts.elevenlabs")
-                .unwrap_or_default()
-                .iter()
-                .any(|k| k == "default"),
-            "unsupported provider delete must not fall back to raw deletion"
-        );
+    async fn delete_speech_provider_preview_matches_persisted_cascade() {
+        for (category, field, other) in [
+            ("tts", "tts_provider", "transcription_provider"),
+            ("transcription", "transcription_provider", "tts_provider"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = temp_config(&tmp);
+            for path in ["providers.tts.openai", "providers.transcription.openai"] {
+                config.create_map_key(path, "default").unwrap();
+            }
+            config.agents.insert(
+                "voice".to_string(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    tts_provider: "openai.default".into(),
+                    transcription_provider: "openai.default".into(),
+                    ..Default::default()
+                },
+            );
+            config.save().await.unwrap();
+            let state = test_state(config);
+            let path = format!("providers.{category}.openai");
+            let query = || {
+                Query(MapKeyQuery {
+                    path: path.clone(),
+                    key: "default".into(),
+                })
+            };
+            let (status, plan) =
+                response_json(handle_delete_plan(State(state.clone()), query()).await).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(plan["allowed"], true);
+            assert_eq!(plan["scrubs"].as_array().unwrap().len(), 1);
+            assert_eq!(plan["scrubs"][0]["path"], format!("agents.voice.{field}"));
+            let (status, _) =
+                response_json(handle_delete_map_key(State(state.clone()), None, query()).await)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(state.config.read().get_map_keys(&path).unwrap().is_empty());
+            let written = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let saved: zeroclaw_config::schema::Config = toml::from_str(&written).unwrap();
+            assert!(saved.get_map_keys(&path).unwrap().is_empty());
+            let agent = serde_json::to_value(&saved.agents["voice"]).unwrap();
+            assert_eq!(agent[other], "openai.default");
+            assert!(agent[field].as_str().unwrap_or_default().is_empty());
+        }
     }
 
     #[test]
@@ -5681,6 +6489,194 @@ mod tests {
         }
     }
 
+    /// The daemon runs from these files as the loader builds them and leaves
+    /// each on disk as it is: an older schema version, a value above its cap,
+    /// a broken section the loader skipped. Drift compares the disk through
+    /// the same loader, so none of them is drift, and none is "malformed".
+    #[tokio::test]
+    async fn compute_drift_reads_the_file_the_way_the_daemon_loads_it() {
+        let version = zeroclaw_config::migration::CURRENT_SCHEMA_VERSION;
+        for raw in [
+            "schema_version = 2\n\n[channels.discord]\nenabled = true\n\
+             bot_token = \"tok\"\nguild_id = \"123\"\n"
+                .to_string(),
+            format!(
+                "schema_version = {version}\n\n[gateway.pairing_dashboard]\ncode_ttl_secs = 3600\n"
+            ),
+            format!("schema_version = {version}\n\n[gateway]\nport = \"8O80\"\n"),
+        ] {
+            let (_tmp, path) = temp_config_path();
+            tokio::fs::write(&path, &raw).await.unwrap();
+            let mut cfg = zeroclaw_config::migration::migrate_to_current_salvaged(&raw).config;
+            cfg.config_path = path.clone();
+
+            let drift = try_compute_drift(&cfg).await.expect("drift");
+            assert!(drift.is_empty(), "{raw}: {drift:?}");
+        }
+    }
+
+    /// A file the loader cannot read at all has nothing to compare with:
+    /// comparing against the defaults the daemon would fall back to would
+    /// report every configured value as drift.
+    #[tokio::test]
+    async fn compute_drift_refuses_a_file_the_loader_cannot_read() {
+        for raw in [
+            "[gateway]\nport = 8080\nhost = \"unterminated\n",
+            "schema_version = 99\n\n[gateway]\nport = 8080\n",
+        ] {
+            let (_tmp, path) = temp_config_path();
+            tokio::fs::write(&path, raw).await.unwrap();
+            let mut cfg = zeroclaw_config::schema::Config {
+                config_path: path.clone(),
+                ..Default::default()
+            };
+            cfg.set_prop("gateway.port", "8080").expect("set_prop");
+
+            let error = try_compute_drift(&cfg).await.expect_err(raw);
+            assert_eq!(error.code, ConfigApiCode::ConfigChangedExternally, "{raw}");
+            assert!(error.message.contains("malformed"), "{}", error.message);
+        }
+    }
+
+    /// The loading task can fail on its own: a panic in the loader, or a
+    /// runtime shutting down. That is not a malformed file and is not
+    /// reported as one.
+    #[tokio::test]
+    async fn drift_reports_a_failed_load_task_apart_from_a_malformed_file() {
+        let panicked =
+            tokio::task::spawn_blocking(|| -> Option<Box<zeroclaw_config::schema::Config>> {
+                panic!("drift test: the loading task panics")
+            })
+            .await;
+        let error = on_disk_for_drift(panicked).expect_err("a failed task has nothing to compare");
+        assert_eq!(error.code, ConfigApiCode::ConfigChangedExternally);
+        assert!(!error.message.contains("malformed"), "{}", error.message);
+        assert!(
+            error.message.contains("did not finish"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("the loading task panics"),
+            "the panic payload stays out of the response: {}",
+            error.message
+        );
+
+        let malformed = on_disk_for_drift(Ok(None)).expect_err("nothing to compare");
+        assert!(
+            malformed.message.contains("malformed"),
+            "{}",
+            malformed.message
+        );
+    }
+
+    /// The salvaging loader logs the parser's message, which quotes the
+    /// offending line, so drift never hands it a file that is not TOML.
+    #[tokio::test]
+    async fn compute_drift_keeps_an_unparseable_line_out_of_the_log() {
+        const SECRET: &str = "gw-live-8d2c4f1a-DISTINCTIVE-6b9e3a70";
+        const SENTINEL: &str = "api_config test: end of drift";
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let (_tmp, path) = temp_config_path();
+        tokio::fs::write(&path, format!("[gateway]\nhost = \"{SECRET}\n"))
+            .await
+            .unwrap();
+        let cfg = zeroclaw_config::schema::Config {
+            config_path: path.clone(),
+            ..Default::default()
+        };
+        assert!(try_compute_drift(&cfg).await.is_err());
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            SENTINEL
+        );
+        let events = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut events = Vec::new();
+            loop {
+                let Ok(event) = rx.recv().await else {
+                    continue;
+                };
+                let done = event.get("message").and_then(|m| m.as_str()) == Some(SENTINEL);
+                events.push(event.to_string());
+                if done {
+                    return events;
+                }
+            }
+        })
+        .await
+        .expect("the sentinel record arrives");
+        for event in events {
+            assert!(!event.contains(SECRET), "log record leaks: {event}");
+        }
+    }
+
+    /// No typed parse of `config.toml` in this file's production code: drift
+    /// and every other reader here go through `zeroclaw_config::migration`.
+    /// Textual, so it can be fooled by a parse hidden behind a helper in
+    /// another file or a deserializer built by hand; whitespace and layout
+    /// cannot hide one.
+    #[test]
+    fn api_config_reads_config_toml_only_through_the_loader() {
+        let source = include_str!("api_config.rs");
+        let mut production = String::new();
+        let mut lines = source.lines();
+        while let Some(line) = lines.next() {
+            if line != "#[cfg(test)]" {
+                production.push_str(line);
+                production.push('\n');
+                continue;
+            }
+            // Skip the gated item; rustfmt closes its body with `}` at column 0.
+            for item_line in lines.by_ref() {
+                let item_line = item_line.trim_end();
+                if item_line.starts_with("#[") {
+                    continue;
+                }
+                if item_line.ends_with('{') {
+                    for body_line in lines.by_ref() {
+                        if body_line == "}" {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if item_line.ends_with(';') || item_line.ends_with('}') {
+                    break;
+                }
+            }
+        }
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            code.contains("fncompute_drift("),
+            "the scan sees production code"
+        );
+        for call in ["toml::from_str", "toml::de::from_str"] {
+            for (at, _) in code.match_indices(call) {
+                let rest = &code[at + call.len()..];
+                assert!(
+                    rest.starts_with("::<toml::Value>") || rest.starts_with("::<toml::Table>"),
+                    "typed parse of config.toml outside the loader: {}",
+                    code[at..].chars().take(70).collect::<String>()
+                );
+            }
+        }
+        assert!(!code.contains("try_into::<zeroclaw_config::schema::Config>"));
+        assert!(!code.contains("Config::deserialize("));
+    }
+
     #[tokio::test]
     async fn apply_comments_writes_decoration_to_existing_value() {
         let (_tmp, path) = temp_config_path();
@@ -5867,6 +6863,80 @@ mod tests {
         // is_secret marker must be present so the dashboard can render it as locked.
         assert_eq!(obj.get("is_secret"), Some(&serde_json::Value::Bool(true)));
         assert_eq!(obj.get("populated"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn openrouter_balance_settings_are_editable_without_reading_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.providers.models.openrouter.insert(
+            "primary".into(),
+            zeroclaw_config::schema::OpenRouterModelProviderConfig {
+                management_api_key: Some("test-management-credential".into()),
+                ..Default::default()
+            },
+        );
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_list(
+                State(state.clone()),
+                Query(ListQuery {
+                    prefix: Some("providers.models.openrouter.primary".into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = json["entries"].as_array().unwrap();
+        let key = entries
+            .iter()
+            .find(|e| e["path"] == "providers.models.openrouter.primary.management_api_key")
+            .unwrap();
+        assert_eq!(key["is_secret"], true);
+        assert_eq!(key["populated"], true);
+        assert_eq!(key["tab"], "Connection");
+        assert!(key.get("value").is_none());
+        assert!(!json.to_string().contains("test-management-credential"));
+        let toggle = entries
+            .iter()
+            .find(|e| e["path"] == "providers.models.openrouter.primary.credit_balance_enabled")
+            .unwrap();
+        assert_eq!(toggle["kind"], "bool");
+        assert_eq!(toggle["value"], "false");
+        assert_eq!(toggle["tab"], "Connection");
+
+        for enabled in [true, false] {
+            let (status, _) = response_json(
+                handle_patch(
+                    State(state.clone()),
+                    None,
+                    HeaderMap::new(),
+                    Json(serde_json::json!([{
+                        "op": "replace",
+                        "path": "providers.models.openrouter.primary.credit_balance_enabled",
+                        "value": enabled
+                    }])),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let saved = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let saved: toml::Value = toml::from_str(&saved).unwrap();
+            let provider = &saved["providers"]["models"]["openrouter"]["primary"];
+            assert_eq!(provider["credit_balance_enabled"].as_bool(), Some(enabled));
+            assert_ne!(
+                provider["management_api_key"].as_str(),
+                Some("test-management-credential")
+            );
+            assert_eq!(
+                state.config.read().providers.models.openrouter["primary"]
+                    .management_api_key
+                    .as_deref(),
+                Some("test-management-credential")
+            );
+        }
     }
 
     #[test]
@@ -6834,6 +7904,223 @@ mod tests {
         assert_eq!(std::fs::read(&blocked_parent).unwrap(), b"preserve");
     }
 
+    /// Discord (allowlist `111`, `222`) and Telegram in a file of `schema`,
+    /// Telegram with or without an allowlist (`333`) of its own. A V1 or V2
+    /// file keeps its allowlists on the channels; a current file holds the
+    /// groups the migration derives from them, and a second Telegram
+    /// instance.
+    fn bind_fixture(schema: u32, telegram_peers: bool) -> String {
+        let telegram_allow = if telegram_peers {
+            "allowed_users = ['333']\n"
+        } else {
+            ""
+        };
+        match schema {
+            1 => format!(
+                "schema_version = 1\n\n[channels_config.discord]\nenabled = true\n\
+                 bot_token = 'demo'\nguild_id = '123'\nallowed_users = ['111', '222']\n\n\
+                 [channels_config.telegram]\nenabled = true\nbot_token = 'demo'\n{telegram_allow}"
+            ),
+            2 => format!(
+                "schema_version = 2\n\n[channels.discord]\nenabled = true\n\
+                 bot_token = 'demo'\nguild_id = '123'\nallowed_users = ['111', '222']\n\n\
+                 [channels.telegram]\nenabled = true\nbot_token = 'demo'\n{telegram_allow}"
+            ),
+            _ => {
+                let mut raw = format!(
+                    "schema_version = {}\n\n[channels.discord.default]\nenabled = true\n\
+                     bot_token = 'demo'\nguild_ids = ['123']\n\n\
+                     [channels.telegram.default]\nenabled = true\nbot_token = 'demo'\n\n\
+                     [channels.telegram.work]\nenabled = true\nbot_token = 'demo'\n\n\
+                     [peer_groups.discord_default]\nchannel = 'discord'\n\
+                     agents = ['default']\nexternal_peers = ['111', '222']\n",
+                    zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+                );
+                if telegram_peers {
+                    raw.push_str(
+                        "\n[peer_groups.telegram_default]\nchannel = 'telegram'\n\
+                         agents = ['default']\nexternal_peers = ['333']\n",
+                    );
+                }
+                raw
+            }
+        }
+    }
+
+    /// The configuration `raw` loads as, without the peer group `group`.
+    fn loaded_without_group(raw: &str, group: &str) -> toml::Value {
+        let mut config = zeroclaw_config::migration::migrate_to_current(raw)
+            .unwrap_or_else(|err| panic!("the file loads: {err:#}\n{raw}"));
+        config.peer_groups.remove(group);
+        toml::Value::try_from(&config).unwrap()
+    }
+
+    /// `raw` with the leaf `peer_groups.<group>.external_peers` removed.
+    fn without_peer_list(raw: &str, group: &str) -> String {
+        let mut doc: toml_edit::DocumentMut = raw.parse().unwrap();
+        doc["peer_groups"][group]
+            .as_table_mut()
+            .expect("the group is a table")
+            .remove("external_peers");
+        doc.to_string()
+    }
+
+    /// `POST /api/channels/bind` through the real route group, in process.
+    /// The bind that creates a group must persist the whole new entry: written
+    /// as its peer list alone, the group reached the file without `channel`,
+    /// the reply was 200 `saved: true`, and after a reload the peer was not
+    /// admitted anywhere. A bind into a group that exists writes only the peer
+    /// list, as before. After each bind the written file is loaded again and
+    /// every channel instance must admit exactly the expected peers, with
+    /// every other setting as it was.
+    #[tokio::test]
+    async fn channel_bind_persists_a_created_group_whole_and_only_the_peer_list_after() {
+        use tower::ServiceExt;
+        let current = zeroclaw_config::migration::CURRENT_SCHEMA_VERSION;
+        for schema in [1, 2, current] {
+            for telegram_peers in [false, true] {
+                let case = format!("schema {schema}, Telegram allowlist {telegram_peers}");
+                let tmp = tempfile::tempdir().unwrap();
+                let raw = bind_fixture(schema, telegram_peers);
+                let mut config = temp_config(&tmp);
+                std::fs::write(&config.config_path, &raw).unwrap();
+                let loaded = zeroclaw_config::migration::migrate_to_current(&raw)
+                    .unwrap_or_else(|err| panic!("{case}: the fixture loads: {err:#}"));
+                config = zeroclaw_config::schema::Config {
+                    config_path: config.config_path.clone(),
+                    data_dir: config.data_dir.clone(),
+                    loaded_from: Some(config.config_path.clone()),
+                    ..loaded
+                };
+                config.secrets.encrypt = false;
+                let config_path = config.config_path.clone();
+                let state = test_state(config.clone());
+                let auth = Arc::new(
+                    crate::principal_gate::GatewayInboundAuth::from_config(
+                        &config,
+                        Arc::clone(&state.pairing),
+                    )
+                    .unwrap(),
+                );
+                let router = crate::config_admin_router(
+                    crate::principal_gate::ConfigRouteAuth::new(&auth, &state.config),
+                )
+                .with_state(state.clone());
+
+                let type_wide: Vec<String> = if telegram_peers {
+                    vec!["333".to_string()]
+                } else {
+                    Vec::new()
+                };
+                let mut telegram_default = type_wide.clone();
+                let mut previous: Option<(String, String)> = None;
+                for peer in ["444", "555"] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            axum::http::Request::builder()
+                                .method("POST")
+                                .uri("/api/channels/bind")
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(
+                                    serde_json::json!({
+                                        "channel_type": "telegram",
+                                        "alias": "default",
+                                        "identity": peer,
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let (status, json) = response_json(response).await;
+                    assert_eq!(status, StatusCode::OK, "{case}, bind {peer}: {json}");
+                    assert_eq!(json["saved"], true, "{case}, bind {peer}: {json}");
+                    let group = json["group"].as_str().unwrap().to_string();
+                    telegram_default.push(peer.to_string());
+
+                    let written = std::fs::read_to_string(&config_path).unwrap();
+                    let reloaded = zeroclaw_config::migration::migrate_to_current(&written)
+                        .unwrap_or_else(|err| {
+                            panic!("{case}: the file reloads after {peer}: {err:#}\n{written}")
+                        });
+                    assert_eq!(
+                        reloaded.channel_external_peers("telegram", "default"),
+                        telegram_default,
+                        "{case}, after {peer}: telegram.default\n{written}"
+                    );
+                    assert_eq!(
+                        reloaded.channel_external_peers("discord", "default"),
+                        vec!["111", "222"],
+                        "{case}, after {peer}: discord.default\n{written}"
+                    );
+                    if schema == current {
+                        assert_eq!(
+                            reloaded.channel_external_peers("telegram", "work"),
+                            type_wide,
+                            "{case}, after {peer}: telegram.work\n{written}"
+                        );
+                    }
+                    assert_eq!(
+                        loaded_without_group(&written, &group),
+                        loaded_without_group(&raw, &group),
+                        "{case}, after {peer}: a setting outside [peer_groups.{group}] changed\n{written}"
+                    );
+                    if let Some((previous_group, previous_written)) = &previous {
+                        assert_eq!(&group, previous_group, "{case}: the second peer joins");
+                        assert_eq!(
+                            without_peer_list(&written, &group),
+                            without_peer_list(previous_written, &group),
+                            "{case}: the second bind wrote more than the peer list\n{written}"
+                        );
+                    } else {
+                        // The entry the pairing caller writes for a new group.
+                        let on_disk: toml::Table = toml::from_str(&written).unwrap();
+                        let expected: toml::Table = toml::from_str(
+                            "admin_for_agent_scope = false\nchannel = \"telegram.default\"\n\
+                             external_peers = [\"444\"]\noutput_modality = \"mirror\"\n",
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            on_disk["peer_groups"][group.as_str()],
+                            toml::Value::Table(expected),
+                            "{case}: the created group\n{written}"
+                        );
+                    }
+                    previous = Some((group, written));
+                }
+            }
+        }
+    }
+
+    /// The bind's write set: a bind that creates its group writes the whole
+    /// entry and is authorized as a creation; a bind into an existing group
+    /// writes only the peer list, classified by its effect. A principal whose
+    /// selectors reach only a group's peer list cannot create the group.
+    #[test]
+    fn channel_bind_authorizes_a_new_group_as_the_creation_of_the_entry() {
+        assert_eq!(
+            channel_bind_write("paired_telegram_default", true),
+            (
+                "peer_groups.paired_telegram_default".to_string(),
+                Some(Verb::Create)
+            )
+        );
+        assert_eq!(
+            channel_bind_write("ops", false),
+            ("peer_groups.ops.external_peers".to_string(), None)
+        );
+
+        let mut leaf_only = zeroclaw_api::grants::ResolvedGrants::default();
+        leaf_only.config_write_paths =
+            vec!["peer_groups.paired_telegram_default.external_peers".into()];
+        assert!(leaf_only.may_write_config("peer_groups.paired_telegram_default.external_peers"));
+        assert!(
+            !leaf_only.may_write_config(&channel_bind_write("paired_telegram_default", true).0)
+        );
+    }
+
     #[tokio::test]
     async fn refresh_context_window_allows_slow_response_and_forwards_api_key() {
         use http_body_util::BodyExt;
@@ -6930,6 +8217,302 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "Bearer test-api-key-123"
+        );
+    }
+
+    fn oidc_test_entry(issuer: &str, client_id: &str) -> zeroclaw_config::schema::OidcConfig {
+        zeroclaw_config::schema::OidcConfig {
+            issuer: issuer.to_string(),
+            audience: "zeroclaw".to_string(),
+            client_id: client_id.to_string(),
+            client_secret: Some("s3cret".to_string()),
+            validation: zeroclaw_config::schema::OidcValidation::Introspection,
+            claim_path: "groups".to_string(),
+            profile_map: std::collections::HashMap::from([(
+                "ops".to_string(),
+                "operator".to_string(),
+            )]),
+            interactive_clients: vec![client_id.to_string()],
+            device_refresh: true,
+            ..zeroclaw_config::schema::OidcConfig::default()
+        }
+    }
+
+    fn seed_oidc_ledger_grant(
+        config: &zeroclaw_config::schema::Config,
+        alias: &str,
+        issuer: &str,
+        client_id: &str,
+    ) -> String {
+        use zeroclaw_security::security::auth_provider::{
+            GrantBinding, PendingGrant, enrollment::ClientAuthentication,
+        };
+        use zeroclaw_security::security::cert_ledger::{
+            CertLedger, CertStatus, LedgerEntry, RefreshProviderBinding,
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ledger = CertLedger::open(&config.data_dir, None).unwrap();
+        let binding = RefreshProviderBinding {
+            alias: alias.to_string(),
+            issuer: issuer.to_string(),
+            client_id: client_id.to_string(),
+        };
+        ledger
+            .reconcile_refresh_provider_bindings(std::slice::from_ref(&binding))
+            .unwrap();
+        let incarnation = ledger
+            .lookup_refresh_provider_binding(&binding)
+            .unwrap()
+            .expect("initial incarnation");
+        let store = zeroclaw_config::secrets::SecretStore::new(&config.install_root_dir(), true);
+        let sealed = PendingGrant::new(
+            GrantBinding {
+                alias: alias.to_string(),
+                issuer: issuer.to_string(),
+                client_id: client_id.to_string(),
+                principal: zeroclaw_api::principal::PrincipalId::for_oidc(issuer, "alice"),
+            },
+            ClientAuthentication::ClientSecretBasic,
+            "rt-initial".to_string(),
+            incarnation.clone(),
+        )
+        .seal(&store)
+        .unwrap();
+        ledger
+            .record_issued_with_refresh_grant(
+                &LedgerEntry {
+                    device_id: "dev_gw".to_string(),
+                    fingerprint: "fp_gw".to_string(),
+                    not_before: now - 60,
+                    not_after: now + 3600,
+                    status: CertStatus::Active,
+                    token_hash: String::new(),
+                    actor: format!("oidc:{issuer}:alice"),
+                    issued_at: now,
+                },
+                &sealed,
+            )
+            .unwrap();
+        ledger.mark_delivered("fp_gw").unwrap();
+        incarnation
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_edit_fences_before_save_and_finalizes_after_publish() {
+        use zeroclaw_security::security::cert_ledger::{CertLedger, RefreshProviderBinding};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-a.example", "client-a"),
+        );
+        config.save().await.unwrap();
+        let original_incarnation =
+            seed_oidc_ledger_grant(&config, "corp", "https://idp-a.example", "client-a");
+
+        let rpc_auth = zeroclaw_runtime::rpc::auth::RpcInboundAuth::for_tests(&config);
+        rpc_auth.attach_device_refresh(&config, false).unwrap();
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&rpc_auth),
+        ));
+        let request: crate::principal_gate::RequestPrincipal = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(Arc::clone(&inbound)),
+        ));
+        let state = test_state(config.clone());
+
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+
+        let gate = test_pre_save_pause_gate::arm(config.config_path.clone());
+        let state_for_save = state.clone();
+        let save_task = zeroclaw_spawn::spawn!(async move {
+            let guard = state_for_save.begin_config_commit().await.unwrap();
+            let authorization =
+                authorize_config_write(&request, ConfigWriteSet::default(), &guard).unwrap();
+            persist_and_swap(&state_for_save, authorization, working, guard).await
+        });
+
+        // Pause right before `save_dirty` replaces config.toml: the fence must
+        // ALREADY be durable in the ledger and the outgoing grant unredeemable.
+        gate.wait_paused().await;
+        let old_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-a.example".to_string(),
+            client_id: "client-a".to_string(),
+        };
+        let probe = CertLedger::open_existing_for_refresh(&config.data_dir)
+            .unwrap()
+            .expect("ledger exists");
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&old_binding)
+                .unwrap()
+                .is_none(),
+            "provider binding must be fenced BEFORE config.toml is replaced"
+        );
+        assert!(
+            probe.refresh_grant("corp", "dev_gw").unwrap().is_none(),
+            "fenced grant must be unredeemable before config save completes"
+        );
+        let on_disk_before = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(
+            on_disk_before.contains("idp-a.example"),
+            "config.toml has not been replaced yet"
+        );
+
+        gate.release();
+        save_task
+            .await
+            .unwrap()
+            .expect("repointing save must succeed");
+
+        let new_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-b.example".to_string(),
+            client_id: "client-b".to_string(),
+        };
+        let new_incarnation = probe
+            .lookup_refresh_provider_binding(&new_binding)
+            .unwrap()
+            .expect("finalized binding must be current and unfenced");
+        assert_ne!(new_incarnation, original_incarnation);
+        assert!(probe.refresh_grant("corp", "dev_gw").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_edit_aborts_fence_when_pre_replacement_save_fails() {
+        use zeroclaw_security::security::cert_ledger::{CertLedger, RefreshProviderBinding};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-a.example", "client-a"),
+        );
+        let original_incarnation =
+            seed_oidc_ledger_grant(&config, "corp", "https://idp-a.example", "client-a");
+
+        // Make `config_path` a directory so `save_dirty` fails before replacement.
+        let bad_config_path = tmp.path().join("config-dir");
+        std::fs::create_dir_all(&bad_config_path).unwrap();
+        config.config_path = bad_config_path;
+
+        let rpc_auth = zeroclaw_runtime::rpc::auth::RpcInboundAuth::for_tests(&config);
+        rpc_auth.attach_device_refresh(&config, false).unwrap();
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&rpc_auth),
+        ));
+        let request: crate::principal_gate::RequestPrincipal = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(Arc::clone(&inbound)),
+        ));
+        let state = test_state(config.clone());
+
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization =
+            authorize_config_write(&request, ConfigWriteSet::default(), &guard).unwrap();
+        assert!(
+            persist_and_swap(&state, authorization, working, guard)
+                .await
+                .is_err(),
+            "save over a directory must fail"
+        );
+
+        let probe = CertLedger::open_existing_for_refresh(&config.data_dir)
+            .unwrap()
+            .expect("ledger exists");
+        let old_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-a.example".to_string(),
+            client_id: "client-a".to_string(),
+        };
+        assert_eq!(
+            probe
+                .lookup_refresh_provider_binding(&old_binding)
+                .unwrap()
+                .as_deref(),
+            Some(original_incarnation.as_str()),
+            "pre-replacement save failure must clear the fence and preserve the original incarnation"
+        );
+        assert!(
+            probe.refresh_grant("corp", "dev_gw").unwrap().is_some(),
+            "existing grant must remain intact after an aborted save"
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_edit_is_refused_before_save_when_fence_cannot_be_persisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-a.example", "client-a"),
+        );
+        config.save().await.unwrap();
+        let original_on_disk = std::fs::read_to_string(&config.config_path).unwrap();
+
+        // Attach with no ledger yet, then place a corrupt ledger file so
+        // `prepare_device_refresh_fence` fails when opening it.
+        let rpc_auth = zeroclaw_runtime::rpc::auth::RpcInboundAuth::for_tests(&config);
+        rpc_auth.attach_device_refresh(&config, false).unwrap();
+        std::fs::create_dir_all(config.data_dir.join("tls")).unwrap();
+        std::fs::write(config.data_dir.join("tls").join("ledger.db"), b"not sqlite").unwrap();
+
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&rpc_auth),
+        ));
+        let request: crate::principal_gate::RequestPrincipal = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(Arc::clone(&inbound)),
+        ));
+        let state = test_state(config.clone());
+
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization =
+            authorize_config_write(&request, ConfigWriteSet::default(), &guard).unwrap();
+        let Err(err_response) = persist_and_swap(&state, authorization, working, guard).await
+        else {
+            panic!("fence write failure must refuse the binding edit");
+        };
+        assert_eq!(err_response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            std::fs::read_to_string(&config.config_path).unwrap(),
+            original_on_disk,
+            "config.toml must remain untouched when fencing fails"
         );
     }
 }

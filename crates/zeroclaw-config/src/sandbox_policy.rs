@@ -124,14 +124,14 @@ impl EffectiveSandboxInputs {
         let allow_read = sp
             .allow_read
             .clone()
-            .unwrap_or_else(|| profile.allowed_roots.clone());
+            .unwrap_or_else(|| legacy_allowed_roots(profile));
         let allow_write_is_explicit = sp.allow_write.is_some();
         // RFC 6996 compat conversion: only a NON-EMPTY legacy list derives a
         // write allowlist. Empty reads as absent (the legacy field cannot
         // distinguish omitted from an explicit `[]`).
         let allow_write_compat_allowlist = !allow_write_is_explicit
             && !effective_workspace_only
-            && !profile.allowed_roots.is_empty();
+            && !legacy_allowed_roots(profile).is_empty();
         let allow_write = resolve_allow_write(sp, effective_workspace_only, profile);
         let deny_write = resolve_deny_write(sp);
 
@@ -200,6 +200,22 @@ fn resolve_deny_write(sp: &SandboxPolicyConfig) -> Vec<String> {
     sp.deny_write.clone().unwrap_or_default()
 }
 
+/// Legacy `allowed_roots` entries that name a root. Blank entries, the
+/// `<unset>` display placeholder and a bare `*` name no root and are dropped
+/// before any tier is derived from the legacy field, so a placeholder never
+/// becomes a workspace-relative grant.
+fn legacy_allowed_roots(profile: &RiskProfileConfig) -> Vec<String> {
+    profile
+        .allowed_roots
+        .iter()
+        .filter(|root| {
+            let t = root.trim();
+            !t.is_empty() && t != crate::traits::UNSET_DISPLAY && t != "*"
+        })
+        .cloned()
+        .collect()
+}
+
 /// Resolve `allow_write` with presence-preserving canonical precedence,
 /// `workspace_only` implicit-grant scoping, and `allowed_roots` compat fallback.
 ///
@@ -234,7 +250,7 @@ fn resolve_allow_write(
         // Keep the implicit grant workspace-relative so rebasing resolves it
         // against the effective workspace, rather than retaining the old root.
         let mut scoped = vec![".".to_string()];
-        for root in &profile.allowed_roots {
+        for root in &legacy_allowed_roots(profile) {
             if !scoped.contains(root) {
                 scoped.push(root.clone());
             }
@@ -246,7 +262,7 @@ fn resolve_allow_write(
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    for root in &profile.allowed_roots {
+    for root in &legacy_allowed_roots(profile) {
         if !merged.contains(root) {
             merged.push(root.clone());
         }
