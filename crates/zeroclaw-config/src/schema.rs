@@ -18373,6 +18373,7 @@ impl ChannelsConfig {
             "signal" => excluded!(signal),
             "whatsapp" => excluded!(whatsapp),
             "linq" => excluded!(linq),
+            "sendblue" => excluded!(sendblue),
             "nextcloud_talk" => excluded!(nextcloud_talk),
             "email" => excluded!(email),
             "gmail_push" => excluded!(gmail_push),

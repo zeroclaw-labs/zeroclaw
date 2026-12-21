@@ -170,6 +170,25 @@ const POLL_MAX_PAGES: usize = 10;
 /// the overlap absorbs both, and `claim_unseen` drops the repeats.
 const POLL_OVERLAP: Duration = Duration::from_secs(60);
 
+/// The offset is relative to a fixed query window. Moving its lower bound
+/// between pages can skip records, while restarting at zero can starve the
+/// tail of a burst larger than one poll's page budget.
+struct PollCursor {
+    watermark: chrono::DateTime<chrono::Utc>,
+    since: chrono::DateTime<chrono::Utc>,
+    offset: usize,
+}
+
+impl PollCursor {
+    fn new(watermark: chrono::DateTime<chrono::Utc>) -> Self {
+        Self {
+            watermark,
+            since: watermark - chrono::Duration::from_std(POLL_OVERLAP).unwrap_or_default(),
+            offset: 0,
+        }
+    }
+}
+
 impl SendblueChannel {
     pub fn new(
         api_key_id: String,
@@ -449,26 +468,21 @@ impl SendblueChannel {
             .unwrap_or_default())
     }
 
-    /// One poll: drain the ordered window from `cursor - POLL_OVERLAP`, page
-    /// by page, handing each accepted message to `tx`.
+    /// Drain up to one poll's budget from the current ordered window.
+    /// Only a short page starts a new overlap window on the next poll.
     ///
     /// `cursor` advances only past pages whose messages have all been handed
     /// over, so an error or the page cap leaves the rest for the next poll
     /// instead of skipping it. Returns `Ok(false)` when the receiver is gone.
     async fn poll_once(
         &self,
-        cursor: &mut chrono::DateTime<chrono::Utc>,
+        cursor: &mut PollCursor,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
     ) -> anyhow::Result<bool> {
-        let overlap = chrono::Duration::from_std(POLL_OVERLAP).unwrap_or_default();
-        let since = *cursor - overlap;
+        for _ in 0..POLL_MAX_PAGES {
+            let page = self.fetch_inbound_page(cursor.since, cursor.offset).await?;
 
-        for page_index in 0..POLL_MAX_PAGES {
-            let page = self
-                .fetch_inbound_page(since, page_index * POLL_PAGE_LIMIT)
-                .await?;
-
-            let mut newest = *cursor;
+            let mut newest = cursor.watermark;
             let mut accepted = Vec::new();
             for payload in &page {
                 if let Some(sent_at) = payload
@@ -487,11 +501,12 @@ impl SendblueChannel {
                     return Ok(false);
                 }
             }
-            *cursor = newest;
-
             if page.len() < POLL_PAGE_LIMIT {
+                *cursor = PollCursor::new(newest);
                 break;
             }
+            cursor.watermark = newest;
+            cursor.offset += page.len();
         }
 
         Ok(true)
@@ -757,7 +772,7 @@ impl Channel for SendblueChannel {
         // Only messages that arrive from about now on are ours to answer;
         // replaying the account's backlog on every restart would re-answer old
         // texts.
-        let mut cursor = chrono::Utc::now();
+        let mut cursor = PollCursor::new(chrono::Utc::now());
 
         loop {
             tokio::time::sleep(interval).await;
@@ -1528,48 +1543,54 @@ mod tests {
         let _http = HTTP_TEST_LOCK.lock().await;
         let server = wiremock::MockServer::start().await;
         let start = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 3);
-        let records: Vec<_> = (0..150)
-            .map(|i| page_record(i, start + chrono::Duration::milliseconds(i as i64)))
-            .collect();
-
-        // Direction and line are filtered at the API, so outbound traffic
-        // cannot fill a page and hide an inbound record behind it.
-        let base = || {
-            Mock::given(method("GET"))
-                .and(path("/v2/messages"))
-                .and(query_param("is_outbound", "false"))
-                .and(query_param("sendblue_number", "+15550001111"))
-                .and(query_param("order_direction", "asc"))
-                .and(query_param("limit", "100"))
-        };
-        base()
-            .and(query_param("offset", "0"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(page_body(records[..100].to_vec())),
-            )
-            .mount(&server)
-            .await;
-        base()
-            .and(query_param("offset", "100"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(page_body(records[100..].to_vec())),
-            )
-            .mount(&server)
-            .await;
+        // More than a full poll fits in the overlap, including a tie at the
+        // page boundary. The next window also includes one new arrival.
+        let cap = POLL_PAGE_LIMIT * POLL_MAX_PAGES;
+        let burst = start + chrono::Duration::seconds(1);
+        let mut records: Vec<_> = (0..=cap).map(|i| page_record(i, burst)).collect();
+        records.push(page_record(cap + 1, burst + chrono::Duration::seconds(1)));
+        let overlap = chrono::Duration::from_std(POLL_OVERLAP).unwrap();
+        for (since, count) in [(start - overlap, cap + 1), (burst - overlap, cap + 2)] {
+            for (index, page) in records[..count].chunks(POLL_PAGE_LIMIT).enumerate() {
+                Mock::given(method("GET"))
+                    .and(path("/v2/messages"))
+                    .and(query_param("is_outbound", "false"))
+                    .and(query_param("sendblue_number", "+15550001111"))
+                    .and(query_param("order_by", "createdAt"))
+                    .and(query_param("order_direction", "asc"))
+                    .and(query_param("limit", "100"))
+                    .and(query_param(
+                        "created_at_gte",
+                        since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    ))
+                    .and(query_param("offset", (index * POLL_PAGE_LIMIT).to_string()))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_json(page_body(page.to_vec())),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+        }
 
         let channel = allowed_channel().with_api_base(server.uri());
-        let (tx, mut rx) = tokio::sync::mpsc::channel(512);
-        let mut cursor = start;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(cap + 2);
+        let mut cursor = PollCursor::new(start);
 
         assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
-        let expected: Vec<String> = (0..150).map(|i| format!("message {i}")).collect();
-        assert_eq!(drain(&mut rx), expected, "both pages, oldest first");
-        assert_eq!(cursor, start + chrono::Duration::milliseconds(149));
+        let expected: Vec<String> = (0..cap).map(|i| format!("message {i}")).collect();
+        assert_eq!(drain(&mut rx), expected, "one poll's budget, oldest first");
+        assert_eq!(cursor.watermark, burst);
 
-        // The next poll re-reads the overlap window and gets the same records
-        // back; none of them may be dispatched again.
+        assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
+        assert_eq!(drain(&mut rx), vec![format!("message {cap}")]);
+
+        // A full poll of duplicates must still advance to the new arrival.
         assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
         assert!(drain(&mut rx).is_empty());
+        assert!(channel.poll_once(&mut cursor, &tx).await.unwrap());
+        assert_eq!(drain(&mut rx), vec![format!("message {}", cap + 1)]);
+        assert_eq!(cursor.watermark, burst + chrono::Duration::seconds(1));
     }
 
     #[tokio::test]
@@ -1590,6 +1611,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(page_body(records[..100].to_vec())),
             )
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -1610,7 +1632,7 @@ mod tests {
 
         let channel = allowed_channel().with_api_base(server.uri());
         let (tx, mut rx) = tokio::sync::mpsc::channel(512);
-        let mut cursor = start;
+        let mut cursor = PollCursor::new(start);
 
         assert!(channel.poll_once(&mut cursor, &tx).await.is_err());
         assert_eq!(
@@ -1619,7 +1641,7 @@ mod tests {
             "the delivered page stays delivered"
         );
         assert_eq!(
-            cursor,
+            cursor.watermark,
             start + chrono::Duration::milliseconds(99),
             "the cursor covers only the page that was handed over"
         );
@@ -1658,7 +1680,7 @@ mod tests {
             .with_read_receipts(true)
             .with_api_base(server.uri());
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let mut cursor = chrono::Utc::now();
+        let mut cursor = PollCursor::new(chrono::Utc::now());
 
         tokio::time::timeout(Duration::from_secs(5), channel.poll_once(&mut cursor, &tx))
             .await

@@ -5692,6 +5692,24 @@ async fn process_sendblue_webhook(
     let channel_ref = sendblue_channel_ref(alias);
     let (agent_override, has_channel_bindings) = {
         let config = state.config.read();
+        // Only the channel server applies per-alias tool restrictions.
+        // Release the delivery so a retry can reach it when it is back.
+        if config
+            .channels
+            .excluded_tools_for("sendblue", Some(alias))
+            .is_none_or(|tools| !tools.is_empty())
+        {
+            let handles: Vec<_> = verified
+                .messages()
+                .iter()
+                .map(|msg| msg.id.clone())
+                .collect();
+            sendblue.release(&handles);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": "channel listener unavailable; retry later"})),
+            );
+        }
         (
             config.agent_for_channel(&channel_ref).map(str::to_owned),
             config
@@ -17790,6 +17808,36 @@ backend = "markdown"
         .into_response();
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_restricted_webhook_defers_without_listener() {
+        let alias = "restricted-no-listener";
+        let mut config = Config::default();
+        config.channels.sendblue.insert(
+            alias.to_owned(),
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "excluded_tools": ["shell"],
+            }))
+            .unwrap(),
+        );
+        let state = sendblue_test_state_with_config(alias, Some("correct-secret"), config);
+        let body = sendblue_webhook_body("+15551234567", "hello");
+
+        // A retry must not be acknowledged as an already handled duplicate.
+        for _ in 0..2 {
+            let response = Box::pin(handle_sendblue_webhook_alias(
+                State(state.clone()),
+                Path(alias.to_owned()),
+                sendblue_secret_headers("correct-secret"),
+                Bytes::from(body.clone()),
+            ))
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 
     #[cfg(feature = "channel-sendblue")]

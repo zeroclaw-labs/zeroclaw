@@ -104,6 +104,8 @@ without a channel server, so a slow agent turn does not outlive the request.
 If the channel server's queue is full the route answers `503` and Sendblue
 retries.
 
+If an alias sets `excluded_tools`, run the channel server to enforce those restrictions. When its listener is unavailable, the gateway returns `503` so Sendblue can retry.
+
 Sendblue re-delivers any webhook it did not get a 2xx for, so deliveries are
 de-duplicated on `message_handle` before dispatch, and an event without a
 `message_handle` is dropped. The record is in memory, per channel instance:
