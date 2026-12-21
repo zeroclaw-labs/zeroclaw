@@ -31,6 +31,12 @@ issues per bot and user. Matching is case-insensitive. A sender is judged on
 both IDs together, so an `ignore` entry for either one blocks it even when a
 wildcard or an explicit grant matches the other.
 
+Admin rights (a peer group with `admin_for_agent_scope = true`) are checked
+against one ID only: the sender's Entra object ID, or the `29:…` ID when Teams
+sends no object ID, which ordinary tenant users always have. List admins by
+**Entra object ID**; a `29:…` entry admits a sender to the conversation but
+does not make that sender an admin.
+
 ## Quickstart
 
 1. Create the Azure Bot + app registration and note the **App ID**, **client
@@ -209,6 +215,12 @@ The cost is that any message sent during a slow turn discards it.
 `interrupt_on_new_message` is resolved per alias: it applies only to messages
 that arrive through an `msteams` alias that enables it.
 
+In a team channel each thread is its own turn. A `/stop`, or a follow-up when
+`interrupt_on_new_message` is on, reaches the turn of the thread it is sent in,
+including a turn started by the thread's top-level post. A message in another
+thread, or a new top-level post, leaves that turn running. Personal and group
+chats have no threads, so each conversation is one scope.
+
 ## Why there is no gray bubble
 
 Teams' streaming protocol requires every frame to carry the whole response so
@@ -301,18 +313,32 @@ Operator-side, all in the Azure portal:
    sends, cron delivery, replies) requires the conversation's `serviceUrl`,
    which Teams supplies on inbound activities. After a daemon restart, each
    peer must message the bot once before it can reach them again.
-2. **Outbound calls require TLS.** The connector token is equivalent to the
+2. **Sending to a person goes to their personal chat.** A delivery addressed
+   to a person (their Entra object ID or `29:…` ID, as when an agent messages
+   an admitted peer) goes to that person's personal chat with the bot, never to
+   a group chat or team channel they share with it. The person must have
+   messaged the bot directly, and again after a restart. Until then the send
+   fails with an error saying so. A conversation ID (`a:…`, `19:…`) is
+   delivered to that conversation as before.
+3. **Outbound calls require TLS.** The connector token is equivalent to the
    bot's password, so it is only sent to an `https` service URL (plain `http`
    is accepted for a loopback address, which local test mocks use). Teams
    always supplies an HTTPS `serviceUrl`; if a send fails with a non-HTTPS
    destination error, something between the bot and Teams is rewriting it.
-3. Teams expects the endpoint to answer within ~15 seconds. The listener
+4. Teams expects the endpoint to answer within ~15 seconds. The listener
    acknowledges immediately and runs the agent turn asynchronously, so slow
-   model calls do not cause redelivery.
-4. The bot's identity (`28:…` ID and display name) is learned from the first
-   inbound activity; `health_check` reports ready once the listener socket is
-   bound.
-5. Media attachments, Adaptive Cards, reactions, and message deletion are not
+   model calls do not cause redelivery. When Teams does redeliver an activity
+   (for example after losing the acknowledgement), the repeat is acknowledged
+   but not run again. The listener remembers the most recent 4096 activities
+   in memory for this.
+5. The bot's identity (`28:…` ID and display name) is learned from the first
+   inbound activity.
+6. `zeroclaw channel doctor` checks the credentials: it reports the channel
+   healthy when `app_id`, `tenant_id` and `app_password` are set and Entra
+   issues a Connector token for them. It does not check that the listener is
+   reachable from Teams; a wrong messaging endpoint shows up as no inbound
+   messages.
+7. Media attachments, Adaptive Cards, reactions, and message deletion are not
    supported yet.
 
 ## See also

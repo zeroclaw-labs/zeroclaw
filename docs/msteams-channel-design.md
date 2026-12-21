@@ -103,6 +103,9 @@ Teams the exception is:
 | HTTP ingress | Channel-hosted axum server inside `Channel::listen()`, same pattern as `webhook.rs`. `zeroclaw-gateway` binary untouched. |
 | Tenancy | Single-tenant bot (`tenant_id` required). Multi-tenant deferred. |
 | ConversationReference storage | In-memory only. After daemon restart, proactive sends fail until the peer messages the bot again. Persistence deferred. |
+| Peer-addressed sends | A recipient that is a user id (Entra object id or `29:` id) resolves only to that peer's personal chat with the bot, learned from an admitted personal message. A group chat or team channel the peer shares with the bot is never used; with no personal chat on record the send fails with an error telling the peer to message the bot directly. |
+| Redelivery | Bot Framework redelivers an activity under the same id when it loses the acknowledgement. Each `(conversation id, activity id)` is queued once; a repeat is acknowledged `200` without running another turn. |
+| Health check | Verifies the credentials: config completeness plus a Connector token fetch from Entra, the same depth as Slack, Telegram and Discord. Not tied to the listener, since `channel doctor` never binds one. |
 | Inbound auth | Validate `Authorization: Bearer <JWT>` against Bot Framework JWKS. Reject before body processing. |
 | Outbound auth | OAuth2 client-credentials against Entra, scope `https://api.botframework.com/.default`, token cached until expiry or until the credentials it was minted for change. |
 | Feature flag | `channel-msteams` in `zeroclaw-channels` |
@@ -146,7 +149,14 @@ Teams POSTs an Activity JSON to /api/messages
   │    3. sender allowlist via peer_groups (`channel_external_peers`
   │       resolver, matching every other channel; empty = deny,
   │       `"*"` = allow all)
-  ├─ build ChannelMessage → tx.send()
+  ├─ personal chat only: map both sender ids (lowercased) to this
+  │  conversation, the destination of peer-addressed sends
+  ├─ build ChannelMessage; a team-channel message's interruption scope is
+  │  its thread root id, so a `/stop` in a thread reaches the root's turn
+  ├─ reserve (conversation id, activity id); a repeat is answered 200
+  │  without queuing. tx.send() failing releases the reservation and
+  │  answers 503, so Teams' retry is admitted
+  ├─ tx.send()
   └─ respond 200 immediately (agent turn runs async; Teams has a ~15s
      delivery timeout)
 ```
@@ -183,7 +193,9 @@ JWT validation endpoints (Bot Framework, single-tenant):
 
 ```
 send(SendMessage)
-  ├─ look up ConversationReference by recipient (conversation id)
+  ├─ look up ConversationReference by recipient: as a conversation id,
+  │  else as a peer id resolved to that peer's personal chat; neither →
+  │  error telling the peer to message the bot directly
   ├─ acquire connector token:
   │  POST https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token
   │  grant_type=client_credentials
@@ -337,6 +349,11 @@ outcome. Note also that the generic `PacedChannel` wrapper
 - `conversation.conversationType == "personal"` ⇒
   `Channel::is_direct_message()` returns true (skips mention gating and
   the reply-intent classifier).
+- A team channel's top-level post arrives without a suffix; its reply is
+  threaded on the post's own id. That id is also the message's
+  interruption scope, the same value its thread's follow-ups carry, so
+  cancellation follows the reply thread: a `/stop` in the thread reaches
+  the root's turn, and separate roots stay independent.
 
 ## 4. New files
 
@@ -349,7 +366,10 @@ crates/zeroclaw-channels/src/msteams/
                    bot-mention removal + non-bot mention unwrapping,
                    HTML entity decoding, conversation-id normalization,
                    mention detection
-  conversation.rs  in-memory ConversationReference store
+  conversation.rs  in-memory ConversationReference store and the
+                   peer id → personal chat map
+  admission.rs     bounded ledger of accepted activities (redelivery
+                   dedup)
 ```
 
 ### `Channel` trait mapping
@@ -362,7 +382,7 @@ crates/zeroclaw-channels/src/msteams/
 | `self_handle()` | bot id from `activity.recipient.id` (set on first inbound) — self-loop guard |
 | `self_addressed_mention()` | `<at>BotName</at>` form for the per-channel system prompt |
 | `is_direct_message()` | `conversationType == "personal"` |
-| `health_check()` | true once listener is bound |
+| `health_check()` | `app_id`, `tenant_id`, `app_password` set and Entra issues a Connector token for them; a rejected exchange is logged |
 | `start_typing()` | one-shot `typing` activity (no `streaminfo` entity). Carries the visual feedback for the whole turn in personal and group chats. Skipped in team channels, which have no indicator to show (see below) |
 | `stop_typing()` | no-op — Teams' typing indicator expires on its own |
 | everything else | trait defaults (deferred) |
@@ -502,6 +522,8 @@ Pre-edit ritual answers for every state-bearing field:
 | Connector OAuth token cache | Source of truth is **created here** (issued by Entra at runtime). A time-bounded materialized credential, not a copy of config state. `tokio::sync::RwLock` with expiry. Bounded by the credentials as well as by the clock: the entry records a SHA-256 fingerprint of the `app_id`/`app_password` pair Entra minted it for, and is served back only to that pair. Without it, a same-tenant secret rotation or bot-identity swap would keep posting under the retired credential for up to the token's remaining hour, since the provider is cached per tenant and the credentials are passed per call. The fingerprint is stored instead of the pair so the cache can reject a mismatch without holding the secret twice. |
 | JWKS cache | Source of truth is Microsoft's JWKS endpoint; the cached copy is a runtime materialized view. Two independent bounds with separate timestamps: the last *attempt* spaces fetches at least 60s apart regardless of outcome, and the last *success* caps how long a key set may be served at 24h. A stale cache whose mandatory refresh fails or is rate-limited serves nothing. |
 | ConversationReference map | Source of truth is **created here** (delivered by Teams per activity; exists nowhere else in the codebase). In-memory `RwLock<HashMap<String, ConversationReference>>`. |
+| Peer id → personal chat map | Source of truth is **created here**: which personal conversation Teams opened for a sender, learned from that sender's admitted personal messages. Holds only conversation ids; resolution goes through the reference map above and requires the reference to still be personal. Refreshed by each such message, FIFO-capped at twice the reference cap (two ids per person). |
+| Accepted-activity ledger | Source of truth is **created here**: which delivered activities have been queued. FIFO-capped at 4096 `(conversation id, activity id)` pairs and in memory only; owned by the channel and shared by every router it builds, so a listener restart within the process keeps it. |
 | `bot_identity` (id/name) | Source of truth is the platform (first inbound `activity.recipient`). Write-once `std::sync::OnceLock`. `mattermost.rs::bot_identity` answers the same question with a `tokio::sync::OnceCell` because it has to await an API call to learn its own identity; Teams is handed the identity on every inbound activity, so the initialization is synchronous and an async cell would buy nothing. |
 
 ## 8. Testing plan
@@ -554,6 +576,17 @@ Unit tests (no live Azure):
   payload shape, token reuse before expiry (pattern: `webhook.rs`
   tests).
 - Unknown-conversation send → clear error (no stored reference).
+- Redelivery: the same activity id is queued once; the same id in another
+  conversation is distinct; a delivery that failed to enqueue is admitted
+  when redelivered.
+- Interruption scope: a thread reply and its root share a scope key, a
+  different root does not, and a personal message carries no thread scope.
+- Peer-addressed sends: an admitted personal sender resolves by either id,
+  case-insensitively; group-chat and team-channel messages never create or
+  displace the mapping; a refused sender is not recorded; a peer with only
+  a shared conversation gets the clear error.
+- Health check: a Connector token issued → healthy; Entra rejecting the
+  credentials or a missing id or secret → unhealthy.
 
 These tests only compile with `channel-msteams` enabled, which the default
 test lane does not do, so they run in the `Test (channel Microsoft Teams)`
