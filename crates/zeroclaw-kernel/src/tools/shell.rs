@@ -260,7 +260,9 @@ pub fn adapter_runtime_kind(runtime: &dyn RuntimeAdapter) -> zeroclaw_config::sc
 /// does not confine a command the other kind starts: a configuration that says
 /// Docker leaves isolation to a container a native adapter never starts, and
 /// the reverse wraps one container launcher in another. Every command is
-/// refused, in both directions, until a reload rebuilds the adapter.
+/// refused, in both directions, until a reload rebuilds the adapter. Nothing
+/// else is: the sandbox initializes, so the registry is built and its other
+/// tools work.
 struct MismatchedRuntimeSandbox {
     built: zeroclaw_config::schema::RuntimeKind,
     configured: zeroclaw_config::schema::RuntimeKind,
@@ -270,13 +272,12 @@ impl MismatchedRuntimeSandbox {
     fn refusal(&self) -> std::io::Error {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!(
-                "the runtime adapter was built for runtime.kind = {built:?}, but the \
-                 configuration these tools are built from sets {configured:?}, so their \
-                 sandbox would not match the runtime that starts their commands; reload \
-                 the daemon to rebuild the adapter",
-                built = self.built.as_wire(),
-                configured = self.configured.as_wire(),
+            crate::i18n::get_required_cli_string_with_args(
+                "tool-shell-runtime-kind-mismatch",
+                &[
+                    ("built", self.built.as_wire()),
+                    ("configured", self.configured.as_wire()),
+                ],
             ),
         )
     }
@@ -284,10 +285,6 @@ impl MismatchedRuntimeSandbox {
 
 impl Sandbox for MismatchedRuntimeSandbox {
     fn wrap_command(&self, _cmd: &mut std::process::Command) -> std::io::Result<()> {
-        Err(self.refusal())
-    }
-
-    fn check_initialization(&self) -> std::io::Result<()> {
         Err(self.refusal())
     }
 
@@ -351,7 +348,9 @@ impl ShellSandboxChoice {
 /// The sandbox an agent's shell commands run under: the backend its risk
 /// profile selects, rooted at its policy's workspace and extra roots. These
 /// are the inputs the production tool registry builds the shell tool's
-/// sandbox from, so a caller outside the registry gets the same sandbox.
+/// sandbox from, so a caller outside the registry gets the same sandbox. It
+/// refuses to wrap a command while a host task SSH broker is in reach of an
+/// OS sandbox, for the registry's tools and for a scheduled shell job alike.
 pub fn agent_shell_sandbox(
     security: &SecurityPolicy,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
@@ -362,12 +361,13 @@ pub fn agent_shell_sandbox(
         read_only: security.allowed_roots_read_only.clone(),
         write_only: security.allowed_roots_write_only.clone(),
     };
-    crate::security::create_sandbox(
+    let sandbox = crate::security::create_sandbox(
         &risk_profile.sandbox_config(),
         runtime_kind,
         Some(&security.workspace_dir),
         &extra_roots,
-    )
+    );
+    Arc::new(super::task_ssh_sandbox::TaskSshSandbox::new(sandbox))
 }
 
 /// A command whose path arguments were checked against the workspace its

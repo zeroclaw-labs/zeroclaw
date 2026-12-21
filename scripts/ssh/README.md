@@ -48,9 +48,9 @@ pool lock while waiting for the network; other keys and task shutdown proceed.
 
 Setting `ZEROCLAW_SSH_TASK_HELPER` makes host task SSH and OS-sandboxed subprocess
 execution mutually exclusive throughout that daemon. The shared launch wrapper
-refuses shell, coding CLI and Git commands under an OS sandbox, including commands
-from unrelated turns without an SSH owner and commands submitted before a broker
-starts. Use separate isolated runtimes for those workloads. Disabling the helper
+refuses shell, coding CLI, Git and skill commands and scheduled shell jobs under an
+OS sandbox, including commands from unrelated turns without an SSH owner and
+commands submitted before a broker starts. Use separate isolated runtimes for those workloads. Disabling the helper
 requires removing its environment setting and PATH wrapper and restarting the daemon.
 
 Foreground parallel delegates awaited by the current turn reuse its SSH task

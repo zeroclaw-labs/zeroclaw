@@ -1725,8 +1725,9 @@ impl GitCommandBoundary for RuntimeGitCommandBoundary {
 /// sandbox is the one [`shell::agent_shell_sandbox`] decides for the agent,
 /// or one that refuses every command when `runtime` is not the kind of
 /// adapter the configuration names: see
-/// [`shell::agent_shell_sandbox_for_runtime`]. The factory checks the
-/// sandbox's initialization, so it builds no registry for such a pairing.
+/// [`shell::agent_shell_sandbox_for_runtime`]. The registry is still built
+/// for such a pairing; its shell, coding CLI, Git and skill commands are
+/// refused when they reach the sandbox.
 fn runtime_shell_assembly(
     security: Arc<SecurityPolicy>,
     runtime: Arc<dyn RuntimeAdapter>,
@@ -1739,7 +1740,6 @@ fn runtime_shell_assembly(
         root_config.runtime.kind,
         runtime.as_ref(),
     );
-    let sandbox: Arc<dyn Sandbox> = Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox));
     let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
     RuntimeShellAssembly {
         shell_tool,
@@ -4566,18 +4566,19 @@ mod tests {
     /// A published change to `[runtime] kind` reaches the configuration a
     /// registry is built from before a reload rebuilds the adapter it is built
     /// with. A sandbox chosen for one kind does not confine a command the
-    /// other kind starts, so the pairing is refused in both directions: the
-    /// shell sandbox blocks every command, and the factory, which checks that
-    /// sandbox before it builds anything, returns no registry.
+    /// other kind starts, so the pairing runs no command, in both directions:
+    /// the shell sandbox refuses each one. Nothing else is refused. The
+    /// sandbox initializes, so the factory builds the registry.
     #[cfg(unix)]
-    #[test]
-    fn a_runtime_adapter_of_another_kind_than_the_configuration_is_refused() {
+    #[tokio::test]
+    async fn a_runtime_adapter_of_another_kind_than_the_configuration_runs_no_command() {
         use zeroclaw_config::schema::{RiskProfileConfig, RuntimeKind};
 
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path().canonicalize().unwrap().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let security = Arc::new(SecurityPolicy {
+            autonomy: crate::security::AutonomyLevel::Full,
             workspace_dir: workspace.clone(),
             ..SecurityPolicy::default()
         });
@@ -4605,6 +4606,14 @@ mod tests {
             )
             .unwrap(),
         );
+        let refused = |sandbox: &dyn Sandbox, case: &str| -> String {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "echo probe"]);
+            sandbox
+                .wrap_shell_command(&mut command, Some(OsStr::new("sh")))
+                .expect_err(case)
+                .to_string()
+        };
 
         for (configured, adapter) in [
             (RuntimeKind::Docker, RuntimeKind::Native),
@@ -4627,28 +4636,16 @@ mod tests {
                     &risk_profile,
                     &root_config,
                 );
-                let refusal = assembled
-                    .sandbox
-                    .check_initialization()
-                    .expect_err(&case)
-                    .to_string();
+                let refusal = refused(assembled.sandbox.as_ref(), &case);
                 assert!(
                     refusal.contains(&format!("{:?}", configured.as_wire()))
                         && refusal.contains(&format!("{:?}", adapter.as_wire()))
                         && refusal.contains("reload the daemon"),
                     "{case}: {refusal}"
                 );
-                let mut command = std::process::Command::new("/bin/sh");
-                command.args(["-c", "echo probe"]);
-                assert!(
-                    assembled
-                        .sandbox
-                        .wrap_shell_command(&mut command, Some(OsStr::new("sh")))
-                        .is_err(),
-                    "{case}: the command must be refused"
-                );
+                assembled.sandbox.check_initialization().expect(&case);
 
-                let error = all_tools_with_runtime(
+                let built = all_tools_with_runtime(
                     Arc::new(root_config.clone()),
                     &security,
                     &risk_profile,
@@ -4671,15 +4668,86 @@ mod tests {
                     None,
                     None,
                 )
-                .err()
-                .unwrap_or_else(|| panic!("{case}: the factory must build no registry"))
-                .to_string();
-                assert!(
-                    error.starts_with("agents.test-agent: the runtime adapter was built for"),
-                    "{case}: {error}"
-                );
+                .unwrap_or_else(|error| panic!("{case}: the factory builds the registry: {error}"));
+                // The sandbox the assembly hands the agent's skill tools.
+                let choice = built.shell_sandbox.clone().expect(&case);
+                assert_eq!(choice.chosen_for, configured, "{case}");
+                assert_eq!(refused(choice.sandbox.as_ref(), &case), refusal, "{case}");
+
+                // The registry's own shell tool. A kept native adapter builds
+                // the command on the host, which is the pairing that would
+                // otherwise run it with no sandbox, so it is the one driven
+                // end to end. The Docker adapter needs a container launcher
+                // on `PATH` to get as far as its sandbox.
+                if adapter == RuntimeKind::Native {
+                    let shell = built
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name() == "shell")
+                        .unwrap_or_else(|| panic!("{case}: the shell tool is registered"));
+                    let error = shell
+                        .execute(serde_json::json!({"command": "echo probe"}))
+                        .await
+                        .expect_err(&case)
+                        .to_string();
+                    assert!(error.contains(&refusal), "{case}: {error}");
+                }
             }
         }
+    }
+
+    /// A daemon set up for host task SSH runs no command under an OS sandbox.
+    /// The sandbox `agent_shell_sandbox` decides carries that rule itself, so
+    /// a caller outside the registry, as a scheduled shell job is, is held to
+    /// it like the registry's own tools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_shell_sandbox_holds_an_os_sandbox_to_the_task_ssh_rule() {
+        use zeroclaw_config::schema::{RiskProfileConfig, RuntimeKind};
+
+        let tmp = TempDir::new().unwrap();
+        let security = SecurityPolicy {
+            workspace_dir: tmp.path().canonicalize().unwrap(),
+            ..SecurityPolicy::default()
+        };
+        let wrap = |profile: &RiskProfileConfig| {
+            let sandbox = shell::agent_shell_sandbox(&security, profile, RuntimeKind::Native);
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "echo probe"]);
+            let wrapped = sandbox.wrap_shell_command(&mut command, Some(OsStr::new("sh")));
+            (sandbox.name().to_string(), wrapped)
+        };
+        let off = RiskProfileConfig {
+            sandbox_enabled: Some(false),
+            ..RiskProfileConfig::default()
+        };
+        zeroclaw_tools::task_ssh::scope_inherited(
+            Some(zeroclaw_tools::task_ssh::SshTask {
+                id: "synthetic-task".into(),
+                state_dir: "synthetic-state".into(),
+            }),
+            async {
+                let (name, wrapped) = wrap(&off);
+                assert_eq!(name, "none");
+                wrapped.expect("no OS sandbox, so the task SSH rule does not apply");
+
+                // Whatever backend this host gives the default profile.
+                let (name, wrapped) = wrap(&RiskProfileConfig::default());
+                if name == "none" {
+                    wrapped.expect("this host has no OS sandbox to refuse");
+                } else {
+                    let refusal = wrapped.expect_err("an OS sandbox beside host task SSH");
+                    assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert_eq!(
+                        refusal.to_string(),
+                        crate::i18n::get_required_cli_string(
+                            "tool-shell-ssh-broker-sandbox-unsupported"
+                        )
+                    );
+                }
+            },
+        )
+        .await;
     }
 
     fn test_config(tmp: &TempDir) -> Config {

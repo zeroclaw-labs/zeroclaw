@@ -1,8 +1,6 @@
 //! Shell-based tool derived from a skill's `[[tools]]` section.
 
-#[cfg(test)]
-use crate::platform::NativeRuntime;
-use crate::platform::RuntimeAdapter;
+use crate::platform::{NativeRuntime, RuntimeAdapter};
 use crate::security::SecurityPolicy;
 use crate::security::traits::Sandbox;
 use crate::tools::shell::{GuardedShell, GuardedShellError};
@@ -35,11 +33,12 @@ pub struct SkillShellTool {
 }
 
 impl SkillShellTool {
-    /// A test shortcut for [`Self::new_with_runtime`] on the native runtime.
-    /// Production code names the runtime, because `sandbox` is only the right
-    /// one for the runtime it was chosen for.
-    #[cfg(test)]
-    pub(crate) fn new(
+    /// Create a new skill shell tool whose commands the native runtime starts
+    /// under `sandbox`, the sandbox the owning agent's shell tool runs under.
+    /// For another runtime, use [`Self::new_with_runtime`].
+    /// The tool name is prefixed with the skill name (`skill_name__tool_name`)
+    /// to prevent collisions with built-in tools.
+    pub fn new(
         skill_name: &str,
         tool: &crate::skills::SkillTool,
         security: Arc<SecurityPolicy>,
@@ -790,8 +789,6 @@ mod tests {
         use crate::tools::shell::guarded_spawn_test_support::{
             RecordingLauncherSandbox, SANDBOX_LAUNCHER_RAN,
         };
-        // The registration function reaches the skill tools through the port.
-        crate::install_default_ports();
         let launcher_dir = tempfile::tempdir().unwrap();
         let sandbox: Arc<dyn Sandbox> =
             Arc::new(RecordingLauncherSandbox::new(launcher_dir.path()));

@@ -2030,6 +2030,12 @@ turn-repeated-failure-exhausted = The recovery retry failed with the same result
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
 
 tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
+
+# Shell sandbox refusals. `built` and `configured` are `runtime.kind` values.
+tool-shell-runtime-kind-mismatch = the runtime adapter was built for runtime.kind = "{ $built }", but the configuration these tools are built from sets "{ $configured }", so their sandbox would not match the runtime that starts their commands; reload the daemon to rebuild the adapter
+tool-skill-shell-sandbox-unknown = the agent's shell sandbox is unknown to this tool registry; skill shell commands are blocked
+cron-shell-runtime-kind-mismatch = this run's runtime adapter was built for runtime.kind = "{ $built }", but the configuration admitted for the run sets "{ $configured }", so the job's sandbox would not match the runtime that starts it; reload the daemon to rebuild the agent's tools, then run the job again
+cron-shell-no-risk-profile = agent { $agent } has no resolvable risk profile to choose the job's sandbox
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly

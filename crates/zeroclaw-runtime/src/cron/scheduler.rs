@@ -991,12 +991,14 @@ async fn execute_job_with_retry(
         return (
             false,
             format!(
-                "shell setup error: this run's runtime adapter was built for runtime.kind = {built:?}, \
-                 but the configuration admitted for the run sets {configured:?}, so the job's \
-                 sandbox would not match the runtime that starts it; reload the daemon to rebuild \
-                 the agent's tools, then run the job again",
-                built = held.built_for.as_wire(),
-                configured = config.runtime.kind.as_wire(),
+                "shell setup error: {}",
+                crate::i18n::get_required_cli_string_with_args(
+                    "cron-shell-runtime-kind-mismatch",
+                    &[
+                        ("built", held.built_for.as_wire()),
+                        ("configured", config.runtime.kind.as_wire()),
+                    ],
+                )
             ),
         );
     }
@@ -1778,8 +1780,13 @@ fn shell_job_sandbox(
     agent_alias: &str,
 ) -> Result<Arc<dyn Sandbox>, String> {
     let risk_profile = config.risk_profile_for_agent(agent_alias).ok_or_else(|| {
+        // The retry loop reads the prefix, so only what follows is localized.
         format!(
-            "blocked by security policy: agent {agent_alias} has no resolvable risk profile to choose the job's sandbox"
+            "blocked by security policy: {}",
+            crate::i18n::get_required_cli_string_with_args(
+                "cron-shell-no-risk-profile",
+                &[("agent", agent_alias)],
+            )
         )
     })?;
     Ok(crate::tools::shell::agent_shell_sandbox(

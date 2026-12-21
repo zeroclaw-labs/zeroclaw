@@ -39,8 +39,7 @@ impl UnknownShellSandbox {
     fn refusal() -> std::io::Error {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "the agent's shell sandbox is unknown to this tool registry; \
-             skill shell commands are blocked",
+            crate::i18n::get_required_cli_string("tool-skill-shell-sandbox-unknown"),
         )
     }
 }
