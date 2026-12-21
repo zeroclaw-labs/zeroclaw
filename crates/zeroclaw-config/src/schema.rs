@@ -13974,7 +13974,7 @@ pub struct MemoryConfig {
     /// disable persistence entirely.
     #[serde(default = "default_memory_backend")]
     pub backend: String,
-    /// Auto-save what *you* tell ZeroClaw into memory as conversation history — the agent's own replies are not saved. Turn off if you want memory to only hold things you explicitly record via the memory tool.
+    /// Auto-save each conversation turn into memory: what *you* tell ZeroClaw is kept as conversation history, and after each turn a model call summarises your message and the agent's reply into a daily note and may record durable facts. Messages under 20 characters are skipped. Turn off if you want memory to only hold things you explicitly record via the memory tool.
     #[serde(default = "default_auto_save")]
     pub auto_save: bool,
     /// Run the periodic hygiene pass that archives stale daily/session files and enforces retention windows. Leave on unless you want to manage cleanup yourself.
@@ -16349,6 +16349,10 @@ pub struct RiskProfileConfig {
     pub auto_approve: Vec<String>,
     /// Tools that always require approval in this profile.
     pub always_ask: Vec<String>,
+    /// Characters of each tool argument a channel approval prompt shows before
+    /// cutting it off with `…`. Default: 80. Accepted range: 1 to
+    /// [`MAX_APPROVAL_PREVIEW_CHARS`].
+    pub approval_preview_chars: usize,
     /// Override the global persistent-session-prompt approval policy for
     /// agents assigned to this profile. Omitted means inherit the global
     /// `session_prompt_approval` setting.
@@ -16436,6 +16440,14 @@ pub struct RiskProfileConfig {
     pub sandbox_image: Option<String>,
 }
 
+/// Default for [`RiskProfileConfig::approval_preview_chars`].
+pub const DEFAULT_APPROVAL_PREVIEW_CHARS: usize = 80;
+
+/// Upper bound for [`RiskProfileConfig::approval_preview_chars`]. Channels
+/// refuse messages over their size limit, and a refused approval prompt is a
+/// denial.
+pub const MAX_APPROVAL_PREVIEW_CHARS: usize = 500;
+
 impl Default for RiskProfileConfig {
     fn default() -> Self {
         Self {
@@ -16448,6 +16460,7 @@ impl Default for RiskProfileConfig {
             shell_env_passthrough: vec![],
             auto_approve: default_auto_approve(),
             always_ask: default_always_ask(),
+            approval_preview_chars: DEFAULT_APPROVAL_PREVIEW_CHARS,
             session_prompt_approval: None,
             allowed_roots: Vec::new(),
             delegation_policy: DelegationPolicy::default(),
@@ -18981,6 +18994,16 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub rich_messages: bool,
+    /// Echo the transcript of each voice note back to the sender as a plain
+    /// text message in the same chat or topic, before the agent replies.
+    ///
+    /// Lets the sender catch a mis-heard word without waiting for the answer.
+    /// The echo is a direct notice: it never enters the message the agent
+    /// sees and is never spoken back. Requires `[transcription]` to be
+    /// enabled. Default: `false`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub send_transcript: bool,
     /// When `true` (default), group-chat sessions key on the sender, so
     /// distinct members of the same group (or forum topic) each get an
     /// isolated conversation context (matches the existing behavior). When
@@ -19048,7 +19071,8 @@ pub struct TelegramConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -19076,6 +19100,7 @@ impl Default for TelegramConfig {
             trusted_dm_users: Vec::new(),
             unauthorized_message: None,
             rich_messages: false,
+            send_transcript: false,
             per_user_session: true,
             passive_group_context: false,
             ack_reactions: None,
@@ -19313,7 +19338,8 @@ pub struct DiscordConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -19494,7 +19520,8 @@ pub struct SlackConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -19698,7 +19725,8 @@ pub struct MattermostConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
     /// Seconds to wait for operator approval on `always_ask` tools before
@@ -19924,7 +19952,8 @@ pub struct WebhookConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 
@@ -19982,7 +20011,8 @@ pub struct IMessageConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -20177,7 +20207,8 @@ pub struct MatrixConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -20351,7 +20382,8 @@ pub struct SignalConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -20692,7 +20724,8 @@ pub struct WhatsAppConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -27887,6 +27920,14 @@ impl Config {
                         "risk_profiles.{profile_alias}.shell_env_passthrough[{i}] is invalid ({env_name}); expected [A-Za-z_][A-Za-z0-9_]*"
                     );
                 }
+            }
+            if !(1..=MAX_APPROVAL_PREVIEW_CHARS).contains(&profile.approval_preview_chars) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("risk_profiles.{profile_alias}.approval_preview_chars"),
+                    "risk_profiles.{profile_alias}.approval_preview_chars must be between 1 and {MAX_APPROVAL_PREVIEW_CHARS}, got {}",
+                    profile.approval_preview_chars
+                );
             }
             // `deny_all_tools` is the explicit deny-all gate; `allowed_tools = []`
             // stays legacy-unrestricted. Combining the flag with a non-empty
@@ -39349,6 +39390,7 @@ auto_save = true
                         reply_queue_depth_max: 0,
 
                         rich_messages: false,
+                        send_transcript: false,
                     },
                 )]),
                 discord: HashMap::new(),
@@ -39755,6 +39797,46 @@ allowed_tools = []
             profile.effective_allowed_tools(),
             Some(vec!["shell".into()])
         );
+    }
+
+    #[test]
+    async fn risk_profile_approval_preview_chars_defaults_and_parses() {
+        assert_eq!(
+            RiskProfileConfig::default().approval_preview_chars,
+            DEFAULT_APPROVAL_PREVIEW_CHARS
+        );
+        assert_eq!(DEFAULT_APPROVAL_PREVIEW_CHARS, 80);
+
+        let raw = r#"
+default_temperature = 0.7
+
+[risk_profiles.default]
+approval_preview_chars = 400
+"#;
+        let parsed = parse_test_config(raw);
+        assert_eq!(parsed.risk_profiles["default"].approval_preview_chars, 400);
+        parsed
+            .validate()
+            .expect("an in-range approval_preview_chars must validate");
+    }
+
+    /// A summary longer than a channel's message limit fails the send, and a
+    /// failed approval send is a deny, so the length is bounded on both ends.
+    #[test]
+    async fn risk_profile_approval_preview_chars_out_of_range_is_rejected() {
+        for value in [0, MAX_APPROVAL_PREVIEW_CHARS + 1] {
+            let raw = format!(
+                "default_temperature = 0.7\n\n[risk_profiles.default]\napproval_preview_chars = {value}\n"
+            );
+            let err = parse_test_config(&raw)
+                .validate()
+                .expect_err("an out-of-range approval_preview_chars must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("risk_profiles.default.approval_preview_chars"),
+                "error must name the offending path, got: {err}"
+            );
+        }
     }
 
     /// `deny_all_tools = true` is the explicit deny-all representation and is
@@ -41653,6 +41735,7 @@ default_temperature = 0.7
             debounce_ms: None,
 
             rich_messages: false,
+            send_transcript: false,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: TelegramConfig = serde_json::from_str(&json).unwrap();
@@ -41698,6 +41781,16 @@ stream_mode = "single_message"
         let enabled: TelegramConfig =
             serde_json::from_str(r#"{"bot_token":"t","rich_messages":true}"#).unwrap();
         assert!(enabled.rich_messages);
+    }
+
+    #[test]
+    async fn telegram_config_send_transcript_defaults_off_and_parses_true() {
+        let parsed: TelegramConfig = serde_json::from_str(r#"{"bot_token":"t"}"#).unwrap();
+        assert!(!parsed.send_transcript);
+        assert!(!TelegramConfig::default().send_transcript);
+        let enabled: TelegramConfig =
+            serde_json::from_str(r#"{"bot_token":"t","send_transcript":true}"#).unwrap();
+        assert!(enabled.send_transcript);
     }
 
     #[test]
@@ -50045,6 +50138,7 @@ high_entropy_tokens = false
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
 

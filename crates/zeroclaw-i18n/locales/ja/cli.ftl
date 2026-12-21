@@ -1454,6 +1454,12 @@ channel-approval-opt-allow-always = 常に許可
 channel-approval-opt-reject = 拒否
 channel-approval-opt-reject-with-edit = 編集して拒否
 tool-git-operations-error-docker-runtime-write-unsupported = Git の書き込みコマンドは Docker ランタイムでは利用できません。コンテナ内に閉じ込めることができないためです。
+tool-spawn-subagent-model-hint-description = 省略可能。運用者が定義したルートのモデルでサブエージェントを実行します。たとえば、大量の定型作業には軽量なモデルや推論の負荷が低いモデルを選べます。省略すると、このエージェントのモデルを使用します。
+tool-spawn-subagent-error-model-hint-invalid = spawn_subagent: model_hint は、設定済みのルートを指す空でない文字列である必要があります。このエージェント自身のモデルで実行するには省略してください。
+tool-spawn-subagent-error-model-hint-unknown = spawn_subagent: 不明な model_hint「{ $hint }」です。設定済みのヒント: { $hints }
+tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent: 不明な model_hint「{ $hint }」です。[[model_routes]] が設定されていないため、サブエージェントはこのエージェント自身のモデルで実行されます。
+tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent: model_hint はサブエージェントのモデルを選択しますが、このエージェントのリスクプロファイルではモデルの切り替え (model_switch) が許可されていません。このエージェント自身のモデルで実行するには省略してください。
+tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent: model_hint はサブエージェントのモデルを選択しますが、このエージェントではモデルの切り替え (model_switch) に承認が必要であり、サブエージェントの起動ではその承認を与えられません。このエージェント自身のモデルで実行するには省略してください。
 
 session-prompt-approval-description = この永続セッション指示の変更を一度だけ承認してください。この承認は記憶できません。
 session-prompt-approval-domain = SQLite のチャットセッション指示

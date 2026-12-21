@@ -4535,6 +4535,7 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         assert!(has_supervised_channels(&config));
@@ -4826,6 +4827,7 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
 
@@ -4864,6 +4866,7 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         // Inbound peer authorization lives in peer_groups in V3.
@@ -4926,6 +4929,7 @@ mod tests {
                 passive_group_context: false,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         config.peer_groups.insert(
