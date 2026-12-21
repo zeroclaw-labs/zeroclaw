@@ -604,11 +604,7 @@ pub fn looks_like_tool_protocol_example(text: &str) -> bool {
 
     // Bare protocol objects embedded in prose: every one must be framed by
     // the clause immediately before it.
-    if embedded_protocol_objects_framing(trimmed, &[]) == Some(true) {
-        return true;
-    }
-
-    false
+    embedded_protocol_objects_framing(trimmed, &[]) == Some(true)
 }
 
 /// How much text before an embedded protocol object can frame it as an
