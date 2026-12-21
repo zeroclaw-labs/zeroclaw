@@ -1155,10 +1155,9 @@ fn agent_job_error_message(error: &anyhow::Error) -> String {
         .unwrap_or_else(|| crate::i18n::get_required_cli_string("cron-agent-job-failed"))
 }
 
-/// Classify a failed agent run for the `cron_agent_job_failed` record. Both
-/// fail-closed refusals stop before any provider call, so they report
-/// `provider_attempted = false` and carry the measured numbers the operator
-/// needs; anything else stays the generic bucket.
+/// A refusal stops the current request before dispatch, but earlier requests
+/// in the same job may have reached the provider. Report the refusal and its
+/// measurements without inferring a job-wide `provider_attempted` value.
 fn cron_job_error_attributes(
     job_id: &str,
     agent_alias: &str,
@@ -1175,14 +1174,12 @@ fn cron_job_error_attributes(
         error_attributes["raw_estimated_tokens"] = exceeded.raw_estimated_tokens.into();
         error_attributes["system_tokens"] = exceeded.system_tokens.into();
         error_attributes["tool_schema_tokens"] = exceeded.tool_schema_tokens.into();
-        error_attributes["provider_attempted"] = false.into();
     } else if let Some(floor) = error.chain().find_map(|source| {
         source.downcast_ref::<crate::agent::turn::SystemPromptFloorExceedsBudget>()
     }) {
         error_attributes["error_kind"] = "system_floor_exceeds_budget".into();
         error_attributes["system_floor_tokens"] = floor.system_floor_tokens.into();
         error_attributes["context_token_budget"] = floor.context_token_budget.into();
-        error_attributes["provider_attempted"] = false.into();
     } else {
         error_attributes["error_kind"] = "agent_error".into();
         error_attributes["error_bytes"] = error.to_string().len().into();
@@ -2795,7 +2792,7 @@ mod tests {
     }
 
     #[test]
-    fn cron_job_error_attributes_classify_fail_closed_refusals_before_dispatch() {
+    fn cron_job_error_attributes_classify_refusals_without_inferring_prior_attempts() {
         let context = anyhow::Error::new(crate::agent::ContextWindowExceeded {
             estimated_tokens: 65_537,
             model_context_window: 65_536,
@@ -2813,7 +2810,7 @@ mod tests {
         let attrs = cron_job_error_attributes("job-1", "test-agent", &context);
         assert_eq!(attrs["error_kind"], "context_window_exceeded");
         assert_eq!(attrs["estimated_tokens"], 65_537);
-        assert_eq!(attrs["provider_attempted"], false);
+        assert!(attrs.get("provider_attempted").is_none());
         assert_eq!(attrs["job_id"], "job-1");
         assert_eq!(attrs["agent_alias"], "test-agent");
 
@@ -2821,7 +2818,7 @@ mod tests {
         assert_eq!(attrs["error_kind"], "system_floor_exceeds_budget");
         assert_eq!(attrs["system_floor_tokens"], 143_448);
         assert_eq!(attrs["context_token_budget"], 40_000);
-        assert_eq!(attrs["provider_attempted"], false);
+        assert!(attrs.get("provider_attempted").is_none());
 
         let attrs = cron_job_error_attributes("job-1", "test-agent", &unknown);
         assert_eq!(attrs["error_kind"], "agent_error");
