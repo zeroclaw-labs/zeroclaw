@@ -642,9 +642,13 @@ impl Tool for CanvasTool {
                     Some(Rendered {
                         frame, save_failed, ..
                     }) => {
-                        let mut output = format!(
-                            "Rendered {} content to canvas '{}' (frame: {})",
-                            content_type, canvas_id, frame.frame_id
+                        let mut output = crate::i18n::get_required_tool_string_with_args(
+                            "tool-canvas-rendered",
+                            &[
+                                ("content_type", content_type),
+                                ("canvas_id", canvas_id),
+                                ("frame_id", frame.frame_id.as_str()),
+                            ],
                         );
                         if save_failed {
                             output.push('\n');
@@ -691,11 +695,15 @@ impl Tool for CanvasTool {
 
             "clear" => {
                 let cleared = self.store.clear(canvas_id);
-                let mut output = if cleared.existed {
-                    format!("Canvas '{}' cleared", canvas_id)
+                let key = if cleared.existed {
+                    "tool-canvas-cleared"
                 } else {
-                    format!("Canvas '{}' was already empty", canvas_id)
+                    "tool-canvas-already-empty"
                 };
+                let mut output = crate::i18n::get_required_tool_string_with_args(
+                    key,
+                    &[("canvas_id", canvas_id)],
+                );
                 if cleared.save_failed {
                     output.push('\n');
                     output.push_str(&crate::i18n::get_required_tool_string_with_args(
@@ -737,10 +745,12 @@ impl Tool for CanvasTool {
                         save_failed,
                         cleared_copy_remains,
                     }) => {
-                        let mut output = format!(
-                            "Eval request sent to canvas '{}' (frame: {}). \
-                             Result will be available to connected viewers.",
-                            canvas_id, frame.frame_id
+                        let mut output = crate::i18n::get_required_tool_string_with_args(
+                            "tool-canvas-eval-sent",
+                            &[
+                                ("canvas_id", canvas_id),
+                                ("frame_id", frame.frame_id.as_str()),
+                            ],
                         );
                         if save_failed {
                             let key = if cleared_copy_remains {
