@@ -7,6 +7,7 @@ pub mod v2;
 use crate::autonomy::AutonomyLevel;
 use crate::autonomy::DelegationPolicy;
 use crate::domain_matcher::DomainMatcher;
+use crate::goal::GoalConfigError;
 use crate::pairing::{
     PAIR_ATTEMPTS_RANGE, PAIR_LOCKOUT_SECS_RANGE, PAIRING_CODE_MAX_LENGTH, PAIRING_CODE_MIN_LENGTH,
     PAIRING_CODE_TTL_MAX_SECS, PAIRING_CODE_TTL_MIN_SECS, PairingCodePolicy,
@@ -567,6 +568,13 @@ pub struct Config {
     #[nested]
     #[group = "Operations"]
     pub cost: CostConfig,
+
+    /// Experimental Goal Mode admission inputs (`[goal]`). This stage only
+    /// stores and validates the configuration; runtime admission is deferred.
+    #[serde(default)]
+    #[nested]
+    #[group = "Agent"]
+    pub goal: crate::goal::GoalConfig,
 
     /// Peripheral board configuration for hardware integration (`[peripherals]`).
     #[serde(default)]
@@ -2765,6 +2773,78 @@ pub struct AtlasCloudModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Opper ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OpperEndpoint {
+    #[default]
+    Default,
+}
+
+impl OpperEndpoint {
+    /// Canonical Opper endpoint. Single source of truth: `CompatFamilySpec::DEFAULT_URL`
+    /// for `OpperModelProviderConfig` references this const so the schema and factory
+    /// surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.opper.ai/v3/compat";
+}
+
+impl ModelEndpoint for OpperEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.opper"]
+pub struct OpperModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod opper_tests {
+    use super::*;
+
+    #[test]
+    fn opper_endpoint_uri() {
+        assert_eq!(
+            OpperEndpoint::Default.uri(),
+            "https://api.opper.ai/v3/compat"
+        );
+    }
+
+    #[test]
+    fn opper_config_defaults_empty() {
+        let cfg = OpperModelProviderConfig::default();
+        assert!(cfg.base.api_key.is_none());
+        assert!(cfg.base.model.is_none());
+    }
+
+    #[test]
+    fn opper_alias_round_trips_through_config() {
+        let toml = r#"
+[providers.models.opper.default]
+model = "claude-sonnet-4-6"
+"#;
+        let config: Config = toml::from_str(toml).expect("opper alias deserializes");
+        let alias = config
+            .providers
+            .models
+            .opper
+            .get("default")
+            .expect("opper.default present");
+        assert_eq!(alias.base.model.as_deref(), Some("claude-sonnet-4-6"));
+    }
+}
+
 // ── Standard Compute ──
 
 #[derive(
@@ -4336,6 +4416,7 @@ impl_default_family_endpoint! {
     VercelModelProviderConfig,
     CloudflareModelProviderConfig,
     AtlasCloudModelProviderConfig,
+    OpperModelProviderConfig,
     StandardComputeModelProviderConfig,
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
@@ -4619,15 +4700,15 @@ impl ResolvedRuntime {
 impl Default for ResolvedRuntime {
     fn default() -> Self {
         Self {
-            compact_context: true,
-            max_tool_iterations: 10,
+            compact_context: crate::runtime_defaults::COMPACT_CONTEXT,
+            max_tool_iterations: crate::runtime_defaults::MAX_TOOL_ITERATIONS,
             max_execution_tree_iterations: None,
-            max_history_messages: 50,
+            max_history_messages: crate::runtime_defaults::MAX_HISTORY_MESSAGES,
             max_context_tokens: None,
-            model_context_window: 32_000,
+            model_context_window: UNCONFIGURED_CONTEXT_WINDOW_FALLBACK,
             model_context_window_source: ModelContextWindowSource::CompatibilityFallback,
             context_compact_ratio: None,
-            parallel_tools: false,
+            parallel_tools: crate::runtime_defaults::PARALLEL_TOOLS,
             tool_dispatcher: default_agent_tool_dispatcher(),
             strict_tool_parsing: false,
             tool_call_dedup_exempt: Vec::new(),
@@ -5253,7 +5334,7 @@ impl Config {
         self.runtime_profile_for_agent(agent_alias)
             .map(|p| p.max_tool_iterations)
             .filter(|&v| v > 0)
-            .unwrap_or(10)
+            .unwrap_or(crate::runtime_defaults::MAX_TOOL_ITERATIONS)
     }
 
     #[must_use]
@@ -5273,7 +5354,7 @@ impl Config {
     pub fn effective_max_history_messages(&self, agent_alias: &str) -> usize {
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.max_history_messages)
-            .unwrap_or(50)
+            .unwrap_or(crate::runtime_defaults::MAX_HISTORY_MESSAGES)
     }
 
     /// Resolve the whole-turn history cap used by structured `Agent` sessions.
@@ -5477,7 +5558,7 @@ impl Config {
         let raw = self
             .runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.memory_recall_limit)
-            .unwrap_or(5);
+            .unwrap_or(crate::runtime_defaults::MEMORY_RECALL_LIMIT);
         if raw == 0 { usize::MAX } else { raw }
     }
 
@@ -5485,14 +5566,14 @@ impl Config {
     pub fn effective_compact_context(&self, agent_alias: &str) -> bool {
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.compact_context)
-            .unwrap_or(true)
+            .unwrap_or(crate::runtime_defaults::COMPACT_CONTEXT)
     }
 
     #[must_use]
     pub fn effective_parallel_tools(&self, agent_alias: &str) -> bool {
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.parallel_tools)
-            .unwrap_or(false)
+            .unwrap_or(crate::runtime_defaults::PARALLEL_TOOLS)
     }
 
     #[must_use]
@@ -6646,6 +6727,15 @@ pub struct McpServerConfig {
     /// parsing, not this wire cap.
     #[serde(default)]
     pub max_response_bytes: Option<u64>,
+    /// Prevent this server's tools from being exposed to delegated agents and
+    /// subagents. Direct turns of an agent granted this server are unchanged.
+    ///
+    /// This covers every delegated execution mode, including bounded tool
+    /// inheritance and independently assembled targets. Use it for MCP servers
+    /// whose tools cross an authority boundary that a delegated model must not
+    /// inherit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deny_delegate_inheritance: bool,
     /// Resource URIs to read once at agent startup and inject into the system
     /// prompt as untrusted, server-origin context. Each is read via
     /// `resources/read` on this server; pins on a server that does not advertise
@@ -6695,6 +6785,7 @@ impl Default for McpServerConfig {
             headers: HashMap::new(),
             tool_timeout_secs: None,
             max_response_bytes: None,
+            deny_delegate_inheritance: false,
             pinned_resources: Vec::new(),
             tls_ca_cert_path: None,
             working_dir: None,
@@ -7636,11 +7727,11 @@ impl Default for ToolReceiptsConfig {
 }
 
 fn default_max_tool_result_chars() -> usize {
-    50_000
+    crate::runtime_defaults::MAX_TOOL_RESULT_CHARS
 }
 
 fn default_keep_tool_context_turns() -> usize {
-    2
+    crate::runtime_defaults::KEEP_TOOL_CONTEXT_TURNS
 }
 
 fn default_agent_tool_dispatcher() -> String {
@@ -7648,7 +7739,7 @@ fn default_agent_tool_dispatcher() -> String {
 }
 
 fn default_max_system_prompt_chars() -> usize {
-    0
+    crate::runtime_defaults::MAX_SYSTEM_PROMPT_CHARS
 }
 
 // ── Pacing ────────────────────────────────────────────────────────
@@ -8900,6 +8991,23 @@ fn default_false() -> bool {
     false
 }
 
+/// Built-in acknowledgement emoji added to an inbound message while the agent
+/// works (👀).
+fn default_ack_reaction_in_progress() -> String {
+    "\u{1F440}".to_string()
+}
+
+/// Built-in acknowledgement emoji left on a message once the turn completes
+/// (✅).
+fn default_ack_reaction_done() -> String {
+    "\u{2705}".to_string()
+}
+
+/// Built-in acknowledgement emoji left on a message when the turn fails (⚠️).
+fn default_ack_reaction_error() -> String {
+    "\u{26A0}\u{FE0F}".to_string()
+}
+
 fn default_memory_backend() -> String {
     "sqlite".into()
 }
@@ -9879,6 +9987,79 @@ pub struct HttpRequestConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub secrets: HashMap<String, String>,
+    /// Encrypted, origin-bound HTTP credentials managed by the operator.
+    /// The trusted HTTP consumer resolves each record at use time so an
+    /// unreadable alias cannot prevent access to the operator's recovery UI.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[secret(defer_decryption)]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub scoped_credentials: HashMap<String, String>,
+}
+
+/// The plaintext record exists only inside the operator endpoint and HTTP tool.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedHttpCredential {
+    pub origin: String,
+    #[serde(default)]
+    #[serde(alias = "http_allowed")]
+    pub http_use_allowed: bool,
+    pub auth: ScopedHttpAuth,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ScopedHttpAuth {
+    ApiKey {
+        value: String,
+        #[serde(default)]
+        header: ScopedApiKeyHeader,
+    },
+    UserPassword {
+        username: String,
+        password: String,
+    },
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopedApiKeyHeader {
+    #[default]
+    Bearer,
+    XApiKey,
+}
+
+impl ScopedHttpCredential {
+    pub fn https_origin(raw: &str) -> Option<String> {
+        let mut url = url::Url::parse(raw).ok()?;
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        // Match the HTTP destination policy's DNS-root normalization before
+        // the encrypted record is saved and whenever an origin is compared.
+        let host = url.host_str()?.trim_end_matches('.').to_string();
+        if host.is_empty() {
+            return None;
+        }
+        url.set_host(Some(&host)).ok()?;
+        Some(url.origin().ascii_serialization())
+    }
+
+    pub fn configured_https_origin(raw: &str) -> Option<String> {
+        let url = url::Url::parse(raw).ok()?;
+        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+            return None;
+        }
+        Self::https_origin(raw)
+    }
+
+    pub fn valid_name(name: &str) -> bool {
+        (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    }
 }
 
 impl Default for HttpRequestConfig {
@@ -9891,6 +10072,7 @@ impl Default for HttpRequestConfig {
             allow_private_hosts: false,
             allowed_private_hosts: vec![],
             secrets: HashMap::new(),
+            scoped_credentials: HashMap::new(),
         }
     }
 }
@@ -13971,7 +14153,9 @@ pub struct MemoryConfig {
     /// (e.g. `"sqlite.default"`, `"postgres.work"`). Resolves through
     /// `Config.storage.<backend>.<alias>` at runtime. Bare backend names
     /// (`"sqlite"`) are treated as `"<backend>.default"`. Set to `"none"` to
-    /// disable persistence entirely.
+    /// disable persistence entirely. A blank value, or a value outside the
+    /// built-in backends, is rejected when memory is constructed; it does not
+    /// fall back to another backend.
     #[serde(default = "default_memory_backend")]
     pub backend: String,
     /// Auto-save each conversation turn into memory: what *you* tell ZeroClaw is kept as conversation history, and after each turn a model call summarises your message and the agent's reply into a daily note and may record durable facts. Messages under 20 characters are skipped. Turn off if you want memory to only hold things you explicitly record via the memory tool.
@@ -14909,9 +15093,11 @@ pub struct ObservabilityConfig {
     )]
     pub log_tool_io: LogToolIo,
 
-    /// Truncate the captured tool input and output at this many bytes when
-    /// `log_tool_io = "redacted"`. Truncated events carry an explicit
-    /// `tool_output_truncated: true` flag plus `tool_output_original_bytes`.
+    /// Cap each scrubbed `input`, `output`, or `error` field in shared executor
+    /// events when `log_tool_io = "redacted"`. An oversized field becomes a
+    /// UTF-8 string excerpt, with `<field>_truncated: true` and
+    /// `<field>_original_bytes` (byte length before truncation; objects use
+    /// compact JSON). Fields within the cap keep their type and have no flags.
     #[serde(default = "default_log_tool_io_truncate_bytes")]
     pub log_tool_io_truncate_bytes: usize,
 
@@ -16640,7 +16826,7 @@ pub struct RuntimeProfileConfig {
 impl Default for RuntimeProfileConfig {
     fn default() -> Self {
         Self {
-            agentic: false,
+            agentic: crate::runtime_defaults::AGENTIC,
             max_tool_iterations: 0,
             max_execution_tree_iterations: None,
             max_actions_per_hour: 20,
@@ -17934,6 +18120,23 @@ pub struct ChannelsConfig {
     /// completion) to incoming channel messages. Default: `true`.
     #[serde(default = "default_true")]
     pub ack_reactions: bool,
+    /// Emoji added to an inbound channel message while the agent works. An
+    /// empty string disables the in-progress acknowledgement. Default: 👀.
+    ///
+    /// Channels that carry alias-scoped acknowledgement config (`slack`,
+    /// `matrix`, `lark`) can override this per alias.
+    #[serde(default = "default_ack_reaction_in_progress")]
+    pub ack_reaction_in_progress: String,
+    /// Emoji that replaces the in-progress acknowledgement once the turn
+    /// completes. An empty string withdraws the acknowledgement and adds
+    /// nothing. Default: ✅.
+    #[serde(default = "default_ack_reaction_done")]
+    pub ack_reaction_done: String,
+    /// Emoji that replaces the in-progress acknowledgement when the turn fails.
+    /// An empty string withdraws the acknowledgement and adds nothing.
+    /// Default: ⚠️.
+    #[serde(default = "default_ack_reaction_error")]
+    pub ack_reaction_error: String,
     /// Whether to send tool-call notification messages (e.g. `🔧 web_search_tool: …`)
     /// to channel users. When `false`, tool calls are still logged server-side but
     /// not forwarded as individual channel messages. Default: `false`.
@@ -18532,6 +18735,9 @@ impl Default for ChannelsConfig {
             min_in_flight_messages: default_channel_min_in_flight_messages(),
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
+            ack_reaction_in_progress: default_ack_reaction_in_progress(),
+            ack_reaction_done: default_ack_reaction_done(),
+            ack_reaction_error: default_ack_reaction_error(),
             show_tool_calls: false,
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
@@ -19478,6 +19684,27 @@ pub struct SlackConfig {
     #[tab(Advanced)]
     #[serde(default)]
     pub proxy_url: Option<String>,
+    /// Override for the top-level `[channels].ack_reaction_in_progress`. When
+    /// `None`, the instance falls back to the channels-wide value; an empty
+    /// string disables the in-progress acknowledgement for this instance.
+    #[tab(Behavior)]
+    #[serde(default)]
+    #[empty_is_value]
+    pub ack_reaction_in_progress: Option<String>,
+    /// Override for the top-level `[channels].ack_reaction_done`. When `None`,
+    /// the instance falls back to the channels-wide value; an empty string
+    /// withdraws the acknowledgement and adds nothing.
+    #[tab(Behavior)]
+    #[serde(default)]
+    #[empty_is_value]
+    pub ack_reaction_done: Option<String>,
+    /// Override for the top-level `[channels].ack_reaction_error`. When `None`,
+    /// the instance falls back to the channels-wide value; an empty string
+    /// withdraws the acknowledgement and adds nothing.
+    #[tab(Behavior)]
+    #[serde(default)]
+    #[empty_is_value]
+    pub ack_reaction_error: Option<String>,
     /// Enable progressive draft message streaming via `chat.update`.
     #[tab(Behavior)]
     #[serde(default)]
@@ -20193,6 +20420,27 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub ack_reactions: Option<bool>,
+    /// Override for the top-level `[channels].ack_reaction_in_progress`. When
+    /// `None`, the instance falls back to the channels-wide value; an empty
+    /// string disables the in-progress acknowledgement for this instance.
+    #[tab(Behavior)]
+    #[serde(default)]
+    #[empty_is_value]
+    pub ack_reaction_in_progress: Option<String>,
+    /// Override for the top-level `[channels].ack_reaction_done`. When `None`,
+    /// the instance falls back to the channels-wide value; an empty string
+    /// withdraws the acknowledgement and adds nothing.
+    #[tab(Behavior)]
+    #[serde(default)]
+    #[empty_is_value]
+    pub ack_reaction_done: Option<String>,
+    /// Override for the top-level `[channels].ack_reaction_error`. When `None`,
+    /// the instance falls back to the channels-wide value; an empty string
+    /// withdraws the acknowledgement and adds nothing.
+    #[tab(Behavior)]
+    #[serde(default)]
+    #[empty_is_value]
+    pub ack_reaction_error: Option<String>,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
     /// are not exposed to the model when responding via this channel.
@@ -21899,6 +22147,27 @@ pub struct LarkConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub ack_reactions: Option<bool>,
+    /// Override for the top-level `[channels].ack_reaction_in_progress`. When
+    /// `None`, the instance falls back to the channels-wide value; an empty
+    /// string disables the in-progress acknowledgement for this instance.
+    #[tab(Behavior)]
+    #[serde(default)]
+    #[empty_is_value]
+    pub ack_reaction_in_progress: Option<String>,
+    /// Override for the top-level `[channels].ack_reaction_done`. When `None`,
+    /// the instance falls back to the channels-wide value; an empty string
+    /// withdraws the acknowledgement and adds nothing.
+    #[tab(Behavior)]
+    #[serde(default)]
+    #[empty_is_value]
+    pub ack_reaction_done: Option<String>,
+    /// Override for the top-level `[channels].ack_reaction_error`. When `None`,
+    /// the instance falls back to the channels-wide value; an empty string
+    /// withdraws the acknowledgement and adds nothing.
+    #[tab(Behavior)]
+    #[serde(default)]
+    #[empty_is_value]
+    pub ack_reaction_error: Option<String>,
 
     /// Streaming mode for the LLM response: `off` (default) routes every
     /// response through `send()`; `partial` opens a Feishu interactive
@@ -22724,7 +22993,7 @@ pub enum WeChatTextFormat {
 /// Uses the iLink Bot API (`ilinkai.weixin.qq.com`) with QR-code login.
 /// The bot token is obtained by scanning a QR code and persisted to disk
 /// so subsequent restarts do not require re-scanning.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.wechat"]
 pub struct WeChatConfig {
@@ -23819,6 +24088,7 @@ impl Default for Config {
             google_workspace: GoogleWorkspaceConfig::default(),
             proxy: ProxyConfig::default(),
             cost: CostConfig::default(),
+            goal: crate::goal::GoalConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
             agents: HashMap::new(),
@@ -24102,7 +24372,7 @@ impl ConfigResolutionSource {
 /// In non-TTY environments (e.g. cron), HOME may not be set, causing
 /// `shellexpand::tilde` to return the literal `~` unexpanded. This helper
 /// detects that case and uses `directories::UserDirs` as a fallback.
-fn expand_tilde_path(path: &str) -> PathBuf {
+pub(crate) fn expand_tilde_path(path: &str) -> PathBuf {
     let expanded = shellexpand::tilde(path);
     let expanded_str = expanded.as_ref();
 
@@ -27125,7 +27395,10 @@ impl Config {
 
     /// Refuse the retired `gemini_cli` model provider and tool with their
     /// migration paths.
-    fn validate_retired_gemini_cli(&self) -> Result<()> {
+    ///
+    /// [`Self::validate`] runs this after the live checks. Scoped gateway
+    /// saves also run it when validation stops at a retained Goal error.
+    pub fn validate_retired_gemini_cli(&self) -> Result<()> {
         if let Some(alias) = self.providers.models.gemini_cli.keys().min() {
             validation_bail!(
                 ValidationFailed,
@@ -29423,12 +29696,126 @@ impl Config {
             }
         }
 
+        // Goal validation is the last live check; retired sections follow it.
+        self.validate_goal_config()?;
+
         // Retired sections are checked last. Validation stops at the first
         // error, so checking them earlier would hide every problem in the
         // checks above, which guard live behavior, behind a removal notice.
         self.validate_retired_gemini_cli()?;
 
         Ok(())
+    }
+
+    /// Validate local `[goal]` configuration and, when Goal Mode is enabled,
+    /// resolve its verifier through `providers.models` and check any required
+    /// custom endpoint.
+    ///
+    /// This returns the same structured error used by [`Config::validate`].
+    pub fn validate_goal_config(&self) -> Result<()> {
+        if let Err(error) = self.goal.validate() {
+            match error {
+                GoalConfigError::MissingVerifierProvider => validation_bail!(
+                    RequiredFieldEmpty,
+                    "goal.verifier.model_provider",
+                    "goal.verifier.model_provider is required when goal.enabled is true"
+                ),
+                GoalConfigError::TokenLimitOutOfRange => validation_bail!(
+                    InvalidNumericRange,
+                    "goal.default_token_limit",
+                    "goal.default_token_limit must be less than or equal to {}",
+                    i64::MAX
+                ),
+                GoalConfigError::InvalidCostLimit => validation_bail!(
+                    InvalidNumericRange,
+                    "goal.default_cost_limit_usd",
+                    "goal.default_cost_limit_usd must be finite and non-negative"
+                ),
+                GoalConfigError::EmptyVerifierModel => validation_bail!(
+                    RequiredFieldEmpty,
+                    "goal.verifier.model",
+                    "goal.verifier.model must not be empty when provided"
+                ),
+            }
+        }
+        if !self.goal.enabled {
+            return Ok(());
+        }
+
+        let Some((provider_type, provider_alias)) = self.goal_verifier_reference() else {
+            validation_bail!(
+                InvalidFormat,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider must use `<type>.<alias>` format"
+            );
+        };
+        if provider_type.is_empty() || provider_alias.is_empty() {
+            validation_bail!(
+                InvalidFormat,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components"
+            );
+        }
+        if provider_type == "gemini_cli" {
+            validation_bail!(
+                ValidationFailed,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider cannot use the retired `gemini_cli` model provider; select a supported provider"
+            );
+        }
+        let providers = &self.providers.models;
+        let Some(profile) = providers.find(provider_type, provider_alias) else {
+            validation_bail!(
+                DanglingReference,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider has no matching configured providers.models entry"
+            );
+        };
+        let kind = profile
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or(provider_type);
+        if kind == "custom"
+            && profile
+                .uri
+                .as_deref()
+                .or_else(|| providers.resolved_endpoint_uri(provider_type, provider_alias))
+                .is_none_or(|uri| uri.trim().is_empty())
+        {
+            validation_bail!(
+                RequiredFieldEmpty,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider requires a non-empty uri on its custom provider entry"
+            );
+        }
+        Ok(())
+    }
+
+    fn goal_verifier_reference(&self) -> Option<(&str, &str)> {
+        self.goal
+            .verifier
+            .model_provider
+            .as_str()
+            .trim()
+            .split_once('.')
+    }
+
+    /// Return the paths whose values decide [`Config::validate_goal_config`].
+    /// A Goal error is reported at a `goal.*` path even when another of these
+    /// paths caused it, so callers classifying errors by changed paths must
+    /// compare against all of them.
+    pub fn goal_validation_input_paths(&self) -> Vec<String> {
+        let mut paths = vec!["goal".to_owned()];
+        if self.goal.enabled
+            && let Some((provider_type, provider_alias)) = self.goal_verifier_reference()
+            && !provider_type.is_empty()
+            && !provider_alias.is_empty()
+        {
+            paths.push(format!("providers.models.{provider_type}.{provider_alias}"));
+        }
+        paths
     }
 
     pub fn mark_dirty(&mut self, path: &str) {
@@ -29785,7 +30172,7 @@ impl Config {
         // operator's actual choices (no hundreds of lines of struct
         // defaults the operator never touched). The schema's
         // `#[serde(default = "...")]` annotations re-supply the
-        // defaults on load, so the pruned file round-trips identically.
+        // defaults on load.
         let mut new_table: toml::Table = toml::Value::try_from(&config_to_save)
             .context("Failed to serialize config to TOML value")?
             .try_into()
@@ -30848,6 +31235,18 @@ fn apply_dirty_path(
         return apply_dirty_map_key_path(root, &section, dotted, full_table, default_table);
     }
 
+    // Credential aliases are opaque and case-sensitive. An alias deleted
+    // from memory must not resolve to a differently spelled sibling.
+    if let ["http_request", "scoped_credentials", alias] = raw.as_slice() {
+        write_or_delete_leaf(
+            root,
+            full_table,
+            default_table,
+            &["http_request", "scoped_credentials", alias],
+        );
+        return Ok(());
+    }
+
     // Resolve each segment against the in-memory table: struct fields
     // serialize as snake_case (so `input-per-mtok` → `input_per_mtok`), but
     // HashMap keys are preserved verbatim and may legitimately carry hyphens
@@ -31295,7 +31694,7 @@ fn apply_dirty_map_key_path(
 
 /// Shared tail of the generic and map-key dirty-path walkers: reconcile
 /// the resolved `segs` against the doc — delete the leaf when the
-/// in-memory value is absent or equals the schema default, otherwise
+/// in-memory value is absent or equals the schema default. Otherwise
 /// write the pruned in-memory value. One copy so a future fix to the
 /// delete-vs-write rule cannot land in one walker only.
 fn write_or_delete_leaf(
@@ -31607,7 +32006,15 @@ fn prune_empty_leaves(value: &mut toml::Value) {
                 let drop = match t.get(&key) {
                     Some(toml::Value::Array(arr)) => arr.is_empty(),
                     Some(toml::Value::Table(inner)) => inner.is_empty(),
-                    Some(toml::Value::String(s)) => s.is_empty(),
+                    Some(toml::Value::String(s)) => {
+                        s.is_empty()
+                            && !matches!(
+                                key.as_str(),
+                                "ack_reaction_in_progress"
+                                    | "ack_reaction_done"
+                                    | "ack_reaction_error"
+                            )
+                    }
                     _ => false,
                 };
                 if drop {
@@ -39363,6 +39770,9 @@ auto_save = true
             cron: HashMap::new(),
             acp: AcpConfig::default(),
             channels: ChannelsConfig {
+                ack_reaction_in_progress: default_ack_reaction_in_progress(),
+                ack_reaction_done: default_ack_reaction_done(),
+                ack_reaction_error: default_ack_reaction_error(),
                 cli: true,
                 telegram: HashMap::from([(
                     "default".to_string(),
@@ -39470,6 +39880,7 @@ auto_save = true
             proxy: ProxyConfig::default(),
             pacing: PacingConfig::default(),
             cost: CostConfig::default(),
+            goal: crate::goal::GoalConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
             agents: HashMap::new(),
@@ -41073,6 +41484,355 @@ default_temperature = 0.7
         let _ = fs::remove_dir_all(&dir).await;
     }
 
+    fn goal_budget_defaults_config(temp: &tempfile::TempDir) -> Config {
+        Config {
+            config_path: temp.path().join("config.toml"),
+            data_dir: temp.path().join("data"),
+            ..Config::default()
+        }
+    }
+
+    fn assert_goal_budget_defaults_round_trip(
+        raw: &str,
+        enabled: bool,
+        token_limit: Option<u64>,
+        cost_limit_usd: Option<f64>,
+    ) {
+        let value: toml::Value = toml::from_str(raw).expect("saved TOML parses");
+        let goal = value.get("goal").and_then(toml::Value::as_table);
+        assert_eq!(
+            goal.and_then(|table| table.get("default_token_limit"))
+                .is_some(),
+            token_limit.is_some()
+        );
+        assert_eq!(
+            goal.and_then(|table| table.get("default_cost_limit_usd"))
+                .is_some(),
+            cost_limit_usd.is_some()
+        );
+
+        let loaded =
+            crate::migration::migrate_to_current(raw).expect("saved config strictly migrates");
+        assert_eq!(loaded.goal.enabled, enabled);
+        assert_eq!(loaded.goal.default_token_limit, token_limit);
+        assert_eq!(loaded.goal.default_cost_limit_usd, cost_limit_usd);
+
+        let salvaged = crate::migration::migrate_to_current_salvaged(raw);
+        assert!(
+            salvaged.dropped.is_empty(),
+            "valid saved [goal] must not be salvage-dropped: {:?}",
+            salvaged.dropped
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_unrelated_saves_keep_absence_and_tool_selection() {
+        for selected in [
+            Vec::new(),
+            vec!["calculator".to_owned()],
+            vec!["*".to_owned()],
+        ] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let mut config = goal_budget_defaults_config(&temp);
+            config.tools.optional = selected.clone();
+            config.save().await.unwrap();
+
+            for dirty_save in [false, true] {
+                if dirty_save {
+                    config
+                        .set_prop_persistent("observability.backend", "log")
+                        .unwrap();
+                    config.save_dirty().await.unwrap();
+                }
+                let raw = fs::read_to_string(&config.config_path).await.unwrap();
+                assert!(!raw.contains("default_token_limit"), "got:\n{raw}");
+                assert!(!raw.contains("default_cost_limit_usd"), "got:\n{raw}");
+                assert_goal_budget_defaults_round_trip(&raw, false, None, None);
+                let value: toml::Value = toml::from_str(&raw).unwrap();
+                assert_eq!(
+                    value["tools"]["optional"],
+                    toml::Value::Array(selected.iter().cloned().map(toml::Value::String).collect()),
+                    "tool selection after dirty_save={dirty_save}"
+                );
+                let loaded = crate::migration::migrate_to_current(&raw).unwrap();
+                assert_eq!(loaded.tools.optional, selected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_full_save_of_enabled_goal_writes_no_budget_keys() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut config = goal_budget_defaults_config(&temp);
+        config.goal.enabled = true;
+        config.goal.verifier.model_provider = "openai.default".into();
+
+        config.save().await.unwrap();
+
+        let raw = fs::read_to_string(&config.config_path).await.unwrap();
+        assert!(!raw.contains("default_token_limit"), "got:\n{raw}");
+        assert!(!raw.contains("default_cost_limit_usd"), "got:\n{raw}");
+        assert_goal_budget_defaults_round_trip(&raw, true, None, None);
+        assert_eq!(
+            crate::migration::migrate_to_current(&raw)
+                .unwrap()
+                .goal
+                .default_budget(),
+            Ok(crate::goal::GoalDefaultBudget::Unconfigured)
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_dirty_save_creating_goal_writes_no_budget_keys() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut config = goal_budget_defaults_config(&temp);
+        config.save().await.unwrap();
+        let initial = fs::read_to_string(&config.config_path).await.unwrap();
+        assert!(
+            !initial.contains("[goal]"),
+            "fixture must start without Goal:\n{initial}"
+        );
+
+        config.set_prop_persistent("goal.enabled", "true").unwrap();
+        config.save_dirty().await.unwrap();
+
+        let raw = fs::read_to_string(&config.config_path).await.unwrap();
+        assert!(!raw.contains("default_token_limit"), "got:\n{raw}");
+        assert!(!raw.contains("default_cost_limit_usd"), "got:\n{raw}");
+        assert_goal_budget_defaults_round_trip(&raw, true, None, None);
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_explicit_values_survive_full_dirty_and_force_saves() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let _env_lock = env_override_lock().await;
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", temp.path());
+        let _data_guard = EnvValueGuard::remove("ZEROCLAW_DATA_DIR");
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+
+        for (token, cost) in [
+            (Some(0), Some(0.0)),
+            (Some(500), Some(2.5)),
+            (Some(500), Some(0.0)),
+            (Some(500), None),
+        ] {
+            let mut seed = format!(
+                "schema_version = {}\n\n[goal]\nenabled = true\n",
+                crate::migration::CURRENT_SCHEMA_VERSION
+            );
+            if let Some(value) = token {
+                seed.push_str(&format!("default_token_limit = {value}\n"));
+            }
+            if let Some(value) = cost {
+                seed.push_str(&format!("default_cost_limit_usd = {value:?}\n"));
+            }
+            seed.push_str("\n[goal.verifier]\nmodel_provider = \"openai.default\"\n");
+            fs::write(&config_path, &seed).await.unwrap();
+
+            let mut loaded = Box::pin(Config::load_or_init()).await.unwrap();
+            assert_eq!(loaded.goal.default_token_limit, token);
+            assert_eq!(loaded.goal.default_cost_limit_usd, cost);
+            loaded
+                .set_prop_persistent("observability.backend", "log")
+                .unwrap();
+            loaded.save_dirty().await.unwrap();
+            let raw_dirty = fs::read_to_string(&config_path).await.unwrap();
+            for line in seed.lines().filter(|line| line.starts_with("default_")) {
+                assert!(
+                    raw_dirty.lines().any(|candidate| candidate == line),
+                    "missing {line:?}:\n{raw_dirty}"
+                );
+            }
+            assert_goal_budget_defaults_round_trip(&raw_dirty, true, token, cost);
+
+            loaded.save().await.unwrap();
+            let raw_save = fs::read_to_string(&config_path).await.unwrap();
+            for line in seed.lines().filter(|line| line.starts_with("default_")) {
+                assert!(
+                    raw_save.lines().any(|candidate| candidate == line),
+                    "missing {line:?}:\n{raw_save}"
+                );
+            }
+            assert_goal_budget_defaults_round_trip(&raw_save, true, token, cost);
+
+            let mut force = goal_budget_defaults_config(&temp);
+            force.goal.enabled = true;
+            force.goal.verifier.model_provider = "openai.default".into();
+            force.goal.default_token_limit = token;
+            force.goal.default_cost_limit_usd = cost;
+            force.force_save().await.unwrap();
+            let raw_force = fs::read_to_string(&config_path).await.unwrap();
+            for line in seed.lines().filter(|line| line.starts_with("default_")) {
+                assert!(
+                    raw_force.lines().any(|candidate| candidate == line),
+                    "missing {line:?}:\n{raw_force}"
+                );
+            }
+            assert_goal_budget_defaults_round_trip(&raw_force, true, token, cost);
+            let reloaded = crate::migration::migrate_to_current(&raw_force).unwrap();
+            assert_eq!(reloaded.goal.default_budget(), loaded.goal.default_budget());
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_dirty_set_zero_and_unset_persist_presence() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let seed = format!(
+            "schema_version = {}\n\n[goal]\nenabled = true\ndefault_token_limit = 500\ndefault_cost_limit_usd = 2.5\n\n[goal.verifier]\nmodel_provider = \"openai.default\"\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        fs::write(&config_path, &seed).await.unwrap();
+
+        let mut config = goal_budget_defaults_config(&temp);
+        config.goal.enabled = true;
+        config.goal.verifier.model_provider = "openai.default".into();
+        config
+            .set_prop_persistent("goal.default_token_limit", "0")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(
+            raw.lines().any(|line| line == "default_token_limit = 0"),
+            "got:\n{raw}"
+        );
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), Some(2.5));
+
+        config
+            .set_prop_persistent("goal.default_cost_limit_usd", "")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(!raw.contains("default_cost_limit_usd"), "got:\n{raw}");
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), None);
+        assert_eq!(
+            crate::migration::migrate_to_current(&raw)
+                .unwrap()
+                .goal
+                .default_budget(),
+            Ok(crate::goal::GoalDefaultBudget::Unconfigured)
+        );
+
+        config
+            .set_prop_persistent("goal.default_cost_limit_usd", "2.5")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(
+            raw.lines()
+                .any(|line| line == "default_cost_limit_usd = 2.5"),
+            "got:\n{raw}"
+        );
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), Some(2.5));
+        config
+            .set_prop_persistent("goal.default_token_limit", crate::traits::UNSET_DISPLAY)
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(!raw.contains("default_token_limit"), "got:\n{raw}");
+        assert_goal_budget_defaults_round_trip(&raw, true, None, Some(2.5));
+    }
+
+    #[tokio::test]
+    async fn goal_budget_dirty_save_also_removes_retired_config() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let seed = format!(
+            "schema_version = {}\n\n[goal]\nenabled = true\ndefault_token_limit = 500\ndefault_cost_limit_usd = 2.5\n\n[goal.verifier]\nmodel_provider = \"openai.default\"\n\n[security.nevis]\nclient_secret = \"retired-fixture-value\"\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        fs::write(&config_path, seed).await.unwrap();
+
+        let mut config = goal_budget_defaults_config(&temp);
+        config.goal.enabled = true;
+        config.goal.verifier.model_provider = "openai.default".into();
+        config
+            .set_prop_persistent("goal.default_token_limit", "0")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert!(!raw.contains("nevis"), "retired config survived:\n{raw}");
+        assert!(!raw.contains("retired-fixture-value"));
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), Some(2.5));
+
+        config
+            .set_prop_persistent("goal.default_cost_limit_usd", "")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let raw = fs::read_to_string(&config_path).await.unwrap();
+        assert_goal_budget_defaults_round_trip(&raw, true, Some(0), None);
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_all_default_goal_is_still_omitted() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config = goal_budget_defaults_config(&temp);
+        config.save().await.unwrap();
+
+        let raw = fs::read_to_string(&config.config_path).await.unwrap();
+        assert!(
+            !raw.contains("[goal]"),
+            "all-default Goal must stay omitted:\n{raw}"
+        );
+        let loaded = crate::migration::migrate_to_current(&raw)
+            .expect("config without [goal] loads with Goal defaults");
+        assert!(!loaded.goal.enabled);
+        assert_eq!(loaded.goal.default_token_limit, None);
+        assert_eq!(loaded.goal.default_cost_limit_usd, None);
+    }
+
+    #[tokio::test]
+    async fn goal_budget_defaults_malformed_existing_section_is_not_repaired() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let seed = format!(
+            "schema_version = {}\n\n[observability]\nbackend = \"none\"\n\n[goal]\nenabled = true\ndefault_token_limit = \"unbounded\"\n\n[goal.verifier]\nmodel_provider = \"openai.default\"\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        fs::write(&config_path, &seed).await.unwrap();
+
+        let mut config = goal_budget_defaults_config(&temp);
+        config.goal.enabled = true;
+        config.set_prop_persistent("goal.enabled", "true").unwrap();
+        config.save_dirty().await.unwrap();
+
+        let after_goal_save = fs::read_to_string(&config_path).await.unwrap();
+        assert!(after_goal_save.contains("default_token_limit = \"unbounded\""));
+        let error = crate::migration::migrate_to_current(&after_goal_save)
+            .expect_err("writer must not repair a malformed pre-existing [goal]");
+        assert!(
+            format!("{error:#}").contains("default_token_limit"),
+            "strict load should name the malformed budget: {error:#}"
+        );
+        let salvaged = crate::migration::migrate_to_current_salvaged(&after_goal_save);
+        assert!(
+            salvaged.dropped.iter().any(|path| path == "goal"),
+            "salvage should report malformed Goal as dropped: {:?}",
+            salvaged.dropped
+        );
+
+        let goal_bytes = after_goal_save
+            .split("[goal]")
+            .nth(1)
+            .expect("Goal table remains present")
+            .to_owned();
+        config
+            .set_prop_persistent("observability.backend", "otel")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        let after_unrelated_save = fs::read_to_string(&config_path).await.unwrap();
+        assert_eq!(
+            after_unrelated_save
+                .split("[goal]")
+                .nth(1)
+                .expect("Goal table remains present"),
+            goal_bytes,
+            "non-Goal dirty save must preserve existing Goal bytes"
+        );
+    }
+
     #[tokio::test]
     async fn config_save_keeps_operator_set_non_default_fields() {
         let dir =
@@ -41195,6 +41955,7 @@ default_temperature = 0.7
             proxy: ProxyConfig::default(),
             pacing: PacingConfig::default(),
             cost: CostConfig::default(),
+            goal: crate::goal::GoalConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
             agents: HashMap::new(),
@@ -41338,6 +42099,9 @@ default_temperature = 0.7
         config.channels.lark.insert(
             "feishu".to_string(),
             LarkConfig {
+                ack_reaction_in_progress: None,
+                ack_reaction_done: None,
+                ack_reaction_error: None,
                 enabled: true,
                 app_id: "cli_feishu_123".into(),
                 app_secret: "feishu-secret".into(),
@@ -41894,6 +42658,9 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_serde() {
         let mc = MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://matrix.org".into(),
             access_token: Some("syt_token_abc".into()),
@@ -41936,6 +42703,9 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_toml_roundtrip() {
         let mc = MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://synapse.local:8448".into(),
             access_token: Some("tok".into()),
@@ -42140,6 +42910,9 @@ access_token = "tok"
     #[test]
     async fn channels_with_imessage_and_matrix() {
         let c = ChannelsConfig {
+            ack_reaction_in_progress: default_ack_reaction_in_progress(),
+            ack_reaction_done: default_ack_reaction_done(),
+            ack_reaction_error: default_ack_reaction_error(),
             cli: true,
             telegram: HashMap::new(),
             discord: HashMap::new(),
@@ -42159,6 +42932,9 @@ access_token = "tok"
             matrix: HashMap::from([(
                 "default".to_string(),
                 MatrixConfig {
+                    ack_reaction_in_progress: None,
+                    ack_reaction_done: None,
+                    ack_reaction_error: None,
                     enabled: true,
                     homeserver: "https://m.org".into(),
                     access_token: Some("tok".into()),
@@ -42822,6 +43598,9 @@ allowed_numbers = ["+1", "+2"]
     #[test]
     async fn channels_with_whatsapp() {
         let c = ChannelsConfig {
+            ack_reaction_in_progress: default_ack_reaction_in_progress(),
+            ack_reaction_done: default_ack_reaction_done(),
+            ack_reaction_error: default_ack_reaction_error(),
             cli: true,
             telegram: HashMap::new(),
             discord: HashMap::new(),
@@ -44646,6 +45425,9 @@ default_model = "legacy-model"
         config.channels.lark.insert(
             "feishu".to_string(),
             LarkConfig {
+                ack_reaction_in_progress: None,
+                ack_reaction_done: None,
+                ack_reaction_error: None,
                 enabled: true,
                 app_id: "cli_feishu_123".into(),
                 app_secret: "feishu-secret".into(),
@@ -47346,6 +48128,9 @@ api_token = "tok"
     #[test]
     async fn lark_config_serde() {
         let lc = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_123456".into(),
             app_secret: "secret_abc".into(),
@@ -47375,6 +48160,9 @@ api_token = "tok"
     #[test]
     async fn lark_config_toml_roundtrip() {
         let lc = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_123456".into(),
             app_secret: "secret_abc".into(),
@@ -48815,6 +49603,72 @@ group_policy = "disabled"
                 vec!["second.example"]
             );
         }
+    }
+
+    #[test]
+    async fn load_scoped_http_credentials_isolates_unreadable_aliases() {
+        let _env_guard = env_override_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let _config_dir_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", tmp.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+        let config_path = tmp.path().join("config.toml");
+        let mut seed = Config {
+            config_path: config_path.clone(),
+            data_dir: tmp.path().join("data"),
+            ..Config::default()
+        };
+        seed.secrets.encrypt = true;
+        let plaintext = r#"{"origin":"https://example.org","http_use_allowed":false,"auth":{"kind":"api_key","value":"synthetic-catalog-secret","header":"bearer"}}"#;
+        seed.http_request
+            .scoped_credentials
+            .insert("HEALTHY".into(), plaintext.into());
+        seed.http_request
+            .scoped_credentials
+            .insert("BROKEN".into(), "enc2:invalid-catalog-ciphertext".into());
+        seed.save().await.unwrap();
+        let disk: Config = toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let ciphertext = disk.http_request.scoped_credentials["HEALTHY"].clone();
+        assert!(ciphertext.starts_with("enc2:"));
+        let mut loaded = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(
+            loaded.http_request.scoped_credentials,
+            disk.http_request.scoped_credentials
+        );
+        let store = crate::secrets::SecretStore::new(tmp.path(), true);
+        assert_eq!(store.decrypt(&ciphertext).unwrap(), plaintext);
+        assert!(Config::prop_is_secret(
+            "http_request.scoped_credentials.HEALTHY"
+        ));
+        let display = loaded
+            .get_prop("http_request.scoped_credentials.HEALTHY")
+            .unwrap();
+        assert!(!display.contains("enc2:"));
+        assert!(!display.contains("synthetic-catalog-secret"));
+        loaded.http_request.timeout_secs += 1;
+        loaded.mark_dirty("http_request.timeout_secs");
+        loaded.save_dirty().await.unwrap();
+        loaded.save().await.unwrap();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved.contains("synthetic-catalog-secret"));
+        let saved: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            saved.http_request.scoped_credentials,
+            disk.http_request.scoped_credentials
+        );
+
+        std::fs::remove_file(tmp.path().join(".secret_key")).unwrap();
+        let mut without_key = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(
+            without_key.http_request.scoped_credentials,
+            disk.http_request.scoped_credentials
+        );
+        assert!(!tmp.path().join(".secret_key").exists());
+        without_key.http_request.scoped_credentials.remove("BROKEN");
+        without_key.mark_dirty("http_request.scoped_credentials.BROKEN");
+        without_key.save_dirty().await.unwrap();
+        let after: Config = toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+        assert!(!after.http_request.scoped_credentials.contains_key("BROKEN"));
+        assert_eq!(after.http_request.scoped_credentials["HEALTHY"], ciphertext);
     }
 
     #[test]
@@ -53739,6 +54593,67 @@ channel = "notion"
     }
 
     #[test]
+    async fn channels_ack_reaction_emojis_default_to_current_behavior() {
+        let channels = ChannelsConfig::default();
+        assert_eq!(channels.ack_reaction_in_progress, "\u{1F440}");
+        assert_eq!(channels.ack_reaction_done, "\u{2705}");
+        assert_eq!(channels.ack_reaction_error, "\u{26A0}\u{FE0F}");
+    }
+
+    #[test]
+    async fn channels_ack_reaction_emojis_deserialize_overrides() {
+        let toml_str = r#"
+            ack_reaction_in_progress = "⏳"
+            ack_reaction_done = ""
+        "#;
+        let channels: ChannelsConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(channels.ack_reaction_in_progress, "⏳");
+        assert_eq!(channels.ack_reaction_done, "");
+        assert_eq!(
+            channels.ack_reaction_error, "\u{26A0}\u{FE0F}",
+            "an omitted emoji keeps its default"
+        );
+    }
+
+    #[test]
+    async fn slack_config_ack_reaction_emojis_deserialize() {
+        let toml_str = r#"
+            ack_reaction_in_progress = "⏳"
+            ack_reaction_done = ""
+        "#;
+        let cfg: SlackConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.ack_reaction_in_progress.as_deref(), Some("⏳"));
+        assert_eq!(cfg.ack_reaction_done.as_deref(), Some(""));
+        assert_eq!(
+            cfg.ack_reaction_error, None,
+            "an omitted override inherits the global value"
+        );
+    }
+
+    #[test]
+    async fn matrix_config_ack_reaction_emojis_deserialize() {
+        let toml_str = r#"
+            homeserver = "https://matrix.example"
+            ack_reaction_in_progress = "⏳"
+        "#;
+        let cfg: MatrixConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.ack_reaction_in_progress.as_deref(), Some("⏳"));
+        assert_eq!(cfg.ack_reaction_done, None);
+    }
+
+    #[test]
+    async fn lark_config_ack_reaction_emojis_deserialize() {
+        let toml_str = r#"
+            app_id = "cli_test"
+            app_secret = "secret"
+            ack_reaction_done = ""
+        "#;
+        let cfg: LarkConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.ack_reaction_done.as_deref(), Some(""));
+        assert_eq!(cfg.ack_reaction_in_progress, None);
+    }
+
+    #[test]
     async fn google_workspace_allowed_operations_deserialize_from_toml() {
         let toml_str = r#"
             enabled = true
@@ -54080,6 +54995,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_discovered() {
         let mx = MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://m.org".into(),
             access_token: Some("tok".into()),
@@ -54121,6 +55039,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_empty_not_set() {
         let mx = MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://m.org".into(),
             access_token: None,
@@ -54167,6 +55088,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_updates_field() {
         let mut mx = MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://m.org".into(),
             access_token: Some("old".into()),
@@ -54202,6 +55126,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_unknown_name_fails() {
         let mut mx = MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://m.org".into(),
             access_token: Some("tok".into()),
@@ -54248,6 +55175,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                ack_reaction_in_progress: None,
+                ack_reaction_done: None,
+                ack_reaction_error: None,
                 enabled: true,
                 homeserver: "https://m.org".into(),
                 access_token: Some("mx-tok".into()),
@@ -54293,6 +55223,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                ack_reaction_in_progress: None,
+                ack_reaction_done: None,
+                ack_reaction_error: None,
                 enabled: true,
                 homeserver: "https://m.org".into(),
                 access_token: Some("old".into()),
@@ -54343,6 +55276,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                ack_reaction_in_progress: None,
+                ack_reaction_done: None,
+                ack_reaction_error: None,
                 enabled: true,
                 homeserver: "https://m.org".into(),
                 access_token: Some("old".into()),
@@ -54461,6 +55397,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://m.org".into(),
             access_token: Some("plaintext-token".into()),
@@ -54507,6 +55446,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://m.org".into(),
             access_token: Some("plaintext-token".into()),
@@ -54549,6 +55491,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), false);
 
         let mut mx = MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://m.org".into(),
             access_token: Some("plaintext-token".into()),
@@ -54586,6 +55531,9 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
     fn test_matrix_config() -> MatrixConfig {
         MatrixConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             homeserver: "https://m.org".into(),
             access_token: Some("tok".into()),
@@ -55097,6 +56045,53 @@ stream_tool_arguments = [
         // Empty string clears Option
         mx.set_prop("channels.matrix.user_id", "").unwrap();
         assert!(mx.user_id.is_none());
+    }
+
+    #[test]
+    async fn set_prop_empty_ack_reaction_override_is_preserved() {
+        // The `ack_reaction_*` overrides give the empty string its own
+        // meaning ("withdraw the acknowledgement and add nothing"), so an
+        // explicit empty value must survive `set_prop` instead of clearing the
+        // override back to inheritance. An unset override still falls back to
+        // the channels-wide value.
+        let mut slack = SlackConfig::default();
+        slack
+            .set_prop("channels.slack.ack_reaction_in_progress", "")
+            .unwrap();
+        slack
+            .set_prop("channels.slack.ack_reaction_done", "")
+            .unwrap();
+        slack
+            .set_prop("channels.slack.ack_reaction_error", "")
+            .unwrap();
+        assert_eq!(slack.ack_reaction_in_progress.as_deref(), Some(""));
+        assert_eq!(slack.ack_reaction_done.as_deref(), Some(""));
+        assert_eq!(slack.ack_reaction_error.as_deref(), Some(""));
+
+        let mut matrix = MatrixConfig::default();
+        matrix
+            .set_prop("channels.matrix.ack_reaction_done", "")
+            .unwrap();
+        assert_eq!(matrix.ack_reaction_done.as_deref(), Some(""));
+
+        let mut lark = LarkConfig::default();
+        lark.set_prop("channels.lark.ack_reaction_in_progress", "")
+            .unwrap();
+        assert_eq!(lark.ack_reaction_in_progress.as_deref(), Some(""));
+
+        // The explicit unset sentinel still clears back to inheritance, and a
+        // non-empty value still stores normally.
+        matrix
+            .set_prop(
+                "channels.matrix.ack_reaction_done",
+                crate::traits::UNSET_DISPLAY,
+            )
+            .unwrap();
+        assert_eq!(matrix.ack_reaction_done, None);
+        matrix
+            .set_prop("channels.matrix.ack_reaction_done", "\u{1F389}")
+            .unwrap();
+        assert_eq!(matrix.ack_reaction_done.as_deref(), Some("\u{1F389}"));
     }
 
     #[test]
@@ -57712,6 +58707,80 @@ allowed_users = []
             keys,
             vec!["a".to_string(), "b".to_string(), "c".to_string()]
         );
+    }
+
+    #[test]
+    async fn channel_rename_preserves_empty_ack_reaction_overrides() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for channel in ["slack", "matrix", "lark"] {
+            let section = format!("channels.{channel}");
+            let config_path = tmp.path().join(format!("{channel}.toml"));
+            std::fs::write(
+                &config_path,
+                format!("[channels.{channel}.old]\nack_reaction_done = \"\"\n"),
+            )
+            .unwrap();
+            let mut config = Config {
+                config_path: config_path.clone(),
+                loaded_from: Some(config_path),
+                ..Default::default()
+            };
+            match channel {
+                "slack" => {
+                    config.channels.slack.insert(
+                        "old".to_string(),
+                        SlackConfig {
+                            ack_reaction_in_progress: Some(String::new()),
+                            ack_reaction_done: Some(String::new()),
+                            ack_reaction_error: Some(String::new()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                "matrix" => {
+                    config.channels.matrix.insert(
+                        "old".to_string(),
+                        MatrixConfig {
+                            homeserver: "https://matrix.example".to_string(),
+                            user_id: Some("@bot:matrix.example".to_string()),
+                            ack_reaction_in_progress: Some(String::new()),
+                            ack_reaction_done: Some(String::new()),
+                            ack_reaction_error: Some(String::new()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                "lark" => {
+                    config.channels.lark.insert(
+                        "old".to_string(),
+                        LarkConfig {
+                            app_id: "cli_test".to_string(),
+                            app_secret: "test-secret".to_string(),
+                            ack_reaction_in_progress: Some(String::new()),
+                            ack_reaction_done: Some(String::new()),
+                            ack_reaction_error: Some(String::new()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                _ => unreachable!(),
+            };
+            config.rename_map_key(&section, "old", "new").unwrap();
+            config.mark_dirty(&format!("{section}.old"));
+            config.mark_dirty(&format!("{section}.new"));
+            config.save_dirty().await.unwrap();
+
+            let reloaded: Config =
+                toml::from_str(&std::fs::read_to_string(config.config_path).unwrap()).unwrap();
+            let alias = &toml::Value::try_from(reloaded).unwrap()["channels"][channel]["new"];
+            for key in [
+                "ack_reaction_in_progress",
+                "ack_reaction_done",
+                "ack_reaction_error",
+            ] {
+                assert_eq!(alias.get(key).and_then(toml::Value::as_str), Some(""));
+            }
+        }
     }
 
     #[test]
@@ -63309,5 +64378,57 @@ model_provider = \"ollama.default\"
             channels.excluded_tools_for("voice-call", None),
             Some(vec!["http_request".to_string(), "shell".to_string()])
         );
+    }
+}
+
+#[cfg(test)]
+mod scoped_credential_dirty_paths {
+    use super::apply_dirty_path;
+
+    #[test]
+    fn deleting_dash_alias_preserves_underscore_sibling() {
+        let mut document =
+            "[http_request.scoped_credentials]\nTEST-KEY = 'old'\nTEST_KEY = 'neighbor'\n"
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+        let memory = "[http_request.scoped_credentials]\nTEST_KEY = 'neighbor'\n"
+            .parse::<toml::Table>()
+            .unwrap();
+        apply_dirty_path(
+            document.as_table_mut(),
+            "http_request.scoped_credentials.TEST-KEY",
+            &memory,
+            &toml::Table::new(),
+        )
+        .unwrap();
+        let aliases = &document["http_request"]["scoped_credentials"];
+        assert!(aliases.get("TEST-KEY").is_none());
+        assert_eq!(aliases["TEST_KEY"].as_str(), Some("neighbor"));
+    }
+}
+
+#[cfg(test)]
+mod scoped_http_origin_regressions {
+    use super::ScopedHttpCredential;
+
+    #[test]
+    fn trailing_dns_root_dots_share_the_runtime_http_origin() {
+        for (raw, expected) in [
+            ("https://API.EXAMPLE.COM./", "https://api.example.com"),
+            (
+                "https://api.example.com...:8443/",
+                "https://api.example.com:8443",
+            ),
+            ("https://[::1]:8443/", "https://[::1]:8443"),
+        ] {
+            assert_eq!(
+                ScopedHttpCredential::https_origin(raw).as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(
+            ScopedHttpCredential::configured_https_origin("https://api.example.com./v1").is_none()
+        );
+        assert!(ScopedHttpCredential::https_origin("https://./").is_none());
     }
 }

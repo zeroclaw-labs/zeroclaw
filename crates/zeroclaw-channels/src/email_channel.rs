@@ -6,10 +6,11 @@ use futures_util::TryStreamExt;
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
 use lettre::{Message, SmtpTransport, Transport};
 use mail_parser::{MessageParser, MimeHeaders};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd, html};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::ClientConfig;
 use rustls_pki_types::DnsName;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -22,7 +23,7 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
-use zeroclaw_tools::email_imap::{ImapSession, TlsStreamTolerant};
+use zeroclaw_tools::email_imap::{ImapSession, TlsStreamTolerant, imap_root_store, tls_ca_certs};
 
 pub use zeroclaw_config::scattered_types::EmailConfig;
 
@@ -315,11 +316,8 @@ impl EmailChannel {
         let tcp = TcpStream::connect(&addr).await?;
 
         // Establish TLS using rustls.
-        let certs = RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-        };
         let config = ClientConfig::builder()
-            .with_root_certificates(certs)
+            .with_root_certificates(imap_root_store(&self.config)?)
             .with_no_client_auth();
         let tls_connector: TlsConnector = Arc::new(config).into();
         let sni: DnsName = self.config.imap_host.clone().try_into()?;
@@ -935,19 +933,30 @@ impl EmailChannel {
     fn create_smtp_transport(&self) -> Result<SmtpTransport> {
         let host = non_blank_value(self.config.smtp_host.as_deref())
             .context("smtp_host is not configured for this email channel")?;
-        let creds = self.smtp_credentials();
-        let transport = if self.config.smtp_tls {
-            SmtpTransport::relay(host)?
-                .port(self.config.smtp_port)
-                .credentials(creds)
-                .build()
+        // Same TLS setup as `SmtpTransport::starttls_relay` / `relay`,
+        // plus the configured private CA roots.
+        let tls = if self.config.smtp_starttls {
+            Tls::Required(self.smtp_tls_parameters(host)?)
+        } else if self.config.smtp_tls {
+            Tls::Wrapper(self.smtp_tls_parameters(host)?)
         } else {
-            SmtpTransport::builder_dangerous(host)
-                .port(self.config.smtp_port)
-                .credentials(creds)
-                .build()
+            Tls::None
         };
-        Ok(transport)
+        Ok(SmtpTransport::builder_dangerous(host)
+            .port(self.config.smtp_port)
+            .tls(tls)
+            .credentials(self.smtp_credentials())
+            .build())
+    }
+
+    /// TLS parameters for SMTP: lettre's default roots plus the certificates
+    /// in `tls_ca_cert_path`.
+    fn smtp_tls_parameters(&self, host: &str) -> Result<TlsParameters> {
+        let mut builder = TlsParameters::builder(host.to_owned());
+        for cert in tls_ca_certs(&self.config)? {
+            builder = builder.add_root_certificate(Certificate::from_der(cert.to_vec())?);
+        }
+        Ok(builder.build()?)
     }
 
     fn remember_inbound(&self, msg_id: String, original: QuotedOriginal) {
@@ -1826,6 +1835,257 @@ mod tests {
         assert!(config.smtp_tls);
     }
 
+    /// A one-connection TLS server for `localhost` whose certificate is
+    /// signed by a fresh private CA. Returns the CA's PEM file, the port, and
+    /// a handle that yields whether the TLS handshake succeeded. After the
+    /// handshake it sends `greeting`, reads one request and closes. With
+    /// `starttls`, it first negotiates the SMTP upgrade in plain text.
+    async fn spawn_private_ca_tls_server(
+        greeting: &'static [u8],
+        starttls: bool,
+    ) -> (tempfile::NamedTempFile, u16, tokio::task::JoinHandle<bool>) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(vec!["Email test CA".into()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let server_key = KeyPair::generate().unwrap();
+        let server_cert = CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&server_key, &ca_cert, &ca_key)
+            .unwrap();
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), ca_cert.pem()).unwrap();
+
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![server_cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = zeroclaw_spawn::spawn!(async move {
+            // Bounded so a client that never connects or stalls the
+            // handshake fails the test instead of hanging it.
+            let handshake = timeout(Duration::from_secs(10), async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tcp = if starttls {
+                    let mut stream = BufReader::new(tcp);
+                    let mut command = String::new();
+                    stream.write_all(b"220 smtp.test ESMTP\r\n").await.unwrap();
+                    stream.read_line(&mut command).await.unwrap();
+                    assert!(command.starts_with("EHLO "), "{command:?}");
+                    stream
+                        .write_all(b"250-smtp.test\r\n250 STARTTLS\r\n")
+                        .await
+                        .unwrap();
+                    command.clear();
+                    stream.read_line(&mut command).await.unwrap();
+                    assert_eq!(command, "STARTTLS\r\n");
+                    stream.write_all(b"220 ready for TLS\r\n").await.unwrap();
+                    stream.into_inner()
+                } else {
+                    tcp
+                };
+                acceptor.accept(tcp).await
+            })
+            .await
+            .expect("the client never connected or finished the TLS handshake");
+            let Ok(mut tls) = handshake else {
+                return false;
+            };
+            let _ = timeout(Duration::from_secs(5), tls.write_all(greeting)).await;
+            let mut buf = [0_u8; 1024];
+            let _ = timeout(Duration::from_secs(5), tls.read(&mut buf)).await;
+            true
+        });
+        (ca_file, port, server)
+    }
+
+    fn private_ca_config(port: u16, ca: Option<&tempfile::NamedTempFile>) -> EmailConfig {
+        EmailConfig {
+            imap_host: "localhost".to_string(),
+            imap_port: port,
+            smtp_host: Some("localhost".to_string()),
+            smtp_port: port,
+            smtp_tls: true,
+            tls_ca_cert_path: ca.map(|f| f.path().display().to_string()),
+            username: "user@example.invalid".to_string(),
+            password: "secret".to_string(),
+            from_address: Some("bot@example.invalid".to_string()),
+            ..EmailConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_imap_trusts_tls_ca_cert_path() {
+        for trust_ca in [false, true] {
+            let (ca, port, server) = spawn_private_ca_tls_server(b"* BYE test\r\n", false).await;
+            let channel = EmailChannel::new(
+                private_ca_config(port, trust_ca.then_some(&ca)),
+                "email_test_alias",
+                empty_resolver(),
+            );
+
+            // The session never opens (the server says BYE); the handshake is
+            // what is under test.
+            assert!(channel.connect_imap().await.is_err());
+            assert_eq!(server.await.unwrap(), trust_ca, "trust_ca = {trust_ca}");
+        }
+    }
+
+    // `send` drives lettre's blocking transport on the test thread, so the
+    // TLS server task needs a second worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_over_smtp_tls_trusts_tls_ca_cert_path() {
+        for starttls in [false, true] {
+            for trust_ca in [false, true] {
+                let (ca, port, server) =
+                    spawn_private_ca_tls_server(b"554 test server refuses\r\n", starttls).await;
+                let channel = EmailChannel::new(
+                    EmailConfig {
+                        smtp_tls: !starttls,
+                        smtp_starttls: starttls,
+                        ..private_ca_config(port, trust_ca.then_some(&ca))
+                    },
+                    "email_test_alias",
+                    empty_resolver(),
+                );
+
+                let result = channel
+                    .send(&SendMessage::new("hello", "peer@example.invalid"))
+                    .await;
+                assert!(result.is_err());
+                assert_eq!(
+                    server.await.unwrap(),
+                    trust_ca,
+                    "starttls = {starttls}, trust_ca = {trust_ca}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_tls_ca_cert_path_fails_the_connection() {
+        let channel = EmailChannel::new(
+            EmailConfig {
+                tls_ca_cert_path: Some("relative/ca.pem".to_string()),
+                ..private_ca_config(1, None)
+            },
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let err = channel
+            .send(&SendMessage::new("hello", "peer@example.invalid"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be absolute"), "{err}");
+    }
+
+    /// How long a fake test server waits for the client, per accept and per
+    /// socket read or write, before it gives up so a regression fails the
+    /// test instead of hanging it.
+    const TEST_SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Accepts one client within [`TEST_SERVER_TIMEOUT`] and bounds its
+    /// reads and writes by the same timeout. Panics if no client connects.
+    fn accept_test_client(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + TEST_SERVER_TIMEOUT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the client never connected to the test server"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("test server accept failed: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(TEST_SERVER_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TEST_SERVER_TIMEOUT)).unwrap();
+        stream
+    }
+
+    /// Runs `Channel::send` against a one-shot plain-text SMTP server that
+    /// offers STARTTLS but refuses it, and returns the send result and the
+    /// commands the client sent.
+    async fn send_to_refusing_starttls_server(
+        smtp_tls: bool,
+        smtp_starttls: bool,
+    ) -> (Result<()>, Vec<String>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let stream = accept_test_client(&listener);
+            let mut writer = stream.try_clone().unwrap();
+            let mut commands = Vec::new();
+            writer.write_all(b"220 smtp.test ESMTP\r\n").unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let verb = line.split(' ').next().unwrap_or("").to_ascii_uppercase();
+                commands.push(verb.clone());
+                let reply: &[u8] = match verb.as_str() {
+                    "EHLO" => b"250-smtp.test\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n",
+                    "STARTTLS" => b"454 TLS not available\r\n",
+                    _ => b"535 rejected by test server\r\n",
+                };
+                if writer.write_all(reply).is_err() || verb != "EHLO" {
+                    break;
+                }
+            }
+            commands
+        });
+
+        let channel = EmailChannel::new(
+            EmailConfig {
+                smtp_host: Some("127.0.0.1".to_string()),
+                smtp_port: port,
+                smtp_tls,
+                smtp_starttls,
+                username: "user@example.invalid".to_string(),
+                password: "secret".to_string(),
+                from_address: Some("bot@example.invalid".to_string()),
+                ..EmailConfig::default()
+            },
+            "email_test_alias",
+            empty_resolver(),
+        );
+        let result = channel
+            .send(&SendMessage::new("hello", "peer@example.invalid"))
+            .await;
+        (result, server.join().unwrap())
+    }
+
+    #[tokio::test]
+    async fn send_with_smtp_starttls_upgrades_before_credentials() {
+        let (result, commands) = send_to_refusing_starttls_server(true, true).await;
+
+        assert!(result.is_err(), "a refused STARTTLS must fail the send");
+        assert_eq!(commands, ["EHLO", "STARTTLS"]);
+    }
+
+    #[tokio::test]
+    async fn send_without_tls_never_issues_starttls() {
+        let (_, commands) = send_to_refusing_starttls_server(false, false).await;
+
+        assert_eq!(commands.first().map(String::as_str), Some("EHLO"));
+        assert!(!commands.iter().any(|c| c == "STARTTLS"), "{commands:?}");
+    }
+
     #[test]
     fn default_idle_timeout_is_29_minutes() {
         assert_eq!(default_idle_timeout(), 1740);
@@ -1911,6 +2171,8 @@ mod tests {
             smtp_host: Some("smtp.example.com".to_string()),
             smtp_port: 465,
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             username: "user@example.com".to_string(),
             password: "pass123".to_string(),
             smtp_username: None,
@@ -1943,6 +2205,8 @@ mod tests {
             smtp_host: Some("smtp.test.com".to_string()),
             smtp_port: 587,
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             username: "user@test.com".to_string(),
             password: "secret".to_string(),
             smtp_username: None,
@@ -1974,6 +2238,8 @@ mod tests {
             smtp_host: Some("smtp.example.invalid".to_string()),
             smtp_port: 465,
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             username: "private-user@example.invalid".to_string(),
             password: "secret".to_string(),
             smtp_username: None,
@@ -3026,6 +3292,8 @@ mod tests {
             smtp_host: Some("smtp.example.com".to_string()),
             smtp_port: 587,
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             username: "user@example.com".to_string(),
             password: "password123".to_string(),
             smtp_username: None,
@@ -3065,6 +3333,7 @@ mod tests {
         assert_eq!(config.imap_port, 993); // default
         assert_eq!(config.smtp_port, 465); // default
         assert!(config.smtp_tls); // default
+        assert!(!config.smtp_starttls); // default
         assert_eq!(config.idle_timeout_secs, 1740); // default
         assert_eq!(config.default_subject, "Re: Message"); // default
     }
