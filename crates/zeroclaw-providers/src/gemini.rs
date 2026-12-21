@@ -5870,10 +5870,38 @@ pub(crate) mod tests {
                     let body: Value = serde_json::from_slice(&request.body).unwrap();
                     assert_eq!(body["model"], "gemini-4-neon");
                     assert_eq!(body["store"], false);
+                    let input = body["input"]
+                        .as_array()
+                        .expect("Interactions input should be a step array");
+                    assert_eq!(input.len(), 3);
+                    assert_eq!(input[0]["type"], "user_input");
+                    assert_eq!(input[0]["content"][0]["text"], "Hi");
+                    assert_eq!(input[1]["type"], "model_output");
+                    assert_eq!(input[1]["content"][0]["text"], "Hello! How can I help?");
+                    assert_eq!(input[2]["type"], "user_input");
+                    assert_eq!(
+                        input[2]["content"][0]["text"],
+                        "What is the capital of France?"
+                    );
+                    assert!(
+                        input.iter().all(|step| step.get("role").is_none()),
+                        "stateless Interactions history must use typed steps, not role wrappers: {input:?}"
+                    );
                     ResponseTemplate::new(200).set_body_json(json!({
                         "id": "int_1",
-                        "outputs": [
-                            { "type": "text", "text": "Hello from Ultra pilot!" }
+                        "status": "completed",
+                        "steps": [
+                            {
+                                "type": "thought",
+                                "signature": "sig-ultra-1",
+                                "summary": [{ "type": "text", "text": "Checking geography." }]
+                            },
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    { "type": "text", "text": "Hello from Ultra pilot: Paris!" }
+                                ]
+                            }
                         ],
                         "usage": {
                             "total_input_tokens": 25,
@@ -5924,14 +5952,18 @@ pub(crate) mod tests {
             .build();
 
         assert_eq!(provider.default_wire_api(), "interactions");
-        let messages = vec![ChatMessage::user("Hello")];
+        let messages = vec![
+            ChatMessage::user("Hi"),
+            ChatMessage::assistant("Hello! How can I help?"),
+            ChatMessage::user("What is the capital of France?"),
+        ];
         let resp = provider
             .chat(ProviderChatRequest::new(&messages), "gemini-4-neon", None)
             .await
             .expect("per_user_quota Interactions call should succeed");
 
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(resp.text.as_deref(), Some("Hello from Ultra pilot!"));
+        assert_eq!(resp.text.as_deref(), Some("Hello from Ultra pilot: Paris!"));
         assert_eq!(
             resp.usage.as_ref().and_then(|u| u.cached_input_tokens),
             Some(5)
@@ -6107,6 +6139,67 @@ pub(crate) mod tests {
         assert!(
             err.to_string().contains("DPoP private key"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactions_sse_propagates_nested_completion_error_without_final() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sse = concat!(
+            "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"Partial\"}}\n\n",
+            "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i1\",\"error\":{\"message\":\"Backend failed\"}}}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("api-key-int"))
+            .api_mode(Some(GeminiApiMode::Interactions))
+            .build();
+
+        let messages = vec![ChatMessage::user("Go")];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "gemini-4-hydrogen",
+            None,
+            StreamOptions::new(true),
+        );
+
+        let mut saw_text = false;
+        let mut saw_provider_err = false;
+        let mut saw_final = false;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(StreamEvent::TextDelta(c)) if c.delta == "Partial" => saw_text = true,
+                Ok(StreamEvent::Final) => saw_final = true,
+                Err(StreamError::ModelProvider(msg)) if msg.contains("Backend failed") => {
+                    saw_provider_err = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_text, "expected partial delta before terminal error");
+        assert!(
+            saw_provider_err,
+            "expected nested interaction.error to propagate as StreamError::ModelProvider"
+        );
+        assert!(
+            !saw_final,
+            "failed terminal interaction must never emit Final"
         );
     }
 }

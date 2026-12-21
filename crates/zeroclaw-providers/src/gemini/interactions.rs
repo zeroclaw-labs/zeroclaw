@@ -2,7 +2,7 @@
 //! `/v1beta/interactions:createPerUserQuota`).
 //!
 //! Supports:
-//! - Multi-turn conversation history (`input: [{role, content: [...]}]`)
+//! - Multi-turn stateless step history (`input: [{type: "user_input" | "model_output" | "thought" | "function_call" | "function_result", ...}]`)
 //! - Native function calling (`function_call` / `function_result`)
 //! - Extended thinking (`thinking_level`, `thinking_summaries`, thought
 //!   signatures round-tripped in `reasoning_content` and tool `extra_content`)
@@ -110,9 +110,9 @@ pub(crate) fn wrap_tool_thought_signature(sig: Option<String>) -> Option<Value> 
 /// Build the Interactions API JSON request body.
 pub(crate) fn build_interactions_request(params: &InteractionsBuildParams<'_>) -> Result<Value> {
     let mut system_parts: Vec<String> = Vec::new();
-    let mut turns: Vec<Value> = Vec::new();
+    let mut steps: Vec<Value> = Vec::new();
     // Map `tool_call_id -> tool_name` from prior assistant tool_calls turns so
-    // `function_result` items always carry the matching function name.
+    // `function_result` steps always carry the matching function name.
     let mut call_id_to_name: HashMap<String, String> = HashMap::new();
 
     for msg in params.messages {
@@ -124,43 +124,41 @@ pub(crate) fn build_interactions_request(params: &InteractionsBuildParams<'_>) -
             }
             "user" => {
                 let items = build_user_content_items(&msg.content);
-                append_turn(&mut turns, "user", items);
+                append_content_step(&mut steps, "user_input", items);
             }
             "assistant" => {
-                let items = build_assistant_content_items(
+                append_assistant_steps(
+                    &mut steps,
                     &msg.content,
                     params.replay_assistant_reasoning,
                     &mut call_id_to_name,
                 );
-                if !items.is_empty() {
-                    append_turn(&mut turns, "model", items);
-                }
             }
             "tool" => {
-                let items = build_tool_result_items(&msg.content, &call_id_to_name);
-                if !items.is_empty() {
-                    append_turn(&mut turns, "user", items);
-                }
+                append_tool_result_steps(&mut steps, &msg.content, &call_id_to_name);
             }
             _ => {}
         }
     }
 
-    // Ensure history ends on a user turn (same anchoring guarantee as generateContent).
-    match turns
+    // Ensure history ends on a user/tool step (same anchoring guarantee as generateContent).
+    match steps
         .last()
-        .and_then(|t| t.get("role"))
+        .and_then(|s| s.get("type"))
         .and_then(Value::as_str)
     {
-        Some("user") => {}
-        Some("model") => {
-            let has_user = turns
-                .iter()
-                .any(|t| t.get("role").and_then(Value::as_str) == Some("user"));
-            if has_user {
-                append_turn(
-                    &mut turns,
-                    "user",
+        Some("user_input" | "function_result") => {}
+        Some("model_output" | "thought" | "function_call") => {
+            let has_client_step = steps.iter().any(|s| {
+                matches!(
+                    s.get("type").and_then(Value::as_str),
+                    Some("user_input" | "function_result")
+                )
+            });
+            if has_client_step {
+                append_content_step(
+                    &mut steps,
+                    "user_input",
                     vec![json!({ "type": "text", "text": "[continue]" })],
                 );
             } else {
@@ -171,9 +169,9 @@ pub(crate) fn build_interactions_request(params: &InteractionsBuildParams<'_>) -
             }
         }
         _ => {
-            append_turn(
-                &mut turns,
-                "user",
+            append_content_step(
+                &mut steps,
+                "user_input",
                 vec![json!({ "type": "text", "text": "[continue]" })],
             );
         }
@@ -182,7 +180,7 @@ pub(crate) fn build_interactions_request(params: &InteractionsBuildParams<'_>) -
     let mut body = Map::new();
     let bare_model = params.model.strip_prefix("models/").unwrap_or(params.model);
     body.insert("model".into(), json!(bare_model));
-    body.insert("input".into(), Value::Array(turns));
+    body.insert("input".into(), Value::Array(steps));
     body.insert("store".into(), json!(false));
     if params.stream {
         body.insert("stream".into(), json!(true));
@@ -243,19 +241,19 @@ pub(crate) fn build_interactions_request(params: &InteractionsBuildParams<'_>) -
     Ok(Value::Object(body))
 }
 
-fn append_turn(turns: &mut Vec<Value>, role: &str, mut items: Vec<Value>) {
+fn append_content_step(steps: &mut Vec<Value>, step_type: &str, mut items: Vec<Value>) {
     if items.is_empty() {
         return;
     }
-    if let Some(last) = turns.last_mut()
-        && last.get("role").and_then(Value::as_str) == Some(role)
+    if let Some(last) = steps.last_mut()
+        && last.get("type").and_then(Value::as_str) == Some(step_type)
         && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
     {
         content.append(&mut items);
         return;
     }
-    turns.push(json!({
-        "role": role,
+    steps.push(json!({
+        "type": step_type,
         "content": items,
     }));
 }
@@ -293,18 +291,17 @@ fn data_uri_to_interactions_image(uri: &str) -> Option<Value> {
     Some(Value::Object(obj))
 }
 
-fn build_assistant_content_items(
+fn append_assistant_steps(
+    steps: &mut Vec<Value>,
     content: &str,
     replay_assistant_reasoning: bool,
     call_id_to_name: &mut HashMap<String, String>,
-) -> Vec<Value> {
+) {
     if let Ok(value) = serde_json::from_str::<Value>(content)
         && let Some(tool_calls_val) = value.get("tool_calls")
         && let Ok(parsed_calls) =
             serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_val.clone())
     {
-        let mut items = Vec::new();
-
         if replay_assistant_reasoning
             && let Some(rc) = value.get("reasoning_content").and_then(Value::as_str)
         {
@@ -317,7 +314,7 @@ fn build_assistant_content_items(
                 if let Some(text) = block.text {
                     thought.insert("summary".into(), json!([{ "type": "text", "text": text }]));
                 }
-                items.push(Value::Object(thought));
+                steps.push(Value::Object(thought));
             }
         }
 
@@ -326,7 +323,11 @@ fn build_assistant_content_items(
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
         {
-            items.push(json!({ "type": "text", "text": text }));
+            append_content_step(
+                steps,
+                "model_output",
+                vec![json!({ "type": "text", "text": text })],
+            );
         }
 
         for tc in parsed_calls {
@@ -341,16 +342,24 @@ fn build_assistant_content_items(
             if let Some(sig) = extract_tool_thought_signature(tc.extra_content.as_ref()) {
                 call_obj.insert("thought_signature".into(), json!(sig));
             }
-            items.push(Value::Object(call_obj));
+            steps.push(Value::Object(call_obj));
         }
 
-        return items;
+        return;
     }
 
-    vec![json!({ "type": "text", "text": content })]
+    append_content_step(
+        steps,
+        "model_output",
+        vec![json!({ "type": "text", "text": content })],
+    );
 }
 
-fn build_tool_result_items(content: &str, call_id_to_name: &HashMap<String, String>) -> Vec<Value> {
+fn append_tool_result_steps(
+    steps: &mut Vec<Value>,
+    content: &str,
+    call_id_to_name: &HashMap<String, String>,
+) {
     if let Ok(value) = serde_json::from_str::<Value>(content)
         && let Some(obj) = value.as_object()
     {
@@ -385,15 +394,20 @@ fn build_tool_result_items(content: &str, call_id_to_name: &HashMap<String, Stri
             result_items.push(json!({ "type": "text", "text": "" }));
         }
 
-        return vec![json!({
+        steps.push(json!({
             "type": "function_result",
             "call_id": call_id,
             "name": name,
             "result": result_items,
-        })];
+        }));
+        return;
     }
 
-    vec![json!({ "type": "text", "text": content })]
+    append_content_step(
+        steps,
+        "user_input",
+        vec![json!({ "type": "text", "text": content })],
+    );
 }
 
 /// Parse a non-streaming Interactions API JSON response into ZeroClaw's
@@ -406,11 +420,15 @@ pub(crate) fn parse_interactions_response(body: &Value) -> Result<ProviderChatRe
             .unwrap_or("Unknown Interactions API error");
         anyhow::bail!("Gemini Interactions API error: {message}");
     }
+    if body.get("status").and_then(Value::as_str) == Some("failed") {
+        anyhow::bail!("Gemini Interactions API interaction failed");
+    }
 
     let items = body
-        .get("outputs")
-        .or_else(|| body.get("steps"))
+        .get("steps")
         .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .or_else(|| body.get("outputs").and_then(Value::as_array))
         .cloned()
         .unwrap_or_default();
 
@@ -420,62 +438,13 @@ pub(crate) fn parse_interactions_response(body: &Value) -> Result<ProviderChatRe
     let mut last_thought_signature: Option<String> = None;
 
     for item in &items {
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            "text" => {
-                if let Some(t) = item.get("text").and_then(Value::as_str)
-                    && !t.is_empty()
-                {
-                    text_parts.push(t.to_string());
-                }
-            }
-            "thought" => {
-                let sig = extract_thought_signature_from_item(item);
-                if sig.is_some() {
-                    last_thought_signature = sig.clone();
-                }
-                let text = extract_thought_summary_from_item(item);
-                thought_blocks.push(ReplayThoughtBlock {
-                    text,
-                    signature: sig,
-                });
-            }
-            "function_call" | "tool_call" => {
-                let fc = item.get("function_call").unwrap_or(item);
-                if let Some(name) = fc.get("name").and_then(Value::as_str) {
-                    let id = fc
-                        .get("id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                    let args_val = fc
-                        .get("arguments")
-                        .or_else(|| fc.get("args"))
-                        .cloned()
-                        .unwrap_or_else(|| Value::Object(Map::new()));
-                    let arguments = match args_val {
-                        Value::String(s) => s,
-                        other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".into()),
-                    };
-                    let sig = item
-                        .get("thought_signature")
-                        .or_else(|| item.get("thoughtSignature"))
-                        .or_else(|| fc.get("thought_signature"))
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                        .or_else(|| last_thought_signature.clone());
-                    tool_calls.push(ProviderToolCall {
-                        id,
-                        name: name.to_string(),
-                        arguments,
-                        extra_content: wrap_tool_thought_signature(sig),
-                    });
-                }
-            }
-            _ => {}
-        }
+        collect_interactions_output_item(
+            item,
+            &mut text_parts,
+            &mut tool_calls,
+            &mut thought_blocks,
+            &mut last_thought_signature,
+        );
     }
 
     let text = if text_parts.is_empty() {
@@ -505,6 +474,95 @@ pub(crate) fn parse_interactions_response(body: &Value) -> Result<ProviderChatRe
         usage,
         reasoning_content,
     })
+}
+
+fn collect_interactions_output_item(
+    item: &Value,
+    text_parts: &mut Vec<String>,
+    tool_calls: &mut Vec<ProviderToolCall>,
+    thought_blocks: &mut Vec<ReplayThoughtBlock>,
+    last_thought_signature: &mut Option<String>,
+) {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "model_output" => {
+            if let Some(content) = item.get("content").and_then(Value::as_array) {
+                for child in content {
+                    collect_interactions_output_item(
+                        child,
+                        text_parts,
+                        tool_calls,
+                        thought_blocks,
+                        last_thought_signature,
+                    );
+                }
+            } else if let Some(text) = item
+                .get("content")
+                .or_else(|| item.get("text"))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                text_parts.push(text.to_string());
+            }
+        }
+        "text" => {
+            if let Some(t) = item.get("text").and_then(Value::as_str)
+                && !t.is_empty()
+            {
+                text_parts.push(t.to_string());
+            }
+        }
+        "thought" => {
+            let sig = extract_thought_signature_from_item(item);
+            if sig.is_some() {
+                *last_thought_signature = sig.clone();
+            }
+            let text = extract_thought_summary_from_item(item);
+            thought_blocks.push(ReplayThoughtBlock {
+                text,
+                signature: sig,
+            });
+        }
+        "function_call" | "tool_call" => {
+            let fc = item.get("function_call").unwrap_or(item);
+            if let Some(name) = fc.get("name").and_then(Value::as_str) {
+                let id = fc
+                    .get("id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let args_val = fc
+                    .get("arguments")
+                    .or_else(|| fc.get("args"))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                let arguments = match args_val {
+                    Value::String(s) => s,
+                    other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".into()),
+                };
+                let sig = item
+                    .get("thought_signature")
+                    .or_else(|| item.get("thoughtSignature"))
+                    .or_else(|| item.get("signature"))
+                    .or_else(|| fc.get("thought_signature"))
+                    .or_else(|| fc.get("thoughtSignature"))
+                    .or_else(|| fc.get("signature"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| last_thought_signature.clone());
+                tool_calls.push(ProviderToolCall {
+                    id,
+                    name: name.to_string(),
+                    arguments,
+                    extra_content: wrap_tool_thought_signature(sig),
+                });
+            }
+        }
+        "user_input" | "function_result" | "system_input" => {}
+        _ => {}
+    }
 }
 
 fn extract_thought_signature_from_item(item: &Value) -> Option<String> {
@@ -618,9 +676,11 @@ impl InteractionsStreamState {
             .or(event_hint)
             .unwrap_or("");
 
-        if event_type == "error" || val.get("error").is_some() {
+        if event_type == "error" || event_type == "interaction.failed" || val.get("error").is_some()
+        {
             let msg = val
                 .get("error")
+                .or_else(|| val.get("interaction").and_then(|i| i.get("error")))
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("Gemini Interactions stream error");
@@ -638,22 +698,27 @@ impl InteractionsStreamState {
                 self.flush_active_thought(&mut events);
             }
             "interaction.completed" | "interaction.complete" => {
+                let parsed = match val.get("interaction") {
+                    Some(interaction) => Some(
+                        parse_interactions_response(interaction)
+                            .map_err(|err| StreamError::ModelProvider(err.to_string()))?,
+                    ),
+                    None => None,
+                };
                 self.saw_terminal_signal = true;
                 self.flush_active_thought(&mut events);
-                if let Some(interaction) = val.get("interaction") {
+                if let Some(parsed) = parsed {
                     // Emit any tool calls that were only finalized in the terminal payload.
-                    if let Ok(parsed) = parse_interactions_response(interaction) {
-                        for tc in parsed.tool_calls {
-                            if self.emitted_tool_call_ids.insert(tc.id.clone()) {
-                                events.push(StreamEvent::ToolCall(tc));
-                            }
+                    for tc in parsed.tool_calls {
+                        if self.emitted_tool_call_ids.insert(tc.id.clone()) {
+                            events.push(StreamEvent::ToolCall(tc));
                         }
-                        if let Some(usage) = parsed.usage
-                            && !self.emitted_usage
-                        {
-                            self.emitted_usage = true;
-                            events.push(StreamEvent::Usage(usage));
-                        }
+                    }
+                    if let Some(usage) = parsed.usage
+                        && !self.emitted_usage
+                    {
+                        self.emitted_usage = true;
+                        events.push(StreamEvent::Usage(usage));
                     }
                 }
             }
@@ -857,17 +922,96 @@ mod tests {
         assert_eq!(req["tools"][0]["type"], "function");
         assert_eq!(req["tools"][0]["name"], "read_file");
 
-        let model_content = req["input"][1]["content"].as_array().unwrap();
-        assert_eq!(model_content[0]["type"], "thought");
-        assert_eq!(model_content[0]["signature"], "sig-abc");
-        assert_eq!(model_content[1]["type"], "function_call");
-        assert_eq!(model_content[1]["thought_signature"], "sig-abc");
+        let input_steps = req["input"].as_array().unwrap();
+        assert_eq!(input_steps.len(), 4);
+        assert_eq!(input_steps[0]["type"], "user_input");
+        assert_eq!(input_steps[0]["content"][0]["type"], "text");
+        assert_eq!(input_steps[0]["content"][0]["text"], "Read config.toml");
 
-        let tool_turn = &req["input"][2]["content"][0];
-        assert_eq!(tool_turn["type"], "function_result");
-        assert_eq!(tool_turn["call_id"], "call_1");
-        assert_eq!(tool_turn["name"], "read_file");
-        assert_eq!(tool_turn["result"][0]["text"], "model = \"gemini-4-neon\"");
+        assert_eq!(input_steps[1]["type"], "thought");
+        assert_eq!(input_steps[1]["signature"], "sig-abc");
+
+        assert_eq!(input_steps[2]["type"], "function_call");
+        assert_eq!(input_steps[2]["id"], "call_1");
+        assert_eq!(input_steps[2]["name"], "read_file");
+        assert_eq!(input_steps[2]["thought_signature"], "sig-abc");
+
+        assert_eq!(input_steps[3]["type"], "function_result");
+        assert_eq!(input_steps[3]["call_id"], "call_1");
+        assert_eq!(input_steps[3]["name"], "read_file");
+        assert_eq!(
+            input_steps[3]["result"][0]["text"],
+            "model = \"gemini-4-neon\""
+        );
+    }
+
+    #[test]
+    fn parses_documented_steps_with_model_output_and_ignores_user_input_echo() {
+        let body = json!({
+            "id": "v1_int_42",
+            "status": "completed",
+            "steps": [
+                {
+                    "type": "user_input",
+                    "content": [{ "type": "text", "text": "What is the capital of France?" }]
+                },
+                {
+                    "type": "thought",
+                    "signature": "sig-thought-1",
+                    "summary": [{ "type": "text", "text": "Recalling European capitals." }]
+                },
+                {
+                    "type": "model_output",
+                    "content": [
+                        { "type": "text", "text": "The capital of France is " },
+                        { "type": "text", "text": "Paris." }
+                    ]
+                }
+            ],
+            "usage": {
+                "total_input_tokens": 12,
+                "total_output_tokens": 8,
+                "total_thought_tokens": 4
+            }
+        });
+
+        let parsed = parse_interactions_response(&body).unwrap();
+        assert_eq!(
+            parsed.text.as_deref(),
+            Some("The capital of France is Paris.")
+        );
+        assert!(parsed.tool_calls.is_empty());
+        assert!(
+            parsed
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|rc| rc.contains("sig-thought-1") && rc.contains("Recalling"))
+        );
+        let usage = parsed.usage.expect("usage expected");
+        assert_eq!(usage.input_tokens, Some(12));
+        assert_eq!(usage.output_tokens, Some(12));
+    }
+
+    #[test]
+    fn interaction_completed_propagates_nested_error_without_marking_terminal() {
+        let mut state = InteractionsStreamState::default();
+
+        let err = state
+            .handle_event(
+                Some("interaction.completed"),
+                r#"{"event_type":"interaction.completed","interaction":{"id":"i1","error":{"message":"Quota exceeded"}}}"#,
+                false,
+            )
+            .expect_err("nested interaction error must propagate");
+
+        assert!(
+            matches!(err, StreamError::ModelProvider(ref msg) if msg.contains("Quota exceeded")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !state.saw_terminal_signal(),
+            "failed terminal parse must not mark stream complete"
+        );
     }
 
     #[test]
