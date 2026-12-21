@@ -1750,6 +1750,7 @@ cli-tunnel-tcp-service-published = {"  "}🔒 Tunnel {$service} (TLS passthrough
 # ── Supplied capabilities (CLI session channel, delegate tool preparation) ──
 cli-agent-error-channel-unavailable = This agent has no channel for the CLI session.
 tool-delegate-error-target-tools-initialization = Tools could not be prepared safely for agent '{$agent_name}'.
+tool-delegate-error-caller-profile-unresolved = delegation refused: risk profile "{$profile}" could not be resolved for the bounded child's caller always_ask limit
 
 # ── Context window (doctor update-context-windows, agent interactive) ──
 cli-delegate-error-invalid-semantic-completion = Agent '{$agent_name}' failed: model provider returned an invalid semantic completion.
@@ -1824,6 +1825,10 @@ tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+tool-shell-verification-missing-tests = No passing or failing tests were reported. Check the test runner's discovery configuration and test paths, then rerun a command that executes tests before claiming completion.
+tool-shell-verification-conflicting-result = The process exited successfully but its test summary reports failures. Investigate the discrepancy before claiming completion.
+tool-shell-verification-missing-proof = The Throng report did not establish independent proof. Inspect the local report and configure appropriate acceptance tests if needed.
+tool-shell-verification-failed-proof = Throng's independent proof tests failed. Inspect the reported failures, correct the change, and rerun local verification.
 
 # ── Tool arguments a tool's schema does not declare ──
 # Returned to the model when a call carries a top-level argument the tool does
@@ -1904,6 +1909,9 @@ channel-telegram-model-picker-unavailable = Model switching is temporarily unava
 channel-telegram-voice-drop-too-long = ⚠️ Audio message skipped: it is longer than the { $limit_secs }s limit. Send a shorter recording or split it into parts.
 channel-telegram-voice-drop-file-unavailable = ⚠️ Audio message skipped: the file could not be retrieved from Telegram — it may be too large or no longer available. Please try a smaller or shorter file.
 channel-telegram-voice-drop-empty-transcript = ⚠️ Audio message skipped: nothing could be recognized in the recording. Please try again with a clearer recording.
+channel-telegram-voice-drop-transcription-rejected = ⚠️ Audio message skipped: the transcription service could not process this recording - it may be too long or in an unsupported format. Please try a shorter recording or a different format.
+channel-telegram-voice-drop-retries-exhausted = ⚠️ Audio message skipped: attempts to retrieve or transcribe this recording kept failing. Please try sending it again in a moment.
+channel-telegram-voice-transcript = Transcript: { $transcript }
 channel-discord-approval-btn-allow-once = Allow once
 channel-discord-approval-btn-allow-session = Allow this session
 channel-discord-approval-btn-allow-always = Always allow
@@ -1922,6 +1930,12 @@ peer-delivery-registration-failed = peer delivery rejected: {$error}
 peer-delivery-discord-external-peer = target {$target} is a Discord external peer (a user ID), but Discord delivery needs a channel or thread ID, so this send cannot be delivered; bots cannot DM other bots, and peer groups carry no channel mapping. Post in a channel or thread the peer shares with this agent and mention the peer there instead
 peer-delivery-accepted = accepted for in-process delivery to peer agent "{$recipient}" (task_id={$task_id})
 tool-git-operations-error-docker-runtime-write-unsupported = Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.
+tool-spawn-subagent-model-hint-description = Optional. Run the SubAgent on the model of an operator-declared route instead of this agent's own model, e.g. a lighter or lower-reasoning one for broad, mechanical passes. Omit to use this agent's model.
+tool-spawn-subagent-error-model-hint-invalid = spawn_subagent: model_hint must be a non-empty string naming a configured route; omit it to run on this agent’s own model.
+tool-spawn-subagent-error-model-hint-unknown = spawn_subagent: unknown model_hint "{ $hint }"; configured hints: { $hints }
+tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent: unknown model_hint "{ $hint }"; no [[model_routes]] are configured, so subagents run on this agent’s own model.
+tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent: model_hint chooses the subagent’s model, and this agent’s risk profile does not allow it to switch models (model_switch); omit model_hint to run on this agent’s own model.
+tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent: model_hint chooses the subagent’s model, and switching models requires approval for this agent (model_switch), which a subagent spawn cannot grant; omit model_hint to run on this agent’s own model.
 
 # ── RPC inbound authentication ──
 rpc-auth-required-token = Authentication required: present auth_token in initialize, or connect from a mapped local uid
@@ -1985,6 +1999,8 @@ turn-repeated-success-advisory = The same tool call returned the same successful
 turn-repeated-failure-recovery = The same tool call failed with the same result repeatedly. Change the approach or explain the blocker. One further identical retry is available before this turn stops.
 turn-repeated-failure-exhausted = The recovery retry failed with the same result, so this turn has stopped. Completed tool results have been preserved. You can retry in a new turn.
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
+
+tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly
