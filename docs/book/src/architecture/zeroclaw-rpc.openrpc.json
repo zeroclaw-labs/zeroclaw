@@ -2211,6 +2211,7 @@
             ]
           },
           "session_id": {
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -2263,6 +2264,7 @@
             "type": "string"
           },
           "session_id": {
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -2333,6 +2335,7 @@
             ]
           },
           "session_id": {
+            "description": "Session ID stored with the entry. `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same session scope.",
             "type": [
               "string",
               "null"
@@ -5922,6 +5925,7 @@
           "name": "session_id",
           "required": false,
           "schema": {
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -5992,6 +5996,7 @@
           "name": "session_id",
           "required": false,
           "schema": {
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -6139,6 +6144,7 @@
           "name": "session_id",
           "required": false,
           "schema": {
+            "description": "Session ID stored with the entry. `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same session scope.",
             "type": [
               "string",
               "null"

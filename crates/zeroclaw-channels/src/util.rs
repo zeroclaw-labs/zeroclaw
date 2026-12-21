@@ -640,6 +640,7 @@ pub(crate) fn format_location_content(lat: f64, lng: f64, name: Option<&str>) ->
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -692,6 +693,7 @@ pub fn parse_approval_reply(
     test,
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-whatsapp-cloud",
     feature = "whatsapp-web"
 ))]
@@ -715,6 +717,7 @@ pub(crate) fn build_yesno_approval_prompt(
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -766,6 +769,7 @@ pub(crate) fn build_yesno_approval_prompt_with_policy(
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",

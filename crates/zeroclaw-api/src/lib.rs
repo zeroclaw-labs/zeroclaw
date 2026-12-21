@@ -2,7 +2,6 @@
 
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
-pub mod a2a_wire;
 pub mod agent;
 pub mod asr;
 pub mod attribution;

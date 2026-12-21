@@ -318,11 +318,19 @@ impl PacedChannel {
         if let Some(PacedOp::FinalizeDraft {
             recipient,
             message_id,
+            force_voice,
             ..
         }) = dropped
         {
             crate::util::cancel_draft_best_effort(self.inner.as_ref(), &recipient, &message_id)
                 .await;
+            if force_voice {
+                // The orchestrator's ordinary fallback would resend a voice reply as text.
+                return Err(zeroclaw_api::channel::FinalizeUndelivered {
+                    reason: "paced channel queue full: voice draft dropped".into(),
+                }
+                .into());
+            }
         }
 
         if let Some((op, dispatching)) = immediate {
@@ -356,7 +364,16 @@ impl PacedChannel {
                 ))
             });
         }
-        Ok(())
+        // Only the queue-full branch yields `(None, None)`: the message was
+        // discarded and never reached the inner channel. Report that, rather
+        // than `Ok(())`. A silent success here is indistinguishable from
+        // delivery, so every caller — the orchestrator's reply path,
+        // `escalate_to_human`, `ask_user` — reports that it notified a human
+        // while the message was thrown away inside this process.
+        Err(anyhow::Error::msg(format!(
+            "paced channel queue full for this recipient (max {}): outbound message dropped without being sent",
+            self.queue_depth
+        )))
     }
 
     /// Spawn the worker that drains a recipient's queue at the floor rate.
@@ -738,6 +755,21 @@ impl Channel for PacedChannel {
             .await
     }
 
+    /// Must be forwarded explicitly: the trait default returns `false`, so
+    /// without this a paced channel would fall back to the plain-text gate
+    /// notice and lose its native prompt and in-place finalization.
+    async fn send_gate_prompt(
+        &self,
+        recipient: &str,
+        prompt: &zeroclaw_api::channel::ChannelGatePrompt,
+    ) -> Result<bool> {
+        self.inner.send_gate_prompt(recipient, prompt).await
+    }
+
+    async fn finalize_gate_prompt(&self, reference: &str, outcome: &str) -> Result<bool> {
+        self.inner.finalize_gate_prompt(reference, outcome).await
+    }
+
     async fn request_choice(
         &self,
         question: &str,
@@ -799,6 +831,38 @@ mod tests {
         fn reply_queue_depth_max(&self) -> u16 {
             self.depth
         }
+    }
+
+    /// A paced wrapper whose queue the test can read, built as `wrap` builds
+    /// one for a non-zero interval and depth.
+    fn inspectable(inner: Arc<dyn Channel>, cfg: &PacingFixture) -> Arc<PacedChannel> {
+        Arc::new(PacedChannel {
+            inner,
+            min_interval: Duration::from_secs(cfg.interval_secs),
+            queue_depth: usize::from(cfg.depth),
+            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+        })
+    }
+
+    /// Yield until `recipient` has `depth` sends queued. Callers run on a
+    /// paused clock and this loop never sleeps, so the runtime is never idle
+    /// long enough for the clock to advance: the drain worker's pacing sleep
+    /// cannot end and empty the queue before the caller acts on it.
+    async fn wait_until_queued(paced: &PacedChannel, recipient: &str, depth: usize) {
+        for _ in 0..10_000 {
+            let queued = paced
+                .recipients
+                .lock()
+                .await
+                .inner
+                .get(recipient)
+                .map_or(0, |state| state.queue.len());
+            if queued >= depth {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{recipient} never had {depth} sends queued");
     }
 
     struct CountingChannel {
@@ -1316,8 +1380,8 @@ mod tests {
         assert_eq!(counting.sends.load(Ordering::SeqCst), 2);
     }
 
-    #[tokio::test]
-    async fn queue_overflow_drops_newest_and_warns() {
+    #[tokio::test(start_paused = true)]
+    async fn queue_overflow_drops_newest_and_reports_the_drop() {
         let counting = Arc::new(CountingChannel {
             sends: AtomicUsize::new(0),
             final_sends: AtomicUsize::new(0),
@@ -1331,7 +1395,7 @@ mod tests {
             interval_secs: 1,
             depth: 2,
         };
-        let paced = PacedChannel::wrap(inner, &cfg);
+        let paced = inspectable(inner, &cfg);
         // First send fires immediately and starts the floor (next allowed
         // ~1s out). It also takes no path through the queue, so the worker
         // is not yet spawned.
@@ -1353,15 +1417,19 @@ mod tests {
             zeroclaw_spawn::spawn!(
                 async move { paced_b.send(&SendMessage::new("b", "alice")).await }
             );
-        // Yield enough times for both spawned tasks to make it past the
-        // lock acquire and into the queue. 50ms is well inside the 1s
-        // pacing floor so the worker hasn't drained anything yet.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // The third lands while the queue is full → drop + WARN, returns Ok.
-        paced
-            .send(&SendMessage::new("overflow", "alice"))
-            .await
-            .unwrap();
+        // Wait until both are queued. The clock is paused, so the worker's
+        // 1s pacing sleep cannot end and drain them in the meantime.
+        wait_until_queued(&paced, "alice", 2).await;
+        // The third lands while the queue is full → dropped, and the caller is
+        // told so. Reporting `Ok` here would be indistinguishable from delivery.
+        let overflow = paced.send(&SendMessage::new("overflow", "alice")).await;
+        let err =
+            overflow.expect_err("a dropped send must not be reported to the caller as success");
+        let rendered = format!("{err}");
+        assert!(
+            rendered.contains("queue full") && rendered.contains("dropped"),
+            "the error must say the message was dropped, got: {rendered}",
+        );
         // Allow the workers to drain at the 1s floor.
         let (a, b) = tokio::join!(h_a, h_b);
         a.unwrap().unwrap();
@@ -1372,6 +1440,51 @@ mod tests {
             counting.sends.load(Ordering::SeqCst),
             3,
             "queue overflow must drop the newest send before the inner channel sees it",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_overflow_reports_the_drop_for_finalize_draft_too() {
+        // The orchestrator falls back to sending a new message when
+        // `finalize_draft` fails. That fallback only runs if the dropped
+        // finalize is reported as an error, so cover the non-`send` op.
+        let counting = Arc::new(CountingChannel {
+            sends: AtomicUsize::new(0),
+            final_sends: AtomicUsize::new(0),
+            finalize_drafts: AtomicUsize::new(0),
+            voice_finalizes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            cleanup_fails: std::sync::atomic::AtomicBool::new(false),
+        });
+        let inner: Arc<dyn Channel> = counting.clone();
+        let cfg = PacingFixture {
+            interval_secs: 1,
+            depth: 1,
+        };
+        let paced = inspectable(inner, &cfg);
+        paced
+            .send(&SendMessage::new("first", "carol"))
+            .await
+            .unwrap();
+        let paced_q = Arc::clone(&paced);
+        let queued = zeroclaw_spawn::spawn!(async move {
+            paced_q.send(&SendMessage::new("queued", "carol")).await
+        });
+        // The queued send holds the only slot; the paused clock keeps the
+        // worker from draining it before the finalize arrives.
+        wait_until_queued(&paced, "carol", 1).await;
+        let dropped = paced
+            .finalize_draft("carol", "draft-1", "final text", false)
+            .await;
+        assert!(
+            dropped.is_err(),
+            "a dropped finalize_draft must surface as an error so callers can fall back",
+        );
+        queued.await.unwrap().unwrap();
+        assert_eq!(
+            counting.finalize_drafts.load(Ordering::SeqCst),
+            0,
+            "the dropped finalize must never reach the inner channel",
         );
     }
 
@@ -1479,19 +1592,20 @@ mod tests {
         })
         .await
         .unwrap();
-        paced
-            .finalize_draft_with_modality("alice", "voice-draft", "final", false, true)
-            .await
-            .unwrap();
-        counting.cleanup_fails.store(true, Ordering::SeqCst);
-        paced
-            .finalize_draft_with_modality("alice", "voice-draft", "final", false, true)
-            .await
-            .expect("failed preview cleanup must not trigger a text fallback");
+        for cleanup_fails in [false, true] {
+            counting
+                .cleanup_fails
+                .store(cleanup_fails, Ordering::SeqCst);
+            let error = paced
+                .finalize_draft_with_modality("alice", "voice-draft", "final", false, true)
+                .await
+                .unwrap_err();
+            assert!(error.is::<zeroclaw_api::channel::FinalizeUndelivered>());
+        }
         paced
             .finalize_draft("alice", "text-draft", "final", false)
             .await
-            .unwrap();
+            .unwrap_err();
         assert_eq!(counting.cancellations.load(Ordering::SeqCst), 3);
         assert_eq!(counting.voice_finalizes.load(Ordering::SeqCst), 0);
         assert_eq!(counting.finalize_drafts.load(Ordering::SeqCst), 0);
@@ -2082,7 +2196,7 @@ mod tests {
 mod forwarding_tests {
     use super::tests::PacingFixture;
     use super::*;
-    use zeroclaw_api::channel::{AskOutcome, ChannelRoomContext};
+    use zeroclaw_api::channel::{AskOutcome, ChannelGatePrompt, ChannelRoomContext};
 
     struct ContextChannel;
 
@@ -2125,6 +2239,16 @@ mod forwarding_tests {
                 choices.join(","),
                 timeout.as_secs()
             )))
+        }
+        async fn send_gate_prompt(
+            &self,
+            recipient: &str,
+            prompt: &ChannelGatePrompt,
+        ) -> Result<bool> {
+            Ok(recipient == "room1" && prompt.reference == "run-1")
+        }
+        async fn finalize_gate_prompt(&self, reference: &str, outcome: &str) -> Result<bool> {
+            Ok(reference == "run-1" && outcome == "Approved")
         }
     }
 
@@ -2169,5 +2293,26 @@ mod forwarding_tests {
             .await
             .expect("the inner channel answers");
         assert_eq!(outcome, AskOutcome::Answered("Pick|A|7".to_string()));
+    }
+
+    /// Without forwarding, the defaults answer `false` and a paced channel
+    /// loses its native SOP gate prompt.
+    #[tokio::test]
+    async fn gate_prompts_are_forwarded_to_the_inner_channel() {
+        let wrapped = paced(ContextChannel);
+        let prompt = ChannelGatePrompt {
+            title: "SOP approval needed".to_string(),
+            description: "Approve?".to_string(),
+            reference: "run-1".to_string(),
+            choices: Vec::new(),
+            resolved_description: None,
+        };
+        assert!(wrapped.send_gate_prompt("room1", &prompt).await.unwrap());
+        assert!(
+            wrapped
+                .finalize_gate_prompt("run-1", "Approved")
+                .await
+                .unwrap()
+        );
     }
 }
