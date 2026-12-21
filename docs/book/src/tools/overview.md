@@ -19,6 +19,28 @@ recorded in the inventory's
 [Replacement-First Policy](../developing/tool-inventory.md#replacement-first-policy)
 section.
 
+## Test and verification results
+
+Direct Cargo, pytest, Python unittest, Jest and Vitest shell runs can return
+structured test counts in `output_data.test_summary`. The sibling
+`output_data.verification` object describes the evidence from those counts.
+An empty or contradicted test result includes a local explanation. A passing
+test result is evidence about the reported tests, not proof that the requested
+task is complete. The actual exit status still decides shell success.
+
+When a user has explicitly chosen Throng 0.6.0's local headless JSON mode
+(`throng -p ... --json`), the shell also extracts its reported independent
+proof gate, outcome and counts. It checks those fields against the process
+exit code and ignores incomplete or malformed reports. No extra command,
+model call, account or network connection is started by ZeroClaw.
+
+An empty suite's explanation points to local test discovery. When an explicitly
+selected Throng run fails independent proof, inspect the reported acceptance test
+failures, correct the change and rerun local verification.
+
+The unittest parser and verification evidence handling follow the
+[Throng 0.6.0 runner and verdict contract](https://github.com/Mattbusel/throng/tree/v0.6.0).
+
 ## Minimal and full tools
 
 To decide between full, minimal and shell-only setups, and what each costs per model call, see [Choosing a tool set](choosing-a-tool-set.md).
@@ -144,7 +166,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, Autom, or Sofya |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, or Context.dev (no key required) |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -152,6 +174,40 @@ The following built-in capabilities are available when compiled and selected, wh
 | `ask_user` | Send a question to the active channel and wait for a reply. Supports optional `choices` for structured responses (inline keyboard on Telegram, numbered list on CLI). On ACP, `choices` are required: free-form ask awaits the ACP elicitation RFD. Parameters: `question` (required), `choices` (optional list), `timeout_secs` (default 600). |
 | `escalate_to_human` | Send a structured escalation message with urgency routing. `high` / `critical` urgency additionally notifies any channels listed in `[escalation] alert_channels`. Parameters: `summary` (required), `context` (optional), `urgency` (`low`/`medium`/`high`/`critical`, default `medium`), `wait_for_response` (bool, default false), `timeout_secs` (default 600). On ACP, `wait_for_response: true` fails immediately if the channel cannot receive free-form replies (awaits ACP elicitation RFD). |
 
+In **Config → Storage → Secrets**, operators can create, replace, and delete
+**Username and password credentials** (HTTP Basic) and **API token
+credentials** (Bearer or `X-API-Key`). Each alias is bound to one exact HTTPS
+origin, including any non-default port. The tool's existing domain policy
+still applies. The editor lists only aliases, types, and origins.
+If a stored record cannot be read, other credentials remain visible. The
+unreadable alias is listed separately with deletion as its only action; delete
+and recreate it to restore access. Secret values and decoding errors are never
+included in the catalog response.
+Because an unreadable record's kind is unknown, its alias appears in both the
+username/password and API-token tabs; these are the same record, not duplicates.
+Replacing it or changing its grant returns **422**, which requires operator
+repair rather than retrying. A temporary configuration-admission failure returns
+**503** instead.
+
+For example, register an API token as `INVENTORY_API` for
+`https://inventory.example.com`. In chat, ask: “Read the inventory status at
+`https://inventory.example.com/status` using `INVENTORY_API`.” The
+`http_request` tool accepts a granted alias as its `credential` argument. New aliases require an explicit HTTP Request grant. The
+operator enters the token in the editor, and the tool adds it to the request.
+A username and password credential uses the same reference flow for a
+service that accepts HTTP Basic. Browser form logins are outside this flow.
+
+Credential records and grants must be changed through the dedicated operator
+credential API. Generic gateway configuration writes and RPC configuration
+writes (including `config/set`, `config/set-many`, and retained map mutations)
+cannot change this catalog, even when a principal has a broader configuration
+write selector. A rejected batch saves none of its changes.
+
+Authenticated response redaction inspects decoded JSON strings in ordinary
+JSON and wrapped or streamed replies, including JSONP and NDJSON, alongside
+literal values in text. Malformed quotation runs are scanned in linear time. Undecodable quoted
+spans and incomplete escaped tails are omitted rather than exposed.
+This does not make remote content trusted instructions.
 ### Parallel provider
 
 To use [Parallel Unified MCP](https://docs.parallel.ai/integrations/mcp) for
@@ -162,6 +218,64 @@ where they may be retained and used to train Parallel's models under its
 [Privacy Policy](https://parallel.ai/privacy-policy). Searches return source
 links and excerpts. Anonymous access is rate limited and requires no API key or
 MCP bundle. The built-in tool calls only `web_search`.
+
+### Context.dev provider
+
+To look up public references without provisioning an API key, select
+[Context.dev web search](https://docs.context.dev/api-reference/web-scraping/search)
+in `config.toml` on a build with `tools-external`.
+
+```toml
+[web_search]
+enabled = true
+search_provider = "contextdev"
+max_results = 3
+```
+
+Restart ZeroClaw and ask it to search for the Rust standard library documentation.
+Each `web_search_tool` call sends the first 500 characters of the trimmed query and
+the result limit to Context.dev. Keep private information out of queries.
+The tool returns links, titles and available descriptions without fetching the
+linked pages. [Anonymous access](https://docs.context.dev/keyless) is rate limited
+and supports up to ten web results. A rate limit surfaces as a search error.
+ZeroClaw does not retry the query with a different provider.
+
+This example runs one public search from a source checkout without starting an agent.
+
+```sh
+cargo test -p zeroclaw-tools --features tools-external --lib contextdev_live -- --ignored --nocapture
+```
+
+The output should include `(via Context.dev)` and a numbered list of sources.
+To switch back, restore your previous `search_provider` or remove the setting
+to use DuckDuckGo.
+
+### Keenable provider
+
+Keenable is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "keenable"
+# Optional; omit to use Keenable's keyless endpoint, rate limited per IP address.
+keenable_api_key = "..."
+```
+
+Search queries, the configured result limit and a fixed
+`X-Keenable-Title: zeroclaw` header are sent to
+`https://api.keenable.ai/v1/search/public`. When `keenable_api_key` is
+configured, ZeroClaw sends them to `https://api.keenable.ai/v1/search` instead,
+with the key in an `X-API-Key` header. Keenable
+[logs every request](https://docs.keenable.ai/data-privacy), with or without a
+key, including the query, the results, and the caller's IP address and user
+agent, and sets no fixed retention period. Queries may be retained and used to
+improve Keenable's service and train its models under its
+[Terms of Service](https://keenable.ai/terms) and
+[Privacy Policy](https://keenable.ai/privacy). Keenable's zero data retention
+option is an Enterprise agreement tied to an API key, so keyless requests are
+never covered by it. Selecting this provider sends search queries to a
+third-party service. It does not change the default provider and is not used as
+an automatic fallback.
 
 ### AnySearch provider
 
@@ -199,6 +313,28 @@ other providers. Use `web_fetch` to read a full page; its optional Firecrawl
 fallback is configured separately under `[web_fetch.firecrawl]` and uses its own
 key. Selecting this provider
 sends search queries to a third-party service. It does not change the default
+provider and is not used as an automatic fallback.
+
+### SpecStream provider
+
+[SpecStream](https://specstream.ai/docs) is an explicit, opt-in backend for
+`web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "specstream"
+specstream_api_key = "..."
+```
+
+The key can also come from `ZEROCLAW_web_search__specstream_api_key`. Search
+queries and the configured result limit are sent to
+`https://api.specstream.ai/v1/web-search` with the fast speed tier, which costs
+$1 per 1,000 searches. ZeroClaw sends the key only as a Bearer authorization
+header and does not follow redirects. Each result is a title, URL, and short
+snippet like the other providers. Selecting this provider sends search queries
+to a third-party service under SpecStream's
+[Terms](https://specstream.ai/terms) and
+[Privacy Policy](https://specstream.ai/privacy). It does not change the default
 provider and is not used as an automatic fallback.
 
 ### Autom provider
@@ -249,6 +385,71 @@ logs kept up to 30 days ([privacy policy](https://sofya.co/privacy)). Selecting
 this provider sends search queries to a third-party service. It does not change
 the default provider and is not used as an automatic fallback.
 
+### SearchApi provider
+
+[SearchApi](https://www.searchapi.io/docs/google) is an explicit, opt-in backend for
+`web_search_tool` that returns Google web results as structured JSON:
+
+```toml
+[web_search]
+search_provider = "searchapi"
+searchapi_api_key = "..."
+```
+
+Search queries and the configured result limit (`num`, at most 10) are sent to
+`https://www.searchapi.io/api/v1/search` with `engine=google`. ZeroClaw sends
+the key only as a Bearer authorization header. Each result is the title, link,
+and snippet of an organic Google result; some links are Google redirect URLs
+(`google.com/goto?url=...`) and are returned as SearchApi reports them. A query
+Google has no results for is reported as no results, not as an error. Selecting
+this provider sends search queries to a third-party service. It does not change
+the default provider and is not used as an automatic fallback.
+### Perplexity provider
+
+Perplexity is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "perplexity"
+perplexity_api_key = "..."
+```
+
+Search queries and the configured result limit are sent to
+`https://api.perplexity.ai/search`, the
+[Perplexity Search API](https://docs.perplexity.ai/api-reference/search-post).
+ZeroClaw sends the key only as a Bearer authorization header. Each result has a
+title and URL. A snippet appears when available. A query longer than 8192
+bytes is shortened to at most 8192 UTF-8 bytes.
+
+The
+[Search Addendum](https://www.perplexity.ai/hub/legal/perplexity-api-terms-of-service-search)
+to the Perplexity API terms governs this endpoint. It defines Search Data as
+"Input and Output". It says that Perplexity "may retain, copy, distribute and
+otherwise use Search Data". The stated purpose is "its lawful business
+purposes, including the improvement and development of products and
+services". It also says that
+the customer "shall not submit Personal Data" without written authorization
+from Perplexity. Do not put personal data in queries when this provider is
+selected.
+
+Selecting this provider sends search queries to a third-party service. It does
+not change the default provider and is not used as an automatic fallback. This
+key is separate from any `[providers.models.perplexity.<alias>]` model
+provider key.
+
+### DeepSeek provider
+
+Select the provider in `config.toml`. If you list optional tools individually, include `web_search_tool` in `[tools].optional`.
+
+```toml
+[web_search]
+search_provider = "deepseek"
+```
+
+Set `[web_search].deepseek_api_key` through ZeroClaw's secret configuration or inject it with `ZEROCLAW_web_search__deepseek_api_key`. Reload a running daemon to apply the provider selection.
+
+ZeroClaw sends search queries of up to 128 Unicode characters to DeepSeek, which charges for successful searches that return results. See the [DeepSeek Search and Fetch guide](https://api-docs.deepseek.com/guides/search/) for billing details.
+
 Additional first-party built-ins, included in full but not in minimal:
 
 | Tool | Notes |
@@ -273,7 +474,7 @@ Selected tools also retain these prerequisites:
 
 Enable `deferred_builtin_tools` on the agent's runtime profile through the ZeroCode Config editor to reduce the built-in tool catalog sent to the model. It defaults to `false`, which preserves eager schema loading. The setting is independent of MCP's `deferred_loading` option.
 
-When enabled, permitted `shell`, `file_read`, `file_write`, `file_edit`, `memory_recall`, and `memory_store` schemas remain visible. Other enabled built-ins appear in a compact discovery list. The model uses `tool_search` with keywords or `select:<tool_name>` to retrieve full definitions. Selected schemas appear in subsequent native-tool requests; text providers receive the definition in the search result.
+When enabled, permitted `shell`, `file_read`, `file_write`, `file_edit`, `memory_recall`, and `memory_store` schemas remain visible. Other enabled built-ins appear in a compact discovery list. The model uses `tool_search` with keywords or `select:<tool_name>` to retrieve full definitions. Selected schemas appear in subsequent native-tool requests; text providers receive the definition in the search result. A selected tool stays in the discovery list, so selection alone does not change the system prompt; the list changes only when the admitted catalog or access policy changes.
 
 Discovery never grants permission or changes tool approval. Agent policy, principal restrictions, and caller allowlists still apply, including after a session narrows its tools. Built-in executables stay in the existing scoped registry, so memory routing does not retain a separate stale tool instance. If policy does not admit `tool_search`, remaining built-in schemas stay eager. Tool-listing endpoints still list the complete admitted registry.
 
@@ -407,3 +608,34 @@ provider-specific size limits and supported extras in local tool notes.
 - [ACP](../channels/acp.md)
 - [Browser automation](./browser.md)
 - [Security → Overview](../security/overview.md)
+
+### HTTP credential grant scope
+
+A granted alias can be used against its exact HTTPS origin with any method and
+path by every agent, channel, cron job or delegated run authorized to call
+`http_request`. This initial HTTP slice does not provide per-agent or per-operation
+grants; the broader contract is tracked in RFC #12422. Response redaction covers
+literal and JSON-decoded values only. A service that echoes a credential
+URL-encoded or HTML-escaped can expose that value; authorize only trusted origins.
+Grant changes require the revision returned by the list API; refresh after a
+conflict. Changing the origin or credential kind clears the grant. Delete remains
+available when the encryption key is missing, including for unreadable aliases.
+
+Aliases controlled by `ZEROCLAW_http_request__scoped_credentials__<alias>` cannot
+be changed through the editor, including revocation, replacement and deletion.
+The API rejects these requests with 423 and the editor explains that no change
+was saved. Change or remove the override in the daemon environment and restart
+the daemon before editing the alias. A rejected revocation leaves the effective
+grant unchanged; it does not revoke access.
+
+The editor also compares the saved alias with the daemon's admitted record
+immediately before persistence. If an operator rotated, removed or changed that
+alias directly in `config.toml`, the editor refuses the conflicting mutation with
+409 instead of restoring its stale in-memory value. Reload the daemon's
+configuration before editing that alias again. The comparison checks both the pre-write snapshot and the original document read
+by the incremental writer. If the newer file is unreadable, the editor refuses
+the mutation and preserves that file for recovery. No credential values are
+returned in conflict responses.
+Direct file edits must still avoid overlapping an active configuration save,
+because the file writer does not provide atomic compare-and-swap against external
+writers.

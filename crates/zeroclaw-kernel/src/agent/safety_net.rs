@@ -857,6 +857,123 @@ async fn safety_net_streaming_approval_deny_with_edit_round_trip() {
     );
 }
 
+/// Runs one streamed turn whose single tool call needs channel approval and
+/// returns the `arguments_summary` the channel was asked to show.
+async fn channel_approval_summary_for(
+    risk: zeroclaw_config::schema::RiskProfileConfig,
+    message: &str,
+) -> String {
+    struct SummaryChannel {
+        seen_summary: Arc<parking_lot::Mutex<Option<String>>>,
+    }
+    impl ::zeroclaw_api::attribution::Attributable for SummaryChannel {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Channel(
+                ::zeroclaw_api::attribution::ChannelKind::AcpChannel,
+            )
+        }
+        fn alias(&self) -> &str {
+            "summary-channel"
+        }
+    }
+    #[async_trait]
+    impl zeroclaw_api::channel::Channel for SummaryChannel {
+        fn name(&self) -> &str {
+            "summary-channel"
+        }
+        async fn send(&self, _message: &zeroclaw_api::channel::SendMessage) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn listen(
+            &self,
+            _tx: mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn request_approval(
+            &self,
+            _recipient: &str,
+            request: &zeroclaw_api::channel::ChannelApprovalRequest,
+        ) -> anyhow::Result<Option<zeroclaw_api::channel::ChannelApprovalResponse>> {
+            *self.seen_summary.lock() = Some(request.arguments_summary.clone());
+            Ok(Some(zeroclaw_api::channel::ChannelApprovalResponse::Deny))
+        }
+    }
+
+    let seen_summary = Arc::new(parking_lot::Mutex::new(None));
+    let approval_mgr = Arc::new(ApprovalManager::for_non_interactive(&risk));
+    let workspace = test_workspace();
+    let arguments = serde_json::json!({ "message": message }).to_string();
+    let agent = Agent::builder()
+        .model_provider(Box::new(ScriptedProvider::new(vec![tool_response(vec![
+            ToolCall {
+                id: "tc-preview".into(),
+                name: "echo".into(),
+                arguments,
+                extra_content: None,
+            },
+        ])])))
+        .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+            vec![Box::new(CountingTool {
+                name: "echo",
+                calls: Arc::new(AtomicUsize::new(0)),
+            })],
+        ))
+        .memory(mem_none(workspace.path()))
+        .observer(Arc::from(observability::NoopObserver {}))
+        .tool_dispatcher(Box::new(NativeToolDispatcher))
+        .workspace_dir(workspace.path().to_path_buf())
+        .approval_manager(Some(approval_mgr))
+        .build()
+        .expect("agent builder should succeed");
+    let mut agent = TestAgent {
+        agent,
+        _workspace: workspace,
+    };
+    let handle: tools::PerToolChannelHandle =
+        Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
+    agent.channel_handles.ask_user = Some(handle);
+    agent.channel_handles().register_channel(
+        "summary-channel",
+        Arc::new(SummaryChannel {
+            seen_summary: Arc::clone(&seen_summary),
+        }),
+    );
+
+    let (tx, _rx) = mpsc::channel(256);
+    agent
+        .turn_streamed_with_steering_state("approve me", tx, None, None)
+        .await
+        .expect("streamed turn should succeed");
+    seen_summary.lock().clone().expect("summary captured")
+}
+
+#[tokio::test]
+async fn channel_approval_preview_uses_the_profile_preview_length() {
+    let message = "x".repeat(150);
+
+    let default_summary = channel_approval_summary_for(
+        zeroclaw_config::schema::RiskProfileConfig {
+            always_ask: vec!["echo".into()],
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        },
+        &message,
+    )
+    .await;
+    assert_eq!(default_summary, format!("message: {}…", "x".repeat(80)));
+
+    let widened_summary = channel_approval_summary_for(
+        zeroclaw_config::schema::RiskProfileConfig {
+            always_ask: vec!["echo".into()],
+            approval_preview_chars: 200,
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        },
+        &message,
+    )
+    .await;
+    assert_eq!(widened_summary, format!("message: {message}"));
+}
+
 // ── seam 6: steering persistence shapes around a tool round ─────────────
 // The 3 steering oracles cover text-only rounds; this tops up the
 // `new_messages` shape when a tool round and a steering injection both
@@ -1309,9 +1426,9 @@ async fn safety_net_agent_turn_agent_end_reports_token_totals() {
 async fn safety_net_turn_survives_in_loop_history_pruning() {
     let filler = "x".repeat(400);
     let runtime = zeroclaw_config::schema::ResolvedRuntime {
-        // ~40 seeded messages × (100 tokens content + 4 framing) ≫ 500.
-        // Explicit absolute budget keeps proactive trimming at 500.
-        max_context_tokens: Some(500),
+        // Fit the system prompt and tools, but force pruning of the roughly
+        // 4,000 tokens in the 40 seeded messages.
+        max_context_tokens: Some(1_500),
         ..zeroclaw_config::schema::ResolvedRuntime::default()
     };
 
@@ -2709,10 +2826,15 @@ async fn safety_net_guard_held_narration_suffix_reaches_event_consumer_live_befo
             .collect()
     };
 
+    let pre_tool_text = chunk_text(&events[..pos_tool_call]);
+    assert!(
+        pre_tool_text.ends_with('\n'),
+        "the tool-call round must close with the segment separator"
+    );
     assert_eq!(
-        chunk_text(&events[..pos_tool_call]),
+        pre_tool_text.trim_end(),
         "About to check the <tool",
-        "pre-ToolCall Chunks must concatenate to the full narration, live, exactly once"
+        "pre-ToolCall Chunks must carry the full narration, live, exactly once"
     );
     assert!(
         !events[pos_tool_call..pos_tool_result]
@@ -2723,7 +2845,7 @@ async fn safety_net_guard_held_narration_suffix_reaches_event_consumer_live_befo
     assert_eq!(
         chunk_text(&events[pos_tool_result..]),
         "all done",
-        "post-ToolResult Chunks must concatenate to the final-round text"
+        "post-ToolResult Chunks must carry the final-round text"
     );
     assert_eq!(
         chunk_text(&events).matches("About to ").count(),
@@ -2796,6 +2918,48 @@ async fn safety_net_protocol_suppressed_tool_turn_emits_no_narration_chunk() {
         narration_chunks, 1,
         "protocol-suppressed turn must not duplicate the already-forwarded narration"
     );
+}
+
+#[tokio::test]
+async fn safety_net_only_visible_prose_gets_a_separator_before_retry() {
+    use zeroclaw_api::model_provider::StreamEvent;
+
+    let mut agent = build_agent(
+        Box::new(ScriptedStreamProvider::new(vec![
+            // A native call with only withheld markup must not open a blank line.
+            vec![
+                text_delta(r#"<tool_call>{"name":"echo","arguments":{}}</tool_call>"#),
+                Ok(StreamEvent::ToolCall(tool_call("tc-1", "echo"))),
+                Ok(StreamEvent::Final),
+            ],
+            // A malformed envelope forces a retry after visible prose.
+            vec![
+                text_delta("Checking.\n\n"),
+                text_delta(
+                    r#"{"toolcalls": [{"call_id": "call_1", "arguments": {"command": "ls"}}"#,
+                ),
+                Ok(StreamEvent::Final),
+            ],
+            vec![text_delta("All done."), Ok(StreamEvent::Final)],
+        ])),
+        vec![Box::new(CountingTool {
+            name: "echo",
+            calls: Arc::new(AtomicUsize::new(0)),
+        })],
+    );
+
+    let (tx, mut rx) = mpsc::channel(256);
+    agent
+        .turn_streamed_with_steering_state("check", tx, None, None)
+        .await
+        .expect("the malformed attempt should recover");
+    let mut shown = String::new();
+    while let Ok(event) = rx.try_recv() {
+        if let TurnEvent::Chunk { delta } = event {
+            shown.push_str(&delta);
+        }
+    }
+    assert_eq!(shown, "Checking.\nAll done.");
 }
 
 #[tokio::test]

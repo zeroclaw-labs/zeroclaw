@@ -1007,6 +1007,8 @@ async fn admit_wake_task(
                     .map(str::to_string)
                     .unwrap_or_else(|| package.to_string()),
             ),
+            session_id: None,
+            execution_epoch: 0,
             started_at: Utc::now().to_rfc3339(),
             finished_at: None,
         })
@@ -1393,6 +1395,8 @@ mod tests {
         assert_eq!(tasks.len(), 1, "one admitted wake registers one task");
         assert_eq!(tasks[0].originator_route.as_deref(), Some("plugin:waker"));
         assert_eq!(tasks[0].principal_id.as_deref(), Some("sender"));
+        assert_eq!(tasks[0].session_id, None);
+        assert_eq!(tasks[0].execution_epoch, 0);
         assert_eq!(tasks[0].depth, 1, "a root wake runs at depth one");
         await_terminal(store.as_ref(), &tasks[0].id).await;
     }
@@ -1975,6 +1979,10 @@ mod tests {
         let plugin_manifest = PluginManifest {
             name: package.to_string(),
             wasm_path: Some("tool-dispatch-fixture.wasm".to_string()),
+            permissions: vec![
+                PluginPermission::AgentDispatch,
+                PluginPermission::CallerIdentity,
+            ],
             ..manifest()
         };
         let root = tempfile::TempDir::new().expect("fixture package root");
@@ -2097,7 +2105,10 @@ mod tests {
             &plugin_manifest,
             PluginCapability::Tool,
             "alpha",
-            [PluginPermission::AgentDispatch],
+            [
+                PluginPermission::AgentDispatch,
+                PluginPermission::CallerIdentity,
+            ],
         )
         .expect("a dispatch-granted scope");
 
@@ -2246,6 +2257,7 @@ mod tests {
         let workspace = tempfile::TempDir::new().expect("agent workspace");
         let mut agent = Agent::builder()
             .model_provider(Box::new(StubProvider))
+            .agent_alias("executing-agent".into())
             .tools(ScopedToolRegistry::from_raw_for_test(vec![Box::new(tool)]))
             .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
             .observer(Arc::new(crate::observability::NoopObserver {}))
@@ -2255,15 +2267,28 @@ mod tests {
             .expect("agent builds");
         let args = serde_json::json!({"target": "recipient", "prompt": "crossbar is up"});
 
-        // Unrestricted: the guest runs and the target turn completes.
-        let result = agent
-            .execute_tool_for_test(&tool_name, args.clone())
-            .await
-            .expect("an unrestricted Agent holds the dispatch plugin")
-            .expect("the guest returns a tool result, not a trap");
-        assert!(result.success, "the admitted wake must succeed: {result:?}");
+        // The production dispatcher sends the same effective identity to the
+        // guest and to the wake backend, not the adapter's embedding alias.
+        let probe = agent
+            .dispatch_tool_for_test(
+                &tool_name,
+                serde_json::json!({
+                    "target": "recipient", "prompt": "inspect", "inspect_caller": true,
+                    "__agent": "forged"
+                }),
+            )
+            .await;
+        assert!(probe.success, "guest identity probe: {}", probe.output);
+        assert_eq!(probe.output, r#""executing-agent""#);
+        let result = agent.dispatch_tool_for_test(&tool_name, args.clone()).await;
+        assert!(
+            result.success,
+            "the admitted wake must succeed: {}",
+            result.output
+        );
         let tasks = tasks_for(store.as_ref(), "recipient").await;
         assert_eq!(tasks.len(), 1, "the unrestricted wake registered one task");
+        assert_eq!(tasks[0].principal_id.as_deref(), Some("executing-agent"));
         await_terminal(store.as_ref(), &tasks[0].id).await;
 
         // Restricted: an explicit ceiling naming the tool does not restore it.

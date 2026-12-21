@@ -771,7 +771,7 @@ command = "rm independent-delegate-marker"
             level: AutonomyLevel::Supervised,
             allowed_commands: vec!["rm".to_string()],
             allowed_tools: vec!["shell".to_string()],
-            block_high_risk_commands: true,
+            block_high_risk_commands: false,
             require_approval_for_medium_risk: true,
             ..RiskProfileConfig::default()
         },
@@ -854,7 +854,7 @@ command = "rm independent-delegate-marker"
     );
     assert!(
         tool_messages.iter().any(|message| {
-            message.contains("Command requires explicit approval (approved=true)")
+            message.contains("Command requires explicit approval from an operator")
         }),
         "built-in shell must still receive approved=false and enforce command policy: {tool_messages:?}"
     );
