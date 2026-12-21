@@ -1955,43 +1955,6 @@ mod accept_error_tests {
             .expect("WSS connection generation test thread should not panic");
     }
 
-    #[derive(Debug)]
-    struct NoServerVerify;
-
-    impl rustls::client::danger::ServerCertVerifier for NoServerVerify {
-        fn verify_server_cert(
-            &self,
-            _e: &rustls::pki_types::CertificateDer<'_>,
-            _i: &[rustls::pki_types::CertificateDer<'_>],
-            _n: &rustls::pki_types::ServerName<'_>,
-            _o: &[u8],
-            _t: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _m: &[u8],
-            _c: &rustls::pki_types::CertificateDer<'_>,
-            _d: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _m: &[u8],
-            _c: &rustls::pki_types::CertificateDer<'_>,
-            _d: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-
     fn test_client_connector(
         client_cert_pem: &str,
         client_key_pem: &str,
@@ -2012,7 +1975,7 @@ mod accept_error_tests {
         .with_safe_default_protocol_versions()
         .unwrap()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoServerVerify))
+        .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert))
         .with_client_auth_cert(chain, key)
         .unwrap();
         tokio_tungstenite::Connector::Rustls(Arc::new(client_cfg))
@@ -2165,6 +2128,7 @@ mod accept_error_tests {
         let gen2_started = Arc::new(Notify::new());
         let overlap_detected = Arc::new(AtomicBool::new(false));
         let gen1_listener_exited = Arc::new(AtomicBool::new(false));
+        let gen1_released = Arc::new(AtomicBool::new(false));
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         // Keep the socket reserved until the serving task takes ownership.
@@ -2335,6 +2299,7 @@ mod accept_error_tests {
         let client_key_pem = client.key_pem.clone();
         let count1_for_gen2 = Arc::clone(&count1);
         let gen1_listener_exited_for_gen2 = Arc::clone(&gen1_listener_exited);
+        let gen1_released_for_gen2 = Arc::clone(&gen1_released);
 
         let gen2_task = zeroclaw_spawn::spawn!(async move {
             // Gen 2 waits for Gen 1 listener to cleanly shut down
@@ -2495,7 +2460,17 @@ mod accept_error_tests {
                 .await
                 .unwrap();
 
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // A fixed delay here races a correctly-draining Gen 1 on slower
+            // runners: it can cancel Gen 2 before the predecessor is released
+            // and then incorrectly require Gen 2 to have executed. Wait for
+            // the test's explicit release instead, then prove the provider
+            // entered before shutting down the replacement listener.
+            while !gen1_released_for_gen2.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::timeout(Duration::from_secs(5), gen2_started.notified())
+                .await
+                .expect("Gen 2 prompt should reach its provider after Gen 1 drains");
 
             cancel2.cancel();
             handle2
@@ -2534,6 +2509,7 @@ mod accept_error_tests {
             *finished = true;
             cvar.notify_all();
         }
+        gen1_released.store(true, Ordering::SeqCst);
 
         if let Some((exited, counted)) = forced_observation {
             assert!(

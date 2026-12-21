@@ -21,6 +21,43 @@ model = "my-model"
 tool_result_image_policy = "omit"
 ```
 
+### Example: Rapid-MLX on Apple Silicon
+
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on Apple Silicon Macs behind an OpenAI-compatible API, so it uses the `custom` slot. Start the server:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+rapid-mlx serve qwen3.5-4b-4bit --port 8000
+```
+
+</div>
+
+Then point a `custom` alias at it and reference that alias from an agent's `model_provider` (here `custom.rapidmlx`). No API key is needed for the default localhost server:
+
+```toml
+[providers.models.custom.rapidmlx]
+uri = "http://127.0.0.1:8000/v1"
+model = "qwen3.5-4b-4bit"
+```
+
+### Native tool calling
+
+This section applies to `custom` aliases on the **chat-completions** wire (`wire_api` unset or `"chat_completions"`). The `custom` slot defaults to **text-fallback**: ZeroClaw describes the tools in the system prompt and parses the model's `<tool_call>` XML from the reply instead of sending OpenAI `tools` in the request. A gateway that speaks the OpenAI tool-calling protocol should opt in per alias:
+
+```toml
+[providers.models.custom.gateway]
+uri = "https://gateway.example.com/v1"
+model = "my-model"
+native_tools = true
+```
+
+With `native_tools = true` the request carries `tools`, and tool results are replayed as native `role = "tool"` messages. Leave it unset (or `false`) for an endpoint that only understands the text protocol. Do not force `runtime_profiles.<profile>.tool_dispatcher = "native"` on a chat-completions alias that does not set `native_tools = true`: the dispatcher then expects native tool calls that the request never carries.
+
+A `custom` alias with `wire_api = "responses"` is not affected by any of the above. The factory selects the Responses provider before `native_tools` is consulted, so the alias ignores `native_tools` and retains native tool support; setting `native_tools = false` does not disable that support.
+
 ### Connection warmup
 
 OpenAI-compatible providers warm the connection with `GET {base_url}/models`, using the same authentication and HTTP client settings as model listing.
@@ -132,6 +169,31 @@ zeroclaw agent -a <alias> -m "hello"          # smoke-test against the agent at 
 ```
 
 </div>
+
+## Rust request construction
+
+`zeroclaw_api::model_provider::ChatRequest` includes an optional neutral
+`thinking_level` independent of its legacy `thinking` token-budget payload.
+Initialize `thinking_level: None` for an unrelated request. When rebuilding an
+existing request, copy its `thinking_level` (or use a struct update) so routing,
+fallback and recovery preserve the selected level. Exhaustive destructuring
+must include `thinking_level` or `..`. Providers that do not support it can
+ignore the field.
+
+`ThinkingLevel` is canonical in `zeroclaw_api::model_provider`; existing config
+and runtime re-exports retain their paths and serialized values. Rust callers
+of `default_budget_tokens()` must import
+`zeroclaw_config::scattered_types::ThinkingLevelBudget`, which keeps the budget
+policy in configuration. Existing TOML keys, values and budgets are unchanged.
+
+Downstream literals of the runtime's `ThinkingParams` also need its new
+`native_level` field. Use `apply_thinking_level_with_config` to resolve it from
+the existing opt-in and selected level; use `None` for a context without an
+explicit native level.
+
+The future returned by `zeroclaw_runtime::agent::loop_::run_tool_call_loop`
+now explicitly guarantees `Send`. It still borrows the supplied turn data
+for the same lifetime.
 
 ## Implementing a new `ModelProvider` trait
 

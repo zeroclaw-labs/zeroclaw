@@ -1,4 +1,5 @@
 //! ModelProvider subsystem for model inference backends.
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub(crate) mod acp_cli;
 pub mod anthropic;
@@ -15,11 +16,8 @@ pub mod embedding;
 pub mod factory;
 pub mod gemini;
 pub mod grok_cli;
-pub mod transcription;
-pub mod tts;
-pub mod turn_accounting;
-// glm.rs excluded — not compiled in upstream (dead code with known issues)
 pub mod hailo_ollama;
+pub mod integrations;
 pub mod kilocli;
 pub mod model_pin;
 pub mod models_dev;
@@ -28,16 +26,22 @@ pub mod ollama;
 mod ollama_wire;
 pub mod openai;
 pub mod openai_codex;
+mod openai_reasoning;
 pub mod opencode_session;
 pub mod openrouter;
 pub mod openrouter_catalog;
 pub mod pricing;
+mod qwen_video;
+pub use qwen_video::with_video_read_policy;
 pub mod reliable;
 pub mod router;
 pub mod safeguard_notice;
 pub(crate) mod stream_guard;
 pub mod telnyx;
 pub mod traits;
+pub mod transcription;
+pub mod tts;
+pub mod turn_accounting;
 pub mod vision_override;
 
 pub use anthropic::AnthropicRefusalError;
@@ -71,17 +75,33 @@ pub fn model_refusal_from_error(error: &anyhow::Error) -> Option<&AnthropicRefus
     })
 }
 
+/// Find the native Anthropic terminal cause through dispatch and runtime wrappers.
+pub fn anthropic_incomplete_from_error(
+    error: &anyhow::Error,
+) -> Option<&zeroclaw_api::model_provider::AnthropicIncompleteError> {
+    use zeroclaw_api::model_provider::{AnthropicIncompleteError, StreamError};
+    error.chain().find_map(|cause| {
+        if let Some(StreamError::AnthropicIncomplete(incomplete)) =
+            cause.downcast_ref::<StreamError>()
+        {
+            Some(incomplete.as_ref())
+        } else {
+            cause.downcast_ref::<AnthropicIncompleteError>()
+        }
+    })
+}
+
 /// Return billed usage carried by a rejected provider result.
 ///
-/// Reliable's aggregate is authoritative when present; a leaf refusal's own
+/// Reliable's aggregate is authoritative when present; the typed leaf's
 /// usage is the fallback for direct-provider and interrupted-stream paths.
 pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&traits::TokenUsage> {
-    error
-        .chain()
-        .find_map(|cause| {
-            cause
-                .downcast_ref::<ReliableRejectedCompletionUsage>()
-                .map(|rejected| &rejected.usage)
+    reliable::rejected_usage_aggregate(error)
+        .map(|rejected| &rejected.usage)
+        .or_else(|| {
+            anthropic_incomplete_from_error(error).and_then(
+                zeroclaw_api::model_provider::AnthropicIncompleteError::output_limit_usage,
+            )
         })
         .or_else(|| {
             error.chain().find_map(|cause| {
@@ -742,6 +762,15 @@ pub struct ModelProviderRuntimeOptions {
     /// Maximum output tokens for LLM model_provider API requests.
     /// `None` uses the model_provider's built-in default.
     pub provider_max_tokens: Option<u32>,
+    /// Nucleus sampling probability threshold (`0.0..=1.0`).
+    /// Propagated from `ModelProviderConfig::top_p`.
+    pub top_p: Option<f64>,
+    /// Top-K sampling token limit (`>= 0`).
+    /// Propagated from `ModelProviderConfig::top_k`.
+    pub top_k: Option<u32>,
+    /// Minimum probability threshold relative to the most likely token (`0.0..=1.0`).
+    /// Propagated from `ModelProviderConfig::min_p`.
+    pub min_p: Option<f64>,
     /// When true, system messages are merged into the first user message before
     /// sending. Propagated from `ModelProviderConfig::merge_system_into_user`.
     pub merge_system_into_user: bool,
@@ -822,6 +851,9 @@ impl Default for ModelProviderRuntimeOptions {
             extra_headers: std::collections::HashMap::new(),
             api_path: None,
             provider_max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             merge_system_into_user: false,
             provider_extra: None,
             replay_assistant_reasoning: None,
@@ -892,6 +924,9 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
         extra_headers: entry.map(|e| e.extra_headers.clone()).unwrap_or_default(),
         api_path: None,
         provider_max_tokens: entry.and_then(|e| e.max_tokens),
+        top_p: entry.and_then(|e| e.top_p),
+        top_k: entry.and_then(|e| e.top_k),
+        min_p: entry.and_then(|e| e.min_p),
         merge_system_into_user,
         provider_extra: entry.and_then(|e| e.provider_extra.clone()),
         replay_assistant_reasoning: entry.and_then(|e| e.replay_assistant_reasoning),
@@ -989,6 +1024,12 @@ pub fn options_for_provider_ref(
             // alias's cache opt-ins (there is no entry to turn them off on).
             options.cache_ttl = None;
             options.cache_passthrough = false;
+            // Sampling overrides are per-alias opt-ins; non-standard keys like
+            // `top_k` / `min_p` are rejected by strict endpoints, so a bare
+            // family ref must not inherit another alias's sampling parameters.
+            options.top_p = None;
+            options.top_k = None;
+            options.min_p = None;
             // `multimodal` is deliberately NOT reset: it is the root
             // `[multimodal]` section, identical for every alias, so a bare
             // family ref inherits the same operator policy rather than
@@ -998,125 +1039,7 @@ pub fn options_for_provider_ref(
     }
 }
 
-fn is_secret_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
-}
-
-fn token_end(input: &str, from: usize) -> usize {
-    let mut end = from;
-    for (i, c) in input[from..].char_indices() {
-        if is_secret_char(c) {
-            end = from + i + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    end
-}
-
-/// Remove credentials from HTTP(S) URLs embedded in error text.
-///
-/// Query and fragment punctuation cannot safely identify where a credential
-/// ends: commas, apostrophes, and parentheses are all legal data. Treat the
-/// URL's entire non-whitespace query or fragment tail as sensitive instead.
-/// This also covers credential parameter names that the sanitizer does not know
-/// about. URL userinfo is likewise always sensitive and is replaced as one unit
-/// while retaining the host and path needed for an actionable endpoint
-/// diagnostic.
-fn scrub_url_credentials(input: &str) -> String {
-    let lowercase = input.to_ascii_lowercase();
-    let mut scrubbed = String::with_capacity(input.len());
-    let mut cursor = 0;
-
-    while cursor < input.len() {
-        let remaining = &input[cursor..];
-        let remaining_lowercase = &lowercase[cursor..];
-        let next_http = remaining_lowercase.find("http://");
-        let next_https = remaining_lowercase.find("https://");
-        let Some(relative_url_start) = (match (next_http, next_https) {
-            (Some(http), Some(https)) => Some(http.min(https)),
-            (Some(http), None) => Some(http),
-            (None, Some(https)) => Some(https),
-            (None, None) => None,
-        }) else {
-            scrubbed.push_str(remaining);
-            break;
-        };
-        let url_start = cursor + relative_url_start;
-        scrubbed.push_str(&input[cursor..url_start]);
-
-        let url_tail = &input[url_start..];
-        let url_end = url_start + url_tail.find(char::is_whitespace).unwrap_or(url_tail.len());
-        let url_token = &input[url_start..url_end];
-        let sensitive_suffix_start = [url_token.find('?'), url_token.find('#')]
-            .into_iter()
-            .flatten()
-            .min();
-        let without_query_or_fragment =
-            sensitive_suffix_start.map_or(url_token, |suffix_start| &url_token[..suffix_start]);
-        let scheme_end = without_query_or_fragment
-            .find("://")
-            .map_or(0, |separator| separator + 3);
-        let authority_end = without_query_or_fragment[scheme_end..]
-            .find('/')
-            .map_or(without_query_or_fragment.len(), |end| scheme_end + end);
-        let authority = &without_query_or_fragment[scheme_end..authority_end];
-        if let Some(userinfo_end) = authority.rfind('@') {
-            scrubbed.push_str(&without_query_or_fragment[..scheme_end]);
-            scrubbed.push_str("[REDACTED]@");
-            scrubbed.push_str(&without_query_or_fragment[scheme_end + userinfo_end + 1..]);
-        } else {
-            scrubbed.push_str(without_query_or_fragment);
-        }
-        cursor = url_end;
-    }
-
-    scrubbed
-}
-
-/// Scrub known secret-like token prefixes from model_provider error strings.
-/// Provider API-key prefixes come from the same canonical table used for
-/// credential-family validation; non-provider prefixes cover Slack, GitHub,
-/// and Google/Gemini credentials. Complete query strings and fragments are
-/// removed from embedded HTTP(S) URLs because either suffix may carry
-/// credentials under provider-specific names.
-pub fn scrub_secret_patterns(input: &str) -> String {
-    const NON_PROVIDER_SECRET_PREFIXES: &[&str] = &[
-        "xoxb-",
-        "xoxp-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "github_pat_",
-        "AIza",
-    ];
-
-    let mut scrubbed = scrub_url_credentials(input);
-
-    for prefix in KEY_PREFIX_MODEL_PROVIDERS
-        .iter()
-        .map(|(prefix, _)| *prefix)
-        .chain(NON_PROVIDER_SECRET_PREFIXES.iter().copied())
-    {
-        let mut search_from = 0;
-        while let Some(rel) = scrubbed[search_from..].find(prefix) {
-            let start = search_from + rel;
-            let content_start = start + prefix.len();
-            let end = token_end(&scrubbed, content_start);
-
-            // Bare prefixes like "sk-" should not stop future scans.
-            if end == content_start {
-                search_from = content_start;
-                continue;
-            }
-
-            scrubbed.replace_range(start..end, "[REDACTED]");
-            search_from = start + "[REDACTED]".len();
-        }
-    }
-
-    scrubbed
-}
+pub use zeroclaw_infra::redact::scrub_secret_patterns;
 
 pub(crate) fn truncate_api_error(input: &str) -> String {
     if input.chars().count() <= MAX_API_ERROR_CHARS {
@@ -1128,7 +1051,8 @@ pub(crate) fn truncate_api_error(input: &str) -> String {
         end -= 1;
     }
 
-    format!("{}...", &input[..end])
+    // The loop above stops on a character boundary, so `get` always succeeds.
+    format!("{}...", input.get(..end).unwrap_or_default())
 }
 
 /// Sanitize API error text by scrubbing secrets and truncating length.
@@ -1145,33 +1069,29 @@ pub fn sanitize_api_error(input: &str) -> String {
 /// Only a bare `tool` / `tools` token matches.
 fn mentions_tools_token(message: &str) -> bool {
     let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    // Every word character is ASCII, so testing the neighbouring byte is
+    // exact: no byte of a multi-byte character is ASCII.
     let bytes = message.as_bytes();
-    let mut search_from = 0usize;
 
-    while let Some(found) = message[search_from..].find("tool") {
-        let start = search_from + found;
-        let mut end = start + "tool".len();
+    message.match_indices("tool").any(|(start, token)| {
+        let mut end = start + token.len();
         // Accept the plural form as part of the same token.
-        if message[end..].starts_with('s') {
+        if bytes.get(end) == Some(&b's') {
             end += 1;
         }
 
-        let preceded_by_word_char = message[..start]
-            .chars()
-            .next_back()
+        let preceded_by_word_char = start
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .map(|byte| *byte as char)
             .is_some_and(is_word_char);
         let followed_by_word_char = bytes
             .get(end)
             .map(|byte| *byte as char)
             .is_some_and(is_word_char);
 
-        if !preceded_by_word_char && !followed_by_word_char {
-            return true;
-        }
-        search_from = start + "tool".len();
-    }
-
-    false
+        !preceded_by_word_char && !followed_by_word_char
+    })
 }
 
 /// Split a provider error message into independent clauses at `;`, newlines,
@@ -1191,12 +1111,21 @@ fn error_message_clauses(message: &str) -> Vec<&str> {
             '.' => bytes.get(i + 1).is_none_or(u8::is_ascii_whitespace),
             _ => false,
         };
+        // `start` and `i` both come from `char_indices`, so `get` always
+        // succeeds. Were it ever to fail, no clause can satisfy a capability
+        // predicate, which is the safe answer.
         if is_boundary {
-            clauses.push(&message[start..i]);
+            let Some(clause) = message.get(start..i) else {
+                return Vec::new();
+            };
+            clauses.push(clause);
             start = i + c.len_utf8();
         }
     }
-    clauses.push(&message[start..]);
+    let Some(last) = message.get(start..) else {
+        return Vec::new();
+    };
+    clauses.push(last);
     clauses
 }
 
@@ -1384,21 +1313,7 @@ fn resolve_model_provider_credential(
         .map(ToString::to_string)
 }
 
-/// Single source of truth for `(key_prefix, canonical_model_provider_family)`
-/// pairs used by `check_api_key_prefix`. Order matters: longer prefixes
-/// must come before shorter ones that share a head (`sk-ant-` and `sk-or-`
-/// must precede `sk-`).
-const KEY_PREFIX_MODEL_PROVIDERS: &[(&str, &str)] = &[
-    ("sk-ant-", "anthropic"),
-    ("sk-or-", "openrouter"),
-    ("sk-", "openai"),
-    ("gsk_", "groq"),
-    ("pplx-", "perplexity"),
-    ("xai-", "xai"),
-    ("nvapi-", "nvidia"),
-    ("KEY-", "telnyx"),
-    ("zcr_", "zerorouter"),
-];
+use zeroclaw_infra::redact::KEY_PREFIX_MODEL_PROVIDERS;
 
 fn check_api_key_prefix(model_provider_name: &str, key: &str) -> Option<&'static str> {
     let likely_model_provider = KEY_PREFIX_MODEL_PROVIDERS
@@ -1574,12 +1489,10 @@ pub fn canonicalize_v2_model_provider_name(name: &str) -> &str {
 }
 
 fn split_v2_colon_url(name: &str) -> (&str, Option<&str>) {
-    if let Some(idx) = name.find(':') {
-        let (prefix, rest) = name.split_at(idx);
-        let url = &rest[1..];
-        if url.starts_with("http://") || url.starts_with("https://") {
-            return (prefix, Some(url));
-        }
+    if let Some((prefix, url)) = name.split_once(':')
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return (prefix, Some(url));
     }
     (name, None)
 }
@@ -1615,9 +1528,8 @@ fn create_model_provider_inner(
     api_url: Option<&str>,
     options: &ModelProviderRuntimeOptions,
 ) -> anyhow::Result<Box<dyn ModelProvider>> {
-    if let Some(idx) = raw_name.find(':') {
-        let prefix = &raw_name[..idx];
-        let url = raw_name[idx + 1..].trim();
+    if let Some((prefix, url)) = raw_name.split_once(':') {
+        let url = url.trim();
         if matches!(prefix, "custom" | "anthropic-custom")
             && (url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")))
         {
@@ -1645,9 +1557,10 @@ fn create_model_provider_inner(
     // construction here.
     if matches!(provider_kind, "openai-codex" | "openai_codex" | "codex") {
         return Ok(apply_factory_leaf_metadata(
-            Box::new(openai_codex::OpenAiCodexModelProvider::new(
-                alias, options, api_key,
-            )?),
+            Box::new(
+                openai_codex::OpenAiCodexModelProvider::new(alias, options, api_key)?
+                    .with_reasoning_surface(openai_reasoning::ReasoningSurface::Subscription),
+            ),
             options.vision,
         ));
     }
@@ -1664,7 +1577,11 @@ fn create_model_provider_inner(
             && !has_custom_url
             && let Some(likely_model_provider) = check_api_key_prefix(provider_kind, key_value)
         {
-            let visible = &key_value[..key_value.len().min(8)];
+            // A key is operator text and may hold multi-byte characters, so
+            // the eight-byte preview stops before one it would split.
+            let visible = key_value
+                .get(..key_value.floor_char_boundary(8))
+                .unwrap_or_default();
             anyhow::bail!(
                 "API key prefix mismatch: key \"{visible}...\" looks like a \
                      {likely_model_provider} key, but model_provider \"{provider_kind}\" is selected. \
@@ -2426,9 +2343,14 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("vercel", "Vercel AI Gateway", false),
             ("cloudflare", "Cloudflare AI", false),
             ("atlascloud", "Atlas Cloud", false),
+            ("standardcompute", "Standard Compute", false),
             ("cheaperinference", "Cheaper Inference", false),
-            ("trustedrouter", "TrustedRouter", false),
             ("bf16", "bf16.ai", false),
+            ("trustedrouter", "TrustedRouter", false),
+            ("lowrefusal", "LowRefusal", false),
+            ("obscurify", "Obscurify.ai", false),
+            ("inference_net", "Inference.net", false),
+            ("martllm", "MartLLM", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2455,6 +2377,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("kilocli", "KiloCLI", true),
             ("kilo", "Kilo", false),
             ("zerorouter", "ZeroRouter", false),
+            ("llmtr", "LLMTR", false),
             ("lmstudio", "LM Studio", true),
             ("llamacpp", "llama.cpp server", true),
             ("sglang", "SGLang", true),
@@ -2707,6 +2630,24 @@ mod tests {
     }
 
     #[test]
+    fn standardcompute_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let standardcompute = providers
+            .iter()
+            .find(|provider| provider.name == "standardcompute")
+            .expect("Standard Compute provider should be listed");
+        assert_eq!(standardcompute.display_name, "Standard Compute");
+        assert_eq!(
+            canonicalize_v2_model_provider_name("standardcompute"),
+            "standardcompute"
+        );
+        assert!(
+            create_model_provider("standardcompute", Some("provider-test-credential")).is_ok(),
+            "Standard Compute should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
     fn resolve_bf16_credential_stays_on_typed_alias_boundary() {
         let _env_lock = env_lock();
         let _guard = EnvGuard::set("BF16_API_KEY", Some("  bf16-env-key  "));
@@ -2736,6 +2677,160 @@ mod tests {
         assert!(
             create_model_provider("bf16", Some("sk-bf16-v1-test")).is_ok(),
             "bf16.ai should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn lowrefusal_native_provider_lists_models_and_uses_alias_credentials() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "lowrefusal/deepseek-v4.1-flash";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "lowrefusal" && provider.display_name == "LowRefusal"
+        }));
+        assert_eq!(
+            default_model_provider_url("lowrefusal"),
+            Some("https://lowrefusal.com/v1")
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base_url = format!("{}/v1", server.uri());
+        let public = create_model_provider_with_url("lowrefusal", None, Some(&base_url))
+            .expect("LowRefusal public model discovery must work without a key");
+        assert_eq!(public.list_models().await.unwrap(), vec![MODEL.to_owned()]);
+
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.lowrefusal.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.providers.models.lowrefusal["default"]
+                .base
+                .model
+                .as_deref(),
+            Some(MODEL)
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let configured = create_model_provider_from_ref_with_model(&config, "lowrefusal.default")
+            .expect("LowRefusal should construct from its typed alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
+        );
+    }
+
+    #[test]
+    fn obscurify_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let obscurify = providers
+            .iter()
+            .find(|provider| provider.name == "obscurify")
+            .expect("Obscurify.ai provider should be listed");
+        assert_eq!(obscurify.display_name, "Obscurify.ai");
+        assert_eq!(
+            canonicalize_v2_model_provider_name("obscurify"),
+            "obscurify"
+        );
+        assert!(
+            create_model_provider("obscurify", Some("provider-test-credential")).is_ok(),
+            "Obscurify.ai should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn inference_net_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let inference_net = providers
+            .iter()
+            .find(|provider| provider.name == "inference_net")
+            .expect("Inference.net provider should be listed");
+        assert_eq!(inference_net.display_name, "Inference.net");
+        assert_eq!(
+            canonicalize_v2_model_provider_name("inference_net"),
+            "inference_net"
+        );
+        assert!(
+            create_model_provider("inference_net", Some("provider-test-credential")).is_ok(),
+            "Inference.net should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn martllm_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let martllm = providers
+            .iter()
+            .find(|provider| provider.name == "martllm")
+            .expect("MartLLM provider should be listed");
+        assert_eq!(martllm.display_name, "MartLLM");
+        assert_eq!(canonicalize_v2_model_provider_name("martllm"), "martllm");
+        assert!(
+            create_model_provider("martllm", Some("provider-test-credential")).is_ok(),
+            "MartLLM should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn resolve_trustedrouter_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("TRUSTEDROUTER_API_KEY", Some("  trustedrouter-env-key  "));
+        assert!(resolve_model_provider_credential("trustedrouter", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("trustedrouter", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+    }
+
+    #[test]
+    fn trustedrouter_uses_canonical_provider_id_only() {
+        assert_eq!(
+            canonicalize_v2_model_provider_name("trustedrouter"),
+            "trustedrouter"
+        );
+        for alias in ["trusted-router", "trusted_router"] {
+            assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+        }
+    }
+
+    #[test]
+    fn trustedrouter_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let trustedrouter = providers
+            .iter()
+            .find(|provider| provider.name == "trustedrouter")
+            .expect("TrustedRouter provider should be listed");
+        assert_eq!(trustedrouter.display_name, "TrustedRouter");
+        assert!(
+            create_model_provider("trustedrouter", Some("provider-test-credential")).is_ok(),
+            "TrustedRouter should construct through the OpenAI-compatible family factory"
         );
     }
 
@@ -2777,39 +2872,44 @@ mod tests {
     }
 
     #[test]
-    fn resolve_trustedrouter_credential_stays_on_typed_alias_boundary() {
+    fn resolve_llmtr_credential_ignores_llmtr_api_key_env() {
         let _env_lock = env_lock();
-        let _guard = EnvGuard::set("TRUSTEDROUTER_API_KEY", Some("  trustedrouter-env-key  "));
-        assert!(resolve_model_provider_credential("trustedrouter", None).is_none());
+        let _guard = EnvGuard::set("LLMTR_API_KEY", Some("llmtr-env-key"));
+        assert!(resolve_model_provider_credential("llmtr", None).is_none());
         assert_eq!(
-            resolve_model_provider_credential("trustedrouter", Some("  explicit-key  ")).as_deref(),
+            resolve_model_provider_credential("llmtr", Some("  explicit-key  ")).as_deref(),
             Some("explicit-key")
         );
     }
 
     #[test]
-    fn trustedrouter_uses_canonical_provider_id_only() {
-        assert_eq!(
-            canonicalize_v2_model_provider_name("trustedrouter"),
-            "trustedrouter"
-        );
-        for alias in ["trusted-router", "trusted_router"] {
+    fn llmtr_uses_canonical_provider_id_only() {
+        assert_eq!(canonicalize_v2_model_provider_name("llmtr"), "llmtr");
+        for alias in ["llmtr-cloud", "llmtr_com", "LLMTR"] {
             assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+            assert!(
+                create_model_provider(alias, Some("provider-test-credential")).is_err(),
+                "{alias} must not select the llmtr family"
+            );
         }
     }
 
     #[test]
-    fn trustedrouter_provider_is_listed_and_constructible() {
+    fn llmtr_provider_is_listed_and_constructible() {
         let providers = list_model_providers();
-        let trustedrouter = providers
+        let llmtr = providers
             .iter()
-            .find(|provider| provider.name == "trustedrouter")
-            .expect("TrustedRouter provider should be listed");
-        assert_eq!(trustedrouter.display_name, "TrustedRouter");
-        assert!(
-            create_model_provider("trustedrouter", Some("provider-test-credential")).is_ok(),
-            "TrustedRouter should construct through the OpenAI-compatible family factory"
+            .find(|provider| provider.name == "llmtr")
+            .expect("LLMTR provider should be listed");
+        assert_eq!(llmtr.display_name, "LLMTR");
+        assert!(!llmtr.local);
+        let provider = create_model_provider("llmtr", Some("provider-test-credential"))
+            .expect("LLMTR should construct through the OpenAI-compatible family factory");
+        assert_eq!(
+            provider.default_base_url(),
+            Some(zeroclaw_config::schema::LLMTR_DEFAULT_URL)
         );
+        assert_eq!(provider.default_wire_api(), "chat_completions");
     }
 
     #[test]
@@ -3356,6 +3456,67 @@ mod tests {
     }
 
     #[test]
+    fn sampling_params_config_fields_map_into_runtime_options() {
+        use zeroclaw_config::schema::{Config, ModelProviderConfig};
+        let entry = ModelProviderConfig {
+            top_p: Some(0.9),
+            top_k: Some(40),
+            min_p: Some(0.05),
+            ..Default::default()
+        };
+        let opts = model_provider_runtime_options_from_model_provider_entry(
+            &Config::default(),
+            Some(&entry),
+        );
+        assert_eq!(opts.top_p, Some(0.9));
+        assert_eq!(opts.top_k, Some(40));
+        assert_eq!(opts.min_p, Some(0.05));
+
+        let defaults =
+            model_provider_runtime_options_from_model_provider_entry(&Config::default(), None);
+        assert_eq!(defaults.top_p, None);
+        assert_eq!(defaults.top_k, None);
+        assert_eq!(defaults.min_p, None);
+    }
+
+    #[test]
+    fn bare_family_provider_ref_does_not_inherit_sampling_params() {
+        use zeroclaw_config::schema::{Config, CustomModelProviderConfig, ModelProviderConfig};
+        let mut config = Config::default();
+        let fallback = model_provider_runtime_options_from_model_provider_entry(
+            &config,
+            Some(&ModelProviderConfig {
+                top_p: Some(0.9),
+                top_k: Some(40),
+                min_p: Some(0.05),
+                ..Default::default()
+            }),
+        );
+
+        let bare = options_for_provider_ref(&config, "openai", &fallback);
+        assert_eq!(bare.top_p, None);
+        assert_eq!(bare.top_k, None);
+        assert_eq!(bare.min_p, None);
+
+        config.providers.models.custom.insert(
+            "local".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("http://127.0.0.1:8080/v1".into()),
+                    top_p: Some(0.85),
+                    top_k: Some(0),
+                    min_p: Some(0.1),
+                    ..Default::default()
+                },
+            },
+        );
+        let dotted = options_for_provider_ref(&config, "custom.local", &fallback);
+        assert_eq!(dotted.top_p, Some(0.85));
+        assert_eq!(dotted.top_k, Some(0));
+        assert_eq!(dotted.min_p, Some(0.1));
+    }
+
+    #[test]
     fn openai_responses_alias_honors_configured_vision_capability() {
         use zeroclaw_config::schema::{
             Config, ModelProviderConfig, OpenAIModelProviderConfig, WireApi,
@@ -3741,6 +3902,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -3830,6 +3992,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -3867,6 +4030,7 @@ mod tests {
         let bare_request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -4204,12 +4368,12 @@ mod tests {
             Some("https://api.inference.crusoecloud.com/v1")
         );
         assert_eq!(
-            default_model_provider_url("cheaperinference"),
-            Some("https://api.cheaperinference.com/v1")
-        );
-        assert_eq!(
             default_model_provider_url("trustedrouter"),
             Some("https://api.trustedrouter.com/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("cheaperinference"),
+            Some("https://api.cheaperinference.com/v1")
         );
         assert_eq!(
             default_model_provider_url("bf16"),
@@ -4364,6 +4528,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test-model",
@@ -5155,6 +5320,19 @@ mod tests {
         // Keys without a recognisable prefix should never flag a mismatch.
         assert_eq!(check_api_key_prefix("openai", "my-custom-key-123"), None);
         assert_eq!(check_api_key_prefix("anthropic", "some-random-key"), None);
+    }
+
+    #[test]
+    fn api_key_prefix_mismatch_error_does_not_split_a_multibyte_key() {
+        // `sk-ant-` is seven bytes, so an eight-byte cut lands inside the `é`.
+        let Err(error) = create_model_provider("openai", Some("sk-ant-é-not-a-real-key")) else {
+            panic!("an Anthropic-shaped key for OpenAI must be refused");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("API key prefix mismatch: key \"sk-ant-...\""),
+            "{message}"
+        );
     }
 
     #[test]
