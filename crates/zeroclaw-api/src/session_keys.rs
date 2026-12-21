@@ -11,7 +11,8 @@
 /// Maximum number of Unicode scalar values in a session display name.
 pub const MAX_SESSION_NAME_CHARS: usize = 200;
 
-/// Replace every character outside `[A-Za-z0-9_-]` with `_`. Idempotent.
+/// Preserve Unicode alphanumeric characters, `_`, and `-`. Replace every other
+/// character with `_`. Applying the sanitizer twice gives the same result.
 ///
 /// Callers building session keys must pre-apply this so the runtime HashMap
 /// key, the on-disk JSONL filename, and the `session_id` column in memory
