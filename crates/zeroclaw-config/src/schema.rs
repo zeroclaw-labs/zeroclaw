@@ -19808,6 +19808,12 @@ pub struct ZulipConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub dm_enabled: Option<bool>,
+    /// Topic name prefixes (e.g. `"agent:"`) whose topics belong to the agent:
+    /// there every message counts as addressed to the bot, without a mention.
+    /// Case-insensitive; the ✔ mark Zulip adds to resolved topics is ignored.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub agent_topic_prefixes: Vec<String>,
     /// Per-channel proxy URL; overrides the global `[proxy]` setting.
     #[secret]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
@@ -19841,6 +19847,7 @@ impl Default for ZulipConfig {
             stream_ids: Vec::new(),
             mention_only: None,
             dm_enabled: None,
+            agent_topic_prefixes: Vec::new(),
             proxy_url: None,
             excluded_tools: Vec::new(),
             reply_min_interval_secs: 0,
