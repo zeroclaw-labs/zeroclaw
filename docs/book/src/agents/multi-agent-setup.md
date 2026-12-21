@@ -83,6 +83,17 @@ factory construction.
 
 The bound agent always sees its own rows; the allowlist is purely additive. There is no way to *hide* an agent's own rows from itself.
 
+## Turn off automatic memory recall
+
+By default every turn of an agent carries a `[Memory context]` block of recalled memories. To turn that block off for one agent, set `auto_recall` in its memory table:
+
+```toml
+[agents.researcher.memory]
+auto_recall = false   # default: true
+```
+
+The agent then consults memory only when it calls the memory tools (`memory_recall`, `memory_store`, ...). Autosave and the workspace `MEMORY.md` in the system prompt are not affected, and other agents keep their own setting. `memory_recall_limit = 0` cannot express this: it means unlimited, not none.
+
 ## Peer group on a shared channel
 
 Two agents become "peers" (each can address the other on a channel) only when **both** appear in the same peer group. See [Peer Groups](../channels/peer-groups.md).

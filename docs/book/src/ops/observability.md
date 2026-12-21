@@ -20,7 +20,13 @@ trims, and the dashboard's Logs page works without further configuration.
 
 `log_persistence = "none"` disables persistence entirely but does not gate the broadcast stream used by dashboard SSE or native OTLP export. The optional typed `Observer` bridge is also independent of persistence, but it receives canonical log events only when explicitly bound; the current production bootstrap does not install that binding.
 
-Persistence is not a transactional audit guarantee. The Observer bridge, native OTLP queue, and broadcast delivery happen before the event is offered to a bounded background-writer queue. A full queue makes the caller wait for the writer rather than lose the event. An event can still miss JSONL when the writer is stalled for 10 seconds or more, when its write fails, or when the process dies with events queued; the first two are counted and [recorded in the log](#events-that-were-not-written). Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
+Persistence is not a transactional audit guarantee. Ordinary and metadata-only events go to the Observer bridge, native OTLP queue and live stream before the persistence queue. For captured tool I/O the writer first offers persistence and pins the destinations under the reload guard, then invokes the other sinks. A full queue makes the caller wait for the writer rather than lose the event. An event can still miss JSONL when the writer is stalled for 10 seconds or more, when its write fails, or when the process dies with events queued; the first two are counted and [recorded in the log](#events-that-were-not-written). Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
+
+### Tool executor events
+
+For every tool, `log_tool_io = "off"` or a match in `log_tool_io_denylist` omits `input`, `output` and `error` from the shared executor's structured events. The tool name and call ID remain. In the default `redacted` mode, each credential-scrubbed field over `log_tool_io_truncate_bytes` (40,960 bytes by default) becomes a string excerpt with `<field>_truncated` and `<field>_original_bytes` attributes. Smaller fields keep their JSON types. `full` still scrubs credentials but does not truncate. A writer replacement between capture and admission, including while waiting for queue space, drops the prepared fields, even if the new policy is identical. This setting does not filter messages independently emitted by tool implementations or configure the separate `otel_tool_io` span attributes.
+
+The optional Observer bridge projects these log records **after** the capture policy is applied. The executor also calls `Observer::record_event` directly: its `ToolCallStart` and `ToolCall` callbacks can still carry arguments even with `log_tool_io = "off"`. Do not rely on the log setting to suppress arguments at a direct Observer.
 
 ### Archive rotation (`log_persistence = "rotating"`)
 
@@ -249,6 +255,30 @@ dropping the event. Workers are per-process singletons;
 disabling and re-enabling persistence via `init_from_config` drops the
 old worker (channel close triggers its final sync and thread exit) and
 spawns a fresh one.
+
+The worker is a detached thread, so events still in its queue when the
+process ends would never be written. A process that exits normally
+therefore first gives the worker up to 5 seconds to write what is
+queued. If that time runs out, or a write has failed, it prints a
+warning on stderr with the cause and exits anyway. The wait covers the
+events that had reached the queue before it began. A command that
+reports its errors as JSON on stderr leaves the warning out, to keep
+that output one JSON document. A process that is killed loses what was
+queued.
+
+A daemon's exit also syncs the active file, within the same 5 seconds,
+so that its last events survive the machine going down. Other commands
+do not sync: what they wrote outlives the process, and a sync on every
+exit would cost each command a disk flush. A segment that rotation
+moved aside since its last sync is not covered by that sync. A daemon
+or standalone gateway that restarts itself after an upgrade first
+writes its backlog, as far as 5 more seconds allow, and then starts its
+successor.
+
+The 5 seconds come out of the time a supervisor allows a stopping
+daemon: 10 seconds under the launchd service wrapper, 600 under the
+generated systemd and OpenRC units, 15 under the Nix module. A daemon
+whose own teardown uses up that time is killed before the wait ends.
 
 Line shape mirrors `zeroclaw_log::event::LogEvent`. Top-level keys:
 

@@ -51,6 +51,9 @@ pub const DEAD_DELEGATE_GRANTS: &str = "dead_delegate_grants";
 /// stays inbound-only even though the operator configured sending.
 pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configured";
 
+/// Stable code for configured knowledge bundles with no runtime consumer.
+pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
+
 /// One non-fatal validation issue surfaced after a successful save.
 ///
 /// Stable codes (extend as new warnings are added):
@@ -69,6 +72,9 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 /// - `cron_job_contested_claim`: a cron job id is listed in the `cron_jobs` of
 ///   more than one enabled agent; without a stored owner the job is refused
 ///   rather than run under an arbitrary claimant.
+/// - `cron_delivery_unfurl_ignored`: a declared cron job sets
+///   `delivery.unfurl_links` or `delivery.unfurl_media` for a channel other
+///   than Slack. Only Slack reads them, so they have no effect there.
 /// - `whatsapp_chat_policy_inert`: a WhatsApp Web `self_chat_mode` is set but
 ///   the transport only consults it under `mode = "personal"`, so it currently
 ///   has no effect. `dm_policy` and `group_policy` apply under both modes and
@@ -107,6 +113,9 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 /// - `context_compression_invalid_threshold`: `context_compression.enabled`
 ///   is set but `threshold_ratio` is outside `(0, 1]`, so summary compaction
 ///   never runs.
+/// - `knowledge_bundles_unsupported`: one warning per named knowledge bundle
+///   and per agent with a non-empty `knowledge_bundles` list. The runtime
+///   ignores knowledge bundles, so their configured sources have no effect.
 /// - `proxy_conflicts_with_dns_pinned_tools`: the configured proxy scope
 ///   selects `http_request` and/or `web_fetch`, whose validated DNS answers
 ///   require direct transport and therefore make the selected tool fail.
@@ -117,6 +126,10 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 ///   that trace has no sink under `observability.log_persistence = "none"`;
 ///   this warning is the channel that survives, since `zeroclaw doctor` and the
 ///   config API read the structured list rather than the log.
+/// - `matrix_auth_missing`: `channels.matrix.<alias>.enabled` is set without
+///   `access_token` or `user_id` + `password`. A saved Matrix session can
+///   still restore the login, so this is a warning rather than a validation
+///   error; Quickstart refuses to stage an alias with no auth mode at all.
 /// - `tool_compiled_out`: a `[<tool>]` section is enabled, but this build was
 ///   compiled without the tool's `tool-*` feature, so the section has no
 ///   effect and its settings are not validated.

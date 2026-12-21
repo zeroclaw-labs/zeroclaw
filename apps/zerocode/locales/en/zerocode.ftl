@@ -23,7 +23,6 @@ zc-sidebar-title = Agents
 zc-dock-header = Dock { $side }
 zc-dock-side-left = left
 zc-dock-side-right = right
-zc-dock-switch-side = [↔]
 zc-dock-setting-sessions = Sessions visibility
 zc-dock-setting-side = Dock side
 zc-dock-setting-width = Dock width
@@ -147,6 +146,10 @@ zc-zerocode-agent-theme-cleared = Override cleared for { $agent }
 zc-input-no-pending-attachments = No pending attachments.
 zc-input-no-clipboard-image = Clipboard is empty.
 zc-input-placeholder-chat = Type to chat
+
+# ── Empty conversation ────────────────────────────────────────────
+zc-chat-transcript-empty = Nothing here yet
+zc-chat-transcript-empty-hint = Your first message starts the transcript.
 
 zc-input-help-completions-navigate = Navigate completions
 zc-input-help-completions-accept = Accept
@@ -377,6 +380,11 @@ zc-dashboard-actions = Actions
 zc-dashboard-cron-action-hint = { $run } run now · { $refresh } refresh
 zc-dashboard-loading-runs = Loading runs…
 zc-dashboard-runs-error = Failed to load runs
+zc-dashboard-session-kill-running = Ending session: { $id }
+zc-dashboard-session-kill-already-running = Session termination is already in progress: { $id }
+zc-dashboard-session-kill-succeeded = Session ended: { $id }
+zc-dashboard-session-kill-not-live = Session was already closed or replaced: { $id }
+zc-dashboard-session-kill-failed = Failed to end session: { $error }
 zc-dashboard-no-runs = No runs recorded yet
 zc-dashboard-run-succeeded = Run succeeded
 zc-dashboard-run-failed = Run failed
@@ -409,9 +417,9 @@ zc-quickstart-new-provider-heading = Create new provider
 zc-quickstart-provider-alias-exists = Alias `{ $alias }` already exists. Pick another alias or use the existing provider.
 
 zc-quickstart-risk-locked-down = Locked Down
-zc-quickstart-risk-locked-down-desc = Tight defaults. Workspace-only fs, approval on med/high risk.
+zc-quickstart-risk-locked-down-desc = Tight defaults. Workspace-only files; medium risk needs approval, high-risk commands stay blocked even when allowlisted.
 zc-quickstart-risk-balanced = Balanced
-zc-quickstart-risk-balanced-desc = Day-to-day defaults. Approval on risky ops. Recommended.
+zc-quickstart-risk-balanced-desc = Day-to-day defaults. Workspace-scoped and sandboxed; high-risk commands stay blocked even when allowlisted. Recommended.
 zc-quickstart-risk-yolo = YOLO
 zc-quickstart-risk-yolo-desc = Full autonomy. No approval gates. Use on disposable machines only.
 
@@ -525,6 +533,9 @@ zc-chat-elicitation-expired = The agent stopped waiting for an answer to its que
 zc-chat-elicitation-outcome-note = { $outcome } (Question: { $question })
 zc-chat-session-restarted = New session started.
 zc-chat-session-cap = Session limit for this pane reached ({ $max }). Close a session from the sidebar first.
+zc-config-sessions-limit-range = max_tracked_per_pane must be between { $min } and { $max }
+zc-config-sessions-malformed = [sessions] in { $path } is malformed
+zc-config-sessions-invalid = [sessions] is invalid
 zc-chat-load-session-not-found = No saved session matches "{ $query }".
 zc-chat-load-session-list-error = Failed to list saved sessions: { $error }
 zc-chat-load-session-already-active = That session is already open in this pane.
@@ -629,8 +640,7 @@ zc-chat-approval-action-allow = Allow
 zc-chat-approval-action-always = Always
 zc-chat-approval-action-reject = Reject
 zc-chat-approval-action-edit = Edit
-
-
+zc-chat-approval-scroll-hint = scroll
 zc-chat-clipboard-you = You: { $text }
 zc-chat-clipboard-agent = Agent: { $text }
 zc-chat-copied-clipboard = Copied to clipboard
@@ -887,7 +897,7 @@ zc-config-section-model-routes-help = Named model routing hints (for example, re
 zc-config-section-embedding-routes-help = Named embedding routing hints. Each route maps a hint to an embedding-capable provider and model.
 zc-config-section-risk-profiles-help = Named risk profiles that bind allowlists, denylists, and approval thresholds.
 zc-config-section-runtime-profiles-help = Named runtime tuning profiles for token limits, retry policy, and timeouts.
-zc-config-section-storage-help = Configure storage backends such as SQLite, Postgres, Qdrant, Markdown, or Lucid.
+zc-config-section-storage-help = Configure storage backends such as SQLite, Postgres, Qdrant, or Markdown.
 zc-config-section-memory-help = Persistent memory backend. SQLite is the default; choose `none` to disable long-term recall.
 zc-config-section-skills-help = Configure where skill files live and how the skills loader handles community repositories.
 zc-config-section-skill-bundles-help = Named bundles of skill files that agents can load at startup.

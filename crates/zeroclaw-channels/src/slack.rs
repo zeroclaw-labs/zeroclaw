@@ -236,6 +236,11 @@ pub struct SlackChannel {
     stream_drafts: bool,
     /// Minimum interval (ms) between draft edits to stay within Slack rate limits.
     draft_update_interval_ms: u64,
+    /// Resolves the current canonical `stream_reasoning` value on demand. This
+    /// is a resolver, not a cached copy, so config reload remains the source of
+    /// truth (see AGENTS.md "Single Source Of Truth").
+    stream_reasoning_resolver:
+        Arc<dyn Fn() -> zeroclaw_config::schema::StreamReasoningMode + Send + Sync>,
     /// Per-turn rate-limit tracker for draft edits.
     last_draft_edit: Mutex<HashMap<String, Instant>>,
     /// Maps lazy placeholder IDs to real Slack message timestamps.
@@ -374,19 +379,17 @@ fn parse_outbound_attachment_markers(
 ) -> (String, Vec<SlackOutboundAttachmentMarker>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_start) = message[cursor..].find('[') {
-        let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
 
-        let Some(rel_end) = message[start..].find(']') else {
-            cleaned.push_str(&message[start..]);
-            cursor = message.len();
+        let Some((marker_text, after_close)) = after_open.split_once(']') else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = start + rel_end;
-        let marker_text = &message[start + 1..end];
 
         let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
             let kind = SlackOutboundAttachmentKind::from_marker(kind.trim())?;
@@ -403,15 +406,14 @@ fn parse_outbound_attachment_markers(
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[start..=end]);
+            cleaned.push('[');
+            cleaned.push_str(marker_text);
+            cleaned.push(']');
         }
 
-        cursor = end + 1;
+        rest = after_close;
     }
-
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -420,10 +422,12 @@ fn extract_slack_ts(message_id: &str) -> &str {
     message_id
         .strip_prefix("slack_")
         .and_then(|rest| {
-            rest.find('.').map(|dot_pos| {
-                let underscore = rest[..dot_pos].rfind('_').unwrap_or(0);
-                &rest[underscore + 1..]
-            })
+            let (before_dot, _) = rest.split_once('.')?;
+            // With no `_` before the dot one byte is skipped. The reaction
+            // tool passes model-written ids, so that byte can be part of a
+            // character; such an id is passed through unparsed.
+            let skip = before_dot.rfind('_').map_or(1, |underscore| underscore + 1);
+            rest.get(skip..)
         })
         .unwrap_or(message_id)
 }
@@ -434,6 +438,7 @@ fn extract_slack_ts(message_id: &str) -> &str {
 fn unicode_emoji_to_slack_name(emoji: &str) -> &str {
     match emoji {
         "\u{1F440}" => "eyes",                        // 👀
+        "\u{23F3}" => "hourglass_flowing_sand",       // ⏳
         "\u{2705}" => "white_check_mark",             // ✅
         "\u{26A0}\u{FE0F}" | "\u{26A0}" => "warning", // ⚠️
         "\u{274C}" => "x",                            // ❌
@@ -449,6 +454,71 @@ fn unicode_emoji_to_slack_name(emoji: &str) -> &str {
 /// Default minimum interval between Slack draft edits.
 /// Slack's `chat.update` is rate-limited to ~1 req/sec per channel.
 const SLACK_DRAFT_UPDATE_INTERVAL_MS: u64 = 1200;
+
+/// mrkdwn quote prefix for one line of reasoning in a streaming draft.
+const SLACK_REASONING_QUOTE_PREFIX: &str = "> ";
+
+/// Character cap for the reasoning shown in a Slack streaming draft. Bounds
+/// the quote block so the in-progress answer always keeps room in the message:
+/// `update_draft` keeps only the first [`SLACK_MESSAGE_MAX_CHARS`] bytes, so an
+/// unbounded reasoning trace (including reasoning accumulated across tool
+/// rounds) could otherwise push the answer out of the draft entirely.
+const SLACK_REASONING_DRAFT_MAX_CHARS: usize = 1_000;
+
+/// Render the model's reasoning as a mrkdwn quote above the in-progress answer
+/// for a streaming draft edit. Blank reasoning lines are dropped so the quote
+/// block stays contiguous. The reasoning is capped separately from the answer
+/// so a long trace can never crowd the answer out of the message; the combined
+/// string is then truncated by `update_draft`.
+fn slack_reasoning_draft_text(reasoning: &str, answer: &str) -> String {
+    let reasoning =
+        crate::util::truncate_with_ellipsis(reasoning.trim_end(), SLACK_REASONING_DRAFT_MAX_CHARS);
+    let mut out = String::new();
+    for line in reasoning.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        out.push_str(SLACK_REASONING_QUOTE_PREFIX);
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(answer);
+    out
+}
+
+/// Render the draft's reasoning slot under the mode resolved for this edit.
+///
+/// `full` keeps the quoted raw reasoning. `status` publishes only the liveness
+/// thinking line: the runtime's own tick when the turn already runs in status
+/// mode, otherwise the canonical first-round line. The latter matters for a
+/// live switch from `full` to `status` mid-turn — the runtime keeps emitting raw
+/// reasoning deltas for the rest of the turn, so the renderer is the boundary
+/// that must stop disclosing it.
+fn slack_reasoning_draft_text_for_mode(
+    mode: zeroclaw_config::schema::StreamReasoningMode,
+    reasoning: &str,
+    answer: &str,
+) -> String {
+    use zeroclaw_config::schema::StreamReasoningMode;
+    match mode {
+        StreamReasoningMode::Full => slack_reasoning_draft_text(reasoning, answer),
+        StreamReasoningMode::Status => {
+            // The tick carries its trailing newline; the predicate requires it.
+            let line = if zeroclaw_runtime::agent::loop_::is_thinking_status_text(reasoning) {
+                reasoning.trim_end().to_string()
+            } else {
+                zeroclaw_runtime::agent::loop_::thinking_status_text(0)
+                    .trim_end()
+                    .to_string()
+            };
+            format!("{line}\n\n{answer}")
+        }
+        StreamReasoningMode::Off => answer.to_string(),
+    }
+}
 
 /// Maximum text length for a single Slack message (approx 40k chars).
 const SLACK_MESSAGE_MAX_CHARS: usize = 40_000;
@@ -524,6 +594,9 @@ impl SlackChannel {
             transcription_manager: None,
             stream_drafts: false,
             draft_update_interval_ms: SLACK_DRAFT_UPDATE_INTERVAL_MS,
+            stream_reasoning_resolver: Arc::new(|| {
+                zeroclaw_config::schema::StreamReasoningMode::Off
+            }),
             last_draft_edit: Mutex::new(HashMap::new()),
             lazy_draft_ts: tokio::sync::Mutex::new(HashMap::new()),
             cancel_reaction: None,
@@ -679,6 +752,27 @@ impl SlackChannel {
         self
     }
 
+    /// Supply the resolver for the streaming draft's reasoning visibility.
+    ///
+    /// The orchestrator resolves `[channels.slack.<alias>].stream_reasoning`
+    /// from the canonical live config per edit, so a published change reaches
+    /// the draft without a channel rebuild. `Off` (the default) leaves the
+    /// draft unchanged, `Status` shows a liveness-only thinking line and `Full`
+    /// renders the raw reasoning text as a quoted block above the in-progress
+    /// answer; the setting is only effective while `stream_drafts = true`.
+    pub fn with_stream_reasoning_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> zeroclaw_config::schema::StreamReasoningMode + Send + Sync>,
+    ) -> Self {
+        self.stream_reasoning_resolver = resolver;
+        self
+    }
+
+    /// Reasoning visibility for the streaming draft, resolved live.
+    fn stream_reasoning(&self) -> zeroclaw_config::schema::StreamReasoningMode {
+        (self.stream_reasoning_resolver)()
+    }
+
     /// Set the emoji reaction name that cancels an in-flight request.
     pub fn with_cancel_reaction(mut self, reaction: Option<String>) -> Self {
         self.cancel_reaction = reaction;
@@ -694,7 +788,7 @@ impl SlackChannel {
 
         let resp = self
             .http_client()
-            .post("https://slack.com/api/chat.delete")
+            .post(self.slack_api_url("chat.delete"))
             .bearer_auth(&self.bot_token)
             .json(&body)
             .send()
@@ -1104,7 +1198,12 @@ impl SlackChannel {
                 workspace.display()
             )
         })?;
-        let canonical_path = tokio::fs::canonicalize(path)
+        let (candidate, _) =
+            crate::util::check_workspace_attachment_path(path, workspace, &canonical_workspace)
+                .with_context(|| {
+                    format!("Slack outbound attachment path escapes workspace: {target}")
+                })?;
+        let canonical_path = tokio::fs::canonicalize(&candidate)
             .await
             .with_context(|| format!("Slack outbound attachment path not found: {target}"))?;
 
@@ -5236,6 +5335,26 @@ impl SlackChannel {
     }
 }
 
+/// Set `chat.postMessage`'s `unfurl_links` and `unfurl_media` from the
+/// message's choice, leaving out each one that is unset so Slack's own
+/// default applies.
+fn apply_unfurl(body: &mut serde_json::Value, unfurl: zeroclaw_api::channel::LinkUnfurl) {
+    if let Some(links) = unfurl.links {
+        body["unfurl_links"] = serde_json::Value::Bool(links);
+    }
+    if let Some(media) = unfurl.media {
+        body["unfurl_media"] = serde_json::Value::Bool(media);
+    }
+}
+
+// Slack decodes these entities for display without interpreting their contents
+// as mention/link control syntax. Encode ampersands first to preserve literals.
+fn escape_strict_approval_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// `chat.postMessage` body for a Socket Mode approval card.
 ///
 /// Split out from the send so the rendered card can be asserted directly.
@@ -5243,21 +5362,48 @@ impl SlackChannel {
 /// [`crate::util::build_yesno_approval_prompt`], so the position line has to be
 /// threaded into both surfaces the operator can read: the `text` notification
 /// fallback and the `mrkdwn` section.
+/// Strict session confirmations instead use literal plain text on both surfaces.
 fn build_socket_mode_approval_body(
     recipient: &str,
     token: &str,
     tool_name: &str,
     arguments_summary: &str,
     position: Option<(u32, u32)>,
+    strict_session_prompt_approval: bool,
 ) -> serde_json::Value {
     let heading = i18n::get_required_cli_string("channel-approval-heading-shout");
     let tool_label = i18n::get_required_cli_string("channel-approval-tool-label");
     let args_label = i18n::get_required_cli_string("channel-approval-args-label");
     let btn_approve = i18n::get_required_cli_string("channel-approval-btn-approve");
     let btn_deny = i18n::get_required_cli_string("channel-approval-btn-deny");
-    let btn_always = i18n::get_required_cli_string("channel-approval-btn-always");
+    let mut elements = vec![
+        serde_json::json!({ "type": "button", "text": { "type": "plain_text", "text": btn_approve }, "action_id": format!("approval_{token}_approve"), "style": "primary" }),
+        serde_json::json!({ "type": "button", "text": { "type": "plain_text", "text": btn_deny }, "action_id": format!("approval_{token}_deny"), "style": "danger" }),
+    ];
+    if !strict_session_prompt_approval {
+        let btn_always = i18n::get_required_cli_string("channel-approval-btn-always");
+        elements.push(serde_json::json!({ "type": "button", "text": { "type": "plain_text", "text": btn_always }, "action_id": format!("approval_{token}_always") }));
+    }
     // Two pending cards from one turn are otherwise identical until tapped.
     let position_line = crate::util::approval_position_line(position);
+    if strict_session_prompt_approval {
+        let text = escape_strict_approval_text(&format!(
+            "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"
+        ));
+        return serde_json::json!({
+            "channel": recipient,
+            "text": text,
+            "mrkdwn": false,
+            "parse": "none",
+            "link_names": false,
+            "unfurl_links": false,
+            "unfurl_media": false,
+            "blocks": [{
+                "type": "section",
+                "text": {"type": "plain_text", "text": text, "emoji": false}
+            }, {"type": "actions", "elements": elements}]
+        });
+    }
     serde_json::json!({
         "channel": recipient,
         "text": format!("{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"),
@@ -5269,11 +5415,7 @@ fn build_socket_mode_approval_body(
             }
         }, {
             "type": "actions",
-            "elements": [
-                { "type": "button", "text": { "type": "plain_text", "text": btn_approve }, "action_id": format!("approval_{token}_approve"), "style": "primary" },
-                { "type": "button", "text": { "type": "plain_text", "text": btn_deny }, "action_id": format!("approval_{token}_deny"), "style": "danger" },
-                { "type": "button", "text": { "type": "plain_text", "text": btn_always }, "action_id": format!("approval_{token}_always") },
-            ]
+            "elements": elements
         }]
     })
 }
@@ -5308,12 +5450,7 @@ fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Ve
                 let avail = remaining.floor_char_boundary(
                     max_chars.saturating_sub(SLACK_TRUNCATION_INDICATOR.len()),
                 );
-                let break_at = remaining[..avail]
-                    .rfind('\n')
-                    .map(|i| i + 1)
-                    .or_else(|| remaining[..avail].rfind(' ').map(|i| i + 1))
-                    .unwrap_or(avail);
-                let mut chunk = remaining[..break_at].to_string();
+                let mut chunk = slack_chunk_head(remaining, avail).0.to_string();
                 chunk.push_str(SLACK_TRUNCATION_INDICATOR);
                 chunks.push(chunk);
             }
@@ -5322,17 +5459,25 @@ fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Ve
 
         // Normal chunk: find a good break point.
         let limit = remaining.floor_char_boundary(max_chars);
-        let break_at = remaining[..limit]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .or_else(|| remaining[..limit].rfind(' ').map(|i| i + 1))
-            .unwrap_or(limit);
-
-        chunks.push(remaining[..break_at].to_string());
-        remaining = &remaining[break_at..];
+        let (chunk, rest) = slack_chunk_head(remaining, limit);
+        chunks.push(chunk.to_string());
+        remaining = rest;
     }
 
     chunks
+}
+
+/// Split `text` after the last newline (else space) within its first `limit`
+/// bytes, or at `limit` when there is neither. `limit` must come from
+/// `floor_char_boundary`; were it not, the whole text would be the head.
+fn slack_chunk_head(text: &str, limit: usize) -> (&str, &str) {
+    let window = text.get(..limit).unwrap_or(text);
+    let break_at = window
+        .rfind('\n')
+        .map(|i| i + 1)
+        .or_else(|| window.rfind(' ').map(|i| i + 1))
+        .unwrap_or(limit);
+    text.split_at_checked(break_at).unwrap_or((text, ""))
 }
 
 impl ::zeroclaw_api::attribution::Attributable for SlackChannel {
@@ -5374,7 +5519,7 @@ impl Channel for SlackChannel {
         let mut outbound_attachments = message.attachments.clone();
 
         // Detect Block Kit payloads produced by the `/config` command.
-        let body = if let Some(blocks_json) =
+        let mut body = if let Some(blocks_json) =
             message.content.strip_prefix(crate::util::BLOCK_KIT_PREFIX)
         {
             let blocks: serde_json::Value = serde_json::from_str(blocks_json)
@@ -5451,6 +5596,7 @@ impl Channel for SlackChannel {
             }
             body
         };
+        apply_unfurl(&mut body, message.unfurl);
 
         let resp = self
             .http_client()
@@ -5564,12 +5710,10 @@ impl Channel for SlackChannel {
         // Fire-and-forget: spawn the HTTP call so we don't block the
         // draft updater task (which would back-pressure the tool loop).
         let display_text = if text.len() > SLACK_MESSAGE_MAX_CHARS {
-            text[..text
-                .char_indices()
+            text.char_indices()
                 .take_while(|(idx, _)| *idx < SLACK_MESSAGE_MAX_CHARS)
-                .last()
-                .map_or(0, |(idx, ch)| idx + ch.len_utf8())]
-                .to_string()
+                .map(|(_, ch)| ch)
+                .collect::<String>()
         } else {
             text.to_string()
         };
@@ -5640,6 +5784,31 @@ impl Channel for SlackChannel {
         Ok(())
     }
 
+    /// Edit the streaming draft with the in-progress answer plus the model's
+    /// reasoning as a mrkdwn quote above it.
+    ///
+    /// Reasoning is draft-only chrome: `finalize_draft` rewrites the message
+    /// with the final answer, so it never reaches the delivered reply. The edit
+    /// reuses `update_draft`, so it shares the same rate limit, lazy-draft
+    /// materialization and truncation.
+    async fn update_draft_with_reasoning(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        answer: &str,
+        reasoning: &str,
+    ) -> anyhow::Result<()> {
+        let mode = self.stream_reasoning();
+        if !self.stream_drafts
+            || mode == zeroclaw_config::schema::StreamReasoningMode::Off
+            || reasoning.trim().is_empty()
+        {
+            return self.update_draft(recipient, message_id, answer).await;
+        }
+        let text = slack_reasoning_draft_text_for_mode(mode, reasoning, answer);
+        self.update_draft(recipient, message_id, &text).await
+    }
+
     async fn update_draft_progress(
         &self,
         recipient: &str,
@@ -5708,11 +5877,10 @@ impl Channel for SlackChannel {
         let draft_thread_ts = draft_turn.and_then(|turn| turn.thread_ts);
 
         let real_ts = self.resolve_draft_ts(message_id).await;
-        // Clean up lazy mapping
-        self.lazy_draft_ts.lock().await.remove(message_id);
 
         let Some(real_ts) = real_ts else {
             // Draft was never materialized — just send as a fresh message
+            self.lazy_draft_ts.lock().await.remove(message_id);
             let msg = SendMessage::new(text, recipient).in_thread(draft_thread_ts);
             return self.send(&msg).await;
         };
@@ -5720,6 +5888,7 @@ impl Channel for SlackChannel {
         // If text exceeds Slack limit, delete draft and send as regular message
         if text.len() > SLACK_MESSAGE_MAX_CHARS {
             let _ = self.delete_message(recipient, &real_ts).await;
+            self.lazy_draft_ts.lock().await.remove(message_id);
             let msg = SendMessage::new(text, recipient).in_thread(draft_thread_ts);
             return self.send(&msg).await;
         }
@@ -5740,24 +5909,35 @@ impl Channel for SlackChannel {
         }
 
         let update_url = self.slack_api_url("chat.update");
-        let resp = self
+        // A transport failure or a non-JSON body is just as terminal as an
+        // `ok: false`: either way the draft still holds the reasoning quote, so
+        // the final edit must fall through to the delete+send fallback below
+        // rather than bail with `?` and leave it on screen. `real_ts` is kept
+        // until that cleanup finishes so the message can still be deleted.
+        let err = match self
             .http_client()
             .post(update_url)
             .bearer_auth(&self.bot_token)
             .json(&body)
             .send()
-            .await?;
-
-        let resp_body: serde_json::Value = resp.json().await?;
-        if resp_body.get("ok") == Some(&serde_json::Value::Bool(true)) {
-            return Ok(());
-        }
+            .await
+        {
+            Ok(resp) => match resp.json::<serde_json::Value>().await {
+                Ok(resp_body) if resp_body.get("ok") == Some(&serde_json::Value::Bool(true)) => {
+                    self.lazy_draft_ts.lock().await.remove(message_id);
+                    return Ok(());
+                }
+                Ok(resp_body) => resp_body
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                Err(e) => e.to_string(),
+            },
+            Err(e) => e.to_string(),
+        };
 
         // Fallback: delete draft and send fresh
-        let err = resp_body
-            .get("error")
-            .and_then(|e| e.as_str())
-            .unwrap_or("unknown");
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -5766,6 +5946,7 @@ impl Channel for SlackChannel {
         );
 
         let _ = self.delete_message(recipient, &real_ts).await;
+        self.lazy_draft_ts.lock().await.remove(message_id);
         let msg = SendMessage::new(text, recipient).in_thread(draft_thread_ts);
         self.send(&msg).await
     }
@@ -6334,6 +6515,51 @@ impl Channel for SlackChannel {
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let token = crate::util::new_approval_token();
+        let strict = zeroclaw_api::is_strict_session_prompt_approval(request);
+        let strict_body = if strict {
+            let body = if self.app_token.is_some() {
+                build_socket_mode_approval_body(
+                    recipient,
+                    &token,
+                    &request.tool_name,
+                    &request.arguments_summary,
+                    request.position_counter(),
+                    true,
+                )
+            } else {
+                let message = SendMessage::new(
+                    crate::util::build_yesno_approval_prompt_with_policy(
+                        &token,
+                        &request.tool_name,
+                        &request.arguments_summary,
+                        request.position_counter(),
+                        true,
+                    ),
+                    recipient,
+                );
+                let mut body = serde_json::json!({
+                    "channel": recipient,
+                    "text": escape_strict_approval_text(&message.content),
+                    "mrkdwn": false,
+                    "parse": "none",
+                    "link_names": false,
+                    "unfurl_links": false,
+                    "unfurl_media": false,
+                });
+                if let Some(ts) = self.outbound_thread_ts(&message) {
+                    body["thread_ts"] = serde_json::json!(ts);
+                }
+                body
+            };
+            // Exact confirmation cannot be split or silently truncated. Deny
+            // before parking an approval that the surface cannot display.
+            if body["text"].as_str().map_or(0, str::len) > SLACK_BLOCK_TEXT_MAX_CHARS {
+                return Ok(None);
+            }
+            Some(body)
+        } else {
+            None
+        };
 
         let (tx, rx) = oneshot::channel();
         self.pending_approvals.lock().await.insert(
@@ -6342,6 +6568,8 @@ impl Channel for SlackChannel {
                 sender: tx,
                 destination: recipient.to_string(),
                 tool_name: request.tool_name.clone(),
+                offered_actions: None,
+                strict_session_prompt_approval: strict,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -6351,13 +6579,37 @@ impl Channel for SlackChannel {
 
         // Socket Mode: send interactive Block Kit buttons.
         // Polling mode: send plain text with token-echo instructions.
-        let send_result = if self.app_token.is_some() {
+        let send_result = if let Some(body) = strict_body {
+            // Proposed content is data: bypass attachment extraction entirely.
+            async {
+                let response = self
+                    .http_client()
+                    .post(self.slack_api_url("chat.postMessage"))
+                    .bearer_auth(&self.bot_token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                if !response.status().is_success() {
+                    anyhow::bail!(
+                        "strict approval delivery failed with HTTP {}",
+                        response.status()
+                    );
+                }
+                let result: serde_json::Value = response.json().await?;
+                if result["ok"] != true {
+                    anyhow::bail!("Slack rejected strict approval delivery");
+                }
+                Ok(())
+            }
+            .await
+        } else if self.app_token.is_some() {
             let body = build_socket_mode_approval_body(
                 recipient,
                 &token,
                 &request.tool_name,
                 &request.arguments_summary,
                 request.position_counter(),
+                zeroclaw_api::is_strict_session_prompt_approval(request),
             );
             self.http_client()
                 .post("https://slack.com/api/chat.postMessage")
@@ -6369,11 +6621,12 @@ impl Channel for SlackChannel {
                 .map_err(anyhow::Error::from)
         } else {
             self.send(&SendMessage::new(
-                crate::util::build_yesno_approval_prompt(
+                crate::util::build_yesno_approval_prompt_with_policy(
                     &token,
                     &request.tool_name,
                     &request.arguments_summary,
                     request.position_counter(),
+                    zeroclaw_api::is_strict_session_prompt_approval(request),
                 ),
                 recipient,
             ))
@@ -6415,6 +6668,327 @@ impl Channel for SlackChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn strict_approval_delivery_is_literal_and_rejects_oversized_previews() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for socket_mode in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat.postMessage"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let workspace = tempfile::tempdir().expect("synthetic workspace");
+            std::fs::write(workspace.path().join("report.txt"), "private-test-report")
+                .expect("synthetic attachment");
+            let mut channel =
+                test_slack_channel(&server, workspace.path()).with_approval_timeout_secs(0);
+            channel.app_token = socket_mode.then(|| "test-app-token".into());
+            let summary = "[FILE:report.txt] *literal* <!channel> <@U_SYNTHETIC> <https://example.invalid|text> & &lt; 😀";
+            let mut request = ChannelApprovalRequest {
+                tool_name: "session_prompt_set".into(),
+                arguments_summary: summary.into(),
+                raw_arguments: None,
+                position: None,
+                strict_session_prompt_approval: true,
+            };
+            let response = channel
+                .request_approval_attributed("C123", &request)
+                .await
+                .expect("literal delivery")
+                .expect("timeout decision");
+            assert_eq!(
+                response.source,
+                zeroclaw_api::channel::ApprovalSource::TimedOut
+            );
+            assert!(channel.pending_approvals.lock().await.is_empty());
+            let requests = server.received_requests().await.expect("HTTP requests");
+            assert_eq!(requests.len(), 1, "no attachment expansion calls");
+            let body: serde_json::Value = requests[0].body_json().expect("Slack payload");
+            assert!(
+                body["text"].as_str().expect("fallback text").contains(
+                    &summary
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                )
+            );
+            assert_eq!(request.arguments_summary, summary);
+            assert_eq!(body["parse"], "none");
+            assert_eq!(body["link_names"], false);
+            let encoded = body["text"].as_str().expect("encoded preview");
+            assert!(!encoded.contains("<!channel>"));
+            assert!(!encoded.contains("<@U_SYNTHETIC>"));
+            assert!(
+                encoded
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&")
+                    .contains(summary)
+            );
+            for field in ["mrkdwn", "unfurl_links", "unfurl_media"] {
+                assert_eq!(body[field], false);
+            }
+            if socket_mode {
+                assert_eq!(body["blocks"][0]["text"]["type"], "plain_text");
+                assert_eq!(body["blocks"][0]["text"]["text"], body["text"]);
+                assert_eq!(
+                    body["blocks"][1]["elements"]
+                        .as_array()
+                        .expect("buttons")
+                        .len(),
+                    2
+                );
+            } else {
+                assert!(body.get("blocks").is_none());
+            }
+            request.arguments_summary = "x".repeat(SLACK_BLOCK_TEXT_MAX_CHARS);
+            assert!(
+                channel
+                    .request_approval_attributed("C123", &request)
+                    .await
+                    .expect("oversized denial")
+                    .is_none()
+            );
+            assert!(channel.pending_approvals.lock().await.is_empty());
+            assert_eq!(
+                server
+                    .received_requests()
+                    .await
+                    .expect("HTTP requests")
+                    .len(),
+                1
+            );
+        }
+    }
+
+    /// Both strict delivery modes must release pending state on HTTP or API denial.
+    #[tokio::test]
+    async fn strict_approval_failure_removes_pending_without_echoing_content() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for socket_mode in [false, true] {
+            for status in [200, 400] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path("/chat.postMessage"))
+                    .respond_with(ResponseTemplate::new(status).set_body_json(
+                        serde_json::json!({"ok": false, "error": "PRIVATE-PREVIEW"}),
+                    ))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let workspace = tempfile::tempdir().expect("synthetic workspace");
+                let mut channel = test_slack_channel(&server, workspace.path());
+                channel.app_token = socket_mode.then(|| "test-app-token".into());
+                let request = ChannelApprovalRequest {
+                    tool_name: "session_prompt_set".into(),
+                    arguments_summary: "PRIVATE-PREVIEW".into(),
+                    raw_arguments: None,
+                    position: None,
+                    strict_session_prompt_approval: true,
+                };
+                let error = channel
+                    .request_approval_attributed("C123", &request)
+                    .await
+                    .expect_err("delivery denied");
+                assert!(!error.to_string().contains("PRIVATE-PREVIEW"));
+                assert!(channel.pending_approvals.lock().await.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn slack_reasoning_draft_text_quotes_each_reasoning_line() {
+        assert_eq!(
+            slack_reasoning_draft_text("step one\n\nstep two\n", "the answer"),
+            "> step one\n> step two\n\nthe answer"
+        );
+    }
+
+    #[test]
+    fn slack_reasoning_draft_text_falls_back_to_the_answer() {
+        assert_eq!(
+            slack_reasoning_draft_text("   \n\n", "the answer"),
+            "the answer"
+        );
+    }
+
+    /// A long reasoning trace must not crowd the in-progress answer out of the
+    /// draft: `update_draft` keeps only the first `SLACK_MESSAGE_MAX_CHARS`
+    /// bytes, so the reasoning is capped independently of the answer.
+    #[test]
+    fn slack_reasoning_draft_text_caps_reasoning_so_the_answer_survives() {
+        let reasoning = "reasoning line\n".repeat(5_000);
+        let text = slack_reasoning_draft_text(&reasoning, "the answer");
+        assert!(
+            text.len() < SLACK_MESSAGE_MAX_CHARS,
+            "the rendered draft must fit in one message even with huge reasoning: {} bytes",
+            text.len(),
+        );
+        assert!(
+            text.ends_with("the answer"),
+            "the answer must remain the tail of the draft",
+        );
+    }
+
+    #[test]
+    fn slack_reasoning_draft_text_for_mode_distinguishes_status_from_full() {
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let full = slack_reasoning_draft_text_for_mode(
+            StreamReasoningMode::Full,
+            "the raw reasoning",
+            "the answer",
+        );
+        assert!(full.contains("the raw reasoning"), "{full}");
+
+        let status = slack_reasoning_draft_text_for_mode(
+            StreamReasoningMode::Status,
+            "the raw reasoning",
+            "the answer",
+        );
+        assert!(status.contains("\u{1f914} Thinking..."), "{status}");
+        assert!(status.contains("the answer"), "{status}");
+        assert!(
+            !status.contains("the raw reasoning"),
+            "status must never render the supplied reasoning text: {status}"
+        );
+
+        let off = slack_reasoning_draft_text_for_mode(
+            StreamReasoningMode::Off,
+            "the raw reasoning",
+            "the answer",
+        );
+        assert_eq!(off, "the answer");
+    }
+
+    #[test]
+    fn slack_reasoning_draft_text_for_mode_keeps_the_runtime_status_line_verbatim() {
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let tick = zeroclaw_runtime::agent::loop_::thinking_status_text(2);
+        let text =
+            slack_reasoning_draft_text_for_mode(StreamReasoningMode::Status, &tick, "the answer");
+        assert!(text.contains("Thinking (round 3)..."), "{text}");
+        assert!(text.ends_with("the answer"), "{text}");
+    }
+
+    /// Regression: a live `full` -> `status` switch kept publishing the raw
+    /// reasoning already buffered for the turn, because the renderer only
+    /// suppressed reasoning under `off`.
+    #[tokio::test]
+    async fn switching_to_status_stops_publishing_buffered_reasoning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::StreamReasoningMode;
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "ts": "draft-ts",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat.update"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&server)
+            .await;
+
+        // 1 = status, 2 = full; the channel resolves this per edit.
+        let published = Arc::new(AtomicUsize::new(2));
+        let resolver = Arc::clone(&published);
+        let ch = test_slack_channel(&server, tmp.path())
+            .with_streaming(true, 1)
+            .with_stream_reasoning_resolver(Arc::new(move || {
+                match resolver.load(Ordering::Relaxed) {
+                    1 => StreamReasoningMode::Status,
+                    2 => StreamReasoningMode::Full,
+                    _ => StreamReasoningMode::Off,
+                }
+            }));
+        let draft = ch
+            .send_draft(&SendMessage::new("...", "C123"))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Materialize the lazy draft so the edits below take the chat.update
+        // path rather than the first-post path.
+        ch.update_draft("C123", &draft, "...").await.unwrap();
+        // Materializing records a progress update; spend no wall-clock time on
+        // the per-draft edit pacing.
+        ch.last_draft_edit
+            .lock()
+            .expect("last_draft_edit lock")
+            .clear();
+        ch.update_draft_with_reasoning("C123", &draft, "the answer", "the raw reasoning")
+            .await
+            .unwrap();
+        // The Slack edit is fire-and-forget; wait for it to reach the mock.
+        let bodies = wait_for_chat_updates(&server, 1).await;
+        assert!(
+            bodies.iter().any(|body| body.contains("the raw reasoning")),
+            "the full-mode edit must publish the reasoning: {bodies:?}"
+        );
+
+        published.store(1, Ordering::Relaxed);
+        ch.last_draft_edit
+            .lock()
+            .expect("last_draft_edit lock")
+            .clear();
+        ch.update_draft_with_reasoning("C123", &draft, "the answer", "the raw reasoning")
+            .await
+            .unwrap();
+        let bodies = wait_for_chat_updates(&server, 2).await;
+
+        let last = bodies.last().expect("a status-mode edit");
+        assert!(last.contains("\u{1f914} Thinking..."), "{last}");
+        assert!(last.contains("the answer"), "{last}");
+        assert!(
+            !last.contains("the raw reasoning"),
+            "the edit after the switch must not republish reasoning: {last}"
+        );
+    }
+
+    /// Wait (bounded) for the detached Slack edits to reach the mock server.
+    async fn wait_for_chat_updates(server: &wiremock::MockServer, expected: usize) -> Vec<String> {
+        for _ in 0..200 {
+            let bodies: Vec<String> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path() == "/chat.update")
+                .map(|request| String::from_utf8_lossy(&request.body).to_string())
+                .collect();
+            if bodies.len() >= expected {
+                return bodies;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/chat.update")
+            .map(|request| String::from_utf8_lossy(&request.body).to_string())
+            .collect()
+    }
 
     #[test]
     fn split_text_into_chunks_safe_on_multibyte_utf8() {
@@ -6544,6 +7118,39 @@ mod tests {
         assert_eq!(ch.thread_context_max_messages(), 3);
         configured.store(7, Ordering::Relaxed);
         assert_eq!(ch.thread_context_max_messages(), 7);
+    }
+
+    #[test]
+    fn stream_reasoning_resolver_reads_live_value() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let configured = Arc::new(AtomicUsize::new(0));
+        let resolver_value = Arc::clone(&configured);
+        let ch = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_stream_reasoning_resolver(Arc::new(move || {
+            match resolver_value.load(Ordering::Relaxed) {
+                1 => zeroclaw_config::schema::StreamReasoningMode::Status,
+                2 => zeroclaw_config::schema::StreamReasoningMode::Full,
+                _ => zeroclaw_config::schema::StreamReasoningMode::Off,
+            }
+        }));
+
+        assert_eq!(
+            ch.stream_reasoning(),
+            zeroclaw_config::schema::StreamReasoningMode::Off
+        );
+        configured.store(2, Ordering::Relaxed);
+        assert_eq!(
+            ch.stream_reasoning(),
+            zeroclaw_config::schema::StreamReasoningMode::Full,
+            "the resolver must observe the newly published mode without a rebuild"
+        );
     }
 
     #[test]
@@ -7037,6 +7644,8 @@ mod tests {
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -7096,6 +7705,8 @@ mod tests {
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -7572,6 +8183,39 @@ mod tests {
         assert!(err.contains("escapes workspace"), "{err}");
     }
 
+    #[tokio::test]
+    async fn resolve_outbound_attachment_marker_distinguishes_missing_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir(&workspace).await.unwrap();
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_workspace_dir(workspace.clone());
+
+        for (path, reason) in [
+            (workspace.join("missing.png"), "path not found"),
+            (
+                workspace.join("..").join("missing.png"),
+                "escapes workspace",
+            ),
+        ] {
+            let marker = SlackOutboundAttachmentMarker {
+                kind: SlackOutboundAttachmentKind::Image,
+                target: path.to_str().unwrap().to_string(),
+            };
+            let err = channel
+                .resolve_outbound_attachment_marker(&marker)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+    }
+
     async fn mock_slack_upload_flow(
         server: &wiremock::MockServer,
         file_id: &str,
@@ -7632,6 +8276,89 @@ mod tests {
         )
         .with_workspace_dir(workspace.to_path_buf())
         .with_api_base_url(server.uri())
+    }
+
+    /// Send `msg` through a mock Slack and return the `chat.postMessage` body.
+    async fn posted_message_body(msg: &SendMessage) -> serde_json::Value {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "ts": "1710000000.000100",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let ch = test_slack_channel(&server, tmp.path());
+        SlackChannel::send(&ch, msg).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let post = requests
+            .iter()
+            .find(|req| req.url.path() == "/chat.postMessage")
+            .expect("chat.postMessage should be called");
+        serde_json::from_slice(&post.body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn send_passes_set_unfurl_fields_to_chat_post_message() {
+        let msg = SendMessage::new("See https://example.com/page", "C123").with_unfurl(
+            zeroclaw_api::channel::LinkUnfurl {
+                links: Some(false),
+                media: Some(true),
+            },
+        );
+
+        let body = posted_message_body(&msg).await;
+
+        assert_eq!(body["unfurl_links"], serde_json::Value::Bool(false));
+        assert_eq!(body["unfurl_media"], serde_json::Value::Bool(true));
+    }
+
+    #[tokio::test]
+    async fn send_omits_unset_unfurl_fields_from_chat_post_message() {
+        let msg = SendMessage::new("See https://example.com/page", "C123").with_unfurl(
+            zeroclaw_api::channel::LinkUnfurl {
+                links: None,
+                media: Some(false),
+            },
+        );
+        let body = posted_message_body(&msg).await;
+        assert!(body.get("unfurl_links").is_none(), "body: {body}");
+        assert_eq!(body["unfurl_media"], serde_json::Value::Bool(false));
+
+        let body =
+            posted_message_body(&SendMessage::new("See https://example.com/page", "C123")).await;
+        assert_eq!(body["text"], "See https://example.com/page");
+        assert!(body.get("unfurl_links").is_none(), "body: {body}");
+        assert!(body.get("unfurl_media").is_none(), "body: {body}");
+    }
+
+    #[tokio::test]
+    async fn send_passes_unfurl_fields_with_block_kit_payload() {
+        let msg = SendMessage::new(
+            format!(
+                "{}[{{\"type\":\"section\",\"text\":{{\"type\":\"mrkdwn\",\"text\":\"hi\"}}}}]",
+                crate::util::BLOCK_KIT_PREFIX
+            ),
+            "C123",
+        )
+        .with_unfurl(zeroclaw_api::channel::LinkUnfurl {
+            links: Some(false),
+            media: None,
+        });
+
+        let body = posted_message_body(&msg).await;
+
+        assert_eq!(body["blocks"][0]["type"], "section");
+        assert_eq!(body["unfurl_links"], serde_json::Value::Bool(false));
+        assert!(body.get("unfurl_media").is_none(), "body: {body}");
     }
 
     #[tokio::test]
@@ -8401,6 +9128,15 @@ mod tests {
     }
 
     #[test]
+    fn extract_slack_ts_passes_through_an_id_with_a_multibyte_first_char() {
+        // The reaction tool forwards model-written ids. With no `_` before the
+        // dot the parser skips one byte, which here would split a character.
+        assert_eq!(extract_slack_ts("slack_é.1"), "slack_é.1");
+        assert_eq!(extract_slack_ts("slack_日本.123"), "slack_日本.123");
+        assert_eq!(extract_slack_ts("slack_C1_é.1"), "é.1");
+    }
+
+    #[test]
     fn unicode_emoji_maps_to_slack_eyes() {
         assert_eq!(unicode_emoji_to_slack_name("\u{1F440}"), "eyes");
     }
@@ -8960,6 +9696,94 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&("thread-one".to_string(), String::new())],
             "finalization must clear exactly the finalized turn's thread: {calls:?}"
+        );
+    }
+
+    /// The final `chat.update` overwrites the draft's reasoning quote with the
+    /// answer. If that request fails outright the draft must not be left
+    /// holding the reasoning: finalization falls through to delete+send so the
+    /// draft-only promise holds even on the failure path.
+    #[tokio::test]
+    async fn finalize_draft_removes_the_draft_when_the_final_edit_fails() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "ts": "draft-ts",
+            })))
+            .mount(&server)
+            .await;
+        // The final edit request itself fails at the transport layer.
+        server
+            .register(
+                Mock::given(method("POST"))
+                    .and(path("/chat.update"))
+                    .respond_with_err(|_: &Request| {
+                        std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset")
+                    }),
+            )
+            .await;
+
+        let ch = test_slack_channel(&server, tmp.path()).with_streaming(true, 1);
+        let draft = ch
+            .send_draft(&SendMessage::new("...", "C123").in_thread(Some("thread-one".to_string())))
+            .await
+            .unwrap()
+            .unwrap();
+        // Materialize the draft so `finalize_draft` has a real ts to clean up.
+        ch.update_draft("C123", &draft, "Received").await.unwrap();
+
+        // A failed final edit must fall through to the delete+send fallback and
+        // still deliver the answer, rather than bail with `?` and leave the
+        // reasoning-bearing draft on screen. `chat.delete` routes through the
+        // mockable api base, so the fallback's cleanup is observable here.
+        Mock::given(method("POST"))
+            .and(path("/chat.delete"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+            })))
+            .mount(&server)
+            .await;
+
+        ch.finalize_draft("C123", &draft, "the final answer", false)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/chat.postMessage")
+            .collect();
+        assert_eq!(
+            posts.len(),
+            2,
+            "the draft materialization plus the fallback fresh send",
+        );
+        assert!(
+            String::from_utf8_lossy(&posts.last().unwrap().body).contains("the final answer"),
+            "the fallback must deliver the answer as a fresh message",
+        );
+
+        let deletes: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/chat.delete")
+            .collect();
+        assert_eq!(
+            deletes.len(),
+            1,
+            "the failed final edit must delete the reasoning-bearing draft",
+        );
+        let delete_body: serde_json::Value =
+            serde_json::from_slice(&deletes[0].body).expect("chat.delete body is JSON");
+        assert_eq!(
+            delete_body.get("ts").and_then(|v| v.as_str()),
+            Some("draft-ts"),
+            "chat.delete must target the real draft ts",
         );
     }
 
@@ -9699,6 +10523,8 @@ mod tests {
                 sender: tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -9753,6 +10579,8 @@ mod tests {
                 sender: approve_tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
         assert_eq!(
@@ -9816,6 +10644,8 @@ mod tests {
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
             approvals.insert(
@@ -9824,6 +10654,8 @@ mod tests {
                     sender: wrong_tx,
                     destination: "C_OTHER".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
             approvals.insert(
@@ -9832,6 +10664,8 @@ mod tests {
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
         }
@@ -10232,6 +11066,8 @@ mod tests {
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
             approvals.insert(
@@ -10240,6 +11076,8 @@ mod tests {
                     sender: wrong_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
             approvals.insert(
@@ -10248,6 +11086,8 @@ mod tests {
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
         }
@@ -10446,6 +11286,7 @@ mod tests {
             "shell",
             "ls -la",
             Some((2, 3)),
+            false,
         );
         let expected = crate::util::approval_position_line(Some((2, 3)));
         assert!(!expected.is_empty(), "helper should render a 2-of-3 line");
@@ -10473,9 +11314,11 @@ mod tests {
             "shell",
             "ls -la",
             Some((1, 1)),
+            false,
         );
-        let none =
-            super::build_socket_mode_approval_body("C123", "ab12cd", "shell", "ls -la", None);
+        let none = super::build_socket_mode_approval_body(
+            "C123", "ab12cd", "shell", "ls -la", None, false,
+        );
         assert_eq!(
             single, none,
             "a one-call batch renders exactly as an unpositioned card"
