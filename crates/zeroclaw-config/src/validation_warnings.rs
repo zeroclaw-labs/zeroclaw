@@ -72,6 +72,9 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 /// - `cron_job_contested_claim`: a cron job id is listed in the `cron_jobs` of
 ///   more than one enabled agent; without a stored owner the job is refused
 ///   rather than run under an arbitrary claimant.
+/// - `cron_delivery_unfurl_ignored`: a declared cron job sets
+///   `delivery.unfurl_links` or `delivery.unfurl_media` for a channel other
+///   than Slack. Only Slack reads them, so they have no effect there.
 /// - `whatsapp_chat_policy_inert`: a WhatsApp Web `self_chat_mode` is set but
 ///   the transport only consults it under `mode = "personal"`, so it currently
 ///   has no effect. `dm_policy` and `group_policy` apply under both modes and
@@ -123,6 +126,10 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 ///   that trace has no sink under `observability.log_persistence = "none"`;
 ///   this warning is the channel that survives, since `zeroclaw doctor` and the
 ///   config API read the structured list rather than the log.
+/// - `matrix_auth_missing`: `channels.matrix.<alias>.enabled` is set without
+///   `access_token` or `user_id` + `password`. A saved Matrix session can
+///   still restore the login, so this is a warning rather than a validation
+///   error; Quickstart refuses to stage an alias with no auth mode at all.
 /// - `tool_compiled_out`: a `[<tool>]` section is enabled, but this build was
 ///   compiled without the tool's `tool-*` feature, so the section has no
 ///   effect and its settings are not validated.

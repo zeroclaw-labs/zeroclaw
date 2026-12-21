@@ -54,7 +54,7 @@ members = [
   "xtask/mcp-echo-fixture",
   "tests/fixtures/runtime-composition-consumer",
 ]
-exclude = ["vendor/crossterm-0.29.0"]
+exclude = ["vendor/crossterm-0.29.0", "vendor/xmpp-parsers-0.23.0"]
 resolver = "2"
 
 [workspace.package]
@@ -89,6 +89,7 @@ zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.9.1" }
 zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.1" }
 zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.1", default-features = false }
 zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
+zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
 zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
@@ -235,7 +236,7 @@ ring = { version = "0.17", optional = true }
 async-trait = "0.1"
 
 # Memory / persistence (migration.rs, behind agent-runtime)
-rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 
 # Interactive CLI prompts (memory CLI uses dialoguer unconditionally)
@@ -395,7 +396,7 @@ channels-full = [
     "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
     "channel-line",
     "channel-slack", "channel-signal",
-    "channel-mattermost", "channel-imessage",
+    "channel-mattermost", "channel-xmpp", "channel-zulip", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
     "channel-linq", "channel-nextcloud",
@@ -462,6 +463,8 @@ channel-discord = ["zeroclaw-channels/channel-discord"]
 channel-slack = ["zeroclaw-channels/channel-slack"]
 channel-signal = ["zeroclaw-channels/channel-signal"]
 channel-mattermost = ["zeroclaw-channels/channel-mattermost"]
+channel-xmpp = ["zeroclaw-channels/channel-xmpp"]
+channel-zulip = ["zeroclaw-channels/channel-zulip"]
 channel-imessage = ["zeroclaw-channels/channel-imessage"]
 channel-dingtalk = ["zeroclaw-channels/channel-dingtalk"]
 channel-qq = ["zeroclaw-channels/channel-qq"]
@@ -678,6 +681,9 @@ path = "tests/channel_websocket_e2e.rs"
 name = "agent_benchmarks"
 harness = false
 
-# Temporary upstream terminal EOF/error backport. See vendor/crossterm-0.29.0/PATCH.md.
 [patch.crates-io]
+# Temporary upstream terminal EOF/error backport. See vendor/crossterm-0.29.0/PATCH.md.
 crossterm = { path = "vendor/crossterm-0.29.0" }
+
+# Remove the XMPP chrono edge; provenance and API changes are in PATCH.md.
+xmpp-parsers = { path = "vendor/xmpp-parsers-0.23.0" }

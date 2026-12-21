@@ -234,11 +234,10 @@ impl<M: Memory> ScannedMemory<M> {
     ) -> anyhow::Result<PolicyEnforcer> {
         let namespace = namespace.unwrap_or("default");
         let enforcer = PolicyEnforcer::new(&self.policy);
-        // SQLite, Postgres and Lucid's local SQLite store upsert by owner and key.
-        // An unscoped lookup could credit another agent's row. Only SQLite
-        // reports scope counts at preflight. SQLite rechecks the active row
-        // under the write lock, including local writes through Lucid. Only
-        // scopes that grow need a free slot. Postgres has neither count check.
+        // SQLite and Postgres upsert by owner and key. An unscoped lookup
+        // could credit another agent's row. Only SQLite reports scope counts
+        // at preflight and rechecks the active row under the write lock.
+        // Only scopes that grow need a free slot. Postgres has neither count check.
         let existing = if (enforcer.limits_namespaces() || enforcer.limits_categories())
             && !enforcer.is_read_only(namespace)
             && self.inner.upserts_by_owner_and_key()
