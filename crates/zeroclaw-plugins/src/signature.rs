@@ -63,7 +63,11 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, PluginError> {
     (0..s.len())
         .step_by(2)
         .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16)
+            // `get` is `None` when the pair splits a multi-byte character.
+            let pair = s.get(i..i + 2).ok_or_else(|| {
+                PluginError::SignatureInvalid("hex decode: non-ASCII character".into())
+            })?;
+            u8::from_str_radix(pair, 16)
                 .map_err(|e| PluginError::SignatureInvalid(format!("hex decode: {e}")))
         })
         .collect()
@@ -570,6 +574,25 @@ hosts = ["api.example.com"]
         assert_eq!(encoded, "deadbeef");
         let decoded = hex_decode(&encoded).unwrap();
         assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn hex_decode_rejects_non_ascii_without_panicking() {
+        for input in ["aéb", "éé", "0é0"] {
+            assert!(
+                matches!(hex_decode(input), Err(PluginError::SignatureInvalid(_))),
+                "{input:?} must be rejected as invalid hex"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_manifest_reports_non_ascii_trusted_key_as_invalid() {
+        let result = verify_manifest(TEST_MANIFEST, "", "aéb", &["aéb".to_string()]);
+        assert!(
+            matches!(&result, VerificationResult::Invalid { reason } if reason.starts_with("invalid publisher key")),
+            "unexpected result: {result:?}"
+        );
     }
 
     #[test]

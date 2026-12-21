@@ -19,6 +19,11 @@ struct ChannelCompileSpec {
 // in the config crate's canonical channel inventory and that keys do not drift.
 const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
     ChannelCompileSpec {
+        schema_name: Some("XMPP"),
+        type_keys: &["xmpp"],
+        compiled: cfg!(feature = "channel-xmpp"),
+    },
+    ChannelCompileSpec {
         schema_name: Some("Telegram"),
         type_keys: &["telegram"],
         compiled: cfg!(feature = "channel-telegram"),
@@ -37,6 +42,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         schema_name: Some("Mattermost"),
         type_keys: &["mattermost"],
         compiled: cfg!(feature = "channel-mattermost"),
+    },
+    ChannelCompileSpec {
+        schema_name: Some("Zulip"),
+        type_keys: &["zulip"],
+        compiled: cfg!(feature = "channel-zulip"),
     },
     ChannelCompileSpec {
         schema_name: Some("iMessage"),

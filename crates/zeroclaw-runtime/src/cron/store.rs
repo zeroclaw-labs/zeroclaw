@@ -15,6 +15,7 @@ const MAX_CRON_OUTPUT_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]
 thread_local! {
+    static PATCH_WRITER_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PATCH_WRITER_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1571,7 +1572,7 @@ fn truncate_cron_output(output: &str) -> String {
         cutoff -= 1;
     }
 
-    let mut truncated = output[..cutoff].to_string();
+    let mut truncated = output.get(..cutoff).unwrap_or_default().to_string();
     truncated.push_str(TRUNCATED_OUTPUT_MARKER);
     truncated
 }
@@ -2193,6 +2194,8 @@ fn convert_delivery_decl(decl: &zeroclaw_config::schema::DeliveryConfigDecl) -> 
         to: decl.to.clone(),
         thread_id: decl.thread_id.clone(),
         best_effort: decl.best_effort,
+        unfurl_links: decl.unfurl_links,
+        unfurl_media: decl.unfurl_media,
     }
 }
 
@@ -2298,6 +2301,12 @@ pub(super) fn with_initialized_connection<T>(
     let conn = Connection::open(&db_path)
         .with_context(|| format!("Failed to open cron DB: {}", db_path.display().to_string()))?;
     initialize_schema(&conn, config)?;
+    #[cfg(test)]
+    let conn = {
+        let mut conn = conn;
+        install_patch_writer_wait_handler(&mut conn)?;
+        conn
+    };
 
     f(&conn)
 }
@@ -2556,25 +2565,35 @@ const MIGRATION_CONTENTION_CONTEXT: &str = concat!(
     "incomplete; the operation was not started and can be retried"
 );
 
+#[cfg(test)]
+fn install_patch_writer_wait_handler(conn: &mut Connection) -> Result<()> {
+    if PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
+        conn.busy_handler(Some(|attempt| {
+            if PATCH_WRITER_ACTIVE.get() {
+                PATCH_WRITER_WAIT.with(|sender| {
+                    if let Some(sender) = sender.borrow_mut().take() {
+                        let _ = sender.send(());
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            attempt < 500
+        }))?;
+    }
+    Ok(())
+}
+
 /// Begin an IMMEDIATE transaction for a recovery or migration write: the
 /// write lock is taken up front, so the busy timeout applies to acquiring
 /// it — unlike a deferred transaction's read-to-write upgrade, which SQLite
 /// fails immediately without consulting the busy handler.
 fn begin_immediate<'c>(conn: &'c Connection, phase: &str) -> Result<Transaction<'c>> {
     #[cfg(test)]
-    if phase == "job patch" && PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
-        conn.busy_handler(Some(|attempt| {
-            PATCH_WRITER_WAIT.with(|sender| {
-                if let Some(sender) = sender.borrow_mut().take() {
-                    let _ = sender.send(());
-                }
-            });
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            attempt < 500
-        }))?;
-    }
-    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
-        .with_context(|| format!("Failed to begin cron {phase} transaction"))
+    let previous = PATCH_WRITER_ACTIVE.replace(phase == "job patch");
+    let result = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    #[cfg(test)]
+    PATCH_WRITER_ACTIVE.set(previous);
+    result.with_context(|| format!("Failed to begin cron {phase} transaction"))
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
@@ -5666,6 +5685,8 @@ mod tests {
                 to: Some("1234567890".into()),
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
         )
         .unwrap();
@@ -5702,6 +5723,8 @@ mod tests {
                 to: None,
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
             false,
             None,
@@ -5740,6 +5763,8 @@ mod tests {
                     to: None,
                     thread_id: None,
                     best_effort: true,
+                    unfurl_links: None,
+                    unfurl_media: None,
                 }),
                 ..CronJobPatch::default()
             },
@@ -5771,6 +5796,8 @@ mod tests {
                 to: Some("1234567890".into()),
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
         )
         .unwrap_err();
@@ -7120,6 +7147,61 @@ schedule = { kind = "every", every_ms = 300000 }
     }
 
     #[test]
+    fn declarative_delivery_unfurl_reaches_the_stored_job() {
+        let toml_str = r#"
+[cron.digest]
+job_type = "agent"
+prompt = "Summarize the inbox"
+schedule = { kind = "cron", expr = "0 * * * *" }
+delivery = { mode = "announce", channel = "slack.default", to = "U123", unfurl_links = false }
+
+[cron.plain]
+job_type = "agent"
+prompt = "Say hello"
+schedule = { kind = "cron", expr = "0 9 * * *" }
+delivery = { mode = "announce", channel = "slack.default", to = "U123" }
+        "#;
+        #[derive(serde::Deserialize)]
+        struct Wrap {
+            cron: std::collections::HashMap<String, zeroclaw_config::schema::CronJobDecl>,
+        }
+        let parsed: Wrap = toml::from_str(toml_str).unwrap();
+
+        let digest_decl = parsed.cron["digest"].delivery.as_ref().unwrap();
+        assert_eq!(digest_decl.unfurl_links, Some(false));
+        assert_eq!(digest_decl.unfurl_media, None);
+        let plain_decl = parsed.cron["plain"].delivery.as_ref().unwrap();
+        assert_eq!(plain_decl.unfurl_links, None);
+        assert_eq!(plain_decl.unfurl_media, None);
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["digest", "plain"]);
+        let decls = decls_map(parsed.cron.clone().into_iter().collect());
+        config.cron = parsed.cron;
+        sync_declarative_jobs(&config, &decls).unwrap();
+
+        let digest = get_job(&config, "digest").unwrap();
+        assert_eq!(
+            digest.delivery.unfurl(),
+            zeroclaw_api::channel::LinkUnfurl {
+                links: Some(false),
+                media: None,
+            }
+        );
+
+        let plain = get_job(&config, "plain").unwrap();
+        assert_eq!(
+            plain.delivery.unfurl(),
+            zeroclaw_api::channel::LinkUnfurl::default()
+        );
+        // Unset fields stay out of the stored delivery JSON, so a job that
+        // never sets them stores the same JSON an older binary wrote.
+        let stored = serde_json::to_string(&plain.delivery).unwrap();
+        assert!(!stored.contains("unfurl"), "stored delivery: {stored}");
+    }
+
+    #[test]
     fn skip_missed_run_advances_recurring_job_next_run() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
@@ -7659,6 +7741,8 @@ schedule = { kind = "every", every_ms = 300000 }
                     to: Some("111".to_string()),
                     thread_id: None,
                     best_effort: true,
+                    unfurl_links: None,
+                    unfurl_media: None,
                 }),
                 ..CronJobPatch::default()
             },
