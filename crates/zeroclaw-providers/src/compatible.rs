@@ -3938,119 +3938,74 @@ impl OpenAiCompatibleModelProvider {
             })
             .collect();
 
-        // With the `relocate` policy, move `image_url` parts out of each
-        // `role:"tool"` message into a following `role:"user"` message.
-        // OpenAI-compatible endpoints accept image parts only in user messages,
-        // so relocation delivers the image to the model without the tool-result
-        // 400 and without discarding it the way `omit` does.
-        // Under Omit the images are already gone, but a Qwen tool video
-        // still belongs in a user message.
-        if matches!(
-            self.tool_result_image_policy,
-            ToolResultImagePolicy::Relocate | ToolResultImagePolicy::Omit
-        ) {
-            Self::relocate_tool_result_images(native)
-        } else {
-            native
-        }
+        self.relocate_tool_result_media(native)
     }
 
-    /// Move `image_url` parts out of `role:"tool"` messages into a following
-    /// synthetic `role:"user"` message. OpenAI-compatible endpoints only accept
-    /// image parts in user messages and reject them (HTTP 400 "Upstream request
-    /// failed" on opencode zen / mimo-v2.5) inside a tool result. Upstream
-    /// normalization already strips images from stale tool results, so any
-    /// image-bearing tool message sits at the tail (the current turn); the
-    /// relocated user message therefore lands last, right before the model
-    /// replies — exactly the shape a bare user-message image request uses.
-    ///
-    /// Images accumulated from a parallel tool-call batch are flushed only once
-    /// the run of tool messages ends, so a relocated user message never splits a
-    /// tool result from its siblings.
-    fn relocate_tool_result_images(messages: Vec<NativeMessage>) -> Vec<NativeMessage> {
-        // Fast path: only tool messages carrying structured parts can hold an
-        // image to relocate; leave the common all-text history untouched.
-        let needs_relocation = messages
-            .iter()
-            .any(|m| m.role == "tool" && matches!(m.content, Some(MessageContent::Parts(_))));
-        if !needs_relocation {
+    /// Native Qwen video always belongs in a user message. The image policy
+    /// only decides whether images travel with it. Omitted images have already
+    /// been removed from the carrier.
+    fn relocate_tool_result_media(&self, messages: Vec<NativeMessage>) -> Vec<NativeMessage> {
+        let should_move = |part: &MessagePart| match part {
+            MessagePart::VideoUrl { .. } => true,
+            MessagePart::ImageUrl { .. } => {
+                self.tool_result_image_policy == ToolResultImagePolicy::Relocate
+            }
+            MessagePart::Text { .. } => false,
+        };
+        if !messages.iter().any(|message| {
+            message.role == "tool"
+                && matches!(&message.content, Some(MessageContent::Parts(parts)) if parts.iter().any(should_move))
+        }) {
             return messages;
         }
 
         let mut out = Vec::with_capacity(messages.len() + 1);
-        // Each entry is one producing tool call's images kept as a separate
-        // group, paired with the ordinal stamped into that call's tool text, so
-        // a parallel tool batch (calls A and B both returning images) stays
-        // attributable — image bytes alone, or a bare number with no match in
-        // the tool text, would let the model attribute an observation to the
-        // wrong tool target. The counter runs across the whole request so the
-        // ordinal is unique; the producing `tool_call_id` is deliberately not
-        // carried into user-visible text (see `image_group_parts`).
-        let mut pending_groups: Vec<(usize, Vec<MessagePart>)> = Vec::new();
-        let mut image_ordinal = 0usize;
+        // Each group carries the same ordinal as its producing tool result.
+        // Two parallel calls can return identical text, so the body alone
+        // cannot identify the source of the media.
+        let mut pending_groups = Vec::new();
+        let mut ordinal = 0;
         for mut message in messages {
-            let is_image_tool =
-                message.role == "tool" && matches!(message.content, Some(MessageContent::Parts(_)));
-            if is_image_tool {
-                if let Some(MessageContent::Parts(parts)) = message.content.take() {
-                    let mut texts: Vec<String> = Vec::new();
-                    let mut images: Vec<MessagePart> = Vec::new();
-                    for part in parts {
-                        match part {
-                            MessagePart::ImageUrl { .. } | MessagePart::VideoUrl { .. } => {
-                                images.push(part)
-                            }
-                            MessagePart::Text { text, .. } => texts.push(text),
-                        }
-                    }
-                    let mut text = texts.join("\n");
-                    if images.is_empty() {
-                        // Tool messages must keep non-empty content on strict
-                        // backends; fall back to a marker for an empty result.
-                        if text.is_empty() {
-                            text = "[image]".to_string();
-                        }
-                    } else {
-                        // Stamp this result with the ordinal its relocated image
-                        // group will carry, so the model can tie the image back
-                        // to this exact call even when a sibling result has
-                        // identical text. Framed as external tool output because
-                        // relocation lands the image in a `role:"user"` message.
-                        image_ordinal += 1;
-                        let kind = Self::visual_group_label(&images);
+            if message.role == "tool" {
+                if let Some(MessageContent::Parts(parts)) = &mut message.content {
+                    let moved: Vec<_> = parts.extract_if(.., |part| should_move(part)).collect();
+                    if !moved.is_empty() {
+                        ordinal += 1;
+                        let kind = Self::visual_group_label(&moved);
                         let marker = format!(
-                            "[external tool output - {kind} from tool result {image_ordinal} relocated to a following user message]"
+                            "[external tool output - {kind} from tool result {ordinal} relocated to a following user message]"
                         );
-                        text = if text.is_empty() {
-                            marker
-                        } else {
-                            format!("{text}\n{marker}")
-                        };
-                        pending_groups.push((image_ordinal, images));
+                        // The carrier has at most one body text part. Keep an
+                        // array only when an inline image still needs it.
+                        match parts.as_mut_slice() {
+                            [] => message.content = Some(MessageContent::Text(marker)),
+                            [MessagePart::Text { text, .. }] => {
+                                text.push('\n');
+                                text.push_str(&marker);
+                                message.content = Some(MessageContent::Text(std::mem::take(text)));
+                            }
+                            _ => parts.push(MessagePart::Text {
+                                text: marker,
+                                cache_control: None,
+                            }),
+                        }
+                        pending_groups.push((ordinal, moved));
                     }
-                    message.content = Some(MessageContent::Text(text));
                 }
-                out.push(message);
-                continue;
-            }
-
-            // Flush images from the preceding tool run before any non-tool
-            // message. A text-only tool message keeps accumulation going so a
-            // parallel batch groups after the whole run. Merge into a following
-            // user turn rather than adding a second user message — strict chat
-            // templates reject two consecutive `role:"user"` messages.
-            if message.role != "tool" && !pending_groups.is_empty() {
+            } else if !pending_groups.is_empty() {
+                // Keep parallel tool results together. Merge into an adjacent
+                // user message for templates that disallow consecutive users.
                 let groups = std::mem::take(&mut pending_groups);
                 if message.role == "user" {
-                    Self::merge_image_groups_into_user(&mut message, groups);
+                    Self::merge_media_groups_into_user(&mut message, groups);
                 } else {
-                    out.push(Self::user_image_message(groups));
+                    out.push(Self::user_media_message(groups));
                 }
             }
             out.push(message);
         }
         if !pending_groups.is_empty() {
-            out.push(Self::user_image_message(pending_groups));
+            out.push(Self::user_media_message(pending_groups));
         }
         out
     }
@@ -4066,37 +4021,27 @@ impl OpenAiCompatibleModelProvider {
         }
     }
 
-    /// Flatten relocated image groups into content parts, prefixing each group
-    /// with a text label carrying the same ordinal stamped into the producing
-    /// tool message's text, so the model can tie each image back to its exact
-    /// result even when a sibling result has identical text. The image is framed
-    /// as external tool output, not a user instruction, because relocation lands
-    /// it in a `role:"user"` message. The provider-returned (or reconstructed)
-    /// `tool_call_id` is intentionally not echoed here — it is untrusted,
-    /// unconstrained text and an instruction-shaped id would become model-visible
-    /// free text; the real id stays on the `role:"tool"` message for tool-call
-    /// pairing.
-    fn image_group_parts(groups: Vec<(usize, Vec<MessagePart>)>) -> Vec<MessagePart> {
+    /// Frame each group as external tool output. Use an ordinal because a
+    /// provider-returned tool_call_id can contain arbitrary text and must
+    /// stay on the tool message for pairing.
+    fn media_group_parts(groups: Vec<(usize, Vec<MessagePart>)>) -> Vec<MessagePart> {
         let mut parts: Vec<MessagePart> = Vec::new();
-        for (ordinal, images) in groups {
-            if images.is_empty() {
+        for (ordinal, media) in groups {
+            if media.is_empty() {
                 continue;
             }
-            let kind = Self::visual_group_label(&images);
+            let kind = Self::visual_group_label(&media);
             parts.push(MessagePart::Text {
                 text: format!("[external tool output - {kind} from tool result {ordinal}]"),
                 cache_control: None,
             });
-            parts.extend(images);
+            parts.extend(media);
         }
         parts
     }
 
-    /// Append relocated image groups to an existing user message, upgrading its
-    /// content to a parts array. Keeps the user's own text first, the labeled
-    /// image groups after — the ordering a bare user-message image request
-    /// already uses.
-    fn merge_image_groups_into_user(
+    /// Keep the user's own content before the labeled tool output.
+    fn merge_media_groups_into_user(
         message: &mut NativeMessage,
         groups: Vec<(usize, Vec<MessagePart>)>,
     ) {
@@ -4110,14 +4055,14 @@ impl OpenAiCompatibleModelProvider {
             }
             _ => Vec::new(),
         };
-        parts.extend(Self::image_group_parts(groups));
+        parts.extend(Self::media_group_parts(groups));
         message.content = Some(MessageContent::Parts(parts));
     }
 
-    fn user_image_message(groups: Vec<(usize, Vec<MessagePart>)>) -> NativeMessage {
+    fn user_media_message(groups: Vec<(usize, Vec<MessagePart>)>) -> NativeMessage {
         NativeMessage {
             role: "user".to_string(),
-            content: Some(MessageContent::Parts(Self::image_group_parts(groups))),
+            content: Some(MessageContent::Parts(Self::media_group_parts(groups))),
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,

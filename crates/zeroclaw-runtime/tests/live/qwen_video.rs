@@ -10,7 +10,7 @@ async fn mcp_video_agent_to_real_qwen() {
     let bytes = std::fs::read(video).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let policy = test_policy(directory.path());
-    let (tool, mcp) = video_tool(policy.clone(), &bytes).await;
+    let (tool, mcp) = video_tool(policy.clone(), &bytes, None).await;
     let options = zeroclaw_providers::ModelProviderRuntimeOptions {
         provider_api_url: Some(endpoint),
         provider_max_tokens: Some(400),

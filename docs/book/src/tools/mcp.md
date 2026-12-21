@@ -318,23 +318,29 @@ The [Qwen provider](../providers/catalog.md) sends current-turn
 video attachments as `video_url` with a Base64 MP4 Data URL. It enforces its
 smaller service byte budget at dispatch. Native tool videos are relocated into
 a following user message with an external-output label tied to the originating
-tool-result ordinal. Prompt-mode carriers use only their declared attachments;
-marker examples in tool text remain literal. Videos remain available during
+tool-result ordinal. The `tool_result_image_policy` setting only affects images.
+For a native result with both an image and a video, `relocate` moves the image
+with the video, `image_url` leaves the image in the tool message, and `omit`
+drops the image with a notice. A video-only result keeps the tool content
+as a string under all three settings.
+
+Prompt-mode carriers use only their declared attachments. Marker examples
+in tool text remain literal. Videos remain available during
 later tool rounds of the same user turn and are omitted after the next user
 turn. Unsupported Qwen models receive an unavailable notice instead of a video
 part. Other providers continue their existing document/text behavior.
 
-An isolated end-to-end test exercises MCP HTTP intake, the real tool wrapper,
-native and XML agent turns, provider request capture, and next-turn omission:
+The isolated tests capture provider HTTP requests for video-only and mixed
+image/video results under all three settings. They exercise MCP HTTP intake,
+the real tool wrapper, native and XML agent turns, and next-turn omission.
 
 ```sh
 cargo test -p zeroclaw-runtime --features test-util --test mcp_video \
-  --config 'profile.test.package.zeroclaw-runtime.opt-level=1' \
-  mcp_video_reaches_qwen_http_through_native_and_xml_agent_turns
+  --config 'profile.test.package.zeroclaw-runtime.opt-level=1'
 ```
 
-The command optimizes the runtime test code to keep macOS linker unwind tables
-within their size limit. All compiler and linker diagnostics remain enabled.
+The command optimizes the runtime test code to reduce unwind table size.
+The macOS linker can still warn about the 16 MiB compact unwind limit.
 
 The opt-in ignored test `mcp_video_agent_to_real_qwen` uses the explicit
 `ZEROCLAW_TEST_QWEN_API_KEY`, `ZEROCLAW_TEST_QWEN_ENDPOINT`, and

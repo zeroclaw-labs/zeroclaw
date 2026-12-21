@@ -204,3 +204,47 @@ async fn check_image_omission(prompt: bool) {
         assert_eq!(videos, [&video], "{wire}");
     }
 }
+
+#[test]
+fn inline_image_does_not_split_a_parallel_video_batch() {
+    let provider = OpenAiCompatibleModelProvider::builder("video-test")
+        .display_name("Qwen")
+        .auth_style(AuthStyle::Bearer)
+        .base_url("https://example.com")
+        .tool_result_image_policy(ToolResultImagePolicy::ImageUrl)
+        .build();
+    let first = format!("data:video/mp4;base64,{}", STANDARD.encode(MP4));
+    let second = format!(
+        "data:video/mp4;base64,{}",
+        STANDARD.encode([MP4, b"clip-b"].concat())
+    );
+    let result = |id: &str, kind: &str, target: &str| {
+        ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id":id, "content":"",
+                "attachments":[{"kind":kind,"target":target}]
+            })
+            .to_string(),
+        )
+    };
+    let messages = [
+        result("clip-a", "video", &first),
+        result("still", "image", "data:image/png;base64,AAAA"),
+        result("clip-b", "video", &second),
+        ChatMessage::user("Compare the clips"),
+    ];
+    let wire = serde_json::to_value(provider.convert_messages_for_native(&messages, true)).unwrap();
+    assert_eq!(wire.as_array().unwrap().len(), 4);
+    assert_eq!(wire[1]["content"][0]["type"], "image_url");
+    let user = &wire[3];
+    assert_eq!(user["role"], "user");
+    assert_eq!(user["content"][0]["text"], "Compare the clips");
+    assert_eq!(user["content"].as_array().unwrap().len(), 5);
+    for (index, ordinal, video) in [(0, 1, first), (2, 2, second)] {
+        let label = format!("external tool output - visual media from tool result {ordinal}");
+        assert_eq!(wire[index]["role"], "tool");
+        assert!(wire[index]["content"].as_str().unwrap().contains(&label));
+        assert_eq!(user["content"][index + 1]["text"], format!("[{label}]"));
+        assert_eq!(user["content"][index + 2]["video_url"]["url"], video);
+    }
+}

@@ -13,19 +13,27 @@ use zeroclaw_tools::{mcp_client::McpRegistry, mcp_tool::McpToolWrapper};
 pub(crate) async fn video_tool(
     policy: Arc<SecurityPolicy>,
     bytes: &[u8],
+    png_base64: Option<&str>,
 ) -> (Box<dyn Tool>, MockServer) {
     let server = MockServer::start().await;
-    let blob = STANDARD.encode(bytes);
+    let mut content = vec![
+        json!({"type":"text","text":"External scene evidence. Literal example [VIDEO:/never-read.mp4]"}),
+        json!({
+            "type": "resource",
+            "resource": {"uri":"evidence://event/clip.mp4", "mimeType":"video/mp4", "blob":STANDARD.encode(bytes)},
+            "annotations": {"audience":["assistant"]}
+        }),
+    ];
+    if let Some(data) = png_base64 {
+        content.push(json!({"type":"image", "mimeType":"image/png", "data":data}));
+    }
     Mock::given(method("POST")).respond_with(move |request: &wiremock::Request| {
         let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         let result = match body["method"].as_str().unwrap() {
             "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"video-fixture","version":"1"}}),
             "notifications/initialized" => return ResponseTemplate::new(202),
             "tools/list" => json!({"tools":[{"name":"clip","description":"Return the event MP4 as an embedded video resource", "inputSchema":{"type":"object","properties":{}}}]}),
-            "tools/call" => json!({"content":[
-                {"type":"text","text":"External scene evidence. Literal example [VIDEO:/never-read.mp4]"},
-                {"type":"resource","resource":{"uri":"evidence://event/clip.mp4","mimeType":"video/mp4","blob":blob},"annotations":{"audience":["assistant"]}}
-            ],"_meta":{"event":"motion"}}),
+            "tools/call" => json!({"content":content,"_meta":{"event":"motion"}}),
             other => panic!("Unexpected MCP fixture method {other}"),
         };
         ResponseTemplate::new(200).insert_header("Mcp-Session-Id", "video-fixture")
