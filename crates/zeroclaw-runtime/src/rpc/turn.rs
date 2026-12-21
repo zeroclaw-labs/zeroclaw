@@ -164,15 +164,23 @@ where
         cancel,
         attribution,
         cost_context,
-        session_prompts,
+        SessionTurnInputs {
+            prompts: session_prompts,
+            #[cfg(feature = "session-messages")]
+            mail: None,
+        },
         connection_activity,
         steering_rx,
         admission,
-        #[cfg(feature = "session-messages")]
-        None,
         callbacks,
     )
     .await
+}
+
+pub(crate) struct SessionTurnInputs {
+    pub(crate) prompts: Option<SessionPromptAdmission>,
+    #[cfg(feature = "session-messages")]
+    pub(crate) mail: Option<zeroclaw_kernel::agent::session_mail::SessionMailContext>,
 }
 
 pub(crate) async fn execute_turn_prepared_with_mail<F, Fut, P, Prep>(
@@ -181,13 +189,10 @@ pub(crate) async fn execute_turn_prepared_with_mail<F, Fut, P, Prep>(
     cancel: CancellationToken,
     attribution: TurnAttribution,
     cost_context: Option<ToolLoopCostTrackingContext>,
-    session_prompts: Option<SessionPromptAdmission>,
+    session: SessionTurnInputs,
     connection_activity: Option<crate::rpc::ConnectionActivity>,
     steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
     admission: Option<TurnAdmission>,
-    #[cfg(feature = "session-messages")] session_mail: Option<
-        zeroclaw_kernel::agent::session_mail::SessionMailContext,
-    >,
     callbacks: (P, F),
 ) -> Result<TurnOutcome, TurnError>
 where
@@ -197,6 +202,9 @@ where
     Prep: std::future::Future<Output = Result<tokio::sync::OwnedMutexGuard<Agent>, StreamedTurnError>>
         + Send,
 {
+    let session_prompts = session.prompts;
+    #[cfg(feature = "session-messages")]
+    let session_mail = session.mail;
     let (prepare, on_event) = callbacks;
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
     let cancel_clone = cancel.clone();

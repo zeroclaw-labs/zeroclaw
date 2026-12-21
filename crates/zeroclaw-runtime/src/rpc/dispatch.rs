@@ -8454,12 +8454,14 @@ impl RpcDispatcher {
                 local_file_diffs,
             },
             cost_context,
-            session_prompt_admission,
+            crate::rpc::turn::SessionTurnInputs {
+                prompts: session_prompt_admission,
+                #[cfg(feature = "session-messages")]
+                mail: session_mail,
+            },
             self.connection_activity.clone(),
             Some(steering_rx),
             None,
-            #[cfg(feature = "session-messages")]
-            session_mail,
             (prepare, move |event| {
                 let rpc = rpc.clone();
                 let sid = sid_owned.clone();

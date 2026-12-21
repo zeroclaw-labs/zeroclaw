@@ -791,8 +791,14 @@ impl Tool for SessionsMessageTool {
             )));
         };
 
-        if let Err(error) = validate_session_id(target_session_id) {
-            return Ok(error.into_tool_result());
+        let target_not_found = || {
+            Self::failure(tool_msg_with_args(
+                "tool-sessions-message-error-target-unsupported",
+                &[("session_id", target_session_id)],
+            ))
+        };
+        if !zeroclaw_api::session_keys::is_canonical_session_key(target_session_id) {
+            return Ok(target_not_found());
         }
 
         let Some(message_body) = args.get("message").and_then(|v| v.as_str()) else {
@@ -816,34 +822,17 @@ impl Tool for SessionsMessageTool {
             )));
         }
 
-        let Some(target_session_key) =
-            resolve_existing_session_key(self.backend.as_ref(), target_session_id).or_else(|| {
-                let rpc_key = format!("{RPC_SESSION_KEY_PREFIX}{}", target_session_id.trim());
-                self.backend
-                    .list_sessions()
-                    .contains(&rpc_key)
-                    .then_some(rpc_key)
-            })
-        else {
-            return Ok(session_not_found(target_session_id));
+        // RPC IDs may themselves start with "rpc_". Treating an ID as a
+        // stored key first can silently deliver mail to a different session.
+        let target_session_key = format!("{RPC_SESSION_KEY_PREFIX}{target_session_id}");
+        let Some(target) = self.backend.get_session_metadata(&target_session_key) else {
+            return Ok(target_not_found());
         };
-        // Only RPC Chat turns read pending messages, so refuse any other
-        // surface instead of storing a message that is never delivered.
-        if !target_session_key.starts_with(RPC_SESSION_KEY_PREFIX) {
-            return Ok(Self::failure(tool_msg_with_args(
-                "tool-sessions-message-error-target-unsupported",
-                &[("session_id", &target_session_key)],
-            )));
-        }
-
         let source_metadata = self.backend.get_session_metadata(&source_session_key);
-        let target_metadata = self.backend.get_session_metadata(&target_session_key);
         let recorded_source = source_metadata
             .as_ref()
             .and_then(|m| m.agent_alias.as_deref());
-        let target_alias = target_metadata
-            .as_ref()
-            .and_then(|m| m.agent_alias.as_deref());
+        let target_alias = target.agent_alias.as_deref();
 
         let source_alias = match self.source_alias(recorded_source) {
             Ok(alias) => alias,
@@ -853,8 +842,7 @@ impl Tool for SessionsMessageTool {
             return Ok(Self::failure(error));
         }
 
-        let (Some(source), Some(target)) = (source_metadata.as_ref(), target_metadata.as_ref())
-        else {
+        let Some(source) = source_metadata.as_ref() else {
             return Ok(Self::failure(tool_msg(
                 "tool-sessions-message-error-unsupported",
             )));
@@ -868,8 +856,8 @@ impl Tool for SessionsMessageTool {
         let delivery_id = uuid::Uuid::new_v4().to_string();
         let message = SessionMessage::new(
             delivery_id.clone(),
-            source_session_key.clone(),
-            target_session_key.clone(),
+            source_session_key,
+            target_session_key,
             message_body.to_string(),
             Some(source_alias.to_string()),
             target_alias.map(String::from),
@@ -882,7 +870,7 @@ impl Tool for SessionsMessageTool {
                 output: tool_msg_with_args(
                     "tool-sessions-message-output-sent",
                     &[
-                        ("session_id", &target_session_key),
+                        ("session_id", target_session_id),
                         ("delivery_id", &delivery_id),
                     ],
                 )
@@ -892,9 +880,7 @@ impl Tool for SessionsMessageTool {
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(Self::failure(tool_msg(
                 "tool-sessions-message-error-unsupported",
             ))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Ok(session_not_found(target_session_id))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(target_not_found()),
             Err(e) => {
                 let error = e.to_string();
                 Ok(Self::failure(tool_msg_with_args(
@@ -3659,6 +3645,52 @@ mod tests {
             )
         );
         assert!(capturing_backend.captured_messages().is_empty());
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn sessions_message_only_addresses_the_exact_rpc_chat_id() {
+        let tmp = TempDir::new().unwrap();
+        let sqlite = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let tool = SessionsMessageTool::new(sqlite.clone(), test_security(), Some("agent1".into()));
+        let add_session = |key: &str| {
+            sqlite.append(key, &ChatMessage::user("hi")).unwrap();
+            sqlite.set_session_agent_alias(key, "agent1").unwrap();
+        };
+        add_session("rpc_sender");
+        add_session("rpc_alice");
+        let send = |id: &str| {
+            SESSION_MESSAGE_SENDER.scope(
+                Some(test_sender(&tool, "rpc_sender")),
+                tool.execute(json!({"target_session_id": id, "message": "private note"})),
+            )
+        };
+        assert!(!send("rpc_alice").await.unwrap().success);
+        add_session("rpc_rpc_alice");
+        assert!(!send("rpc.alice").await.unwrap().success);
+        assert!(
+            sqlite
+                .next_pending_session_message("rpc_rpc_alice")
+                .unwrap()
+                .is_none()
+        );
+        let sent = send("rpc_alice").await.unwrap();
+        assert!(sent.success, "{:?}", sent.error);
+        assert!(!sent.output.contains("rpc_rpc_alice"));
+        assert!(
+            sqlite
+                .next_pending_session_message("rpc_alice")
+                .unwrap()
+                .is_none()
+        );
+        let pending = sqlite
+            .next_pending_session_message("rpc_rpc_alice")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.target_session_key, "rpc_rpc_alice");
+        assert!(sent.output.contains(&pending.delivery_id));
     }
 
     #[cfg(feature = "session-messages")]
