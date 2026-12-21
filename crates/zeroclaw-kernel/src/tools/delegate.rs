@@ -20459,7 +20459,7 @@ mod tests {
         let middle_config = bounded_agent_config(&config, "middle");
         let outer_context = ToolExecutionContext::default().with_agent_alias(Some("caller"));
         let result = outer_context
-            .run(tool.execute_agentic(
+            .run(Box::pin(tool.execute_agentic(
                 "middle",
                 &middle_config,
                 "custom.local",
@@ -20467,7 +20467,7 @@ mod tests {
                 &provider,
                 "descend",
                 None,
-            ))
+            )))
             .await
             .unwrap();
         assert!(result.success, "got: {:?}", result.error);

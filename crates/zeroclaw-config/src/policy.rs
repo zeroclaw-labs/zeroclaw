@@ -7177,14 +7177,9 @@ impl SecurityPolicy {
         // profile to the default write roots. Without this check, a narrow
         // allowlist combined with workspace_only = false silently degraded
         // into "anything goes" for every unlisted path.
-        if !self.workspace_only
+        !self.workspace_only
             && !self.sandbox_inputs.allow_write_is_explicit
             && !self.sandbox_inputs.allow_write_compat_allowlist
-        {
-            return true;
-        }
-
-        false
     }
 
     /// Rebase onto a session working directory while keeping the previous
