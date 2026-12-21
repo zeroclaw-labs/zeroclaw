@@ -456,6 +456,7 @@ mod tests {
         let model_provider = KiloCliModelProvider {
             alias: "test".to_string(),
             binary_path: PathBuf::from("/nonexistent/path/to/kilo"),
+            timeout: KILO_CLI_REQUEST_TIMEOUT,
         };
         let gate: std::sync::Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
             std::sync::Arc::new(RefuseAllWork);
