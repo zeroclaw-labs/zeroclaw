@@ -713,6 +713,7 @@ cli-cron-updated = ✅ Updated cron job {$id}
 cli-cron-owner-empty = Cron job '{$id}': the agent alias cannot be empty
 cli-cron-owner-declarative = Cron job '{$id}': the owning agent of a declarative job is set by [agents.<alias>].cron_jobs in config.toml, not the database. Move the id between agents' cron_jobs lists and restart the daemon.
 cli-cron-update-owner-forbidden = cron_update cannot change a job's owning agent. Ask an operator to reassign it with `zeroclaw cron update <id> --agent <alias>`.
+cli-cron-delivery-out-of-scope = delivery.to '{$to}' is not a recipient this agent can reach on channel '{$channel}': announce delivery may only target the conversation this turn is serving or an external peer of a peer group the agent belongs to on that channel
 cli-cron-update-no-field = At least one of --expression, --tz, --command, --name, --allowed-tool, --uses-memory, or a delivery flag (--channel, --to, --thread, --best-effort, --no-best-effort) must be provided
 cli-cron-removed = ✅ Removed cron job {$id}
 cli-cron-paused = ⏸️  Paused cron job {$id}

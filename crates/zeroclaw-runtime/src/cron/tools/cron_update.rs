@@ -994,6 +994,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delivery_patch_to_room_differing_only_in_case_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config_with_peer_group(&tmp, "matrix", &["!AbC:example.test"]).await;
+        let job = cron::add_job(&cfg, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        let result = tool
+            .execute(delivery_patch(
+                &job.id,
+                "matrix.default",
+                "!abc:example.test",
+            ))
+            .await
+            .unwrap();
+
+        assert!(!result.success, "a different room must be rejected");
+        let stored = cron::get_job(&cfg, &job.id).unwrap();
+        assert_eq!(stored.delivery.mode, "none");
+    }
+
+    #[tokio::test]
+    async fn bare_channel_patch_is_rejected_for_an_alias_scoped_group() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config_with_peer_group(&tmp, "email.work", &["ops@example.test"]).await;
+        let job = cron::add_job(&cfg, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        let result = tool
+            .execute(delivery_patch(&job.id, "email", "ops@example.test"))
+            .await
+            .unwrap();
+
+        assert!(
+            !result.success,
+            "bare `email` may resolve to another account"
+        );
+        let stored = cron::get_job(&cfg, &job.id).unwrap();
+        assert_eq!(stored.delivery.mode, "none");
+    }
+
+    #[tokio::test]
     async fn delivery_patch_to_peer_group_recipient_is_accepted() {
         let tmp = TempDir::new().unwrap();
         let cfg = test_config_with_peer_group(&tmp, "email", &["ops@example.test"]).await;

@@ -558,6 +558,7 @@ cli-cron-updated = ✅ cronジョブ {$id} を更新しました
 cli-cron-owner-empty = cronジョブ '{$id}': エージェントエイリアスは空にできません
 cli-cron-owner-declarative = cronジョブ '{$id}': 宣言型ジョブの所有エージェントはデータベースではなく config.toml の [agents.<alias>].cron_jobs で決まります。エージェントの cron_jobs リスト間で id を移動し、デーモンを再起動してください。
 cli-cron-update-owner-forbidden = cron_update はジョブの所有エージェントを変更できません。オペレーターに `zeroclaw cron update <id> --agent <alias>` で再割り当てを依頼してください。
+cli-cron-delivery-out-of-scope = delivery.to '{$to}' は、このエージェントがチャネル '{$channel}' で到達できる宛先ではありません。announce 配信の宛先は、このターンが応答している会話、またはそのチャネルでエージェントが所属するピアグループの外部ピアに限られます
 cli-cron-update-no-field = --expression、--tz、--command、--name、--allowed-tool、--uses-memory、または配信オプション（--channel、--to、--thread、--best-effort、--no-best-effort）のうち少なくとも1つを指定する必要があります
 cli-cron-removed = ✅ cronジョブ {$id} を削除しました
 cli-cron-paused = ⏸️  cronジョブ {$id} を一時停止しました

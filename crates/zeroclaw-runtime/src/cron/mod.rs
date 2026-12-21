@@ -193,25 +193,16 @@ pub fn validate_delivery_config(delivery: Option<&DeliveryConfig>) -> Result<()>
 
 pub use crate::ports::cron::{DeliveryOrigin, TURN_DELIVERY_ORIGIN, current_delivery_origin};
 
-fn normalize_recipient(recipient: &str) -> String {
-    recipient.trim().trim_start_matches('@').to_lowercase()
-}
-
-/// A group reaches `channel` when its `channel` field covers it. A bare
-/// delivery channel names the sole instance of that type, so it matches a
-/// group scoped to any alias of the type.
-fn peer_group_reaches_channel(pg: &PeerGroupConfig, channel: &str) -> bool {
-    if channel.contains('.') {
-        zeroclaw_tools::send_via::peer_group_covers_channel(&pg.channel, channel)
-    } else {
-        pg.channel.as_str() == channel || pg.channel.split('.').next() == Some(channel)
-    }
-}
-
 /// Reject an `announce` delivery that reaches further than the agent could
 /// with `send_via`. `to` must be the conversation the turn is serving, or an
 /// `external_peers` entry (minus `ignore`) of a peer group the agent belongs
 /// to that covers `channel`. `peer_groups` is the agent's own groups.
+///
+/// A bare delivery channel resolves to whichever instance of the type is
+/// active when the job runs, so only a bare-type group covers it; an
+/// alias-scoped group needs the alias named explicitly. Recipients are
+/// compared exactly, as delivery forwards them: Matrix room IDs are
+/// case-sensitive.
 ///
 /// Applies to agent-authored jobs only (`cron_add` / `cron_update`). Operator
 /// paths (CLI, gateway API, declarative config) are not scoped to an agent's
@@ -254,23 +245,21 @@ pub(crate) fn validate_agent_delivery_scope(
         return Ok(());
     }
 
-    let recipient = normalize_recipient(to);
     let reachable = peer_groups.values().any(|pg| {
-        peer_group_reaches_channel(pg, channel)
+        zeroclaw_tools::send_via::peer_group_covers_channel(&pg.channel, channel)
             && pg
                 .external_peers
                 .iter()
-                .any(|peer| normalize_recipient(peer.as_str()) == recipient)
-            && !pg
-                .ignore
-                .iter()
-                .any(|peer| normalize_recipient(peer.as_str()) == recipient)
+                .any(|peer| peer.as_str().trim() == to)
+            && !pg.ignore.iter().any(|peer| peer.as_str().trim() == to)
     });
     if !reachable {
         bail!(
-            "delivery.to '{to}' is not a recipient this agent can reach on channel '{channel}': \
-             announce delivery may only target the conversation this turn is serving or an \
-             external peer of a peer group the agent belongs to on that channel"
+            "{}",
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-cron-delivery-out-of-scope",
+                &[("to", to), ("channel", channel)]
+            )
         );
     }
     Ok(())
@@ -944,8 +933,6 @@ mod delivery_scope_tests {
             &announce("email.default", "ops@example.test"),
         )
         .expect("exact alias group reaches its alias");
-        check(&dotted, None, &announce("email", "ops@example.test"))
-            .expect("bare delivery channel names the sole instance of the type");
 
         let bare = groups(vec![group("email", &["ops@example.test"], &[])]);
         check(&bare, None, &announce("email.work", "ops@example.test"))
@@ -965,11 +952,26 @@ mod delivery_scope_tests {
     }
 
     #[test]
-    fn recipient_match_ignores_case_and_leading_at_sign() {
-        let pgs = groups(vec![group("telegram", &["@Alice"], &[])]);
-        check(&pgs, None, &announce("telegram", "alice")).expect("case-insensitive");
-        check(&pgs, None, &announce("telegram", "@ALICE")).expect("leading @ ignored");
-        check(&pgs, None, &announce("telegram", "bob")).expect_err("other peer");
+    fn bare_channel_does_not_inherit_an_alias_scoped_group() {
+        // With `email.work` disabled, the registry gives the bare `email` key
+        // to `email.personal`, an account the group does not cover.
+        let pgs = groups(vec![group("email.work", &["ops@example.test"], &[])]);
+        check(&pgs, None, &announce("email", "ops@example.test"))
+            .expect_err("a bare channel may resolve to an instance the group does not cover");
+        check(&pgs, None, &announce("email.work", "ops@example.test"))
+            .expect("naming the covered instance is accepted");
+    }
+
+    #[test]
+    fn recipient_match_is_exact() {
+        let pgs = groups(vec![group("matrix", &["!AbC:example.test"], &[])]);
+        check(&pgs, None, &announce("matrix", "!AbC:example.test")).expect("listed room");
+        check(&pgs, None, &announce("matrix", "!abc:example.test"))
+            .expect_err("room IDs are case-sensitive; this is a different room");
+
+        let pgs = groups(vec![group("telegram", &["@alice"], &[])]);
+        check(&pgs, None, &announce("telegram", "alice"))
+            .expect_err("delivery forwards `to` verbatim, so the spelling must match");
     }
 
     #[test]
@@ -977,6 +979,16 @@ mod delivery_scope_tests {
         let pgs = groups(vec![group("telegram", &["alice"], &["alice"])]);
         check(&pgs, None, &announce("telegram", "alice"))
             .expect_err("an ignored peer is not a reachable recipient");
+
+        let pgs = groups(vec![group(
+            "matrix",
+            &["!AbC:example.test", "!abc:example.test"],
+            &["!abc:example.test"],
+        )]);
+        check(&pgs, None, &announce("matrix", "!AbC:example.test"))
+            .expect("ignoring one room does not ignore a room differing only in case");
+        check(&pgs, None, &announce("matrix", "!abc:example.test"))
+            .expect_err("the ignored room is refused");
     }
 
     #[test]

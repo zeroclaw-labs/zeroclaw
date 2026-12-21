@@ -55,7 +55,7 @@ A cron job created or edited through `cron_add` or `cron_update` with `delivery 
 - the conversation on the exact channel instance serving the turn, using its configured key such as `telegram.work`, or
 - an `external_peers` entry of a `[peer_groups.*]` group that lists the agent in `agents` and covers `channel`, unless the same group lists it under `ignore`.
 
-A group scoped to a bare channel type (`channel = "email"`) covers every alias of that type, and a dotted group (`channel = "email.work"`) covers only that alias. Recipients match case-insensitively and ignore a leading `@`. Any other `to` is refused with an error that names the recipient and channel, and no job is stored or changed.
+A group scoped to a bare channel type (`channel = "email"`) covers every alias of that type, and a dotted group (`channel = "email.work"`) covers only that alias. A bare delivery `channel` resolves to whichever instance of that type is active when the job runs, so only a bare-type group covers it; to use a dotted group, name its alias. `to` must match the `external_peers` entry exactly, because delivery sends it unchanged: case and a leading `@` count, and Matrix room IDs are case-sensitive. Any other `to` is refused with an error that names the recipient and channel, and no job is stored or changed.
 
 When `cron_add` creates an agent job from a supported channel turn, omitted delivery defaults to that conversation.
 For a webhook reply, use the originating sender as `to` and the originating conversation ID as `thread_id`.
