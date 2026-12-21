@@ -394,6 +394,7 @@ async fn bounded_mock_preserves_scripted_response_when_shared_budget_is_exhauste
         messages: &[],
         tools: None,
         thinking: None,
+        thinking_level: None,
     };
     let first = provider
         .chat_with_attempt_budget(request, "test-model", None, ToolRoundPolicy::Batch, &budget)

@@ -6,7 +6,34 @@ use cron::Schedule as CronExprSchedule;
 use std::str::FromStr;
 pub use zeroclaw_infra::cron_expr::normalize_expression;
 
+/// The next time a job on `schedule` fires, counting from `from`.
+///
+/// Every write of a job's `next_run` takes its value from here, so a fire
+/// time the cron store could not read back is refused here, before any insert
+/// or update.
 pub fn next_run_for_schedule(schedule: &Schedule, from: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    storable_fire_time(next_fire_time(schedule, from)?)
+}
+
+/// `at`, if the cron store can write it as a fire time and read it back.
+///
+/// The store keeps fire times as RFC 3339 text and also compares that text in
+/// SQL. chrono writes a year past 9999 with a sign
+/// (`+10000-01-01T00:00:00+00:00`), which RFC 3339 has no form for: the
+/// store's reader rejects it, so the insert would succeed and leave a row that
+/// no read can load.
+fn storable_fire_time(at: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    let stored = at.to_rfc3339();
+    if DateTime::parse_from_rfc3339(&stored).is_ok_and(|read_back| read_back == at) {
+        return Ok(at);
+    }
+    anyhow::bail!(
+        "Invalid schedule: delay is too large; fire time {stored} is past \
+         9999-12-31T23:59:59Z, the last the cron store can hold"
+    )
+}
+
+fn next_fire_time(schedule: &Schedule, from: DateTime<Utc>) -> Result<DateTime<Utc>> {
     match schedule {
         Schedule::Cron { expr, tz } => {
             let normalized = normalize_expression(expr)?;
@@ -107,6 +134,58 @@ pub fn schedule_cron_expression(schedule: &Schedule) -> Option<String> {
 mod tests {
     use super::*;
     use chrono::{Datelike, Offset, TimeZone};
+
+    #[test]
+    fn chronology_baseline_named_timezone_transitions_and_exact_boundaries() {
+        let cases = [
+            // The nonexistent 02:30 is skipped.
+            (
+                "30 2 * * *",
+                "America/New_York",
+                "2025-03-09T06:00:00Z",
+                "2025-03-10T06:30:00Z",
+            ),
+            // A fresh search before the fold picks the earlier 01:30.
+            (
+                "30 1 * * *",
+                "America/New_York",
+                "2025-11-02T04:00:00Z",
+                "2025-11-02T05:30:00Z",
+            ),
+            // A new scheduler call at that instant advances past the local
+            // minute. It does not retain the cron iterator's second occurrence.
+            (
+                "30 1 * * *",
+                "America/New_York",
+                "2025-11-02T05:30:00Z",
+                "2025-11-03T06:30:00Z",
+            ),
+            (
+                "0 9 * * *",
+                "UTC",
+                "2025-01-01T09:00:00Z",
+                "2025-01-02T09:00:00Z",
+            ),
+            (
+                "0 9 * * *",
+                "Asia/Kathmandu",
+                "2025-01-01T03:14:59Z",
+                "2025-01-01T03:15:00Z",
+            ),
+        ];
+        for (expr, tz, from, expected) in cases {
+            let schedule = Schedule::Cron {
+                expr: expr.into(),
+                tz: Some(tz.into()),
+            };
+            let from = from.parse::<DateTime<Utc>>().unwrap();
+            assert_eq!(
+                next_run_for_schedule(&schedule, from).unwrap(),
+                expected.parse::<DateTime<Utc>>().unwrap(),
+                "{expr} in {tz} after {from}"
+            );
+        }
+    }
 
     #[test]
     fn next_run_for_schedule_supports_every_and_at() {
@@ -246,5 +325,37 @@ mod tests {
         } else {
             assert_ne!(next_local, next_utc);
         }
+    }
+
+    /// The last instant whose stored RFC 3339 text the store reads back.
+    fn last_storable_fire_time() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59).unwrap()
+            + ChronoDuration::nanoseconds(999_999_999)
+    }
+
+    #[test]
+    fn next_run_accepts_the_last_fire_time_the_store_reads_back() {
+        let at = last_storable_fire_time();
+        assert_eq!(DateTime::parse_from_rfc3339(&at.to_rfc3339()).unwrap(), at);
+
+        let next = next_run_for_schedule(&Schedule::At { at }, Utc::now()).unwrap();
+        assert_eq!(next, at);
+    }
+
+    #[test]
+    fn next_run_rejects_the_first_fire_time_the_store_cannot_read_back() {
+        let now = Utc::now();
+        let first = last_storable_fire_time() + ChronoDuration::nanoseconds(1);
+        assert_eq!(first, Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap());
+        let stored = first.to_rfc3339();
+        assert!(DateTime::parse_from_rfc3339(&stored).is_err(), "{stored}");
+
+        let error = next_run_for_schedule(&Schedule::At { at: first }, now).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+
+        // An interval whose next run lands there is refused the same way.
+        let every_ms = u64::try_from((first - now).num_milliseconds()).unwrap() + 1;
+        let error = next_run_for_schedule(&Schedule::Every { every_ms }, now).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
     }
 }

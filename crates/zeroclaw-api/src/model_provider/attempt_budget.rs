@@ -38,7 +38,7 @@ impl GenerationAttemptBudget {
     /// There is no refund: a failed or cancelled send may have reached the server.
     pub fn try_spend(&self) -> Result<(), GenerationAttemptBudgetExhausted> {
         self.remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(1)
             })
             .map(|_| ())

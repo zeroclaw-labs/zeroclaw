@@ -7,7 +7,7 @@ ZeroClaw has exactly one logging surface: the `zeroclaw_log::record!` macro. Eve
 3. The process-wide broadcast channel for live subscribers such as the dashboard's SSE stream.
 4. The asynchronous JSONL writer for `<workspace>/state/runtime-trace.jsonl` (when `[observability] log_persistence` is `"rolling"`, `"full"`, or `"rotating"`).
 
-When configured, the Observer projection, OTLP queue, and broadcast send happen before the persistence enqueue attempt. Those four destinations have different completeness and durability guarantees; sharing one `LogEvent` does not make them interchangeable.
+Ordinary and metadata-only events are offered to the Observer, OTLP and broadcast before persistence. For shared tool-executor events carrying captured I/O, the writer admits the event and pins its destinations under the reload guard before invoking any sink callbacks. If the writer changed between capture and admission, only metadata is delivered, even for a replacement with the same policy. Verbose terminal formatting never exposes this gated payload. Those four destinations have different completeness and durability guarantees; sharing one `LogEvent` does not make them interchangeable.
 
 ## Read this first: attribution is not attrs
 
@@ -175,15 +175,25 @@ All four are closed enums defined in `crates/zeroclaw-log/src/event.rs`. Adding 
 
 ## Tool input/output propagation
 
-The central tool executor (`crates/zeroclaw-runtime/src/agent/tool_execution.rs::execute_one_tool`) wraps every `Tool::execute(args)` call with invoke/complete/fail events. Each event's name is `module_path!()` (the executor's own module), not a hardcoded string; the `Action` and severity distinguish them:
+The central tool executor (`crates/zeroclaw-kernel/src/agent/tool_execution.rs::execute_one_tool`) wraps ordinary `Tool::execute(args)` calls with invoke/complete/fail events. Each event's name is `module_path!()` (the executor's own module), not a hardcoded string; the `Action` and severity distinguish them:
 
-1. Before running: `record!(DEBUG, Event::new(module_path!(), Action::Invoke).with_category(EventCategory::Tool).with_attrs(...))` with `tool`, `tool_call_id`, and the full `input` in attrs.
+1. Before running: `record!(DEBUG, Event::new(module_path!(), Action::Invoke).with_category(EventCategory::Tool).with_attrs(...))` with `tool`, `tool_call_id`, and policy-gated `input`.
 2. Runs `execute(args).await`.
 3. On success (`r.success`): `record!(DEBUG, ... Action::Complete)` with `Outcome::Success`, the duration, and `tool` / `tool_call_id` / `input` / `output` in attrs.
 4. On tool-reported failure (`!r.success`): `record!(WARN, ... Action::Fail)` with `Outcome::Failure`, the duration, and `tool` / `tool_call_id` / `input` / `error` / `output` in attrs.
 5. On `Err` from `execute`: `record!(ERROR, ... Action::Fail)` with `Outcome::Failure`, the duration, and the debug-formatted error in attrs.
 
+In all four event shapes, `input`, `output` and `error` are optional payload fields governed by [the tool I/O capture policy](../ops/observability.md#tool-executor-events); the identifiers are metadata.
+
 These events are emitted inside a `scope!`-style span (`target = "zeroclaw_log_internal_scope"`, field `tool = <name>`) opened around the call, so the `tool` field rides on every descendant emission too. Per-tool `Tool::execute` impls add zero logging code.
+
+Session-prompt tools are a sensitive-I/O exception: their executor events retain
+tool identity, call ID, outcome and duration, but omit arguments, output and
+error text. The post-execution `tool_call_result` event, payload-bearing stream
+cards and receipts are suppressed. This keeps attachment content out of
+ordinary logs and captures; see
+[Tool execution lifecycle](./tool-execution-lifecycle.md) for the provider,
+explicit list-result and exact ephemeral approval-preview boundaries.
 
 ## `LogCaptureLayer` and the on-disk schema
 
@@ -191,7 +201,7 @@ The layer in `crates/zeroclaw-log/src/layer.rs` is a `tracing-subscriber` Layer 
 
 1. On span creation/record with target `"zeroclaw_log_internal_attribution"` (the target the `attribution_span!` macro opens with): parses the role + alias fields into a `ZeroclawAttribution` snapshot stored on the span's extensions.
 2. On span creation/record with target `"zeroclaw_log_internal_scope"` (`scope!`-opened): parses ad-hoc kvps and stashes them similarly.
-3. On event emission with target `"zeroclaw_log_event"` (the target the `record!` macro fires through): builds a `LogEvent` from the `zc_*` field set, walks the span scope leaf→root merging every attribution snapshot it finds, parses the `zc_attrs` JSON blob into the event `attributes`, attaches `_file`/`_line` from auto-captured source location, and hands the final event to `writer::record_event`, which fans out in this order:
+3. On event emission with target `"zeroclaw_log_event"` (the target the `record!` macro fires through): builds a `LogEvent` from the `zc_*` field set, walks the span scope leaf→root merging every attribution snapshot it finds, parses the `zc_attrs` JSON blob into the event `attributes`, attaches `_file`/`_line` from auto-captured source location, and hands the event to the writer. Ordinary events use `writer::record_event` and fan out in this order:
    - Observer bridge (`observer_bridge.rs`) for mapped Prometheus / OTel typed events when an Observer is bound.
    - Native structured-log bridge (`export_bridge.rs`) for every canonical event when an exporter is installed; the `observability-otel` runtime maps it to an SDK LogRecord and queues OTLP/HTTP protobuf export.
    - Broadcast hook (`broadcast.rs`) for current SSE/dashboard subscribers when a sender is installed.
@@ -206,7 +216,7 @@ The on-disk JSON shape (`LogEvent` in `event.rs`):
   "severity_number": 9,
   "severity_text": "INFO",
   "event": { "category": "channel", "action": "inbound", "outcome": "success" },
-  "service": { "name": "zeroclaw", "version": "0.9.0" },
+  "service": { "name": "zeroclaw", "version": "0.9.1" },
   "trace_id": "<turn id>",
   "span_id": "<sub-span id>",
   "zeroclaw": {
@@ -229,16 +239,16 @@ The on-disk JSON shape (`LogEvent` in `event.rs`):
 
 ## Delivery surfaces have different guarantees
 
-`writer::record_event` builds the persisted value once, then derives the other deliveries from the same `LogEvent`. Each destination has a separate contract:
+The writer delivers the same selected event to the configured sinks. For captured tool I/O, `writer::record_tool_event` rechecks the writer on each queue retry, offers persistence and pins the destinations before invoking callbacks outside the handoff lock. A reload while waiting discards the captured fields for every sink. Each destination has a separate contract:
 
 | Destination | Owner | Contract and loss boundary |
 |---|---|---|
 | Optional typed Observer bridge | `observer_bridge.rs` | `forward` is a no-op until an Observer is explicitly bound, and the current production bootstrap does not bind one. When bound, it forwards synchronously but projects only actions recognized by `project`; the current mapping may omit actions or default fields. Treat it as a selective metrics/tracing projection, not a complete event ledger, and inspect `project` for the current field mapping. |
 | Native OTLP logs | `export_bridge.rs` + `observability/otel_logs.rs` | Present only in an `observability-otel` build with `backend = "otel"`. Every canonical event is synchronously handed to the OpenTelemetry SDK's nonblocking batch queue, then exported as OTLP/HTTP protobuf. Queue/export failures do not block or disable JSONL/broadcast. Reconfiguration and Observer flush request a batch flush, but an abrupt process death can still lose queued records. Ephemeral broadcast attributes never reach this bridge. |
 | Live broadcast | `broadcast.rs` and its consumer | Sends the structured event to current in-process subscribers. A subscriber only sees events emitted after it subscribes, bounded receivers can lag, and the gateway SSE adapter skips lagged frames. Broadcast-only ephemeral attributes may appear in an authenticated live frame but are excluded from persisted JSONL. This is a live notification path, not replayable evidence. |
-| Persisted JSONL | `writer.rs` | Enqueues the serialized event without blocking the runtime. The bounded queue can drop an event when full, worker write failures are warnings, and periodic `sync_all` covers only the current active file. Daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. Persistence mode then decides whether the active file is trimmed, retained indefinitely, or rotated. This is best-effort operational history, not a transactional audit log. |
+| Persisted JSONL | `writer.rs` | Enqueues the serialized event without file I/O on the calling thread. When the bounded queue is full the caller waits for the writer to make room instead of dropping the event, for as long as the writer keeps moving, with no upper limit. If the writer does not move for 10 seconds, callers stop waiting until it does. An event that does not reach the file (a stalled writer, a stalled reload, a failed write, a writer thread that is gone) is counted, and the writer records the count in the log as a `system` warning row with `attributes.events_lost` once it can write again. The count is held in memory until then, so a process that ends first, or a file that stays unwritable, leaves no such row (see [Events that were not written](../ops/observability.md#events-that-were-not-written)). Periodic `sync_all` covers only the current active file. Daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. Persistence mode then decides whether the active file is trimmed, retained indefinitely, or rotated. Load alone does not lose a row, but this is still operational history, not a transactional audit log: a process that dies can lose what was queued or not yet synced. |
 
-Do not use Observer, OTLP, or SSE delivery to prove that every canonical event was retained. Conversely, do not assume a row absent from JSONL was never emitted: it may have reached OTLP or live broadcast, and the Observer bridge when bound, before the persistence queue dropped or failed it.
+Do not use Observer, OTLP, or SSE delivery to prove that every canonical event was retained. Conversely, do not assume a row absent from JSONL was never emitted: it may have reached OTLP or live broadcast, and the Observer bridge when bound, before persistence failed it. Such a row is counted in the next `events_lost` row when its loss is one the writer counts and the writer gets to write that row.
 
 ## Observer events share the same bus
 
@@ -342,7 +352,7 @@ Archive discovery rejects symlinks. Matching the writer's filename shape is not 
 | Policy | Active-file behavior | Retention owner |
 |---|---|---|
 | `none` | No new JSONL writes. | None. |
-| `rolling` | After each append past `max_entries`, rewrite the retained tail entries to a temporary file and rename it over the active file. A trim that fails before the rename removes its temporary file and leaves the active file unchanged. | The writer keeps the configured active-window size. It creates no archives and leaves archives from an earlier `rotating` configuration unmanaged. |
+| `rolling` | After an append takes the file more than a quarter past `max_entries`, rewrite the newest `max_entries` entries to a temporary file and rename it over the active file. A trim that fails before the rename removes its temporary file and leaves the active file unchanged. | The writer keeps the newest `max_entries` entries, plus up to a quarter as many older ones between trims. It creates no archives and leaves archives from an earlier `rotating` configuration unmanaged. |
 | `full` | Append without writer-managed trim or rotation. | The operator owns file growth and any external rotation. |
 | `rotating` | Before a new UTC day's first append, or after an append reaches the byte or entry-count threshold, rename the active file to a timestamped archive. | After each successful rotation, the writer prunes matching archives by age and then count. Removal is best-effort and never fails the enclosing append. |
 
@@ -352,9 +362,15 @@ Only `rotating` lists the log directory when the writer starts: it needs the hig
 
 Both entry caps count undecodable rows as nonblank. Rolling trim copies the raw bytes of retained rows, so an undecodable row ages out with its neighbors while the configured window is enforced.
 
+A rolling trim rewrites the whole retained window, so the writer does not run one per append. It lets the active file grow to `max_entries` plus a quarter, then cuts it back to exactly `max_entries`. A cap of 200 holds between 200 and 250 entries once it has filled; a cap under four has no slack and trims on every append past it. While one process writes the log, the newest `max_entries` entries are always on disk.
+
+The active file is the source of truth for the entry count. The worker reads it on its first append, on the first append after each trim, and after a failed write, and counts its own appends in between. An entry that another process appends in that stretch is not in the worker's count, so the file can pass the threshold by that many entries until a worker next reads it. A writer with no trim of its own, such as a second process using `full` on the same path, can grow the file until this worker's own appends pass the threshold.
+
 ## Schema migration is an active-file rewrite
 
 When persistence is enabled and the active path exists, `writer::init_from_config` runs `migrate::migrate_legacy_jsonl_in_place` before starting the disk worker. The migrator scans until it finds a row with string `timestamp` and `event_type` fields and no `@timestamp` field. A legacy row can appear after current, blank, or malformed rows. If the scan finds no legacy row, the file stays untouched.
+
+The scan runs each time the writer is initialized, at process start and on a config reload, and reads to the end of a file that holds no legacy row, so it parses as few rows as it can. A row is parsed only if it contains the bytes `event_type` or `\u`: the legacy shape needs a top-level `event_type` key, and JSON can spell that key only with those literal bytes or with `\u` escapes. Every other row is skipped unparsed.
 
 When it finds a legacy row, the migrator streams the active file through a temporary file and converts every recognized legacy row. It copies blank, current, and malformed rows as written and warns about malformed JSON during the rewrite. It adds a newline at the end if needed for the next append, syncs the temporary file, and atomically renames it over the active path.
 

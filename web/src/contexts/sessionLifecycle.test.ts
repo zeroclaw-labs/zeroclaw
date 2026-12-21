@@ -512,6 +512,65 @@ for (const scenario of ['unknown', 'disabled'] as const) {
   });
 }
 
+test('picker labels prefer a name, then a generated title, then the id', async () => {
+  listedSessions = [
+    {
+      session_id: 'A', session_key: 'gw_A', message_count: 2,
+      last_activity: '2026-08-05T00:00:00Z', created_at: '2026-08-05T00:00:00Z',
+      agent_alias: 'ops', channel_id: null,
+    },
+    {
+      session_id: 'B', session_key: 'gw_B', title: 'Postgres migration', message_count: 4,
+      last_activity: '2026-08-04T00:00:00Z', created_at: '2026-08-04T00:00:00Z',
+      agent_alias: 'ops', channel_id: null,
+    },
+    {
+      session_id: 'C', session_key: 'gw_C', name: 'Billing DB', title: 'Database work',
+      message_count: 6, last_activity: '2026-08-03T00:00:00Z',
+      created_at: '2026-08-03T00:00:00Z', agent_alias: 'ops', channel_id: null,
+    },
+  ];
+  const runtime = new FakeSessionRuntime();
+  runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+
+  const trigger = () => mounted.renderer.root.findAllByType('button')
+    .find((button) => button.props.title === 'Conversations');
+  assert.equal(nodeText(trigger()!), 'Conversation A');
+
+  // The gateway stores a title for the active conversation and says so on its
+  // socket: the header label follows without the menu being opened.
+  const listings = () => requestedUrls.filter((url) => url === 'GET /api/sessions').length;
+  const before = listings();
+  listedSessions = listedSessions.map((s) =>
+    s.session_id === 'A' ? { ...s, title: 'Rust lifetimes' } : s);
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'session_title', session_id: 'A' });
+  });
+  await settle();
+  assert.equal(listings(), before + 1);
+  assert.equal(nodeText(trigger()!), 'Rust lifetimes');
+
+  await act(async () => { trigger()!.props.onClick(); });
+  await settle();
+  const rows = mounted.renderer.root.findAllByType('button').map(nodeText);
+  assert.ok(rows.some((text) => text.startsWith('Postgres migration4 messages')), rows.join(' | '));
+  assert.ok(rows.some((text) => text.startsWith('Billing DB6 messages')), rows.join(' | '));
+  assert.equal(rows.some((text) => text.includes('Database work')), false, rows.join(' | '));
+
+  // Renaming a titled conversation starts from its title.
+  const rename = mounted.renderer.root.findAllByType('button')
+    .find((button) => button.props['aria-label'] === 'Rename: Postgres migration');
+  assert.ok(rename);
+  await act(async () => { rename.props.onClick(); });
+  const editor = mounted.renderer.root.findAllByType('input')
+    .find((input) => input.props['aria-label'] === 'Rename');
+  assert.equal(editor?.props.value, 'Postgres migration');
+  await unmount(mounted.renderer);
+});
+
 test('selecting the active picker row closes the menu', async () => {
   const runtime = new FakeSessionRuntime();
   runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
@@ -1273,6 +1332,64 @@ test('CAPABILITY_MISSING refuses the request but keeps the running turn', async 
   assert.equal(mounted.context().typing, true);
   assert.ok(mounted.context().messages.some((message) =>
     message.content.includes('Steering is not available here')));
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'error', code: 'AGENT_ERROR', message: 'The turn failed',
+    } as WsMessage);
+  });
+  assert.equal(mounted.context().typing, false);
+  await unmount(mounted.renderer);
+});
+
+test('approval refusal uses the web catalogue and keeps the turn running', async () => {
+  const { t, tLocale } = await import('../lib/i18n.ts');
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+  await act(async () => { mounted.context().sendMessage('hello'); });
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'error', code: 'APPROVAL_ACTION_UNAVAILABLE', message: 'untranslated server text',
+    } as WsMessage);
+  });
+  const message = t('agent.approval_action_unavailable');
+  assert.notEqual(message, 'agent.approval_action_unavailable');
+  assert.notEqual(tLocale('agent.approval_action_unavailable', 'fr'), 'agent.approval_action_unavailable');
+  assert.ok(mounted.context().messages.some((item) => item.content.includes(message)));
+  assert.ok(nodeText(mounted.renderer.root).includes(message));
+  assert.equal(mounted.context().typing, true);
+  await unmount(mounted.renderer);
+});
+
+test('a refused steering message keeps the running turn', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+  await act(async () => { mounted.context().sendMessage('hello'); });
+  assert.equal(mounted.context().typing, true);
+
+  // The gateway refuses the mid-turn steering message but the turn keeps
+  // streaming, so the refusal must not unlock the composer mid-turn.
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'error', code: 'STEERING_QUEUE_FULL', message: 'Steering queue is full for the running turn',
+    } as WsMessage);
+  });
+  assert.equal(mounted.context().typing, true);
+  assert.ok(mounted.context().messages.some((message) =>
+    message.content.includes('Steering queue is full for the running turn')));
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'error', code: 'STEERING_CLOSED', message: 'Running turn is no longer accepting steering messages',
+    } as WsMessage);
+  });
+  assert.equal(mounted.context().typing, true);
+  assert.ok(mounted.context().messages.some((message) =>
+    message.content.includes('Running turn is no longer accepting steering messages')));
 
   await act(async () => {
     runtime.sockets[0]!.emitMessage({
@@ -3309,5 +3426,37 @@ test('Escape in the composer closes the command hint, not the model menu', async
   assert.equal(prevented, true);
   assert.equal(hintRows().length, 0);
   assert.equal(modelButton()!.props['aria-expanded'], true);
+  await unmount(mounted.renderer);
+});
+
+// The live bubble renders the stream verbatim with `whitespace-pre-wrap`, and
+// a model can stream blank lines — or nothing but blank lines — around a tool
+// call. None of that may reach the bubble.
+test('whitespace streamed around a tool call never renders as blank lines', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+
+  const streamedParagraphs = () => mounted.renderer.root
+    .findAllByType('p')
+    .filter((paragraph) => String(paragraph.props.className ?? '').includes('whitespace-pre-wrap'))
+    .map(nodeText);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: '\n\n' });
+  });
+  assert.deepEqual(streamedParagraphs(), []);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'tool_call', id: 'call-1', name: 'web_search', args: { query: 'x' } } as WsMessage);
+    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: '\n\n' });
+  });
+  assert.deepEqual(streamedParagraphs(), []);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: 'Latest is 1.2.3.' });
+  });
+  assert.deepEqual(streamedParagraphs(), ['Latest is 1.2.3.']);
   await unmount(mounted.renderer);
 });

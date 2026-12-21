@@ -135,6 +135,7 @@ pub(crate) async fn assert_two_requests(provider: &dyn ModelProvider, server: &S
         messages: &messages,
         tools: None,
         thinking: None,
+        thinking_level: None,
     };
     let budget = GenerationAttemptBudget::new(2);
     at_endpoint(&server.url, async {
@@ -174,6 +175,7 @@ pub(crate) async fn call(
                 messages: &messages,
                 tools,
                 thinking: None,
+                thinking_level: None,
             },
             "gpt-5",
             None,
@@ -298,6 +300,7 @@ async fn exhausted_context_recovery_retains_the_latest_cause() {
                 messages: &messages,
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             "fixture",
             None,
@@ -448,6 +451,7 @@ async fn dispatch_call(
         messages: &messages,
         tools,
         thinking: None,
+        thinking_level: None,
     };
     if owned {
         crate::ProviderDispatch::new(provider)
@@ -597,6 +601,7 @@ async fn wrappers_forward_one_budget_and_the_pinned_model() {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "requested",
                 None,

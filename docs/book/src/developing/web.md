@@ -13,12 +13,12 @@ cargo web build         # production bundle into web/dist/
 cargo web dev           # vite dev server with HMR
 cargo web check         # typecheck only (gen-api + tsc -b)
 cargo web gen-api       # regenerate web/src/lib/api-generated.ts
-cargo web install       # npm install in web/
+cargo web install       # npm ci --ignore-scripts in web/
 ```
 
 </div>
 
-`cargo web` is an alias for `cargo run -p xtask --bin web --` (defined in the cargo config). Every subcommand auto-runs `npm install` if `web/node_modules/` is missing.
+`cargo web` is an alias for `cargo run -p xtask --bin web --` (defined in the cargo config). Every subcommand auto-runs `npm ci --ignore-scripts` if `web/node_modules/` is missing or older than `web/package-lock.json`. It installs exactly what the lockfile pins and runs no dependency install scripts. After editing `web/package.json`, run `npm install --ignore-scripts` in `web/` to update the lockfile; `npm ci` refuses a lockfile that does not match `package.json`.
 
 ## What gets generated
 
@@ -111,6 +111,21 @@ and `structuredClone()`.
 
 ## Browser voice controls
 
+An OIDC session needs `features.config` to open **Config → Other → Browser
+Voice and Audio**. Enabling browser voice and using its chat controls requires
+both `features.config` and `features.chat`. A Chat-only session cannot open the
+settings page or enable the OIDC voice controls. Preferences remain in the
+browser profile under a SHA-256 digest of the verified account ID. The browser's
+microphone permission and the gateway's existing permissions for chat and
+global settings still apply.
+
+When the dashboard requires sign-in again, local capture, narration and voice
+previews stop. Pending voice work is discarded; the existing message draft and
+saved preferences remain. Signing in again as the same account makes those
+preferences available without restarting old audio. Preferences persist in this
+browser profile across sign-out and UI rollback. Reverting the UI does not erase
+them; clear this dashboard origin's site data to remove its locally saved data.
+
 Paired browsers can open **Config → Other → Browser Voice and Audio** to enable microphone and
 speaker controls in chat. Preferences live in the gateway's `devices.db`, on the
 existing paired-device record, and survive page reloads and gateway restarts.
@@ -178,22 +193,35 @@ http://127.0.0.1:42617/agent/<alias>?q=<text>
 
 Opening it puts the text in the message box, with the caret after it. Nothing is
 sent until you press Enter or click Send, so a link can fill the box but cannot
-make the agent act. Once the text is in the box, `q` is removed from the address
-bar, and a reload does not add it again.
+make the agent act. Dictation's automatic send after a silence waits for that
+too: while the link's text is in the box, what you dictate is added after it,
+and both are sent when you press Enter. Once you delete or rewrite the link's
+text, or send it, dictation sends on its own again. If the box already held an
+unsent draft, the link's text goes above it, and Enter sends both. Once the
+text is in the box, `q` is removed from the address bar, and a reload does not
+add it again.
 
-The text goes into the conversation the link opens, which is the one that agent
-last showed in this browser. `q` is read when the page loads. On the dashboard's
-home page, `q` stays the search filter.
+This form uses the conversation in the agent's selected or first open tab. If
+the agent has no open tab, the link resumes the conversation you last used with
+that agent in this browser. On the dashboard's home page, `q` stays the search
+filter.
 
-This is what a browser needs to ask an agent from the address bar. Add the
-dashboard as a custom search engine, with `%s` where the browser puts the query:
+Use `/agent/<alias>/new` to start an empty conversation, or add `?q=<text>` to
+fill its message box. The link reuses the agent's open tab when there is one.
+The earlier conversation stays in the Conversations menu, and any running turn
+continues on the gateway. When the gateway does not store conversations, the
+link uses the current conversation. Once the link is handled, the address drops
+`/new` and `q` so reloading resumes the conversation on screen.
+
+Add the dashboard as a custom search engine with `%s` where your browser puts
+the query.
 
 ```text
-http://127.0.0.1:42617/agent/<alias>?q=%s
+http://127.0.0.1:42617/agent/<alias>/new?q=%s
 ```
 
 Give it a keyword such as `zc`. Typing `zc` and a question in the address bar
-then opens the chat with the question ready to send.
+then opens a fresh chat with the question ready to send.
 
 The prompt is part of the URL the browser requests. It can stay in the browser's
 history, and a reverse proxy in front of the gateway can log it.

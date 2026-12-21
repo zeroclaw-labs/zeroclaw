@@ -1,8 +1,15 @@
+mod autom;
+mod contextdev;
 mod parallel;
+mod perplexity;
+mod searchapi;
+mod sofya;
+mod specstream;
 
 use super::web_search_provider_routing::{
     SearchStatus, WebSearchProviderRoute, resolve_web_search_provider,
 };
+use crate::config_file;
 use crate::helpers::response_body;
 use crate::i18n::{get_required_tool_string, get_required_tool_string_with_args};
 use crate::util_helpers::truncate_with_ellipsis;
@@ -14,18 +21,72 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::tool::{Tool, ToolResult};
+use zeroclaw_config::schema::Config;
+use zeroclaw_config::secrets::SecretStore;
 
 // AnySearch skill protocol identifier. Keep this synchronized with the
 // upstream anysearch-ai/anysearch-skill CLIENT_HEADER value.
 const ANYSEARCH_CLIENT_HEADER: &str = "skill/3.1.1";
 const ANYSEARCH_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
 const ANYSEARCH_CONFIG_PARSE_ERROR: &str = "anysearch_config_parse_failed";
+const DEEPSEEK_SEARCH_ORIGIN: &str = "https://api.deepseek.com";
+const DEEPSEEK_QUERY_LIMIT: usize = 128;
+const DEEPSEEK_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct DeepSeekSearchResponse {
+    results: Vec<DeepSeekSearchResult>,
+}
+
+#[derive(serde::Deserialize)]
+struct DeepSeekSearchResult {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+fn read_deepseek_api_key(
+    config_path: &Path,
+    secrets_encrypt: bool,
+) -> anyhow::Result<Option<String>> {
+    let contents = std::fs::read_to_string(config_path).map_err(|_| {
+        anyhow::Error::msg(get_required_tool_string(
+            "tool-web-search-tool-error-deepseek-config-read",
+        ))
+    })?;
+    // The parser can quote credential values. Report the failure without its source chain.
+    let parse_error = |_| {
+        anyhow::Error::msg(get_required_tool_string(
+            "tool-web-search-tool-error-deepseek-config-parse",
+        ))
+    };
+    let config = config_file::parse_for_section(&contents, "web_search").map_err(parse_error)?;
+    let Some(key) = config.web_search.deepseek_api_key else {
+        return Ok(None);
+    };
+    if !SecretStore::is_encrypted(&key) {
+        return Ok(Some(key));
+    }
+
+    let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+    SecretStore::new(config_dir, secrets_encrypt)
+        .decrypt(&key)
+        .map(Some)
+        .map_err(|_| {
+            anyhow::Error::msg(get_required_tool_string(
+                "tool-web-search-tool-error-deepseek-key-resolve",
+            ))
+        })
+}
 
 fn anysearch_config_parse_line(contents: &str, error: &toml::de::Error) -> Option<usize> {
+    // The span is a byte offset from the parser; counting newline bytes needs
+    // no char boundary.
     let offset = error.span()?.start.min(contents.len());
     Some(
-        contents[..offset]
+        contents
             .bytes()
+            .take(offset)
             .filter(|byte| *byte == b'\n')
             .count()
             + 1,
@@ -196,25 +257,30 @@ impl SerplyConfigParseFailure {
 /// Tavily (requires API key), SearXNG (self-hosted, requires instance URL),
 /// Jina AI (requires API key), Bocha AI (requires API key, Chinese-friendly),
 /// AnySearch (optional API key; anonymous access has a lower quota),
-/// Serply (Google web results, requires API key), Parallel (keyless), Keenable
-/// (keyless public endpoint; an optional API key lifts rate limits), and
-/// Firecrawl (requires API key).
+/// Serply (Google web results, requires API key), Parallel (keyless), Context.dev (keyless), Keenable
+/// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
+/// (requires API key), SpecStream (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
+/// or Yahoo results, requires API key), Sofya (requires API key), SearchApi
+/// (Google web results, requires API key), Perplexity, and DeepSeek (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable and Firecrawl keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity and DeepSeek keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
 /// override (`ZEROCLAW_web_search__anysearch_api_key`,
 /// `ZEROCLAW_web_search__serply_api_key`, `ZEROCLAW_web_search__keenable_api_key`,
-/// `ZEROCLAW_web_search__firecrawl_api_key`):
+/// `ZEROCLAW_web_search__firecrawl_api_key`,
+/// `ZEROCLAW_web_search__specstream_api_key`,
+/// `ZEROCLAW_web_search__autom_api_key`, `ZEROCLAW_web_search__sofya_api_key`,
+/// `ZEROCLAW_web_search__searchapi_api_key`,
+/// `ZEROCLAW_web_search__perplexity_api_key`, `ZEROCLAW_web_search__deepseek_api_key`):
 /// the loader applies it to the
-/// in-memory `Config` only, so the runtime hands the effective value to the
-/// tool and the resolver uses it instead of the on-disk field for the lifetime
-/// of the process.
+/// in-memory `Config` only, so the tool uses the effective override instead of
+/// the on-disk field for the lifetime of the process.
 pub struct WebSearchTool {
     /// ModelProvider selector as configured by user. Routed via model_provider aliases at runtime.
     model_provider: String,
@@ -256,9 +322,75 @@ pub struct WebSearchTool {
     /// `Some(None)` for a blank override, `None` when no override is active
     /// and the key is resolved from `config.toml` at use time.
     firecrawl_api_key_override: Option<Option<String>>,
+    /// An explicit blank override suppresses the on-disk value.
+    deepseek_api_key_override: Option<String>,
+    /// Effective SpecStream credential when
+    /// `ZEROCLAW_web_search__specstream_api_key` is applied by the config
+    /// loader, with the same shape as `firecrawl_api_key_override`.
+    specstream_api_key_override: Option<Option<String>>,
+    /// Effective Autom credential when `ZEROCLAW_web_search__autom_api_key`
+    /// is applied by the config loader, with the same states as
+    /// `firecrawl_api_key_override`.
+    autom_api_key_override: Option<Option<String>>,
+    /// Effective Autom engine when `ZEROCLAW_web_search__autom_engine` is
+    /// applied by the config loader (`Some(None)` for a blank override, which
+    /// selects Google), `None` when no override is active and
+    /// `[web_search] autom_engine` is resolved from `config.toml` at use time.
+    autom_engine_override: Option<Option<String>>,
+    /// Effective Sofya credential when `ZEROCLAW_web_search__sofya_api_key`
+    /// is applied by the config loader, with the same three states as
+    /// `firecrawl_api_key_override`.
+    sofya_api_key_override: Option<Option<String>>,
+    /// Effective SearchApi credential when `ZEROCLAW_web_search__searchapi_api_key`
+    /// is applied by the config loader, with the same states as
+    /// `firecrawl_api_key_override`.
+    searchapi_api_key_override: Option<Option<String>>,
+    /// Effective Perplexity credential when
+    /// `ZEROCLAW_web_search__perplexity_api_key` is applied by the config
+    /// loader, with the same states as `firecrawl_api_key_override`.
+    perplexity_api_key_override: Option<Option<String>>,
 }
 
 impl WebSearchTool {
+    /// Build the web search tool from loaded config and its applied overrides.
+    pub fn from_config(config: &Config) -> Self {
+        let search = &config.web_search;
+        let mut tool = Self::new_with_config_and_anysearch_override(
+            search.search_provider.clone(),
+            search.brave_api_key.clone(),
+            search.tavily_api_key.clone(),
+            search.jina_api_key.clone(),
+            config
+                .pre_override_snapshots
+                .contains_key("web_search.anysearch_api_key")
+                .then(|| search.anysearch_api_key.clone()),
+            search.searxng_instance_url.clone(),
+            search.max_results,
+            search.timeout_secs,
+            config.config_path.clone(),
+            config.secrets.encrypt,
+        )
+        .with_serply_api_key_override(
+            config
+                .prop_is_env_overridden("web_search.serply_api_key")
+                .then(|| search.serply_api_key.clone()),
+        )
+        .with_keenable_api_key_override(Self::keenable_api_key_override(config))
+        .with_firecrawl_api_key_override(Self::firecrawl_api_key_override(config))
+        .with_searxng_tls_ca_cert_path(search.searxng_tls_ca_cert_path.clone())
+        .with_specstream_api_key_override(Self::specstream_api_key_override(config))
+        .with_autom_api_key_override(Self::autom_api_key_override(config))
+        .with_autom_engine_override(Self::autom_engine_override(config))
+        .with_sofya_api_key_override(Self::sofya_api_key_override(config))
+        .with_searchapi_api_key_override(Self::searchapi_api_key_override(config))
+        .with_perplexity_api_key_override(Self::perplexity_api_key_override(config));
+
+        tool.deepseek_api_key_override = config
+            .prop_is_env_overridden("web_search.deepseek_api_key")
+            .then(|| search.deepseek_api_key.clone().unwrap_or_default());
+        tool
+    }
+
     pub fn new(
         model_provider: String,
         brave_api_key: Option<String>,
@@ -281,6 +413,13 @@ impl WebSearchTool {
             secrets_encrypt: false,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            specstream_api_key_override: None,
+            autom_api_key_override: None,
+            autom_engine_override: None,
+            sofya_api_key_override: None,
+            searchapi_api_key_override: None,
+            perplexity_api_key_override: None,
+            deepseek_api_key_override: None,
         }
     }
 
@@ -318,6 +457,17 @@ impl WebSearchTool {
             .then(|| config.web_search.firecrawl_api_key.clone())
     }
 
+    /// Read the Perplexity credential override state out of a loaded `Config`,
+    /// with the same contract as [`Self::firecrawl_api_key_override`] for
+    /// `ZEROCLAW_web_search__perplexity_api_key`.
+    pub fn perplexity_api_key_override(
+        config: &zeroclaw_config::schema::Config,
+    ) -> Option<Option<String>> {
+        config
+            .prop_is_env_overridden(perplexity::API_KEY_PROP_PATH)
+            .then(|| config.web_search.perplexity_api_key.clone())
+    }
+
     /// Trust an extra PEM CA bundle for the SearXNG instance (`[web_search]
     /// searxng_tls_ca_cert_path`). `None` keeps the built-in roots only.
     pub fn with_searxng_tls_ca_cert_path(mut self, path: Option<String>) -> Self {
@@ -333,7 +483,6 @@ impl WebSearchTool {
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_config(
         model_provider: String,
         brave_api_key: Option<String>,
@@ -360,10 +509,16 @@ impl WebSearchTool {
             secrets_encrypt,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            specstream_api_key_override: None,
+            autom_api_key_override: None,
+            autom_engine_override: None,
+            sofya_api_key_override: None,
+            searchapi_api_key_override: None,
+            perplexity_api_key_override: None,
+            deepseek_api_key_override: None,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_config_and_anysearch_override(
         model_provider: String,
         brave_api_key: Option<String>,
@@ -418,6 +573,18 @@ impl WebSearchTool {
         self
     }
 
+    /// Carry the Perplexity env override into the tool, with the same
+    /// contract as [`Self::with_firecrawl_api_key_override`]. A blank value
+    /// stays an active override that means "not configured".
+    pub fn with_perplexity_api_key_override(
+        mut self,
+        override_key: Option<Option<String>>,
+    ) -> Self {
+        self.perplexity_api_key_override =
+            override_key.map(|key| key.filter(|value| !value.is_empty()));
+        self
+    }
+
     /// Resolve the Brave API key, preferring the boot-time value but falling
     /// back to a fresh config read + decryption when the boot-time value is
     /// absent.
@@ -454,7 +621,7 @@ impl WebSearchTool {
             ))
         })?;
 
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
+        let config = config_file::parse_for_section(&contents, "web_search").map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -462,12 +629,12 @@ impl WebSearchTool {
                     .with_attrs(::serde_json::json!({
                         "path": self.config_path.display().to_string(),
                         "search_provider": "brave",
-                        "error": format!("{}", e),
+                        "error": format!("{e:#}"),
                     })),
                 "web_search: failed to parse config for Brave API key"
             );
             anyhow::Error::msg(format!(
-                "Failed to parse config file {} for Brave API key: {e}",
+                "Failed to parse config file {} for Brave API key: {e:#}",
                 self.config_path.display()
             ))
         })?;
@@ -552,7 +719,8 @@ impl WebSearchTool {
             return Err(http_search_failure("duckduckgo", status));
         }
 
-        let html = response.text().await?;
+        let body = read_success_body("duckduckgo", response).await?;
+        let html = String::from_utf8_lossy(&body);
         let html_contains_block = contains_ascii_case_insensitive(&html, "/wr.do?")
             || contains_ascii_case_insensitive(&html, "anomaly-modal");
         if let Some(message) =
@@ -640,7 +808,7 @@ impl WebSearchTool {
             return Err(http_search_failure("brave", response.status()));
         }
 
-        let json: serde_json::Value = response.json().await?;
+        let json = decode_success_json("brave", &read_success_body("brave", response).await?)?;
         self.parse_brave_results(&json, query)
     }
 
@@ -676,7 +844,7 @@ impl WebSearchTool {
             ))
         })?;
 
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
+        let config = config_file::parse_for_section(&contents, "web_search").map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -684,12 +852,12 @@ impl WebSearchTool {
                     .with_attrs(::serde_json::json!({
                         "path": self.config_path.display().to_string(),
                         "search_provider": "tavily",
-                        "error": format!("{}", e),
+                        "error": format!("{e:#}"),
                     })),
                 "web_search: failed to parse config for Tavily API key"
             );
             anyhow::Error::msg(format!(
-                "Failed to parse config file {} for Tavily API key: {e}",
+                "Failed to parse config file {} for Tavily API key: {e:#}",
                 self.config_path.display()
             ))
         })?;
@@ -765,13 +933,14 @@ impl WebSearchTool {
             .bearer_auth(&api_key)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(|err| transport_search_failure("tavily", "request", &err))?;
 
         if !response.status().is_success() {
             return Err(http_search_failure("tavily", response.status()));
         }
 
-        let json: serde_json::Value = response.json().await?;
+        let json = decode_success_json("tavily", &read_success_body("tavily", response).await?)?;
         self.parse_tavily_results(&json, query)
     }
 
@@ -852,7 +1021,7 @@ impl WebSearchTool {
             ))
         })?;
 
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
+        let config = config_file::parse_for_section(&contents, "web_search").map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -860,12 +1029,12 @@ impl WebSearchTool {
                     .with_attrs(::serde_json::json!({
                         "path": self.config_path.display().to_string(),
                         "search_provider": "jina",
-                        "error": format!("{}", e),
+                        "error": format!("{e:#}"),
                     })),
                 "web_search: failed to parse config for Jina AI API key"
             );
             anyhow::Error::msg(format!(
-                "Failed to parse config file {} for Jina AI API key: {e}",
+                "Failed to parse config file {} for Jina AI API key: {e:#}",
                 self.config_path.display()
             ))
         })?;
@@ -919,13 +1088,14 @@ impl WebSearchTool {
             .header("Accept", "application/json")
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(|err| transport_search_failure("jina", "request", &err))?;
 
         if !response.status().is_success() {
             return Err(http_search_failure("jina", response.status()));
         }
 
-        let json: serde_json::Value = response.json().await?;
+        let json = decode_success_json("jina", &read_success_body("jina", response).await?)?;
         self.parse_jina_results(&json, query)
     }
 
@@ -991,7 +1161,7 @@ impl WebSearchTool {
             ))
         })?;
 
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
+        let config = config_file::parse_for_section(&contents, "web_search").map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -999,12 +1169,12 @@ impl WebSearchTool {
                     .with_attrs(::serde_json::json!({
                         "path": self.config_path.display().to_string(),
                         "search_provider": "bocha",
-                        "error": format!("{}", e),
+                        "error": format!("{e:#}"),
                     })),
                 "web_search: failed to parse config for Bocha AI API key"
             );
             anyhow::Error::msg(format!(
-                "Failed to parse config file {} for Bocha AI API key: {e}",
+                "Failed to parse config file {} for Bocha AI API key: {e:#}",
                 self.config_path.display()
             ))
         })?;
@@ -1072,14 +1242,15 @@ impl WebSearchTool {
             .bearer_auth(&api_key)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(|err| transport_search_failure("bocha", "request", &err))?;
 
         let status = response.status();
         if !status.is_success() {
             return Err(http_search_failure("bocha", status));
         }
 
-        let json: serde_json::Value = response.json().await?;
+        let json = decode_success_json("bocha", &read_success_body("bocha", response).await?)?;
         self.parse_bocha_results(&json, query)
     }
 
@@ -1193,18 +1364,18 @@ impl WebSearchTool {
             ))
         })?;
 
-        let config: zeroclaw_config::schema::Config =
-            toml::from_str(&contents).map_err(|error| {
-                let line = anysearch_config_parse_line(&contents, &error);
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(anysearch_config_parse_attrs(&self.config_path, line)),
-                    "web_search: failed to parse config for AnySearch API key"
-                );
-                anysearch_config_parse_error(&self.config_path, line)
-            })?;
+        let config = config_file::parse_for_section(&contents, "web_search").map_err(|error| {
+            let line = config_file::toml_error(&error)
+                .and_then(|parse_error| anysearch_config_parse_line(&contents, parse_error));
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(anysearch_config_parse_attrs(&self.config_path, line)),
+                "web_search: failed to parse config for AnySearch API key"
+            );
+            anysearch_config_parse_error(&self.config_path, line)
+        })?;
 
         let Some(raw_key) = config
             .web_search
@@ -1397,8 +1568,14 @@ impl WebSearchTool {
             ))
         })?;
 
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
-            let failure = SerplyConfigParseFailure::new(&contents, &e);
+        let config = config_file::parse_for_section(&contents, "web_search").map_err(|e| {
+            let failure = match config_file::toml_error(&e) {
+                Some(parse_error) => SerplyConfigParseFailure::new(&contents, parse_error),
+                None => SerplyConfigParseFailure {
+                    code: SerplyConfigParseFailure::CODE,
+                    line: None,
+                },
+            };
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -1579,8 +1756,9 @@ impl WebSearchTool {
         // the credential itself. Only the stable code and a line number
         // derived from the error span leave this function. A broken config
         // is an error, not a fall-through to keyless search.
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
-            let line = toml_error_line(&contents, &e);
+        let config = config_file::parse_for_section(&contents, "web_search").map_err(|e| {
+            let line = config_file::toml_error(&e)
+                .and_then(|parse_error| toml_error_line(&contents, parse_error));
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -1632,6 +1810,100 @@ impl WebSearchTool {
         let client = self.keenable_client()?;
         self.search_keenable_with_client(&client, KEENABLE_API_BASE_URL, query)
             .await
+    }
+
+    async fn resolve_deepseek_api_key(&self) -> anyhow::Result<String> {
+        let key = if let Some(key) = &self.deepseek_api_key_override {
+            Some(key.clone())
+        } else if self.config_path.as_os_str().is_empty() {
+            None
+        } else {
+            let config_path = self.config_path.clone();
+            let secrets_encrypt = self.secrets_encrypt;
+            // SecretStore may resolve an external secret via the 1Password CLI.
+            tokio::task::spawn_blocking(move || {
+                read_deepseek_api_key(&config_path, secrets_encrypt)
+            })
+            .await
+            .map_err(|_| {
+                anyhow::Error::msg(get_required_tool_string(
+                    "tool-web-search-tool-error-deepseek-key-resolve",
+                ))
+            })??
+        };
+        key.as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                anyhow::Error::msg(get_required_tool_string(
+                    "tool-web-search-tool-error-deepseek-key-missing",
+                ))
+            })
+    }
+
+    async fn search_deepseek(&self, query: &str, origin: &str) -> anyhow::Result<String> {
+        let query = query.trim();
+        if query.chars().nth(DEEPSEEK_QUERY_LIMIT).is_some() {
+            anyhow::bail!(get_required_tool_string_with_args(
+                "tool-web-search-tool-error-deepseek-query-length",
+                &[("limit", &DEEPSEEK_QUERY_LIMIT.to_string())],
+            ));
+        }
+
+        let api_key = self.resolve_deepseek_api_key().await?;
+        let builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(self.timeout_secs))
+            .redirect(reqwest::redirect::Policy::none());
+        let client =
+            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search")
+                .build()
+                .map_err(|err| transport_search_failure("deepseek", "client", &err))?;
+        let response = client
+            .post(format!("{origin}/v1/tools/search"))
+            .bearer_auth(api_key)
+            .json(&json!({"query": query, "count": self.max_results}))
+            .send()
+            .await
+            .map_err(|err| transport_search_failure("deepseek", "request", &err))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(http_search_failure("deepseek", status));
+        }
+
+        let body = response_body::read_bounded(response, Some(DEEPSEEK_RESPONSE_LIMIT_BYTES))
+            .await
+            .map_err(|err| match err.downcast_ref::<reqwest::Error>() {
+                Some(err) => transport_search_failure("deepseek", "response", err),
+                None => bounded_body_search_failure("deepseek", "body"),
+            })?;
+        if body.overflowed {
+            return Err(bounded_body_search_failure("deepseek", "oversized"));
+        }
+        let response: DeepSeekSearchResponse = serde_json::from_slice(&body.bytes)
+            .map_err(|_| bounded_body_search_failure("deepseek", "decode"))?;
+        if response.results.is_empty() {
+            return Ok(no_results_message(query));
+        }
+
+        let mut blocks = Vec::new();
+        for (i, result) in response
+            .results
+            .into_iter()
+            .take(self.max_results)
+            .enumerate()
+        {
+            let mut block = vec![
+                format!("{}. {}", i + 1, result.title),
+                format!("   {}", result.url),
+            ];
+            if !result.snippet.is_empty() {
+                block.push(format!("   {}", cap_result_content(&result.snippet)));
+            }
+            blocks.push(block);
+        }
+        Ok(render_results(results_header(query, "DeepSeek"), blocks))
     }
 
     /// Inner Keenable request, parameterized on the HTTP client and API base
@@ -1837,8 +2109,9 @@ impl WebSearchTool {
         // offending source line, and a malformed `firecrawl_api_key` line is
         // the credential itself. Only the stable code and a line number
         // derived from the error span leave this function.
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
-            let line = toml_error_line(&contents, &e);
+        let config = config_file::parse_for_section(&contents, "web_search").map_err(|e| {
+            let line = config_file::toml_error(&e)
+                .and_then(|parse_error| toml_error_line(&contents, parse_error));
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -2123,7 +2396,7 @@ impl WebSearchTool {
             ))
         })?;
 
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
+        let config = config_file::parse_for_section(&contents, "web_search").map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -2131,12 +2404,12 @@ impl WebSearchTool {
                     .with_attrs(::serde_json::json!({
                         "path": self.config_path.display().to_string(),
                         "search_provider": "searxng",
-                        "error": format!("{}", e),
+                        "error": format!("{e:#}"),
                     })),
                 "web_search: failed to parse config for SearXNG URL"
             );
             anyhow::Error::msg(format!(
-                "Failed to parse config file {} for SearXNG instance URL: {e}",
+                "Failed to parse config file {} for SearXNG instance URL: {e:#}",
                 self.config_path.display()
             ))
         })?;
@@ -2189,7 +2462,7 @@ impl WebSearchTool {
             return Err(http_search_failure("searxng", response.status()));
         }
 
-        let json: serde_json::Value = response.json().await?;
+        let json = decode_success_json("searxng", &read_success_body("searxng", response).await?)?;
         self.parse_searxng_results(&json, query)
     }
 
@@ -2345,7 +2618,7 @@ fn cap_provider_error(message: &str) -> String {
 }
 
 /// Header line for a rendered result list. Shared so the echoed query is
-/// bounded — and the wording stays identical — across all ten providers.
+/// bounded — and the wording stays identical — across providers.
 fn results_header(query: &str, provider: &str) -> String {
     format!(
         "Search results for: {} (via {provider})",
@@ -2355,7 +2628,7 @@ fn results_header(query: &str, provider: &str) -> String {
 
 /// The reply every provider returns when a search matched nothing.
 ///
-/// One shared function rather than ten copies: this path returns before
+/// One shared function: this path returns before
 /// [`render_results`], so it is the only place the echoed query is bounded at
 /// all, and a per-provider copy would be a per-provider chance to forget.
 fn no_results_message(query: &str) -> String {
@@ -2366,7 +2639,7 @@ fn no_results_message(query: &str) -> String {
 /// [`MAX_TOTAL_OUTPUT_CHARS`].
 ///
 /// Trimming happens at whole-result granularity so the model never receives a
-/// result cut off mid-field. Shared by all ten provider parsers — the cap must
+/// result cut off mid-field. Shared by the provider parsers — the cap must
 /// not depend on which provider answered.
 ///
 /// Every block line is flattened with [`single_line`] here, for the same
@@ -2544,8 +2817,7 @@ impl ScrapeThrottle {
 static DUCKDUCKGO_THROTTLE: LazyLock<ScrapeThrottle> = LazyLock::new(ScrapeThrottle::default);
 
 fn decode_ddg_redirect_url(raw_url: &str) -> String {
-    if let Some(index) = raw_url.find("uddg=") {
-        let encoded = &raw_url[index + 5..];
+    if let Some((_, encoded)) = raw_url.split_once("uddg=") {
         let encoded = encoded.split('&').next().unwrap_or(encoded);
         if let Ok(decoded) = urlencoding::decode(encoded) {
             return decoded.into_owned();
@@ -2573,6 +2845,15 @@ const DUCKDUCKGO_BLOCK_MESSAGE_KEY: &str = "tool-web-search-tool-error-duckduckg
 /// the message names the recoveries explicitly instead of describing the fault.
 static DUCKDUCKGO_BLOCK_MESSAGE: LazyLock<String> =
     LazyLock::new(|| crate::i18n::get_required_tool_string(DUCKDUCKGO_BLOCK_MESSAGE_KEY));
+
+/// Fluent key for the HTTP 429 guidance.
+const RATE_LIMITED_HINT_KEY: &str = "tool-web-search-tool-error-rate-limited";
+
+/// Addressed to the model. A 429 answers a burst of searches, so the generic
+/// "retry" hint invites the next call in the same turn to hit the same limit.
+/// This hint forbids that and names the recoveries the model can take alone.
+static RATE_LIMITED_HINT: LazyLock<String> =
+    LazyLock::new(|| crate::i18n::get_required_tool_string(RATE_LIMITED_HINT_KEY));
 
 fn duckduckgo_block_message(
     status: reqwest::StatusCode,
@@ -2613,13 +2894,18 @@ fn classify_http_status(status: reqwest::StatusCode) -> SearchStatus {
 ///
 /// The runtime (`tool_execution.rs`) forwards the `Err` returned by `execute`
 /// to the agent as readable text, so placing actionable hints in the message
-/// makes them visible to the agent.
+/// makes them visible to the agent. A 429 keeps the `unavailable` tag but gets
+/// its own hint, because retrying is the wrong move for a rate limit.
 fn http_search_failure(provider: &str, status: reqwest::StatusCode) -> anyhow::Error {
     let search_status = classify_http_status(status);
-    anyhow::Error::msg(format!(
-        "{provider} search failed (search_status={}, http={status}). {}",
-        search_status.as_str(),
+    let hint = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        RATE_LIMITED_HINT.as_str()
+    } else {
         search_status_hint(search_status)
+    };
+    anyhow::Error::msg(format!(
+        "{provider} search failed (search_status={}, http={status}). {hint}",
+        search_status.as_str(),
     ))
 }
 
@@ -2683,6 +2969,34 @@ fn bounded_body_search_failure(provider: &str, category: &str) -> anyhow::Error 
     ))
 }
 
+/// Upper bound on a success body from the providers that have no limit of
+/// their own, enforced while the body streams in and before any decoding. A
+/// result page is tens of kilobytes; anything past this is refused instead of
+/// buffered by this long-lived process.
+const SEARCH_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
+
+/// Read a provider's success body through the shared bounded reader. Read
+/// failures keep `transport_search_failure`'s tags, because reqwest's own
+/// message carries the request URL, which holds the query for GET providers.
+async fn read_success_body(provider: &str, response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    let body = response_body::read_bounded(response, Some(SEARCH_RESPONSE_LIMIT_BYTES))
+        .await
+        .map_err(|err| match err.downcast_ref::<reqwest::Error>() {
+            Some(err) => transport_search_failure(provider, "response", err),
+            None => bounded_body_search_failure(provider, "body"),
+        })?;
+    if body.overflowed {
+        return Err(bounded_body_search_failure(provider, "oversized"));
+    }
+    Ok(body.bytes)
+}
+
+/// Decode a bounded success body as JSON. The parser's error can quote body
+/// fragments, so only the `decode` tag reaches the message.
+fn decode_success_json(provider: &str, body: &[u8]) -> anyhow::Result<serde_json::Value> {
+    serde_json::from_slice(body).map_err(|_| bounded_body_search_failure(provider, "decode"))
+}
+
 /// One-based line of a TOML parse failure, derived from the error span so the
 /// parser's own text, which quotes the offending line, never has to be
 /// rendered. `None` when the parser attached no span.
@@ -2716,7 +3030,8 @@ fn collapse_whitespace(text: &str) -> String {
 /// has its whitespace collapsed, so no line break survives.
 fn single_line(line: &str) -> String {
     let text = line.trim_start_matches(' ');
-    let indent = &line[..line.len() - text.len()];
+    // The trimmed indent is all spaces, so rebuild it instead of slicing.
+    let indent = " ".repeat(line.len() - text.len());
     format!("{indent}{}", collapse_whitespace(text))
 }
 
@@ -2768,6 +3083,17 @@ impl Tool for WebSearchTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        self.execute_with_deepseek_origin(args, DEEPSEEK_SEARCH_ORIGIN)
+            .await
+    }
+}
+
+impl WebSearchTool {
+    async fn execute_with_deepseek_origin(
+        &self,
+        args: serde_json::Value,
+        deepseek_origin: &str,
+    ) -> anyhow::Result<ToolResult> {
         let query = args.get("query").and_then(|q| q.as_str()).ok_or_else(|| {
             ::zeroclaw_log::record!(
                 WARN,
@@ -2819,9 +3145,28 @@ impl Tool for WebSearchTool {
             WebSearchProviderRoute::AnySearch => self.search_anysearch(query).await?,
             WebSearchProviderRoute::Serply => self.search_serply(query).await?,
             WebSearchProviderRoute::Parallel => self.search_parallel(parallel::URL, query).await?,
+            WebSearchProviderRoute::ContextDev => {
+                self.search_contextdev(contextdev::URL, query).await?
+            }
             WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
+            WebSearchProviderRoute::SpecStream => self.search_specstream(query).await?,
+            WebSearchProviderRoute::Autom => self.search_autom(query).await?,
+            WebSearchProviderRoute::Sofya => self.search_sofya(query).await?,
+            WebSearchProviderRoute::SearchApi => self.search_searchapi(query).await?,
+            WebSearchProviderRoute::Perplexity => {
+                self.search_perplexity(perplexity::URL, query).await?
+            }
+            WebSearchProviderRoute::DeepSeek => {
+                self.search_deepseek(query, deepseek_origin).await?
+            }
         };
+
+        // Result links count as seen for the fetch provenance rule; the
+        // runtime scopes a store only when that rule is on.
+        if let Some(store) = zeroclaw_api::link_provenance::LinkProvenance::current() {
+            crate::helpers::link_provenance::record_search_results(&store, query, &result);
+        }
 
         Ok(ToolResult {
             success: true,
@@ -2924,6 +3269,239 @@ fn read_searxng_ca_pem(path: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_search_from_config_preserves_serply_override_state() {
+        let mut config = Config::default();
+        let path = "web_search.serply_api_key";
+        config.set_prop(path, "stored-key").unwrap();
+        assert_eq!(
+            WebSearchTool::from_config(&config).serply_api_key_override,
+            None
+        );
+
+        config.set_prop(path, "env-key").unwrap();
+        config.env_overridden_paths.insert(path.into());
+        assert_eq!(
+            WebSearchTool::from_config(&config).serply_api_key_override,
+            Some(Some("env-key".into()))
+        );
+
+        config.set_prop(path, "").unwrap();
+        assert_eq!(
+            WebSearchTool::from_config(&config).serply_api_key_override,
+            Some(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn deepseek_sends_configured_search_and_renders_ranked_results() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(
+            "[web_search]\nsearch_provider = \"deepseek\"\ndeepseek_api_key = \"fixture-key\"\nmax_results = 2\n",
+        )
+        .unwrap();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.secrets.encrypt = true;
+        config.save().await.unwrap();
+        let saved: Config =
+            toml::from_str(&std::fs::read_to_string(&config.config_path).unwrap()).unwrap();
+        assert!(SecretStore::is_encrypted(
+            saved.web_search.deepseek_api_key.as_deref().unwrap()
+        ));
+
+        let tool = WebSearchTool::from_config(&config);
+        let server = MockServer::start().await;
+        let query = "\"async Rust\" site:example.com";
+        Mock::given(method("POST"))
+            .and(path("/v1/tools/search"))
+            .and(header("authorization", "Bearer fixture-key"))
+            .and(header("content-type", "application/json"))
+            .and(body_json(json!({"query": query, "count": 2})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+                {"title": "First", "url": "https://example.com/one", "snippet": "First description", "summary": "Unused long summary"},
+                {"title": "Second", "url": "https://example.com/two", "snippet": "Second description"},
+                {"title": "Third", "url": "https://example.com/three", "snippet": "Outside the result limit"}
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = tool
+            .execute_with_deepseek_origin(json!({"query": query}), &server.uri())
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert_eq!(
+            result.output.as_str(),
+            format!(
+                "Search results for: {query} (via DeepSeek)\n1. First\n   https://example.com/one\n   First description\n2. Second\n   https://example.com/two\n   Second description"
+            )
+        );
+
+        std::fs::write(
+            &config.config_path,
+            "[web_search]\ndeepseek_api_key = \"rotated-key\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tool.resolve_deepseek_api_key().await.unwrap(),
+            "rotated-key"
+        );
+        std::fs::write(&config.config_path, "[web_search]\n").unwrap();
+        assert!(tool.resolve_deepseek_api_key().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn deepseek_checks_unicode_query_bounds_and_uses_tool_count_limits() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let mut config = Config::default();
+        config.web_search.search_provider = "  DeepSeek  ".into();
+        config.web_search.deepseek_api_key = Some("override-key".into());
+        config
+            .env_overridden_paths
+            .insert("web_search.deepseek_api_key".into());
+        let server = MockServer::start().await;
+        let query = "界".repeat(128);
+        for (configured_count, expected_count) in [(0, 1), (50, 10)] {
+            config.web_search.max_results = configured_count;
+            let tool = WebSearchTool::from_config(&config);
+            Mock::given(method("POST"))
+                .and(path("/v1/tools/search"))
+                .and(header("authorization", "Bearer override-key"))
+                .and(body_json(json!({"query": query, "count": expected_count})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = tool
+                .execute_with_deepseek_origin(json!({"query": format!(" {query} ")}), &server.uri())
+                .await
+                .unwrap();
+            assert_eq!(result.output.as_str(), no_results_message(&query));
+        }
+
+        let tool = WebSearchTool::from_config(&config);
+        let too_long = tool
+            .execute_with_deepseek_origin(json!({"query": format!("{query}界")}), &server.uri())
+            .await
+            .unwrap_err();
+        assert!(too_long.to_string().contains("128"));
+        assert!(
+            tool.execute_with_deepseek_origin(json!({"query": " \u{3000}\t"}), &server.uri())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be empty")
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn deepseek_rejects_blank_override_and_redacts_malformed_credentials() {
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = wiremock::MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.web_search.search_provider = "deepseek".into();
+        config.config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config.config_path,
+            "[web_search]\ndeepseek_api_key = \"stored-key\"\n",
+        )
+        .unwrap();
+        config
+            .env_overridden_paths
+            .insert("web_search.deepseek_api_key".into());
+        let error = WebSearchTool::from_config(&config)
+            .execute_with_deepseek_origin(json!({"query": "rust"}), &server.uri())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            get_required_tool_string("tool-web-search-tool-error-deepseek-key-missing")
+        );
+
+        config.env_overridden_paths.clear();
+        let tool = WebSearchTool::from_config(&config);
+        for (contents, message) in [
+            (
+                "[web_search]\ndeepseek_api_key = \"private-marker\n",
+                "tool-web-search-tool-error-deepseek-config-parse",
+            ),
+            (
+                "[web_search]\ndeepseek_api_key = \"op://private-marker\"\n",
+                "tool-web-search-tool-error-deepseek-key-resolve",
+            ),
+        ] {
+            std::fs::write(&config.config_path, contents).unwrap();
+            let error = tool
+                .execute_with_deepseek_origin(json!({"query": "rust"}), &server.uri())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), get_required_tool_string(message));
+            assert!(!format!("{error:#}").contains("private-marker"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deepseek_reports_http_and_body_failures_without_echoing_the_response() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let mut config = Config::default();
+        config.web_search.search_provider = "deepseek".into();
+        config.web_search.deepseek_api_key = Some("fixture-key".into());
+        config
+            .env_overridden_paths
+            .insert("web_search.deepseek_api_key".into());
+        let tool = WebSearchTool::from_config(&config);
+        let server = MockServer::start().await;
+        for (response, expected_error) in [
+            (
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/redirected", server.uri())),
+                "http=307",
+            ),
+            (
+                ResponseTemplate::new(401).set_body_string("fixture-key"),
+                "http=401",
+            ),
+            (
+                ResponseTemplate::new(200).set_body_string("fixture-key"),
+                "transport=decode",
+            ),
+            (
+                ResponseTemplate::new(200)
+                    .set_body_bytes(vec![b'x'; DEEPSEEK_RESPONSE_LIMIT_BYTES + 1]),
+                "transport=oversized",
+            ),
+        ] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/tools/search"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = tool
+                .execute_with_deepseek_origin(json!({"query": "rust"}), &server.uri())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+            assert!(!format!("{error:#}").contains("fixture-key"));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
 
     #[test]
     fn test_tool_name() {
@@ -3079,14 +3657,13 @@ mod tests {
 
     #[test]
     fn http_search_failure_classifies_provider_side_failures_as_unavailable() {
-        // 5xx outages, 429 rate limiting, and 408 timeout are provider-side or
-        // transient — retrying or switching provider is the actionable remedy;
-        // each must tag `search_status=unavailable` and surface the "different
-        // provider" hint.
+        // 5xx outages and 408 timeout are provider-side or transient —
+        // retrying or switching provider is the actionable remedy; each must
+        // tag `search_status=unavailable` and surface the "different provider"
+        // hint. 429 has its own hint, pinned below.
         for status in [
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             reqwest::StatusCode::BAD_GATEWAY,
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
             reqwest::StatusCode::REQUEST_TIMEOUT,
         ] {
             let err = http_search_failure("searxng", status);
@@ -3104,6 +3681,20 @@ mod tests {
                 "unavailable status must suggest switching providers, got: {msg}"
             );
         }
+    }
+
+    /// A rate limit keeps the `unavailable` tag, but the hint must stop the
+    /// model from retrying in the same turn and name what it can do instead.
+    #[test]
+    fn http_search_failure_tells_the_model_not_to_retry_a_rate_limit() {
+        let msg =
+            http_search_failure("keenable", reqwest::StatusCode::TOO_MANY_REQUESTS).to_string();
+        assert!(msg.contains("search_status=unavailable"), "{msg}");
+        assert!(msg.contains("http=429"), "{msg}");
+        assert!(msg.ends_with(RATE_LIMITED_HINT.as_str()), "{msg}");
+        assert!(msg.contains("Do not retry"), "{msg}");
+        assert!(msg.contains("web_fetch"), "{msg}");
+        assert!(!msg.contains("; retry,"), "{msg}");
     }
 
     #[test]
@@ -3694,24 +4285,194 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn duckduckgo_refuses_an_oversized_result_page() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/html/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("x".repeat(SEARCH_RESPONSE_LIMIT_BYTES + 1)),
+            )
+            .mount(&server)
+            .await;
+
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
+        let message = tool
+            .search_duckduckgo_at(&format!("{}/html/", server.uri()), "private query")
+            .await
+            .expect_err("a page past the limit should be refused")
+            .to_string();
+
+        assert!(message.contains("duckduckgo search failed"), "{message}");
+        assert!(message.contains("transport=oversized"), "{message}");
+        assert!(!message.contains("private"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn searxng_decode_failure_names_neither_the_query_nor_the_body() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>body-fragment"))
+            .mount(&server)
+            .await;
+
+        let tool = WebSearchTool::new_with_config(
+            "searxng".to_string(),
+            None,
+            None,
+            None,
+            Some(server.uri()),
+            5,
+            15,
+            PathBuf::new(),
+            false,
+        );
+        let message = tool
+            .search_searxng("private query")
+            .await
+            .expect_err("a body that is not JSON should fail to decode")
+            .to_string();
+
+        assert!(message.contains("searxng search failed"), "{message}");
+        assert!(message.contains("transport=decode"), "{message}");
+        assert!(!message.contains("private"), "{message}");
+        assert!(!message.contains("body-fragment"), "{message}");
+        assert!(!message.contains("http://"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn tavily_refuses_an_oversized_response() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("x".repeat(SEARCH_RESPONSE_LIMIT_BYTES + 1)),
+            )
+            .mount(&server)
+            .await;
+
+        let tool = WebSearchTool::new_with_config(
+            "tavily".to_string(),
+            None,
+            Some("tvly-test-key".to_string()),
+            None,
+            None,
+            5,
+            15,
+            PathBuf::new(),
+            false,
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("client builder should succeed without a proxy");
+        let message = tool
+            .search_tavily_with_client(&client, &format!("{}/search", server.uri()), "query")
+            .await
+            .expect_err("a response past the limit should be refused")
+            .to_string();
+
+        assert!(message.contains("tavily search failed"), "{message}");
+        assert!(message.contains("transport=oversized"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn tavily_transport_failure_is_tagged_not_raw() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("test should reserve a task-owned loopback port");
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let tool = WebSearchTool::new_with_config(
+            "tavily".to_string(),
+            None,
+            Some("tvly-test-key".to_string()),
+            None,
+            None,
+            5,
+            15,
+            PathBuf::new(),
+            false,
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()
+            .expect("client builder should succeed without a proxy");
+        let message = tool
+            .search_tavily_with_client(&client, &format!("http://{address}/search"), "query")
+            .await
+            .expect_err("a closed port should fail to connect")
+            .to_string();
+
+        assert!(message.contains("tavily search failed"), "{message}");
+        assert!(message.contains("transport=connect"), "{message}");
+        assert!(!message.contains("http://"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn bocha_decode_failure_does_not_echo_the_body() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/web-search"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{\"code\": body-fragment"))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[web_search]\nbocha_api_key = \"bocha-test-key\"\n",
+        )
+        .unwrap();
+        let tool = bocha_tool(config_path, false);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("client builder should succeed without a proxy");
+        let message = tool
+            .search_bocha_with_client(&client, &format!("{}/v1/web-search", server.uri()), "query")
+            .await
+            .expect_err("a body that is not JSON should fail to decode")
+            .to_string();
+
+        assert!(message.contains("bocha search failed"), "{message}");
+        assert!(message.contains("transport=decode"), "{message}");
+        assert!(!message.contains("body-fragment"), "{message}");
+    }
+
     #[test]
     fn test_resolve_searxng_instance_url_from_boot() {
-        let tool = WebSearchTool {
-            model_provider: "searxng".into(),
-            boot_brave_api_key: None,
-            boot_tavily_api_key: None,
-            boot_jina_api_key: None,
-            anysearch_api_key_override: None,
-            serply_api_key_override: None,
-            searxng_instance_url: Some("https://searx.example.com".to_string()),
-            searxng_tls_ca_cert_path: None,
-            max_results: 5,
-            timeout_secs: 15,
-            config_path: PathBuf::new(),
-            secrets_encrypt: false,
-            keenable_api_key_override: None,
-            firecrawl_api_key_override: None,
-        };
+        let tool = WebSearchTool::new_with_config(
+            "searxng".into(),
+            None,
+            None,
+            None,
+            Some("https://searx.example.com".into()),
+            5,
+            15,
+            PathBuf::new(),
+            false,
+        );
         let url = tool.resolve_searxng_instance_url().unwrap();
         assert_eq!(url, "https://searx.example.com");
     }
@@ -5575,11 +6336,11 @@ mod tests {
         assert!(msg.contains("keenable search failed"), "{msg}");
         assert!(msg.contains("search_status=unavailable"), "{msg}");
         assert!(msg.contains("http=429"), "{msg}");
+        assert!(msg.contains("Do not retry"), "{msg}");
     }
 
     /// The search record names the provider and the query length, never the
     /// query text.
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn search_record_carries_query_length_not_text() {
         const QUERY: &str = "private DISTINCTIVE query 多字节";
@@ -5623,7 +6384,6 @@ mod tests {
     /// A malformed `keenable_api_key` line must not surface the line itself:
     /// not in the resolver error, not in the structured log record, and not
     /// in what the tool executor hands back to the model.
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_keenable_config_parse_failure_withholds_the_offending_line() {
         const SECRET: &str = "kn-live-7f3a9c2e-DISTINCTIVE-5b8d1e0f";
@@ -6600,6 +7360,7 @@ mod tests {
                 SEARXNG_NOT_CONFIGURED_MESSAGE.as_str(),
             ),
             (TRUNCATED_RESULTS_NOTE_KEY, TRUNCATED_RESULTS_NOTE.as_str()),
+            (RATE_LIMITED_HINT_KEY, RATE_LIMITED_HINT.as_str()),
         ] {
             let catalog = crate::i18n::get_required_tool_string(key);
             assert_ne!(
@@ -7520,8 +8281,16 @@ mod tests {
             "[web_search]\nfirecrawl_api_key = \"stored-key\"\n",
         )
         .unwrap();
-        let tool = firecrawl_tool(config_path, false)
-            .with_firecrawl_api_key_override(Some(Some("env-key".to_string())));
+        let mut config = Config {
+            config_path,
+            ..Config::default()
+        };
+        config.web_search.search_provider = "firecrawl".into();
+        config.web_search.firecrawl_api_key = Some("env-key".into());
+        config
+            .env_overridden_paths
+            .insert(FIRECRAWL_API_KEY_PROP_PATH.into());
+        let tool = WebSearchTool::from_config(&config);
 
         tool.search_firecrawl_with_client(
             &firecrawl_test_client(),
@@ -7967,5 +8736,202 @@ mod tests {
             tool.searxng_tls_ca_cert_path.as_deref(),
             Some("/etc/ssl/private-ca.pem")
         );
+    }
+
+    // ── Re-reading config.toml through the loader ───────────────────────
+
+    /// Every `[web_search]` value a resolver re-reads from `config.toml`.
+    const REREAD_WEB_SEARCH_SECTION: &str = r#"
+[web_search]
+brave_api_key = "brave-from-disk"
+tavily_api_key = "tavily-from-disk"
+jina_api_key = "jina-from-disk"
+bocha_api_key = "bocha-from-disk"
+anysearch_api_key = "anysearch-from-disk"
+serply_api_key = "serply-from-disk"
+keenable_api_key = "keenable-from-disk"
+firecrawl_api_key = "firecrawl-from-disk"
+searxng_instance_url = "https://searx.example"
+autom_api_key = "autom-from-disk"
+autom_engine = "bing"
+sofya_api_key = "sofya-from-disk"
+searchapi_api_key = "searchapi-from-disk"
+specstream_api_key = "specstream-from-disk"
+perplexity_api_key = "perplexity-from-disk"
+"#;
+
+    /// Run every resolver that re-reads `config_path`, with no boot-time
+    /// value or override that would let it skip the file.
+    fn reread_every_web_search_value(
+        config_path: PathBuf,
+    ) -> Vec<(&'static str, Result<Option<String>, String>)> {
+        let tool = WebSearchTool::new_with_config(
+            "brave".to_string(),
+            None,
+            None,
+            None,
+            None,
+            5,
+            15,
+            config_path,
+            false,
+        );
+        let required =
+            |result: anyhow::Result<String>| result.map(Some).map_err(|e| format!("{e:#}"));
+        let optional =
+            |result: anyhow::Result<Option<String>>| result.map_err(|e| format!("{e:#}"));
+        vec![
+            ("brave", required(tool.reload_brave_api_key())),
+            ("tavily", required(tool.reload_tavily_api_key())),
+            ("jina", required(tool.reload_jina_api_key())),
+            ("bocha", required(tool.resolve_bocha_api_key())),
+            ("anysearch", optional(tool.resolve_anysearch_api_key())),
+            ("serply", required(tool.resolve_serply_api_key())),
+            ("keenable", optional(tool.resolve_keenable_api_key())),
+            ("firecrawl", required(tool.resolve_firecrawl_api_key())),
+            ("searxng", required(tool.resolve_searxng_instance_url())),
+            ("autom", required(tool.resolve_autom_engine_and_key())),
+            ("sofya", required(tool.resolve_sofya_api_key())),
+            ("searchapi", required(tool.resolve_searchapi_api_key())),
+            ("specstream", required(tool.resolve_specstream_api_key())),
+            ("perplexity", required(tool.resolve_perplexity_api_key())),
+        ]
+    }
+
+    fn assert_every_web_search_value_read(config_path: PathBuf) {
+        for (provider, read) in reread_every_web_search_value(config_path) {
+            let expected = match provider {
+                "searxng" => "https://searx.example".to_string(),
+                "autom" => "Autom/Bing:autom-from-disk".to_string(),
+                _ => format!("{provider}-from-disk"),
+            };
+            assert_eq!(read, Ok(Some(expected)), "{provider}");
+        }
+    }
+
+    /// A schema 1 file, which keeps channels under `[channels_config]`.
+    #[test]
+    fn web_search_rereads_a_schema_1_file_the_daemon_runs_from() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = format!(
+            "schema_version = 1\n\n[channels_config.discord]\nenabled = true\n\
+             bot_token = \"tok\"\nguild_id = \"123\"\n{REREAD_WEB_SEARCH_SECTION}"
+        );
+        std::fs::write(&config_path, &raw).unwrap();
+        assert!(
+            toml::from_str::<zeroclaw_config::schema::Config>(&raw).is_err(),
+            "premise: a plain typed parse rejects this file"
+        );
+        let live = zeroclaw_config::migration::migrate_to_current(&raw).unwrap();
+        assert_eq!(
+            live.web_search.autom_api_key.as_deref(),
+            Some("autom-from-disk"),
+            "premise: the running daemon holds the keys"
+        );
+
+        assert_every_web_search_value_read(config_path);
+    }
+
+    /// `[secrets]` decides how a stored key is decrypted and `[proxy]` which
+    /// route a search may take. When the loader drops either, no resolver
+    /// reads its key from that file, even with `[web_search]` intact.
+    #[test]
+    fn web_search_rereads_report_a_broken_secrets_or_proxy_section() {
+        for broken in [
+            "[secrets]\nencrypt = \"typo\"\n",
+            "[proxy]\nenabled = \"typo\"\n",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            let raw = format!(
+                "schema_version = {}\n\n{broken}{REREAD_WEB_SEARCH_SECTION}",
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+            );
+            std::fs::write(&config_path, &raw).unwrap();
+            let live = zeroclaw_config::migration::migrate_to_current_salvaged(&raw);
+            assert_eq!(
+                live.config.web_search.brave_api_key.as_deref(),
+                Some("brave-from-disk"),
+                "premise: the section itself loads"
+            );
+
+            let path = config_path.display().to_string();
+            for (provider, read) in reread_every_web_search_value(config_path) {
+                let error = read.expect_err(provider);
+                assert!(
+                    error.contains(&path),
+                    "{provider}: a parse failure names the file, got {error}"
+                );
+            }
+        }
+    }
+
+    /// A pre-V3 file: the daemon migrates it in memory and leaves the file on
+    /// disk as it is, so every re-read must go through the same chain.
+    #[test]
+    fn web_search_rereads_a_schema_2_file_the_daemon_runs_from() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = format!(
+            "schema_version = 2\n\n[channels.discord]\nenabled = true\n\
+             bot_token = \"tok\"\nguild_id = \"123\"\n{REREAD_WEB_SEARCH_SECTION}"
+        );
+        std::fs::write(&config_path, &raw).unwrap();
+        let live = zeroclaw_config::migration::migrate_to_current(&raw).unwrap();
+        assert_eq!(
+            live.web_search.brave_api_key.as_deref(),
+            Some("brave-from-disk"),
+            "premise: the running daemon holds the keys"
+        );
+
+        assert_every_web_search_value_read(config_path);
+    }
+
+    /// One bad value in an unrelated section: the daemon skips that section
+    /// and serves, so no re-read may fail on it.
+    #[test]
+    fn web_search_rereads_ignore_a_broken_unrelated_section() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = format!(
+            "schema_version = {}\n\n[gateway]\nport = \"8O80\"\n{REREAD_WEB_SEARCH_SECTION}",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        std::fs::write(&config_path, &raw).unwrap();
+        let live = zeroclaw_config::migration::migrate_to_current_salvaged(&raw).config;
+        assert_eq!(
+            live.web_search.brave_api_key.as_deref(),
+            Some("brave-from-disk"),
+            "premise: the running daemon holds the keys"
+        );
+
+        assert_every_web_search_value_read(config_path);
+    }
+
+    /// A broken `[web_search]` is a broken config for every provider. None of
+    /// them may fall back to the section's defaults: that would read as "not
+    /// configured", and AnySearch and Keenable would search without a key.
+    #[test]
+    fn web_search_rereads_report_a_broken_web_search_section() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "schema_version = {}\n{REREAD_WEB_SEARCH_SECTION}max_results = \"ten\"\n",
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+
+        let path = config_path.display().to_string();
+        for (provider, read) in reread_every_web_search_value(config_path) {
+            let error = read.expect_err(provider);
+            assert!(
+                error.contains(&path),
+                "{provider}: a parse failure names the file, got {error}"
+            );
+        }
     }
 }

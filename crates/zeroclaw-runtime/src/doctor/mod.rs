@@ -442,9 +442,18 @@ fn create_doctor_model_provider(
     );
 
     match provider_name.split_once('.') {
-        Some((family, alias)) => zeroclaw_providers::create_model_provider_for_alias(
-            config, family, alias, api_key, &options,
-        ),
+        Some((family, alias)) => {
+            // Pass the alias's `uri` as the runtime does, so the key-prefix
+            // guard treats an operator-set endpoint as custom.
+            let api_url = config
+                .providers
+                .models
+                .find(family, alias)
+                .and_then(|entry| entry.uri.as_deref());
+            zeroclaw_providers::create_model_provider_for_alias_with_url(
+                config, family, alias, api_key, api_url, &options,
+            )
+        }
         None => {
             zeroclaw_providers::create_model_provider_with_options(provider_name, api_key, &options)
         }
@@ -1333,7 +1342,8 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
                 TranscriptionProviderEntry::Deepgram(c) => c.base.api_key.as_deref(),
                 TranscriptionProviderEntry::AssemblyAi(c) => c.base.api_key.as_deref(),
                 TranscriptionProviderEntry::Google(c) => c.base.api_key.as_deref(),
-                TranscriptionProviderEntry::LocalWhisper(_) => continue,
+                TranscriptionProviderEntry::LocalWhisper(_)
+                | TranscriptionProviderEntry::Custom(_) => continue,
             };
             let label = format!("providers.transcription.{family}.{alias}");
             if api_key.map(str::trim).is_some_and(|k| !k.is_empty()) {
@@ -2385,6 +2395,7 @@ mod tests {
             zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
                 model: None,
                 uri: "http://localhost:8001/inference".to_string(),
+                stream_uri: None,
                 bearer_token: None,
                 language: None,
                 max_audio_bytes: 25 * 1024 * 1024,
@@ -2501,7 +2512,8 @@ mod tests {
     #[test]
     fn diagnose_surfaces_codex_cli_warnings_for_the_build() {
         use zeroclaw_config::opt_in_tools::OptInTool;
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.codex_cli.enabled = true;
         config.codex_cli.extra_args =
             vec!["--sandbox".to_string(), "danger-full-access".to_string()];
@@ -2644,9 +2656,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn doctor_model_provider_treats_alias_uri_as_custom_endpoint() {
+        // An Anthropic-compatible endpoint whose key does not look like an
+        // Anthropic key (e.g. MiniMax) must not trip the key-prefix guard.
+        let mut config = Config::default();
+        let profile = config
+            .providers
+            .models
+            .ensure("anthropic", "minimax")
+            .expect("known model_provider type");
+        profile.api_key = Some("sk-cp-redacted-test-key".to_string());
+        profile.uri = Some("https://anthropic-compatible.example.test/anthropic".to_string());
+
+        if let Err(error) = create_doctor_model_provider(&config, "anthropic.minimax") {
+            panic!("doctor model probe should honor the alias uri: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn structured_run_includes_model_probe_results() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         let profile = config
             .providers
             .models
@@ -2885,7 +2916,8 @@ mod tests {
     async fn run_structured_with_timeout_preserves_prior_diagnostics() {
         use std::time::Duration;
 
-        let config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
 
         // A never-completing probe forces the timeout branch on every run.
         let (results, timed_out_phase) = run_structured_with_probe(
@@ -2953,7 +2985,8 @@ mod tests {
     async fn run_structured_with_timeout_under_deadline() {
         use std::time::Duration;
 
-        let config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
 
         // A probe that completes immediately with a real result — this proves
         // completed probe rows survive to the output, which the old
@@ -3796,7 +3829,8 @@ mod tests {
         // Asserts the localized Fluent message resolves and inlines the path +
         // the tilde reason — the diagnostic now goes through Fluent per
         // AGENTS.md "User-Facing Text".
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("~/web-dist".to_string());
 
         let expected_reason = crate::i18n::get_required_cli_string("cli-web-dist-dir-reason-tilde");
@@ -3819,7 +3853,8 @@ mod tests {
 
     #[test]
     fn diagnose_flags_web_dist_dir_with_env_var() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("$HOME/web-dist".to_string());
 
         let expected_reason =
@@ -3842,7 +3877,8 @@ mod tests {
 
     #[test]
     fn diagnose_accepts_literal_web_dist_dir() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("/srv/zeroclaw/web-dist".to_string());
 
         let results = diagnose(&config);

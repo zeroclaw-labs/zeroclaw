@@ -161,6 +161,12 @@ pub(crate) trait CompatFamilySpec {
 
     const PUBLIC_MODEL_LISTING: bool = false;
 
+    /// Drop `reasoning_effort` and `reasoning_effort_passthrough` from the
+    /// caller's runtime options before building the provider. For gateways
+    /// that manage reasoning server-side, so a global reasoning setting cannot
+    /// change the request body.
+    const OMITS_REASONING_EFFORT: bool = false;
+
     /// Build the base compat provider with both catalog consts applied. Use
     /// this from inside `build_compat` overrides so the catalog hooks ride
     /// along with any family-specific modifiers.
@@ -229,6 +235,17 @@ impl<T: CompatFamilySpec> FamilyProviderFactory for T {
         api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
+        let stripped;
+        let opts = if T::OMITS_REASONING_EFFORT {
+            stripped = ModelProviderRuntimeOptions {
+                reasoning_effort: None,
+                reasoning_effort_passthrough: false,
+                ..opts.clone()
+            };
+            &stripped
+        } else {
+            opts
+        };
         if let Some(p) = build_responses_provider_if_requested(
             self.wire_api(),
             alias,
@@ -236,6 +253,7 @@ impl<T: CompatFamilySpec> FamilyProviderFactory for T {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -315,6 +333,15 @@ pub fn apply_compat_options(
     }
     if let Some(mt) = opts.provider_max_tokens {
         b = b.max_tokens(Some(mt));
+    }
+    if opts.top_p.is_some() {
+        b = b.top_p(opts.top_p);
+    }
+    if opts.top_k.is_some() {
+        b = b.top_k(opts.top_k);
+    }
+    if opts.min_p.is_some() {
+        b = b.min_p(opts.min_p);
     }
     if let Some(ref cert_path) = opts.tls_ca_cert_path {
         b = b.tls_ca_cert_path(cert_path);
@@ -396,12 +423,14 @@ fn build_responses_provider_if_requested(
     key: Option<&str>,
     opts: &ModelProviderRuntimeOptions,
     single_tool_rounds_supported: bool,
+    reasoning_surface: Option<crate::openai_reasoning::ReasoningSurface>,
 ) -> Option<Box<dyn ModelProvider>> {
     if wire_api != Some(zeroclaw_config::schema::WireApi::Responses) {
         return None;
     }
     let mut builder = crate::openai::OpenAiResponsesModelProvider::builder(alias)
         .credential(key)
+        .reasoning_surface(reasoning_surface)
         .single_tool_rounds_supported(single_tool_rounds_supported);
     if let Some(url) = base_url {
         builder = builder.api_url(url);
@@ -411,6 +440,15 @@ fn build_responses_provider_if_requested(
     }
     if let Some(mt) = opts.provider_max_tokens {
         builder = builder.max_tokens(Some(mt));
+    }
+    if opts.top_p.is_some() {
+        builder = builder.top_p(opts.top_p);
+    }
+    if opts.top_k.is_some() {
+        builder = builder.top_k(opts.top_k);
+    }
+    if opts.min_p.is_some() {
+        builder = builder.min_p(opts.min_p);
     }
     if let Some(ref effort) = opts.reasoning_effort {
         builder = builder.reasoning_effort(Some(effort.clone()));
@@ -574,22 +612,25 @@ use zeroclaw_config::schema::{
     GeminiCliModelProviderConfig, GeminiModelProviderConfig, GithubModelsModelProviderConfig,
     GlmModelProviderConfig, GrokCliModelProviderConfig, GroqModelProviderConfig,
     HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint, HailoOllamaModelProviderConfig,
-    HuggingfaceModelProviderConfig, HunyuanModelProviderConfig, HyperbolicModelProviderConfig,
-    InceptionModelProviderConfig, KiloCliModelProviderConfig, KiloModelProviderConfig,
-    LambdaAiModelProviderConfig, LeptonModelProviderConfig, LitellmModelProviderConfig,
-    LlamacppModelProviderConfig, LmstudioModelProviderConfig, ManifestModelProviderConfig,
-    MinimaxModelProviderConfig, MistralModelProviderConfig, MoonshotEndpoint,
-    MoonshotModelProviderConfig, MorphModelProviderConfig, NearaiModelProviderConfig,
-    NebiusModelProviderConfig, NovitaModelProviderConfig, NscaleModelProviderConfig,
-    NvidiaModelProviderConfig, ObscurifyModelProviderConfig, OllamaModelProviderConfig,
-    OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
+    HopscotchModelProviderConfig, HuggingfaceModelProviderConfig, HunyuanModelProviderConfig,
+    HyperbolicModelProviderConfig, InceptionModelProviderConfig, InferenceNetModelProviderConfig,
+    KiloCliModelProviderConfig, KiloModelProviderConfig, LambdaAiModelProviderConfig,
+    LeptonModelProviderConfig, LitellmModelProviderConfig, LlamacppModelProviderConfig,
+    LlmtrModelProviderConfig, LmstudioModelProviderConfig, LowRefusalModelProviderConfig,
+    ManifestModelProviderConfig, MartllmModelProviderConfig, MinimaxModelProviderConfig,
+    MistralModelProviderConfig, MoonshotEndpoint, MoonshotModelProviderConfig,
+    MorphModelProviderConfig, NearaiModelProviderConfig, NebiusModelProviderConfig,
+    NovitaModelProviderConfig, NscaleModelProviderConfig, NvidiaModelProviderConfig,
+    ObscurifyModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
+    OpenRouterModelProviderConfig, OpencodeModelProviderConfig, OpperModelProviderConfig,
     OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
     QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
     SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
-    StepfunModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
-    TogetherModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
-    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
-    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
+    StandardComputeModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
+    TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
+    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
+    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    ZerorouterModelProviderConfig,
 };
 
 #[must_use]
@@ -665,6 +706,20 @@ impl CompatFamilySpec for AtlasCloudModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const PUBLIC_MODEL_LISTING: bool = true;
 }
+impl CompatFamilySpec for OpperModelProviderConfig {
+    const DISPLAY: &'static str = "Opper";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::OpperEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const MODELS_DEV_KEY: Option<&'static str> = Some("opper");
+}
+impl CompatFamilySpec for StandardComputeModelProviderConfig {
+    const DISPLAY: &'static str = "Standard Compute";
+    const DEFAULT_URL: &'static str = "https://api.stdcmpt.com/v1";
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const MODELS_DEV_KEY: Option<&'static str> = Some("standardcompute");
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
 impl CompatFamilySpec for CheaperInferenceModelProviderConfig {
     const DISPLAY: &'static str = "Cheaper Inference";
     const DEFAULT_URL: &'static str =
@@ -677,9 +732,34 @@ impl CompatFamilySpec for Bf16ModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const PUBLIC_MODEL_LISTING: bool = true;
 }
+impl CompatFamilySpec for LowRefusalModelProviderConfig {
+    const DISPLAY: &'static str = "LowRefusal";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::LOWREFUSAL_DEFAULT_URL;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for HopscotchModelProviderConfig {
+    const DISPLAY: &'static str = "Hopscotch";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::HOPSCOTCH_DEFAULT_URL;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+}
 impl CompatFamilySpec for ObscurifyModelProviderConfig {
     const DISPLAY: &'static str = "Obscurify.ai";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::ObscurifyEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for InferenceNetModelProviderConfig {
+    const DISPLAY: &'static str = "Inference.net";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::InferenceNetEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for MartllmModelProviderConfig {
+    const DISPLAY: &'static str = "MartLLM";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
@@ -689,6 +769,21 @@ impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::ZEROROUTER_DEFAULT_URL;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for LlmtrModelProviderConfig {
+    const DISPLAY: &'static str = "LLMTR";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::LLMTR_DEFAULT_URL;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    /// Public `GET /v1/models` returns `data[].id` plus `context_length`.
+    /// A successful listing is not an API-key check.
+    const PUBLIC_MODEL_LISTING: bool = true;
+    const SERVES_MODEL_CONTEXT_CATALOG: bool = true;
+    /// The gateway enables reasoning server-side. A caller's
+    /// `reasoning_effort` or `reasoning_effort_passthrough` is dropped here so
+    /// it never reaches the request body.
+    const OMITS_REASONING_EFFORT: bool = true;
+    // Chat completions only. `wire_api` stays the trait default (`None`), so a
+    // stored `responses` value cannot select `POST /v1/responses`.
 }
 impl CompatFamilySpec for SyntheticModelProviderConfig {
     const DISPLAY: &'static str = "Synthetic";
@@ -1042,6 +1137,7 @@ impl FamilyProviderFactory for XaiModelProviderConfig {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -1225,6 +1321,9 @@ impl FamilyProviderFactory for OpenRouterModelProviderConfig {
         let mut b = crate::openrouter::OpenRouterModelProvider::builder(alias)
             .credential(key)
             .max_tokens(opts.provider_max_tokens)
+            .top_p(opts.top_p)
+            .top_k(opts.top_k)
+            .min_p(opts.min_p)
             .tool_result_image_policy(opts.tool_result_image_policy);
         if let Some(t) = opts.provider_timeout_secs {
             b = b.timeout_secs(t);
@@ -1250,7 +1349,7 @@ impl FamilyProviderFactory for AnthropicModelProviderConfig {
             .credential(key)
             .server_fallback_models(self.server_fallback_models.clone())
             .single_tool_rounds_supported(
-                api_url.is_none_or(|url| url.trim_end_matches('/') == crate::anthropic::BASE_URL),
+                api_url.is_none_or(crate::anthropic::is_first_party_endpoint),
             )
             .base_url(api_url.unwrap_or(fixed_family_endpoint::<Self>()));
         if let Some(mt) = opts.provider_max_tokens {
@@ -1300,7 +1399,10 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
         // Codex variant routing: OAuth subscription auth → Codex responses protocol.
         if self.base.requires_openai_auth {
             return Ok(Box::new(
-                crate::openai_codex::OpenAiCodexModelProvider::new(alias, opts, key)?,
+                crate::openai_codex::OpenAiCodexModelProvider::new(alias, opts, key)?
+                    .with_reasoning_surface(
+                        crate::openai_reasoning::ReasoningSurface::Subscription,
+                    ),
             ));
         }
         // Responses wire protocol with standard API key — full streaming tool calls.
@@ -1320,12 +1422,14 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
                     crate::openai::BASE_URL | crate::openai::RESPONSES_URL
                 )
             }),
+            Some(crate::openai_reasoning::ReasoningSurface::PublicApi),
         ) {
             return Ok(p);
         }
         // Fallback: chat_completions wire (explicit opt-in or legacy unset configs).
         let mut b = crate::openai::OpenAiModelProvider::builder(alias)
             .credential(key)
+            .reasoning_surface(crate::openai_reasoning::ReasoningSurface::PublicApi)
             .single_tool_rounds_supported(
                 api_url.is_none_or(|url| url.trim_end_matches('/') == crate::openai::BASE_URL),
             );
@@ -1337,6 +1441,15 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
         }
         if let Some(mt) = opts.provider_max_tokens {
             b = b.max_tokens(Some(mt));
+        }
+        if opts.top_p.is_some() {
+            b = b.top_p(opts.top_p);
+        }
+        if opts.top_k.is_some() {
+            b = b.top_k(opts.top_k);
+        }
+        if opts.min_p.is_some() {
+            b = b.min_p(opts.min_p);
         }
         Ok(Box::new(b.build()))
     }
@@ -1500,7 +1613,7 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         &self,
         alias: &str,
         key: Option<&str>,
-        _api_url: Option<&str>,
+        api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
         let state_dir = opts.zeroclaw_dir.clone().unwrap_or_else(|| {
@@ -1510,18 +1623,27 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
             )
         });
         let auth_service = crate::auth::AuthService::new(&state_dir, opts.secrets_encrypt);
-        Ok(Box::new(
-            crate::gemini::GeminiModelProvider::builder(alias)
-                .api_key(key)
-                .max_tokens(opts.provider_max_tokens)
-                .managed_auth(auth_service, opts.auth_profile_override.clone())
-                .oauth_project_seed(self.oauth_project.clone())
-                .oauth_client(
-                    self.oauth_client_id.clone(),
-                    self.oauth_client_secret.clone(),
-                )
-                .build(),
-        ))
+        let mut b = crate::gemini::GeminiModelProvider::builder(alias)
+            .base_url(api_url)
+            .api_key(key)
+            .max_tokens(opts.provider_max_tokens)
+            .extra_headers(opts.extra_headers.clone())
+            .provider_extra(opts.provider_extra.clone())
+            .reasoning_effort(opts.reasoning_effort.clone())
+            .think(opts.think)
+            .vision_enabled(opts.vision)
+            .native_tools_enabled(opts.native_tools)
+            .replay_assistant_reasoning(opts.replay_assistant_reasoning)
+            .managed_auth(auth_service, opts.auth_profile_override.clone())
+            .oauth_project_seed(self.oauth_project.clone())
+            .oauth_client(
+                self.oauth_client_id.clone(),
+                self.oauth_client_secret.clone(),
+            );
+        if let Some(t) = opts.provider_timeout_secs {
+            b = b.timeout_secs(t);
+        }
+        Ok(Box::new(b.build()))
     }
 
     fn fallback_auth_ready(&self, key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
@@ -1539,12 +1661,13 @@ impl FamilyProviderFactory for TelnyxModelProviderConfig {
         _api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::telnyx::TelnyxModelProvider::builder(alias)
-                .api_key(key)
-                .max_tokens(opts.provider_max_tokens)
-                .build(),
-        ))
+        let mut b = crate::telnyx::TelnyxModelProvider::builder(alias)
+            .api_key(key)
+            .max_tokens(opts.provider_max_tokens);
+        if let Some(t) = opts.provider_timeout_secs {
+            b = b.timeout_secs(t);
+        }
+        Ok(Box::new(b.build()))
     }
 }
 
@@ -1596,16 +1719,17 @@ impl FamilyProviderFactory for AzureModelProviderConfig {
             )
         })?;
         let api_version = self.api_version.as_deref();
-        Ok(Box::new(
-            crate::azure_openai::AzureOpenAiModelProvider::builder(alias)
-                .resource_name(resource)
-                .deployment_name(deployment)
-                .credential(key)
-                .api_version(api_version)
-                .reasoning_effort(opts.reasoning_effort.clone())
-                .max_tokens(opts.provider_max_tokens)
-                .build(),
-        ))
+        let mut builder = crate::azure_openai::AzureOpenAiModelProvider::builder(alias)
+            .resource_name(resource)
+            .deployment_name(deployment)
+            .credential(key)
+            .api_version(api_version)
+            .reasoning_effort(opts.reasoning_effort.clone())
+            .max_tokens(opts.provider_max_tokens);
+        if let Some(t) = opts.provider_timeout_secs {
+            builder = builder.timeout_secs(t);
+        }
+        Ok(Box::new(builder.build()))
     }
 }
 
@@ -1631,6 +1755,11 @@ impl FamilyProviderFactory for BedrockModelProviderConfig {
         };
         let builder = if let Some(mt) = opts.provider_max_tokens {
             builder.max_tokens(mt)
+        } else {
+            builder
+        };
+        let builder = if let Some(t) = opts.provider_timeout_secs {
+            builder.timeout_secs(t)
         } else {
             builder
         };
@@ -1764,13 +1893,15 @@ impl FamilyProviderFactory for CopilotModelProviderConfig {
         alias: &str,
         key: Option<&str>,
         _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::copilot::CopilotModelProvider::builder(alias)
-                .github_token(key)
-                .build(),
-        ))
+        let mut b = crate::copilot::CopilotModelProvider::builder(alias)
+            .github_token(key)
+            .max_tokens(opts.provider_max_tokens);
+        if let Some(t) = opts.provider_timeout_secs {
+            b = b.timeout_secs(t);
+        }
+        Ok(Box::new(b.build()))
     }
 
     fn fallback_auth_ready(&self, _key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
@@ -1905,6 +2036,7 @@ impl FamilyProviderFactory for KiloCliModelProviderConfig {
         Ok(Box::new(
             crate::kilocli::KiloCliModelProvider::builder(alias)
                 .binary_path(self.binary_path.as_deref())
+                .timeout_secs(self.base.timeout_secs)
                 .build(),
         ))
     }
@@ -1977,6 +2109,7 @@ impl FamilyProviderFactory for LlamacppModelProviderConfig {
             Some(llama_cpp_key),
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -2034,16 +2167,29 @@ impl FamilyProviderFactory for OvhModelProviderConfig {
         &self,
         alias: &str,
         key: Option<&str>,
-        _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        api_url: Option<&str>,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::openai::OpenAiModelProvider::builder(alias)
-                .credential(key)
-                .base_url(fixed_family_endpoint::<Self>())
-                .canonical_base_url(fixed_family_endpoint::<Self>())
-                .build(),
-        ))
+        let default_url = fixed_family_endpoint::<Self>();
+        let base_url = api_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(default_url);
+        let mut builder = crate::openai::OpenAiModelProvider::builder(alias)
+            .credential(key)
+            .base_url(base_url)
+            .canonical_base_url(default_url)
+            .max_tokens(
+                opts.provider_max_tokens
+                    .filter(|&max_tokens| max_tokens > 0),
+            )
+            .top_p(opts.top_p)
+            .top_k(opts.top_k)
+            .min_p(opts.min_p);
+        if let Some(timeout_secs) = opts.provider_timeout_secs {
+            builder = builder.timeout_secs(timeout_secs);
+        }
+        Ok(Box::new(builder.build()))
     }
 }
 
@@ -2081,6 +2227,7 @@ impl FamilyProviderFactory for CustomModelProviderConfig {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -2128,6 +2275,7 @@ impl FamilyProviderFactory for zeroclaw_config::schema::ModelProviderConfig {
             key,
             opts,
             false,
+            None,
         ) {
             return Ok(p);
         }
@@ -2252,6 +2400,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test-model",
@@ -2322,6 +2471,7 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: Some(&tools),
+                        thinking_level: None,
                         thinking: None,
                     },
                     "claude-sonnet-4-5",
@@ -2389,6 +2539,168 @@ mod tests {
                 "default options keep the pre-TTL native wire form: {native_default}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sampling_params_reach_wire_for_custom_chat_responses_and_compat_families() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use zeroclaw_config::schema::{
+            Config, CustomModelProviderConfig, LlamacppModelProviderConfig, ModelProviderConfig,
+            WireApi,
+        };
+
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let captured_chat = Arc::clone(&captured);
+        let captured_resp = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let captured = Arc::clone(&captured_chat);
+                    async move {
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(("/chat/completions".to_string(), body));
+                        Json(serde_json::json!({
+                            "choices": [{"message": {"content": "ok"}}]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/responses",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let captured = Arc::clone(&captured_resp);
+                    async move {
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(("/responses".to_string(), body));
+                        Json(serde_json::json!({
+                            "output": [{
+                                "type": "message",
+                                "content": [{"type": "output_text", "text": "ok"}]
+                            }]
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{addr}");
+
+        let mut cfg = Config::default();
+        cfg.providers.models.custom.insert(
+            "chat".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    api_key: Some("k".into()),
+                    top_p: Some(0.9),
+                    top_k: Some(40),
+                    min_p: Some(0.05),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.models.custom.insert(
+            "resp".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    api_key: Some("k".into()),
+                    wire_api: Some(WireApi::Responses),
+                    top_p: Some(0.85),
+                    top_k: Some(20),
+                    min_p: Some(0.08),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.models.llamacpp.insert(
+            "local".to_string(),
+            LlamacppModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    top_p: Some(0.95),
+                    top_k: Some(0),
+                    min_p: Some(0.02),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let custom_chat_opts = crate::provider_runtime_options_for_alias(&cfg, "custom", "chat");
+        let custom_chat = dispatch_family_factory(
+            Some(&cfg),
+            "custom",
+            "chat",
+            Some("k"),
+            Some(&base_url),
+            &custom_chat_opts,
+        )
+        .unwrap();
+        custom_chat
+            .chat_with_system(None, "hi", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        let custom_resp_opts = crate::provider_runtime_options_for_alias(&cfg, "custom", "resp");
+        let custom_resp = dispatch_family_factory(
+            Some(&cfg),
+            "custom",
+            "resp",
+            Some("k"),
+            Some(&base_url),
+            &custom_resp_opts,
+        )
+        .unwrap();
+        custom_resp
+            .chat_with_system(None, "hi", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        let llama_opts = crate::provider_runtime_options_for_alias(&cfg, "llamacpp", "local");
+        let llama = dispatch_family_factory(
+            Some(&cfg),
+            "llamacpp",
+            "local",
+            None,
+            Some(&base_url),
+            &llama_opts,
+        )
+        .unwrap();
+        llama
+            .chat_with_system(None, "hi", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        server.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+
+        assert_eq!(requests[0].0, "/chat/completions");
+        assert_eq!(requests[0].1["top_p"], serde_json::json!(0.9));
+        assert_eq!(requests[0].1["top_k"], serde_json::json!(40));
+        assert_eq!(requests[0].1["min_p"], serde_json::json!(0.05));
+
+        assert_eq!(requests[1].0, "/responses");
+        assert_eq!(requests[1].1["top_p"], serde_json::json!(0.85));
+        assert_eq!(requests[1].1["top_k"], serde_json::json!(20));
+        assert_eq!(requests[1].1["min_p"], serde_json::json!(0.08));
+
+        assert_eq!(requests[2].0, "/chat/completions");
+        assert_eq!(requests[2].1["top_p"], serde_json::json!(0.95));
+        assert_eq!(requests[2].1["top_k"], serde_json::json!(0));
+        assert_eq!(requests[2].1["min_p"], serde_json::json!(0.02));
     }
 
     #[test]
@@ -2492,6 +2804,51 @@ mod tests {
         assert_eq!(
             KiloEndpoint::default().uri(),
             "https://api.kilo.ai/api/gateway"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kilocli_factory_forwards_timeout_secs() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let script = temp.path().join("kilo");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 5\necho late\n")
+            .expect("write fake kilo");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake kilo executable");
+
+        let config = KiloCliModelProviderConfig {
+            base: ModelProviderConfig {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+            binary_path: Some(script.display().to_string()),
+        };
+        let provider = config
+            .create_provider(
+                "default",
+                None,
+                None,
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("kilocli provider builds");
+
+        let started = Instant::now();
+        let error = provider
+            .chat_with_system(None, "hello", "default", None)
+            .await
+            .expect_err("a 1s timeout_secs should stop a 5s kilo run");
+        assert!(
+            error.to_string().contains("timed out after 1s"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "request waited {:?} instead of using timeout_secs",
+            started.elapsed()
         );
     }
 
@@ -2674,6 +3031,24 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        deprecated,
+        reason = "the test still pins the deprecated get_default_url shim"
+    )]
+    fn standardcompute_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, StandardComputeEndpoint};
+        assert_eq!(
+            <StandardComputeModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            StandardComputeEndpoint::default().uri(),
+            "schema StandardComputeEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            get_default_url("standardcompute"),
+            Some("https://api.stdcmpt.com/v1")
+        );
+    }
+
+    #[test]
     fn bf16_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{Bf16Endpoint, ModelEndpoint};
         assert_eq!(
@@ -2698,6 +3073,34 @@ mod tests {
     }
 
     #[test]
+    fn inference_net_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{InferenceNetEndpoint, ModelEndpoint};
+        assert_eq!(
+            <InferenceNetModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            InferenceNetEndpoint::default().uri(),
+            "schema InferenceNetEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            InferenceNetEndpoint::default().uri(),
+            "https://api.inference.net/v1"
+        );
+    }
+
+    #[test]
+    fn martllm_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{MartllmEndpoint, ModelEndpoint};
+        assert_eq!(
+            <MartllmModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            MartllmEndpoint::default().uri(),
+            "schema MartllmEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            MartllmEndpoint::default().uri(),
+            "https://api.martllm.com/v1"
+        );
+    }
+
+    #[test]
     fn cheaperinference_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{CheaperInferenceEndpoint, ModelEndpoint};
         assert_eq!(
@@ -2705,6 +3108,139 @@ mod tests {
             CheaperInferenceEndpoint::default().uri(),
             "schema CheaperInferenceEndpoint and factory DEFAULT_URL disagree"
         );
+    }
+
+    #[test]
+    fn opper_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, OpperEndpoint};
+        assert_eq!(
+            <OpperModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            OpperEndpoint::default().uri(),
+            "schema OpperEndpoint and factory DEFAULT_URL disagree"
+        );
+    }
+
+    #[tokio::test]
+    async fn opper_factory_sends_bearer_and_model_ids_to_compat_endpoint() {
+        use axum::http::{HeaderMap, Uri};
+        use axum::routing::{get, post};
+        use axum::{Json, Router, extract::State};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Seen {
+            path: String,
+            auth: Option<String>,
+            model: Option<String>,
+        }
+
+        type Capture = Arc<Mutex<Vec<Seen>>>;
+
+        fn record(capture: &Capture, uri: &Uri, headers: &HeaderMap, model: Option<String>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let mut captured = capture.lock().expect("capture lock poisoned");
+            captured.push(Seen {
+                path: uri.path().to_string(),
+                auth,
+                model,
+            });
+        }
+
+        async fn capture_chat(
+            State(capture): State<Capture>,
+            uri: Uri,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            let model = body["model"].as_str().map(str::to_string);
+            record(&capture, &uri, &headers, model);
+            Json(json!({
+                "choices": [{"message": {"content": "ok"}}]
+            }))
+        }
+
+        async fn capture_models(
+            State(capture): State<Capture>,
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> Json<Value> {
+            record(&capture, &uri, &headers, None);
+            Json(json!({
+                "data": [
+                    {"id": "claude-sonnet-4-6"},
+                    {"id": "anthropic/claude-sonnet-4-6"}
+                ]
+            }))
+        }
+
+        let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let app = Router::new()
+            .route("/v3/compat/chat/completions", post(capture_chat))
+            .route("/v3/compat/models", get(capture_models))
+            .with_state(capture.clone());
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+
+        let provider = OpperModelProviderConfig::default()
+            .create_provider(
+                "default",
+                Some("opper-test-key"),
+                Some(&format!("http://{addr}/v3/compat")),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("opper provider should build");
+
+        // A pool name and a route-pinned provider/model id must both reach
+        // the wire unchanged.
+        for model in ["claude-sonnet-4-6", "anthropic/claude-sonnet-4-6"] {
+            assert_eq!(
+                provider
+                    .chat_with_system(None, "hello", model, Some(0.7))
+                    .await
+                    .expect("opper chat should reach the compat endpoint"),
+                "ok"
+            );
+        }
+        assert_eq!(
+            provider.list_models().await.expect("list opper models"),
+            vec![
+                "anthropic/claude-sonnet-4-6".to_string(),
+                "claude-sonnet-4-6".to_string(),
+            ]
+        );
+
+        let expected_auth = Some("Bearer opper-test-key".to_string());
+        let seen = capture.lock().expect("capture lock poisoned").clone();
+        assert_eq!(
+            seen,
+            vec![
+                Seen {
+                    path: "/v3/compat/chat/completions".to_string(),
+                    auth: expected_auth.clone(),
+                    model: Some("claude-sonnet-4-6".to_string()),
+                },
+                Seen {
+                    path: "/v3/compat/chat/completions".to_string(),
+                    auth: expected_auth.clone(),
+                    model: Some("anthropic/claude-sonnet-4-6".to_string()),
+                },
+                Seen {
+                    path: "/v3/compat/models".to_string(),
+                    auth: expected_auth,
+                    model: None,
+                },
+            ]
+        );
+        server.abort();
     }
 
     #[test]
@@ -2868,6 +3404,267 @@ mod tests {
             authorized.load(Ordering::SeqCst),
             0,
             "public ZeroRouter catalog requests must omit Authorization"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn llmtr_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{
+            LLMTR_DEFAULT_URL, LLMTR_EXAMPLE_MODEL, LlmtrEndpoint, ModelEndpoint,
+        };
+        assert_eq!(
+            <LlmtrModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            LlmtrEndpoint::default().uri(),
+            "schema LlmtrEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(LlmtrEndpoint::default().uri(), LLMTR_DEFAULT_URL);
+        assert_eq!(LLMTR_DEFAULT_URL, "https://llmtr.com/v1");
+        assert_eq!(LLMTR_EXAMPLE_MODEL, "minimax/minimax-m3.1-flash");
+        assert!(
+            !LlmtrModelProviderConfig::default()
+                .fallback_auth_ready(None, &ModelProviderRuntimeOptions::default()),
+            "a public model list must not count as a configured API key"
+        );
+        assert!(LlmtrModelProviderConfig::default().fallback_auth_ready(
+            Some("llmtr-test-key"),
+            &ModelProviderRuntimeOptions::default(),
+        ));
+    }
+
+    #[tokio::test]
+    async fn llmtr_chat_route_keeps_model_ids_and_omits_reasoning() {
+        use axum::body::Bytes;
+        use axum::extract::State;
+        use axum::http::{HeaderMap, Method, StatusCode, Uri};
+        use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
+        use zeroclaw_config::schema::LLMTR_EXAMPLE_MODEL;
+
+        #[derive(Clone)]
+        struct AppState {
+            hits: Arc<Mutex<Vec<Hit>>>,
+        }
+
+        #[derive(Clone, Debug)]
+        struct Hit {
+            method: String,
+            path: String,
+            auth: Option<String>,
+            body: Option<serde_json::Value>,
+        }
+
+        async fn llmtr_fixture(
+            State(state): State<AppState>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> (StatusCode, Json<serde_json::Value>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body).ok();
+            state.hits.lock().expect("hit lock").push(Hit {
+                method: method.to_string(),
+                path: uri.path().to_string(),
+                auth,
+                body: parsed,
+            });
+            let catalog = serde_json::json!({
+                "object": "list",
+                "data": [
+                    {
+                        "id": "minimax/minimax-m3.1-flash",
+                        "object": "model",
+                        "context_length": 1_000_000,
+                        "pricing": {
+                            "prompt": "0.00000015",
+                            "completion": "0.0000006",
+                            "input_cache_read": "0.000000015"
+                        },
+                        "top_provider": {
+                            "context_length": 1_000_000,
+                            "max_completion_tokens": 524288
+                        },
+                        "supported_endpoints": ["/v1/chat/completions"],
+                        "supported_operations": ["CHAT_COMPLETIONS"]
+                    },
+                    {
+                        "id": "llmtr/namespace/kept-intact",
+                        "object": "model"
+                    }
+                ]
+            });
+            match (method.as_str(), uri.path()) {
+                ("GET", "/v1/models") => (StatusCode::OK, Json(catalog)),
+                ("POST", "/v1/chat/completions") => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "choices": [{
+                            "message": {"role": "assistant", "content": "ok"}
+                        }]
+                    })),
+                ),
+                _ => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "unexpected llmtr route"})),
+                ),
+            }
+        }
+
+        let hits = Arc::new(Mutex::new(Vec::<Hit>::new()));
+        let app = Router::new().fallback(llmtr_fixture).with_state(AppState {
+            hits: Arc::clone(&hits),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind llmtr fixture");
+        let addr = listener.local_addr().expect("llmtr fixture address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve llmtr fixture");
+        });
+        let base = format!("http://{addr}/v1");
+
+        let catalog_provider = LlmtrModelProviderConfig::default()
+            .create_provider(
+                "home",
+                None,
+                Some(&base),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("keyless llmtr catalog client");
+        assert_eq!(
+            catalog_provider.default_base_url(),
+            Some(zeroclaw_config::schema::LLMTR_DEFAULT_URL)
+        );
+        assert_eq!(catalog_provider.default_wire_api(), "chat_completions");
+        assert_eq!(
+            catalog_provider
+                .list_models()
+                .await
+                .expect("public model ids"),
+            vec![
+                "llmtr/namespace/kept-intact".to_string(),
+                "minimax/minimax-m3.1-flash".to_string(),
+            ]
+        );
+        let priced = catalog_provider
+            .list_models_with_pricing()
+            .await
+            .expect("public model pricing");
+        let minimax = priced
+            .iter()
+            .find(|model| model.id == "minimax/minimax-m3.1-flash")
+            .expect("example model id preserved");
+        let pricing = minimax
+            .pricing
+            .as_ref()
+            .expect("catalog pricing is parsed, not invented");
+        assert_eq!(pricing.prompt.as_deref(), Some("0.00000015"));
+        assert_eq!(pricing.completion.as_deref(), Some("0.0000006"));
+        assert_eq!(pricing.input_cache_read.as_deref(), Some("0.000000015"));
+
+        let window = crate::fetch_context_window(
+            "llmtr",
+            &ModelProviderConfig {
+                model: Some(LLMTR_EXAMPLE_MODEL.to_string()),
+                uri: Some(base.clone()),
+                ..ModelProviderConfig::default()
+            },
+        )
+        .await;
+        assert_eq!(window, Some(1_000_000));
+
+        let chat = LlmtrModelProviderConfig {
+            base: ModelProviderConfig {
+                wire_api: Some(WireApi::Responses),
+                ..ModelProviderConfig::default()
+            },
+        }
+        .create_provider(
+            "home",
+            Some("llmtr-test-key"),
+            Some(&base),
+            &ModelProviderRuntimeOptions {
+                provider_max_tokens: Some(64),
+                wire_api: Some("responses".into()),
+                reasoning_effort: Some("high".into()),
+                reasoning_effort_passthrough: true,
+                ..ModelProviderRuntimeOptions::default()
+            },
+        )
+        .expect("llmtr chat provider");
+        assert_eq!(
+            chat.default_wire_api(),
+            "chat_completions",
+            "llmtr must not follow an automatic Responses route"
+        );
+        for model in [LLMTR_EXAMPLE_MODEL, "llmtr/namespace/kept-intact", "o3"] {
+            let text = chat
+                .simple_chat("ping", model, None)
+                .await
+                .expect("one chat completion");
+            assert_eq!(text, "ok");
+        }
+
+        let seen = hits.lock().expect("hit lock").clone();
+        assert!(
+            seen.iter().all(|hit| !hit.path.contains("responses")),
+            "llmtr fixture saw a Responses route: {seen:?}"
+        );
+        let listings: Vec<_> = seen
+            .iter()
+            .filter(|hit| hit.method == "GET" && hit.path == "/v1/models")
+            .collect();
+        assert!(
+            listings.len() >= 3,
+            "expected public catalog and context-window reads, saw {seen:?}"
+        );
+        assert!(
+            listings.iter().all(|hit| hit.auth.is_none()),
+            "keyless GET /models must not send Authorization: {listings:?}"
+        );
+        let chats: Vec<_> = seen
+            .iter()
+            .filter(|hit| hit.method == "POST" && hit.path == "/v1/chat/completions")
+            .collect();
+        assert_eq!(chats.len(), 3, "expected three chat posts, saw {seen:?}");
+        let mut models = Vec::new();
+        for hit in chats {
+            assert_eq!(hit.auth.as_deref(), Some("Bearer llmtr-test-key"));
+            let body = hit.body.as_ref().expect("chat body");
+            let model = body
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .expect("model field")
+                .to_string();
+            models.push(model);
+            assert_eq!(
+                body.get("max_tokens").and_then(serde_json::Value::as_u64),
+                Some(64)
+            );
+            assert_ne!(
+                body.get("max_tokens").and_then(serde_json::Value::as_u64),
+                Some(524288)
+            );
+            assert!(body.get("reasoning").is_none(), "{body}");
+            assert!(body.get("reasoning_effort").is_none(), "{body}");
+            assert!(body.get("thinking").is_none(), "{body}");
+            assert!(body.get("tools").is_none(), "{body}");
+        }
+        models.sort();
+        assert_eq!(
+            models,
+            vec![
+                "llmtr/namespace/kept-intact".to_string(),
+                "minimax/minimax-m3.1-flash".to_string(),
+                "o3".to_string(),
+            ]
         );
 
         server.abort();
@@ -3101,6 +3898,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copilot_factory_honors_runtime_options() {
+        let config = CopilotModelProviderConfig::default();
+        for (max_tokens, timeout_secs, expected_max_tokens, expect_timeout) in
+            [(512, 1, Some(512), true), (0, 0, None, false)]
+        {
+            let opts = ModelProviderRuntimeOptions {
+                provider_max_tokens: Some(max_tokens),
+                provider_timeout_secs: Some(timeout_secs),
+                ..Default::default()
+            };
+            crate::copilot::tests::assert_chat_options(
+                || config.create_provider("test", None, None, &opts).unwrap(),
+                expected_max_tokens,
+                expect_timeout,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn openai_factory_forwards_timeout_to_native_provider() {
         use axum::{Json, Router, routing::post};
         use serde_json::json;
@@ -3157,6 +3974,345 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "request waited for the server response instead of using configured timeout: {elapsed:?}"
         );
+    }
+
+    async fn serve_ovh_fixture(
+        app: axum::Router,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        use zeroclaw_config::schema::{ProxyConfig, ProxyScope, set_runtime_proxy_config};
+
+        let proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        // Reject HTTPS tunnels locally so a request to the OVH default stays on loopback.
+        set_runtime_proxy_config(ProxyConfig {
+            enabled: true,
+            https_proxy: Some(format!("http://{addr}")),
+            scope: ProxyScope::Services,
+            services: vec!["model_provider.openai".to_string()],
+            ..Default::default()
+        });
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+        (addr, server, proxy_guard)
+    }
+
+    #[tokio::test]
+    async fn ovh_factory_forwards_custom_endpoint_and_max_tokens() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let (capture, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                capture.send(body).expect("capture chat request");
+                Json(json!({"choices": [{"message": {"content": "ok"}}]}))
+            }),
+        );
+        let (addr, server, _proxy_guard) = serve_ovh_fixture(app).await;
+        let cfg = OvhModelProviderConfig::default();
+        let api_url = format!("  http://{addr}/  ");
+
+        for (provider_max_tokens, expected) in
+            [(Some(321), Some(json!(321))), (None, None), (Some(0), None)]
+        {
+            let provider = cfg
+                .create_provider(
+                    "ovh-test",
+                    Some("test-key"),
+                    Some(&api_url),
+                    &ModelProviderRuntimeOptions {
+                        provider_max_tokens,
+                        ..Default::default()
+                    },
+                )
+                .expect("OVH provider should build");
+            assert_eq!(provider.default_base_url(), Some(OVH_DEFAULT_URL));
+            assert_eq!(
+                provider
+                    .chat_with_system(None, "hello", "ovh-model", None)
+                    .await
+                    .expect("OVH chat should use the custom endpoint"),
+                "ok"
+            );
+            let body = requests.try_recv().expect("capture chat request body");
+            assert_eq!(body.get("max_tokens"), expected.as_ref());
+        }
+
+        let default_chat_url = format!("{OVH_DEFAULT_URL}/chat/completions");
+        for api_url in [None, Some("   ")] {
+            let provider = cfg
+                .create_provider(
+                    "ovh-test",
+                    Some("test-key"),
+                    api_url,
+                    &ModelProviderRuntimeOptions::default(),
+                )
+                .expect("OVH provider should build");
+            let error = provider
+                .chat_with_system(None, "hello", "ovh-model", None)
+                .await
+                .expect_err("local proxy should reject the HTTPS tunnel")
+                .downcast::<reqwest::Error>()
+                .expect("expected an HTTP client error");
+            assert_eq!(
+                error.url().map(reqwest::Url::as_str),
+                Some(default_chat_url.as_str()),
+                "a missing or blank URL should use the OVH default endpoint"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bedrock_factory_forwards_timeout_secs() -> anyhow::Result<()> {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/model/test-model/converse"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                        "stopReason": "end_turn"
+                    }))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let config = BedrockModelProviderConfig::default();
+        let create_provider = |secs| {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(secs),
+                ..Default::default()
+            };
+            crate::bedrock::TEST_BASE_URL.sync_scope(server.uri(), || {
+                config.create_provider("test", Some("test-token"), None, &opts)
+            })
+        };
+        let configured = create_provider(1)?;
+        let zero = create_provider(0)?;
+        let (configured, zero) = tokio::join!(
+            configured.simple_chat("hello", "test-model", None),
+            zero.simple_chat("hello", "test-model", None)
+        );
+
+        let error = configured.expect_err("factory should forward the one-second timeout");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+        assert_eq!(zero?, "ok", "zero should keep the default timeout");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ovh_factory_forwards_provider_timeout_secs() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::json;
+        use tokio::time::{Duration, sleep, timeout};
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                sleep(Duration::from_secs(3)).await;
+                Json(json!({"choices": [{"message": {"content": "too late"}}]}))
+            }),
+        );
+        let (addr, server, _proxy_guard) = serve_ovh_fixture(app).await;
+        let api_url = format!("http://{addr}");
+        let provider = OvhModelProviderConfig::default()
+            .create_provider(
+                "ovh-test",
+                Some("test-key"),
+                Some(&api_url),
+                &ModelProviderRuntimeOptions {
+                    provider_timeout_secs: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("OVH provider should build");
+
+        let result = timeout(
+            Duration::from_secs(5),
+            provider.chat_with_system(None, "hello", "ovh-model", None),
+        )
+        .await;
+        server.abort();
+
+        let error = result
+            .expect("chat request should finish within 5 seconds")
+            .expect_err("slow OVH response should exceed the configured timeout")
+            .downcast::<reqwest::Error>()
+            .expect("expected an HTTP client error");
+        let chat_url = format!("{api_url}/chat/completions");
+        assert_eq!(
+            error.url().map(reqwest::Url::as_str),
+            Some(chat_url.as_str())
+        );
+        assert!(
+            error.is_timeout(),
+            "expected an HTTP timeout, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn azure_factory_forwards_timeout_secs() -> anyhow::Result<()> {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let config = AzureModelProviderConfig {
+            resource: Some("resource".into()),
+            deployment: Some("deployment".into()),
+            ..Default::default()
+        };
+        let create_provider = |secs| {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(secs),
+                ..Default::default()
+            };
+            crate::azure_openai::TEST_BASE_URL.sync_scope(server.uri(), || {
+                config.create_provider("test", Some("test-key"), None, &opts)
+            })
+        };
+        let configured = create_provider(1)?;
+        let zero = create_provider(0)?;
+        let (configured, zero) = tokio::join!(
+            configured.simple_chat("hello", "test-model", None),
+            zero.simple_chat("hello", "test-model", None)
+        );
+
+        let error = configured.expect_err("factory should forward the one-second timeout");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+        assert_eq!(zero?, "ok", "zero should keep the default timeout");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn telnyx_factory_forwards_timeout_and_filters_zero_max_tokens() -> anyhow::Result<()> {
+        use serde_json::{Value, json};
+        use std::time::Duration;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        for (model, delay) in [("fast", Duration::ZERO), ("slow", Duration::from_secs(3))] {
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .and(body_partial_json(json!({"model": model})))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                        .set_delay(delay),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let config = TelnyxModelProviderConfig::default();
+        let create_provider = |cap| {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(1),
+                provider_max_tokens: Some(cap),
+                ..Default::default()
+            };
+            crate::telnyx::TEST_BASE_URL.sync_scope(server.uri(), || {
+                config.create_provider("test", Some("test-key"), None, &opts)
+            })
+        };
+        let capped = create_provider(256)?;
+        assert_eq!(capped.simple_chat("hello", "fast", None).await?, "ok");
+        let uncapped = create_provider(0)?;
+        assert_eq!(uncapped.simple_chat("hello", "fast", None).await?, "ok");
+        let error = capped
+            .simple_chat("hello", "slow", None)
+            .await
+            .expect_err("factory should forward the one-second timeout");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        let [capped, uncapped, _slow] = requests.as_slice() else {
+            panic!("expected three requests, got {}", requests.len());
+        };
+        assert_eq!(capped.body_json::<Value>()?["max_tokens"], 256);
+        assert!(uncapped.body_json::<Value>()?.get("max_tokens").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gemini_factory_forwards_timeout_secs() {
+        use crate::gemini::tests::{TEST_BASE_URL, delayed_generate_content_server};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = delayed_generate_content_server(2).await;
+        let chat = |secs| async move {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(secs),
+                ..Default::default()
+            };
+            let provider = GeminiModelProviderConfig::default()
+                .create_provider("test", Some("test-key"), None, &opts)
+                .expect("Gemini provider should build");
+            provider
+                .chat_with_system(None, "hello", "test-model", None)
+                .await
+        };
+        let (configured, zero) = TEST_BASE_URL
+            .scope(server.uri(), async { tokio::join!(chat(1), chat(0)) })
+            .await;
+
+        let error = configured.expect_err("configured 1s timeout should reject a slow response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
+        assert_eq!(zero.expect("zero should keep the default timeout"), "ok");
     }
 
     #[tokio::test]
@@ -3654,6 +4810,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn minimax_default_flash_chat_serializes_model_without_injecting_reasoning_effort() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use serde_json::Value;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_route = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    move |State(captured): State<Arc<Mutex<Vec<Value>>>>,
+                          Json(body): Json<Value>| async move {
+                        captured.lock().unwrap().push(body);
+                        Json(serde_json::json!({"choices":[{"message":{"content":"ok"}}]}))
+                    },
+                ),
+            )
+            .with_state(captured_route);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = MinimaxModelProviderConfig::default()
+            .create_provider(
+                "intl",
+                Some("test-key"),
+                Some(&format!("http://{address}")),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            provider
+                .chat_with_system(None, "hello", "MiniMax-M3.1-Flash", None)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        server.abort();
+        let body = captured.lock().unwrap().pop().unwrap();
+        assert_eq!(body["model"], "MiniMax-M3.1-Flash");
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "hello");
+    }
+
     #[test]
     fn compat_family_factory_defaults_to_chat_completions_without_wire_api() {
         let cfg = OpencodeModelProviderConfig::default();
@@ -3788,7 +4993,7 @@ mod tests {
     /// the bar is evidence that `GET {base}/models` really returns
     /// `data[].id` with a per-model `context_length`, not that the family
     /// speaks the OpenAI-compatible chat wire.
-    const PROBEABLE_FAMILIES: [&str; 9] = [
+    const PROBEABLE_FAMILIES: [&str; 10] = [
         "together",
         "groq",
         "fireworks",
@@ -3798,6 +5003,7 @@ mod tests {
         "novita",
         "nebius",
         "crusoe",
+        "llmtr",
     ];
 
     /// The families the hand-written probe list in `fetch_context_window` used

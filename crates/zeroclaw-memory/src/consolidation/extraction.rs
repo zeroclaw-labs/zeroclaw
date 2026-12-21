@@ -183,13 +183,14 @@ fn prompt_candidate(raw: &str) -> Result<Value, String> {
         if candidate.is_some() {
             return Err("maxItems /".into());
         }
+        let candidate_text = remaining.get(start..).ok_or("type /")?;
         let mut stream =
-            serde_json::Deserializer::from_str(&remaining[start..]).into_iter::<UniqueValue>();
+            serde_json::Deserializer::from_str(candidate_text).into_iter::<UniqueValue>();
         let value = stream.next().and_then(Result::ok).ok_or("type /")?.0;
         if !value.is_object() {
             return Err("type /".into());
         }
-        remaining = &remaining[start + stream.byte_offset()..];
+        remaining = candidate_text.get(stream.byte_offset()..).ok_or("type /")?;
         candidate = Some(value);
     }
     let mut candidate = candidate.ok_or("required /")?;
@@ -286,6 +287,7 @@ pub(super) async fn extract(
                         messages: &messages,
                         tools: native.then_some(tools.as_slice()),
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
