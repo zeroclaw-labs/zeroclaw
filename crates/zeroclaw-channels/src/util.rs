@@ -792,6 +792,7 @@ pub(crate) fn build_yesno_approval_prompt_with_policy(
 /// operator as written, never uploaded or fetched before the call is decided.
 #[cfg(any(
     feature = "channel-discord",
+    feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
     feature = "whatsapp-web",
