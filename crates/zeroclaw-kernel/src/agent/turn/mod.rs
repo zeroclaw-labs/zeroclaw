@@ -3591,7 +3591,11 @@ async fn run_tool_call_loop_scoped<'a>(
             // The stream normalizer drops a newline tail. Restore one break
             // before the retry or diagnostic, but leave a forwarded space alone.
             let prose = streamed_visible_text.trim_end();
-            if !prose.is_empty() && streamed_visible_text[prose.len()..].contains(['\n', '\r']) {
+            if !prose.is_empty()
+                && streamed_visible_text
+                    .strip_prefix(prose)
+                    .is_some_and(|tail| tail.contains(['\n', '\r']))
+            {
                 events::emit_posthoc_turn_chunk(event_tx.as_ref(), "\n").await;
                 if let Some(tx) = &on_delta {
                     let _ = tx.send(StreamDelta::Text("\n".to_string())).await;
