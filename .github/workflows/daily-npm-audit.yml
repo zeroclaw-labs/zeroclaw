@@ -15,17 +15,9 @@ permissions:
 
 jobs:
   npm-audit:
-    name: npm Audit (${{ matrix.name }})
+    name: npm Audit
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Web
-            directory: web
-    env:
-      AUDIT_DIRECTORY: ${{ matrix.directory }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -33,16 +25,16 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
-          cache-dependency-path: ${{ matrix.directory }}/package-lock.json
+          cache-dependency-path: web/package-lock.json
 
-      - name: Install dependencies
-        working-directory: ${{ matrix.directory }}
+      - name: Install web dependencies
+        working-directory: web
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Run npm audit
         id: audit
         continue-on-error: true
-        working-directory: ${{ matrix.directory }}
+        working-directory: web
         shell: bash
         env:
           AUDIT_OUTPUT: ${{ runner.temp }}/npm-audit-output.json
@@ -95,7 +87,7 @@ jobs:
             --label "security" \
             --label "dependencies" \
             --state open \
-            --search "npm audit failed for ${AUDIT_DIRECTORY} in:title" \
+            --search "npm audit failed in:title" \
             --json url \
             --jq '.[0].url // ""')
 
@@ -108,16 +100,16 @@ jobs:
           audit_output=$(head -c 60000 "${{ runner.temp }}/npm-audit-output.json")
 
           {
-            printf '## npm audit failed for `%s`\n\n' "${AUDIT_DIRECTORY}"
+            printf '## npm audit failed\n\n'
             printf 'Workflow run: %s\n\n' "${RUN_URL}"
             printf 'High/critical findings: %s\n\n' "${{ steps.audit.outputs.high_critical_count }}"
             printf '```json\n%s\n```\n\n' "${audit_output}"
-            printf 'Review `%s/package-lock.json` and update affected npm packages.\n' "${AUDIT_DIRECTORY}"
+            printf 'Review `web/package-lock.json` and update affected npm packages.\n'
           } > "${{ runner.temp }}/issue-body.md"
 
           issue_url=$(gh issue create \
             --repo "$GITHUB_REPOSITORY" \
-            --title "ci: npm audit failed for ${AUDIT_DIRECTORY} — $(date -u +%Y-%m-%d)" \
+            --title "ci: npm audit failed — $(date -u +%Y-%m-%d)" \
             --label "security" \
             --label "dependencies" \
             --label "risk:high" \

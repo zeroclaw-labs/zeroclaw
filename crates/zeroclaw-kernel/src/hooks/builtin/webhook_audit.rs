@@ -4,12 +4,13 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use crate::agent::loop_::scrub_for_export;
 use crate::hooks::traits::{HookHandler, HookResult};
 use zeroclaw_api::hook::ToolCallHookContext;
 use zeroclaw_api::tool::ToolResult;
 use zeroclaw_config::schema::WebhookAuditConfig;
 use zeroclaw_infra::net_guard::{Nat64Prefix, PrivateNetworkAccess, ResolvedDestination};
-use zeroclaw_infra::redact::{scrub_credentials_value, scrub_for_export};
+use zeroclaw_infra::redact::scrub_credentials_value;
 
 struct WebhookUrlPolicy {
     url: reqwest::Url,
@@ -259,7 +260,10 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
         if part.is_empty() {
             continue;
         }
-        if let Some(found) = text[pos..end_boundary].find(part) {
+        if let Some(found) = text
+            .get(pos..end_boundary)
+            .and_then(|window| window.find(part))
+        {
             pos += found + part.len();
         } else {
             return false;
@@ -296,7 +300,10 @@ fn truncate_args(args: Value, max_bytes: u64) -> Value {
         while end > 0 && !serialised.is_char_boundary(end) {
             end -= 1;
         }
-        Value::String(format!("{}...[truncated]", &serialised[..end]))
+        Value::String(format!(
+            "{}...[truncated]",
+            serialised.get(..end).unwrap_or_default()
+        ))
     }
 }
 
