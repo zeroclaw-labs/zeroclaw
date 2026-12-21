@@ -92,6 +92,13 @@ impl AuthService {
         }
     }
 
+    /// The install's secret store. Callers that derive keyed values from the
+    /// install key (the Codex prompt cache key) use this one instead of
+    /// opening a second store for the same directory.
+    pub(crate) fn install_secrets(&self) -> &zeroclaw_config::secrets::SecretStore {
+        self.store.secret_store()
+    }
+
     pub async fn load_profiles(&self) -> Result<AuthProfilesData> {
         self.store.load().await
     }
