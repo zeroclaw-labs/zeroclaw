@@ -7210,19 +7210,33 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
     /// Show the sender what was heard in their voice note.
     ///
-    /// Sent straight to the chat through `send_text_chunks`, never through the
-    /// agent reply, so it cannot reach the model or the TTS reply. Best effort
-    /// and bounded by the same ceiling as [`Self::notify_voice_drop`]: a failed
-    /// or stalled echo is logged and the voice message is still processed.
-    /// The transcript itself stays out of the log.
+    /// Send literal text even when rich messages are enabled. The same
+    /// timeout as [`Self::notify_voice_drop`] bounds the entire echo, so a
+    /// failed or stalled send cannot prevent processing the voice message.
     async fn notify_voice_transcript(&self, chat_id: &str, thread_id: Option<&str>, text: &str) {
         let notice = i18n::get_required_cli_string_with_args(
             "channel-telegram-voice-transcript",
             &[("transcript", text)],
         );
-        let attempt = self.send_text_chunks(&notice, chat_id, thread_id, 0);
+        let attempt = async {
+            for chunk in split_plain_for_limit(&notice, TELEGRAM_MAX_MESSAGE_LENGTH) {
+                let mut body = serde_json::json!({ "chat_id": chat_id, "text": chunk });
+                if let Some(tid) = thread_id {
+                    body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+                }
+                match self.send_message_honoring_rate_limit(&body).await? {
+                    SendMessageAttempt::Sent => {}
+                    SendMessageAttempt::RateLimited { status, .. }
+                    | SendMessageAttempt::Failed { status, .. } => {
+                        // The response body could repeat the transcript.
+                        anyhow::bail!("Telegram sendMessage failed ({status})");
+                    }
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        };
         match tokio::time::timeout(self.voice_drop_notice_timeout, attempt).await {
-            Ok(Ok(_)) => {}
+            Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -24359,7 +24373,8 @@ mod tests {
 
     #[tokio::test]
     async fn send_transcript_echoes_to_the_same_topic_without_touching_content() {
-        let (mock_server, ch) = voice_transcript_fixture(true, "book a table for two", 200).await;
+        let transcript = "2*3*4 <b> _hello_ & `code`";
+        let (mock_server, ch) = voice_transcript_fixture(true, transcript, 200).await;
         let update = serde_json::json!({
             "message": {
                 "message_id": 6,
@@ -24376,7 +24391,8 @@ mod tests {
             .await
             .expect_parsed("a transcribed voice note must still reach the agent");
         assert_eq!(
-            msg.content, "[Voice] book a table for two",
+            msg.content,
+            format!("[Voice] {transcript}"),
             "the echo must never become part of the agent-facing content"
         );
 
@@ -24392,7 +24408,32 @@ mod tests {
         assert_eq!(sent[0]["chat_id"], "-1004389982480");
         assert_eq!(sent[0]["message_thread_id"], "42");
         let text = sent[0]["text"].as_str().unwrap();
-        assert!(text.contains("book a table for two"), "echo text: {text}");
+        assert!(text.contains(transcript), "echo text: {text}");
+        assert!(sent[0].get("parse_mode").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_transcript_preserves_long_literal_text_even_with_rich_messages() {
+        let transcript = format!("{}2*3*4", "🌍".repeat(TELEGRAM_MAX_MESSAGE_LENGTH));
+        let (server, ch) = voice_transcript_fixture(true, &transcript, 200).await;
+        ch.with_rich_messages(true)
+            .notify_voice_transcript("456", Some("42"), &transcript)
+            .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let mut echoed = String::new();
+        for request in requests {
+            assert!(request.url.path().ends_with("/sendMessage"));
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert!(body.get("parse_mode").is_none());
+            assert_eq!(body["chat_id"], "456");
+            assert_eq!(body["message_thread_id"], "42");
+            let chunk = body["text"].as_str().unwrap();
+            assert!(chunk.chars().count() <= TELEGRAM_MAX_MESSAGE_LENGTH);
+            echoed.push_str(chunk);
+        }
+        assert!(echoed.contains(&transcript));
     }
 
     #[tokio::test]
