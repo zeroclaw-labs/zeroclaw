@@ -82,6 +82,7 @@ fn locked_down_risk() -> RiskProfileConfig {
         shell_env_passthrough: vec![],
         auto_approve: vec![],
         always_ask: vec![],
+        approval_preview_chars: crate::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
         session_prompt_approval: None,
         allowed_roots: vec![],
         delegation_policy: DelegationPolicy::default(),
@@ -109,6 +110,7 @@ fn balanced_risk() -> RiskProfileConfig {
         shell_env_passthrough: vec![],
         auto_approve: vec![],
         always_ask: vec![],
+        approval_preview_chars: crate::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
         session_prompt_approval: None,
         allowed_roots: vec![],
         delegation_policy: DelegationPolicy {
@@ -138,6 +140,7 @@ fn yolo_risk() -> RiskProfileConfig {
         shell_env_passthrough: vec![],
         auto_approve: vec!["*".to_string()],
         always_ask: vec![],
+        approval_preview_chars: crate::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
         session_prompt_approval: None,
         allowed_roots: vec![],
         delegation_policy: DelegationPolicy {

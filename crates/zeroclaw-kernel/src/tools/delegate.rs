@@ -318,6 +318,7 @@ impl UnrestrictedToolWithholding {
 struct OwnedParentTools {
     tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
     origins: crate::tools::NativeMemoryOrigins,
+    mcp_registry: Arc<std::sync::OnceLock<Arc<zeroclaw_tools::mcp_client::McpRegistry>>>,
     memory_policies: Option<Arc<BoundedMemoryPolicyChain>>,
     /// Sticky isolation choice from an ACP / `exclude_memory` ancestor.
     /// Once set, nested bounded hops keep withholding `MEMORY.md` even when
@@ -443,6 +444,7 @@ impl Default for OwnedParentTools {
         Self {
             tools: Arc::new(RwLock::new(Vec::new())),
             origins: Default::default(),
+            mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
             exclude_memory: false,
         }
@@ -581,6 +583,8 @@ pub struct DelegateTool {
     /// (root tools, synchronous and parallel delegates, nested hops), whose
     /// loops keep the inert observer.
     progress: Option<Arc<super::delegate_progress::DelegateProgressSink>>,
+    /// Explicit `always_ask` entries passed down by bounded ancestor callers.
+    inherited_caller_always_ask: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,6 +722,7 @@ impl DelegateTool {
             prebuilt_cost_ctx: None,
             inherited_cost_tracker: None,
             progress: None,
+            inherited_caller_always_ask: Vec::new(),
         }
     }
 
@@ -779,6 +784,7 @@ impl DelegateTool {
             prebuilt_cost_ctx: None,
             inherited_cost_tracker: None,
             progress: None,
+            inherited_caller_always_ask: Vec::new(),
         }
     }
 
@@ -807,6 +813,7 @@ impl DelegateTool {
         self.parent_tools = OwnedParentTools {
             tools: parent_tools,
             origins: Default::default(),
+            mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
             exclude_memory,
         };
@@ -822,10 +829,19 @@ impl DelegateTool {
         self.parent_tools = OwnedParentTools {
             tools,
             origins,
+            mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
             exclude_memory,
         };
         self
+    }
+
+    /// Bind the connected MCP registry that owns entries in this delegate's
+    /// parent-tool list. The same binding is carried by bounded and same-hop
+    /// child views, so late inheritance checks use dispatch ownership rather
+    /// than re-parsing overlapping server-name prefixes.
+    pub(crate) fn bind_mcp_registry(&self, registry: Arc<zeroclaw_tools::mcp_client::McpRegistry>) {
+        let _ = self.parent_tools.mcp_registry.set(registry);
     }
 
     /// Attach the runtime adapter used to build target-owned tools for
@@ -1719,6 +1735,7 @@ impl DelegateTool {
         OwnedParentTools {
             tools,
             origins: self.parent_tools.origins.clone(),
+            mcp_registry: Arc::clone(&self.parent_tools.mcp_registry),
             memory_policies: Some(self.memory_policies_for_target(target)),
             // Sticky: a memory-excluded ancestor stays excluded across hops
             // even when this hop's inherited list is empty.
@@ -1920,6 +1937,10 @@ impl DelegateTool {
         agent_name: &str,
         target_policy: Arc<SecurityPolicy>,
     ) -> anyhow::Result<IndependentTargetTools> {
+        // Share one filtered snapshot across memory lookup and tool assembly.
+        // A full Config held across the await also inflates nested delegate futures.
+        let tool_config = Arc::new(crate::tools::config_for_delegated_agent(config));
+        let config = tool_config.as_ref();
         let runtime =
             self.runtime.as_ref().cloned().ok_or_else(|| {
                 anyhow::Error::msg("independent delegation requires runtime adapter")
@@ -1938,7 +1959,6 @@ impl DelegateTool {
                 ))
             })?;
         let binding = self.target_binding();
-        let tool_config = Arc::new(config.clone());
         let tool_request = crate::composition::ToolRequest {
             config: &tool_config,
             agent_alias: agent_name,
@@ -2108,16 +2128,17 @@ impl DelegateTool {
         )
     }
 
-    /// Resolve max delegation depth from the named runtime profile (default: 3).
+    /// Resolve max delegation depth from the named runtime profile (default:
+    /// [`zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH`]).
     fn resolve_max_depth(&self, runtime_profile: &str) -> u32 {
         if runtime_profile.is_empty() {
-            return 3;
+            return zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH;
         }
         self.runtime_profiles
             .get(runtime_profile)
             .map(|p| p.max_delegation_depth)
             .filter(|&d| d > 0)
-            .unwrap_or(3)
+            .unwrap_or(zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH)
     }
 
     fn resolve_max_depth_from_config(&self, config: Option<&Config>, runtime_profile: &str) -> u32 {
@@ -2129,7 +2150,7 @@ impl DelegateTool {
             .get(runtime_profile)
             .map(|profile| profile.max_delegation_depth)
             .filter(|depth| *depth > 0)
-            .unwrap_or(3)
+            .unwrap_or(zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH)
     }
 
     /// The binding delegation-depth ceiling for this tool's owner.
@@ -2159,7 +2180,7 @@ impl DelegateTool {
                 .runtime_profile_for_agent(&self.caller_alias)
                 .map(|profile| profile.max_delegation_depth)
                 .filter(|&cap| cap > 0)
-                .unwrap_or(3);
+                .unwrap_or(zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH);
         }
         self.resolve_max_depth_from_config(config, target_runtime_profile)
     }
@@ -2219,6 +2240,28 @@ impl DelegateTool {
         None
     }
 
+    /// Explicit `always_ask` entries of this caller and its bounded ancestors.
+    fn bounded_caller_always_ask(&self, config: Option<&Config>) -> Result<Vec<String>, String> {
+        let mut entries = self.inherited_caller_always_ask.clone();
+        let profile_name = self.security.risk_profile_name.trim();
+        if !profile_name.is_empty() {
+            let profile = match config {
+                Some(config) => config.risk_profiles.get(profile_name),
+                None => self.risk_profiles.get(profile_name),
+            };
+            let Some(profile) = profile else {
+                return Err(crate::i18n::get_required_cli_string_with_args(
+                    "tool-delegate-error-caller-profile-unresolved",
+                    &[("profile", profile_name)],
+                ));
+            };
+            entries.extend(profile.always_ask.iter().cloned());
+        }
+        entries.sort();
+        entries.dedup();
+        Ok(entries)
+    }
+
     /// Resolve per-call delegation timeout from the named runtime profile.
     fn resolve_delegation_timeout(&self, runtime_profile: &str) -> Option<u64> {
         if runtime_profile.is_empty() {
@@ -2271,15 +2314,16 @@ impl DelegateTool {
         )
     }
 
-    /// Resolve agentic mode flag from the named runtime profile (default: false).
+    /// Resolve agentic mode flag from the named runtime profile (default:
+    /// [`zeroclaw_config::runtime_defaults::AGENTIC`]).
     fn resolve_agentic(&self, runtime_profile: &str) -> bool {
         if runtime_profile.is_empty() {
-            return false;
+            return zeroclaw_config::runtime_defaults::AGENTIC;
         }
         self.runtime_profiles
             .get(runtime_profile)
             .map(|p| p.agentic)
-            .unwrap_or(false)
+            .unwrap_or(zeroclaw_config::runtime_defaults::AGENTIC)
     }
 
     fn resolve_agentic_from_config(&self, config: Option<&Config>, runtime_profile: &str) -> bool {
@@ -2290,7 +2334,7 @@ impl DelegateTool {
                     .runtime_profiles
                     .get(runtime_profile)
                     .map(|profile| profile.agentic)
-                    .unwrap_or(false)
+                    .unwrap_or(zeroclaw_config::runtime_defaults::AGENTIC)
             },
         )
     }
@@ -2444,6 +2488,39 @@ impl DelegateTool {
             Some(list) if list.is_empty() => false,
             Some(list) => list.iter().any(|t| t == name) || name.contains("__"),
         }
+    }
+
+    fn config_withholds_delegate_tool(
+        config: Option<&Config>,
+        registry: Option<&zeroclaw_tools::mcp_client::McpRegistry>,
+        name: &str,
+    ) -> bool {
+        let Some(config) = config else {
+            return false;
+        };
+        let any_withheld = config
+            .mcp
+            .servers
+            .iter()
+            .any(|server| server.deny_delegate_inheritance);
+        if any_withheld && name == "tool_search" {
+            return true;
+        }
+        if any_withheld && matches!(name, "mcp_resources" | "mcp_prompts") {
+            // These tools share the parent's connected registry. Check server
+            // names directly because a resource-only server may have no tools.
+            let Some(registry) = registry else {
+                return true;
+            };
+            let connected = registry.server_names();
+            return config.mcp.servers.iter().any(|server| {
+                server.deny_delegate_inheritance && connected.contains(&server.name)
+            });
+        }
+        config.mcp.servers.iter().any(|configured| {
+            configured.deny_delegate_inheritance
+                && crate::tools::mcp_tool_name_belongs_to_server(name, &configured.name, registry)
+        })
     }
 
     /// Resolve every configured skill bundle alias to its directory.
@@ -3803,6 +3880,25 @@ impl DelegateTool {
         if let Some(refusal) = refusal {
             return Ok(refusal);
         }
+        // The worker runs as the target, so resolve this caller's limit now.
+        let inherited_caller_always_ask = match admitted_config.as_deref().map_or_else(
+            || self.mode_for_target(agent_name),
+            |config| self.mode_for_target_from_config(config, agent_name),
+        ) {
+            DelegateExecutionMode::Bounded => match self.bounded_caller_always_ask(
+                admitted_config.as_deref().or(self.root_config.as_deref()),
+            ) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(error),
+                    });
+                }
+            },
+            DelegateExecutionMode::Independent => Vec::new(),
+        };
 
         // Runaway backstop: refuse a new background delegation once too many are already in
         // flight (each is a full agent loop). The in-flight set is the live cancel-token map.
@@ -3925,6 +4021,8 @@ impl DelegateTool {
                 // Forensic record of the launching tool-loop session; the
                 // owner check above consults aliases only, never this.
                 principal_id: current_tool_loop_session_key(),
+                session_id: None,
+                execution_epoch: 0,
                 started_at: started_at.clone(),
                 finished_at: None,
             })
@@ -4125,6 +4223,7 @@ impl DelegateTool {
                     prebuilt_cost_ctx,
                     inherited_cost_tracker,
                     progress: Some(progress_sink),
+                    inherited_caller_always_ask,
                 };
 
                 let args_inner = json!({
@@ -4393,6 +4492,8 @@ impl DelegateTool {
         let parent_channel_restriction =
             crate::security::channel_restriction::active_channel_tool_restriction();
 
+        let parent_ssh_task = zeroclaw_tools::task_ssh::current();
+
         // Spawn all agents concurrently
         let mut handles = Vec::with_capacity(agent_names.len());
         // Sender-bucket continuity: spawned tasks start with empty
@@ -4402,6 +4503,7 @@ impl DelegateTool {
         // and restore it around each worker's entire execution.
         let parent_thread_id = TOOL_LOOP_THREAD_ID.try_with(|v| v.clone()).ok().flatten();
         for (index, agent_name) in agent_names.iter().enumerate() {
+            let ssh_task = parent_ssh_task.clone();
             let agents = Arc::clone(&self.agents);
             let security = Arc::clone(&self.security);
             let global_credential = self.global_credential.clone();
@@ -4444,6 +4546,7 @@ impl DelegateTool {
             // Same-hop re-executor (see the background spawn): the inherited
             // cost base is carried verbatim from the spawning tool.
             let inherited_cost_tracker = self.inherited_cost_tracker.clone();
+            let inherited_caller_always_ask = self.inherited_caller_always_ask.clone();
             // The parallel fan-out task re-executes the SAME hop as the outer
             // tool, so the rebuilt inner tool carries the outer chain
             // verbatim rather than extending it.
@@ -4516,6 +4619,7 @@ impl DelegateTool {
                         // Parallel delegates are awaited by the caller's own
                         // turn; only detached (background) work reports progress.
                         progress: None,
+                        inherited_caller_always_ask,
                     };
                     let agent_name_for_return = agent_name.clone();
                     let work = crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT.scope(
@@ -4533,7 +4637,7 @@ impl DelegateTool {
                                 target_execution_admission,
                             ));
                             zeroclaw_api::NATIVE_THINKING_LEVEL
-                                .scope(parent_native_level, worker)
+                                .scope(parent_native_level, zeroclaw_tools::task_ssh::scope_inherited(ssh_task, worker))
                                 .await
                         },
                     );
@@ -5493,6 +5597,23 @@ impl DelegateTool {
                 )),
             });
         };
+        // Independent targets run under their own authority.
+        let bounded_caller_always_ask = match target_mode {
+            DelegateExecutionMode::Bounded => {
+                match self.bounded_caller_always_ask(target_config.or(self.root_config.as_deref()))
+                {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(error),
+                        });
+                    }
+                }
+            }
+            DelegateExecutionMode::Independent => Vec::new(),
+        };
         let approval_route = Self::independent_approval_route(target_mode, target_risk_profile);
         let approval_channel = approval_route.and_then(|route| {
             target_config
@@ -5503,9 +5624,10 @@ impl DelegateTool {
                 })
         });
         let approval_manager = Some(match target_mode {
-            DelegateExecutionMode::Bounded => {
-                ApprovalManager::for_bounded_non_interactive(target_risk_profile)
-            }
+            DelegateExecutionMode::Bounded => ApprovalManager::for_bounded_non_interactive(
+                target_risk_profile,
+                &bounded_caller_always_ask,
+            ),
             DelegateExecutionMode::Independent if approval_route.is_some() => {
                 ApprovalManager::for_non_interactive_backchannel(target_risk_profile)
             }
@@ -5540,13 +5662,14 @@ impl DelegateTool {
                         ),
                     });
                 };
-                match self
-                    .independent_agentic_tools_for_target_from_config(
-                        config,
-                        agent_name,
-                        Arc::clone(&target_policy),
-                    )
-                    .await
+                // The bounded branch shares this future's layout at every hop.
+                // Keep independent tool assembly off that recursive stack.
+                match Box::pin(self.independent_agentic_tools_for_target_from_config(
+                    config,
+                    agent_name,
+                    Arc::clone(&target_policy),
+                ))
+                .await
                 {
                     Ok(independent) => {
                         sub_deferred_section = independent.deferred_section;
@@ -5580,6 +5703,7 @@ impl DelegateTool {
                 // `parent_tools` is the parent's build list, not its narrowed
                 // registry, so a withholding session filters it here too.
                 let withhold_unrestricted = self.withholds_unrestricted_tools();
+                let mcp_registry = self.parent_tools.mcp_registry.get().map(Arc::as_ref);
                 // Snapshot actual objects once, with parent -> origin lock order.
                 // Neither guard survives a source call or an await.
                 let snapshot = {
@@ -5589,6 +5713,13 @@ impl DelegateTool {
                 let inherited = snapshot
                     .into_iter()
                     .filter(|(tool, _)| tool.name() != Self::NAME)
+                    .filter(|(tool, _)| {
+                        !Self::config_withholds_delegate_tool(
+                            target_config.or(self.root_config.as_deref()),
+                            mcp_registry,
+                            tool.name(),
+                        )
+                    })
                     .filter(|(tool, _)| {
                         !withhold_unrestricted || !tool.requires_unrestricted_principal()
                     })
@@ -5740,6 +5871,7 @@ impl DelegateTool {
                         prebuilt_cost_ctx: None,
                         inherited_cost_tracker,
                         progress: None,
+                        inherited_caller_always_ask: bounded_caller_always_ask.clone(),
                     }) as Arc<dyn Tool>
                 });
 
@@ -6307,6 +6439,8 @@ mod tests {
             delivered: false,
             idem_key: None,
             principal_id: None,
+            session_id: None,
+            execution_epoch: 0,
             started_at: "2026-06-21T00:00:00Z".into(),
             finished_at: None,
         }
@@ -8092,13 +8226,14 @@ mod tests {
     }
 
     struct CountingEchoTool {
+        name: &'static str,
         executions: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[async_trait]
     impl Tool for CountingEchoTool {
         fn name(&self) -> &str {
-            "echo_tool"
+            self.name
         }
 
         fn description(&self) -> &str {
@@ -12067,6 +12202,7 @@ mod tests {
         .with_runtime_profiles(agentic_runtime_profiles(10))
         .with_risk_profiles(profiles)
         .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(CountingEchoTool {
+            name: "echo_tool",
             executions: Arc::clone(&executions),
         })])));
         // The rooted target policy creates the agent workspace under the
@@ -12205,6 +12341,455 @@ mod tests {
             messages
                 .iter()
                 .any(|message| message.contains("echo:probe"))
+        );
+    }
+
+    /// `caller` (profile `caller_profile`) delegates in bounded mode to
+    /// `agentic`, whose child calls `tool_name`.
+    async fn bounded_caller_approval_probe(
+        caller_profile: Option<RiskProfileConfig>,
+        target_profile: RiskProfileConfig,
+        inherited: Vec<String>,
+        tool_name: &'static str,
+    ) -> (ToolResult, usize, Vec<String>) {
+        use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
+
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = ApprovalProbeModelProvider {
+            tool_name,
+            tool_arguments: "{\"value\":\"probe\"}".to_string(),
+            tool_messages: std::sync::Mutex::new(Vec::new()),
+        };
+        let target_profile = RiskProfileConfig {
+            allowed_tools: vec![tool_name.to_string()],
+            ..target_profile
+        };
+        let mut root_config = Config::default();
+        if let Some(caller_profile) = caller_profile {
+            root_config.risk_profiles.insert(
+                "caller_profile".to_string(),
+                RiskProfileConfig {
+                    delegation_policy: DelegationPolicy {
+                        mode: DelegationMode::Allow,
+                    },
+                    ..caller_profile
+                },
+            );
+        }
+        root_config
+            .risk_profiles
+            .insert("agentic_test".to_string(), target_profile.clone());
+        root_config.runtime_profiles.insert(
+            "agentic_test".to_string(),
+            RuntimeProfileConfig {
+                agentic: true,
+                max_tool_iterations: 10,
+                ..RuntimeProfileConfig::default()
+            },
+        );
+        root_config.agents.insert(
+            "caller".to_string(),
+            AliasedAgentConfig {
+                risk_profile: "caller_profile".into(),
+                runtime_profile: "agentic_test".into(),
+                delegates: vec![DelegateTargetConfig {
+                    agent: "agentic".to_string(),
+                    mode: DelegateExecutionMode::Bounded,
+                }],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        root_config.agents.insert(
+            "agentic".to_string(),
+            AliasedAgentConfig {
+                risk_profile: "agentic_test".into(),
+                runtime_profile: "agentic_test".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        let caller_security = Arc::new(SecurityPolicy {
+            risk_profile_name: "caller_profile".to_string(),
+            delegation_policy: DelegationPolicy {
+                mode: DelegationMode::Allow,
+            },
+            ..SecurityPolicy::default()
+        });
+        let mut profiles = HashMap::new();
+        profiles.insert("agentic_test".to_string(), target_profile);
+        let mut tool = DelegateTool::new(HashMap::new(), None, caller_security)
+            .with_runtime_profiles(agentic_runtime_profiles(10))
+            .with_risk_profiles(profiles)
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(CountingEchoTool {
+                name: tool_name,
+                executions: Arc::clone(&executions),
+            })])))
+            .with_root_config(Arc::new(root_config))
+            .with_caller_alias("caller");
+        tool.inherited_caller_always_ask = inherited;
+        let result = tool
+            .execute_agentic(
+                "agentic",
+                &agentic_agent_config(),
+                "openrouter",
+                "model-test",
+                &provider,
+                "run",
+                Some(0.2),
+            )
+            .await
+            .unwrap();
+        let messages = provider.tool_messages.lock().unwrap().clone();
+        (
+            result,
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            messages,
+        )
+    }
+
+    fn caller_always_ask(entries: &[&str]) -> Option<RiskProfileConfig> {
+        Some(RiskProfileConfig {
+            always_ask: entries.iter().map(|entry| (*entry).to_string()).collect(),
+            ..RiskProfileConfig::default()
+        })
+    }
+
+    fn full_target() -> RiskProfileConfig {
+        RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            ..RiskProfileConfig::default()
+        }
+    }
+
+    fn assert_denied_before_execution(
+        case: &str,
+        (result, executions, messages): (ToolResult, usize, Vec<String>),
+    ) {
+        assert!(
+            result.success,
+            "{case}: denial should be returned to the child model: {result:?}"
+        );
+        assert_eq!(executions, 0, "{case}: the tool must not execute");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("requires approval")),
+            "{case}: expected an approval denial, got {messages:?}"
+        );
+    }
+
+    fn assert_executed(
+        case: &str,
+        (result, executions, messages): (ToolResult, usize, Vec<String>),
+    ) {
+        assert!(result.success, "{case}: {result:?}");
+        assert_eq!(executions, 1, "{case}: the tool should run once");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("echo:probe")),
+            "{case}: expected tool output, got {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_caller_always_ask_denies_tool_a_full_target_would_approve() {
+        assert_denied_before_execution(
+            "caller always_ask / target full",
+            bounded_caller_approval_probe(
+                caller_always_ask(&["file_write"]),
+                full_target(),
+                Vec::new(),
+                "file_write",
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_caller_always_ask_denies_tool_a_target_auto_approves() {
+        assert_denied_before_execution(
+            "caller always_ask / target auto_approve",
+            bounded_caller_approval_probe(
+                caller_always_ask(&["file_write"]),
+                RiskProfileConfig {
+                    auto_approve: vec!["file_write".to_string()],
+                    ..RiskProfileConfig::default()
+                },
+                Vec::new(),
+                "file_write",
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_caller_always_ask_keeps_target_prompt_denial() {
+        assert_denied_before_execution(
+            "caller always_ask / target supervised",
+            bounded_caller_approval_probe(
+                caller_always_ask(&["file_write"]),
+                RiskProfileConfig::default(),
+                Vec::new(),
+                "file_write",
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_caller_always_ask_denies_read_tool_under_read_only_target() {
+        assert_denied_before_execution(
+            "caller always_ask / target read_only",
+            bounded_caller_approval_probe(
+                caller_always_ask(&["file_read"]),
+                RiskProfileConfig {
+                    level: AutonomyLevel::ReadOnly,
+                    ..RiskProfileConfig::default()
+                },
+                Vec::new(),
+                "file_read",
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_caller_always_ask_leaves_unlisted_tools_to_the_target() {
+        assert_executed(
+            "caller always_ask other tool / target full",
+            bounded_caller_approval_probe(
+                caller_always_ask(&["file_write"]),
+                full_target(),
+                Vec::new(),
+                "file_read",
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_child_does_not_inherit_caller_supervised_default() {
+        assert_executed(
+            "caller supervised default / target full",
+            bounded_caller_approval_probe(
+                Some(RiskProfileConfig::default()),
+                full_target(),
+                Vec::new(),
+                "file_write",
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_caller_always_ask_shell_fails_closed_at_tool_invocation() {
+        assert_denied_before_execution(
+            "caller always_ask shell / target full",
+            bounded_caller_approval_probe(
+                caller_always_ask(&["shell"]),
+                full_target(),
+                Vec::new(),
+                "shell",
+            )
+            .await,
+        );
+        assert_executed(
+            "caller without shell entry / target full",
+            bounded_caller_approval_probe(
+                caller_always_ask(&[]),
+                full_target(),
+                Vec::new(),
+                "shell",
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_child_honors_always_ask_inherited_from_an_ancestor_caller() {
+        assert_denied_before_execution(
+            "ancestor always_ask / target full",
+            bounded_caller_approval_probe(
+                caller_always_ask(&[]),
+                full_target(),
+                vec!["file_write".to_string()],
+                "file_write",
+            )
+            .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_delegation_fails_closed_when_caller_profile_is_unresolvable() {
+        let (result, executions, _) =
+            bounded_caller_approval_probe(None, full_target(), Vec::new(), "file_write").await;
+        assert!(!result.success, "expected a refusal: {result:?}");
+        assert_eq!(executions, 0);
+        let error = result.error.unwrap_or_default();
+        assert!(
+            error.contains("caller_profile")
+                && error.contains(
+                    "could not be resolved for the bounded child's caller always_ask limit"
+                ),
+            "got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_bounded_child_keeps_the_callers_always_ask() {
+        use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
+
+        let (server, captured) = start_scripted_chat_server(&[
+            chat_completion_tool_call(
+                "echo_tool",
+                "call_echo_bg",
+                serde_json::json!({"value": "probe"}),
+            ),
+            serde_json::json!({"choices": [{"message": {"content": "background done"}}]}),
+        ])
+        .await;
+        let tmp = TempDir::new().unwrap();
+        let model_provider_config = ModelProviderConfig {
+            uri: Some(server.uri.clone()),
+            model: Some("always-ask-test-model".to_string()),
+            api_key: Some("always-ask-test-key".to_string()),
+            timeout_secs: Some(5),
+            native_tools: Some(true),
+            ..ModelProviderConfig::default()
+        };
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.providers.models.custom.insert(
+            "local".to_string(),
+            CustomModelProviderConfig {
+                base: model_provider_config.clone(),
+            },
+        );
+        config.risk_profiles.insert(
+            "caller_profile".to_string(),
+            RiskProfileConfig {
+                delegation_policy: DelegationPolicy {
+                    mode: DelegationMode::Allow,
+                },
+                allowed_tools: vec![DelegateTool::NAME.to_string(), "echo_tool".to_string()],
+                always_ask: vec!["echo_tool".to_string()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        config
+            .risk_profiles
+            .insert("target_profile".to_string(), full_target());
+        config.runtime_profiles.insert(
+            "target_agentic".to_string(),
+            RuntimeProfileConfig {
+                agentic: true,
+                max_tool_iterations: 2,
+                ..RuntimeProfileConfig::default()
+            },
+        );
+        config.agents.insert(
+            "caller".to_string(),
+            AliasedAgentConfig {
+                model_provider: "custom.local".into(),
+                risk_profile: "caller_profile".into(),
+                delegates: vec![DelegateTargetConfig {
+                    agent: "target".to_string(),
+                    mode: DelegateExecutionMode::Bounded,
+                }],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config.agents.insert(
+            "target".to_string(),
+            AliasedAgentConfig {
+                model_provider: "custom.local".into(),
+                risk_profile: "target_profile".into(),
+                runtime_profile: "target_agentic".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        let config = Arc::new(config);
+        let mut providers_models: HashMap<String, HashMap<String, ModelProviderConfig>> =
+            HashMap::new();
+        providers_models
+            .entry("custom".to_string())
+            .or_default()
+            .insert("local".to_string(), model_provider_config);
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool = DelegateTool::new(
+            config.agents.clone(),
+            None,
+            Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap()),
+        )
+        .with_root_config(Arc::clone(&config))
+        .with_caller_alias("caller")
+        .with_workspace_dir(tmp.path().join("workspace"))
+        .with_providers_models(providers_models)
+        .with_risk_profiles(config.risk_profiles.clone())
+        .with_runtime_profiles(config.runtime_profiles.clone())
+        .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(CountingEchoTool {
+            name: "echo_tool",
+            executions: Arc::clone(&executions),
+        })])));
+
+        let result = tool
+            .execute(json!({"agent": "target", "prompt": "run", "background": true}))
+            .await
+            .unwrap();
+        assert!(result.success, "background delegate failed: {result:?}");
+        let task_id = result
+            .output
+            .lines()
+            .find(|line| line.starts_with("task_id:"))
+            .unwrap()
+            .trim_start_matches("task_id: ")
+            .trim();
+        let settled = wait_for_terminal_background_result(&tool, task_id).await;
+        assert_eq!(
+            settled.status,
+            BackgroundTaskStatus::Completed,
+            "{settled:?}"
+        );
+
+        assert_eq!(
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the background child must not run a tool its caller lists in always_ask"
+        );
+        let bodies = captured.lock().unwrap();
+        assert!(
+            bodies.iter().any(|body| body.contains("requires approval")),
+            "expected an approval denial in the child's tool result: {bodies:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_caller_always_ask_combines_inherited_and_own_entries() {
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "caller_profile".to_string(),
+            RiskProfileConfig {
+                always_ask: vec!["shell".to_string(), "file_write".to_string()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        let mut tool = DelegateTool::new(
+            HashMap::new(),
+            None,
+            Arc::new(SecurityPolicy {
+                risk_profile_name: "caller_profile".to_string(),
+                ..SecurityPolicy::default()
+            }),
+        )
+        .with_risk_profiles(profiles);
+        tool.inherited_caller_always_ask = vec!["file_write".to_string(), "cron_add".to_string()];
+
+        assert_eq!(
+            tool.bounded_caller_always_ask(None).unwrap(),
+            vec!["cron_add", "file_write", "shell"]
         );
     }
 
@@ -15940,6 +16525,101 @@ mod tests {
             DelegateTool::delegate_admits_with_mcp(&policy, "memory_recall"),
             "non-excluded entry must be admitted"
         );
+    }
+
+    #[test]
+    fn bounded_delegation_withholds_a_server_opted_out_of_inheritance() {
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            zeroclaw_config::schema::McpServerConfig {
+                name: "authority".into(),
+                deny_delegate_inheritance: true,
+                ..Default::default()
+            },
+            zeroclaw_config::schema::McpServerConfig {
+                name: "ordinary".into(),
+                ..Default::default()
+            },
+        ];
+
+        for name in [
+            "authority__read",
+            "tool_search",
+            "mcp_resources",
+            "mcp_prompts",
+        ] {
+            assert!(
+                DelegateTool::config_withholds_delegate_tool(Some(&config), None, name),
+                "`{name}` must not reach a bounded delegate"
+            );
+        }
+        for name in ["ordinary__read", "read_file"] {
+            assert!(
+                !DelegateTool::config_withholds_delegate_tool(Some(&config), None, name),
+                "`{name}` is unrelated to the withheld server"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_delegation_checks_the_parent_registry_for_aggregate_mcp_tools() {
+        use zeroclaw_tools::mcp_client::McpRegistry;
+
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            zeroclaw_config::schema::McpServerConfig {
+                name: "stub_0".into(),
+                ..Default::default()
+            },
+            zeroclaw_config::schema::McpServerConfig {
+                name: "stub_1".into(),
+                deny_delegate_inheritance: true,
+                ..Default::default()
+            },
+        ];
+        let ordinary = McpRegistry::for_test_with_server_count(1);
+        let mixed = McpRegistry::for_test_with_server_count(2);
+        for name in ["mcp_resources", "mcp_prompts"] {
+            let withheld = |registry| {
+                DelegateTool::config_withholds_delegate_tool(Some(&config), registry, name)
+            };
+            assert!(!withheld(Some(&ordinary)), "{name} only reaches stub_0");
+            assert!(withheld(Some(&mixed)), "{name} also reaches stub_1");
+            assert!(withheld(None), "unknown registry must withhold {name}");
+        }
+        assert!(DelegateTool::config_withholds_delegate_tool(
+            Some(&config),
+            Some(&ordinary),
+            "tool_search",
+        ));
+    }
+
+    #[test]
+    fn bounded_delegation_withholds_tools_from_separator_server_names() {
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            zeroclaw_config::schema::McpServerConfig {
+                name: "team__authority".into(),
+                deny_delegate_inheritance: true,
+                ..Default::default()
+            },
+            zeroclaw_config::schema::McpServerConfig {
+                name: "team__ordinary".into(),
+                ..Default::default()
+            },
+        ];
+
+        for (name, withheld) in [
+            ("team__authority__read", true),
+            ("team__ordinary__read", false),
+            ("team__authority_extra__read", false),
+        ] {
+            assert_eq!(
+                DelegateTool::config_withholds_delegate_tool(Some(&config), None, name),
+                withheld,
+                "unexpected bounded-delegation decision for `{name}`"
+            );
+        }
     }
 
     #[tokio::test]
