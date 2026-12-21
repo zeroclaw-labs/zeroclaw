@@ -37,19 +37,37 @@ fn is_invisible_format(c: char) -> bool {
     )
 }
 
+/// Keep every raw line short enough that Discord's 2,000-character message
+/// chunker breaks at a newline rather than inside a code span.
+const INERT_LINE_MAX_CHARS: usize = 900;
+
 pub(super) fn inert(text: &str) -> String {
     let cleaned: String = text
         .chars()
         .filter(|&c| (c == '\n' || c == '\t' || !c.is_control()) && !is_invisible_format(c))
         .collect();
-    LINK_SCHEME
-        .replace_all(&cleaned, "hxxp${1}://")
-        .split('\n')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| format!("`{}`", line.chars().map(full_width).collect::<String>()))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let cleaned = LINK_SCHEME.replace_all(&cleaned, "hxxp${1}://");
+    let mut lines = Vec::new();
+    for line in cleaned.split('\n').map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        let mut span = String::new();
+        let mut span_len = 0;
+        for c in line.chars() {
+            if span_len == INERT_LINE_MAX_CHARS {
+                lines.push(format!("`{span}`"));
+                span.clear();
+                span_len = 0;
+            }
+            span.push(full_width(c));
+            span_len += 1;
+        }
+        if !span.is_empty() {
+            lines.push(format!("`{span}`"));
+        }
+    }
+    lines.join("\n")
 }
 
 fn full_width(c: char) -> char {
@@ -102,6 +120,22 @@ mod tests {
             inert("HTTP://a.example http://b.example xhttps://c"),
             "`hxxp://a.example hxxp://b.example xhxxps://c`"
         );
+    }
+
+    #[test]
+    fn long_lines_split_before_wrapping() {
+        let line = "&".repeat(INERT_LINE_MAX_CHARS + 1);
+        let shown = inert(&line);
+        let spans: Vec<&str> = shown.lines().collect();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].chars().count(), INERT_LINE_MAX_CHARS + 2);
+        assert_eq!(spans[1], "`&`");
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.starts_with('`') && span.ends_with('`'))
+        );
+        assert_eq!(shown.matches('`').count(), 4);
     }
 
     #[test]

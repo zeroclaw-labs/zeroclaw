@@ -8862,6 +8862,41 @@ mod tests {
     }
 
     #[test]
+    fn long_plaintext_approval_chunks_never_split_a_code_span() {
+        let hostile = format!(
+            "{} ||hidden|| {}",
+            "alpha ".repeat(300),
+            "beta ".repeat(300)
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "shell".into(),
+            arguments_summary: hostile,
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: false,
+        };
+        let text = super::build_plaintext_approval_text("tok123", &request);
+        for mode in [
+            zeroclaw_config::schema::StreamMode::Off,
+            zeroclaw_config::schema::StreamMode::MultiMessage,
+        ] {
+            let chunks = chunks_for_send(&text, mode, DISCORD_MAX_MESSAGE_LENGTH, false);
+            assert!(chunks.len() > 1, "long approval prompt should split");
+            for chunk in chunks {
+                assert!(
+                    chunk.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH,
+                    "chunk over Discord limit"
+                );
+                assert_eq!(
+                    chunk.matches('`').count() % 2,
+                    0,
+                    "code span split across chunks: {chunk:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn buttoned_approval_card_omits_the_position_for_a_single_call() {
         let single = super::build_buttoned_approval_text("shell", "ls -la", Some((1, 1)));
         let none = super::build_buttoned_approval_text("shell", "ls -la", None);
