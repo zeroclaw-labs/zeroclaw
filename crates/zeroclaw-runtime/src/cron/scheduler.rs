@@ -3922,7 +3922,9 @@ mod tests {
         // A direct entry point under the same gate is refused by the stop.
         let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
             crate::test_gates::WorkDeniedAfter::all(),
-            Box::pin(run_agent_job(&config, &security, TEST_AGENT, &job, None, None)),
+            Box::pin(run_agent_job(
+                &config, &security, TEST_AGENT, &job, None, None,
+            )),
         )
         .await;
         assert!(!success);
