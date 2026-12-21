@@ -13,7 +13,10 @@ bridge. Bridges plugin-exported functions into ZeroClaw's `Tool` and
 - `wasmtime` (Component Model host)
 - `wasmtime-wasi` and `wasmtime-wasi-http` (WASI Preview 2 host support)
 - `ring` (Ed25519 signatures)
-- `rustix` (Unix only: handle-relative, no-follow opens when admitting a component)
+- `cap-std` (directory handles that install, recovery and admission work through)
+- `same-file` (file identity for the recovery checks, and for the non-Unix payload checks)
+- `windows`, `winx` (Windows only: handle paths, and package moves that never replace an existing entry)
+- `rustix` (Unix only: handle-relative, no-follow opens when admitting a component, and package moves that refuse an existing destination where the platform can)
 - `serde`, `serde_json`, `toml`, `toml_edit` (serialization)
 - `jsonschema` (manifest-owned plugin config-contract validation; network resolvers disabled)
 - `tokio` (async bridging via `spawn_blocking`)
@@ -44,6 +47,12 @@ schemas. This crate knows how to run plugins, not what they do.
 - Plugin business logic (that belongs in the plugin's own crate)
 - Config schema definitions (those go in `zeroclaw-config`)
 - Plugin registry client or distribution (future separate crate)
+
+## Exceptions
+
+| Scope | Destination | Approved by | Expires or reviewed |
+| --- | --- | --- | --- |
+| #12216 multi-registry selection, metadata caching, source-set validation and publisher-bound lookup/command suggestions in `src/registry.rs` and focused tests, including `tests/registry_literal_compat.rs`; no expansion of fetching, installation or execution authority | Registry owner in the planned separate crate | @Audacity88, [approved in #12234 on 2026-11-05](https://github.com/zeroclaw-labs/zeroclaw/pull/12234#pullrequestreview-5793805251) | Review at registry/skills extraction design or before expanding scope |
 
 ## Related ADRs
 

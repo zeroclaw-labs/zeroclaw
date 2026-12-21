@@ -42,6 +42,14 @@ The kernel ABI. Defines the core public traits, including:
 
 The runtime depends only on these traits, not on concrete implementations. This is what makes provider/channel/tool additions a matter of implementing a trait rather than patching the core.
 
+### `zeroclaw-rpc-proto`
+
+The wire contract of the daemon RPC: the `Method` enum with its single wire-name table and per-method params/result contract, every wire-stable request, response and notification payload type, the notification names and the error codes. Pure data with serde derives; it depends only on the foundation crates `zeroclaw-api`, `zeroclaw-config` and `zeroclaw-sop-graph`, never on `zeroclaw-runtime`, so an RPC client can link it without linking the daemon. It is not free of async I/O dependencies: `zeroclaw-config` brings in `tokio` and `reqwest` transitively. `cargo generate openrpc` renders it into the tracked OpenRPC document (see [RPC socket](rpc-socket.md#contract-document)). The authorization classification of each method stays in the runtime.
+
+### `zeroclaw-rpc-client`
+
+The client half of the daemon RPC: dials the local socket, a named pipe or any byte stream, runs the `initialize` handshake, multiplexes requests, notifications and server-initiated requests, and backs off between reconnects. Depends on `zeroclaw-api` and `zeroclaw-rpc-proto` plus tokio, never on the runtime. The supervised gateway dials the daemon's in-process duplex (`zeroclaw_runtime::rpc::inproc`) with it; that duplex is its own transport class and refuses any `initialize` without an explicit credential, so the seam stays idle until the gateway has a credential to present. It is the seam the gateway split migrates routes through; a separate gateway process later dials the socket with the same client.
+
 ## Layer: Edge
 
 ### `zeroclaw-providers`
@@ -64,6 +72,18 @@ Structure:
 All channels implement the `Channel` trait from `zeroclaw-api`. Each is feature-gated, a minimal build includes only the channels you compile in.
 
 The `orchestrator/` submodule handles message streaming, draft updates, multi-message splits, and the ACP server.
+
+### `zeroclaw-a2a`
+
+A2A (Agent2Agent) protocol core: the v1.0 wire model, the outbound HTTP client, and the inbound JSON-RPC server surface, split out of `zeroclaw-api` / `zeroclaw-tools` / `zeroclaw-gateway` so one crate owns the protocol.
+
+Structure mirrors the official `a2a-rs` SDK:
+
+- `a2a/a2a_wire.rs`: A2A v1.0 wire types (`AgentCard`, `Task`, `Message`, `Part`, `SendMessageResponse`, …)
+- `a2a_client/`: outbound client plus its protocol-layer config and `A2aPeerSource` seam
+- `a2a_server/`: `A2aServerState`, `a2a_router`, the `A2aExecutor` / `AgentCardProducer` host seams, and spec error shapes
+
+Host-coupled glue stays in the host crates: the four `a2a_*` tools and the live `A2aPeerSource` implementation in `zeroclaw-tools`, and card building plus auth in `zeroclaw-gateway`. Streaming and inbound task management are not part of this crate yet.
 
 ### `zeroclaw-gateway`
 

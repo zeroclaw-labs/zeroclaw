@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Clear, List, ListItem, ListState, Padding, Paragraph, Wrap},
 };
@@ -385,24 +385,21 @@ fn runtime_picker_options(snapshot: Option<&QuickstartStateResult>) -> Vec<Picke
 }
 
 fn memory_options() -> Vec<PickerOption> {
-    let variants: [MemoryKind; 6] = [
+    let variants: [MemoryKind; 5] = [
         MemoryKind::Sqlite,
         MemoryKind::Markdown,
         MemoryKind::Postgres,
         MemoryKind::Qdrant,
-        MemoryKind::Lucid,
         MemoryKind::None,
     ];
     // Compile-time exhaustiveness check: adding a new variant to
     // `MemoryBackendKind` triggers a non-exhaustive-match warning
     // here and forces the array above to grow alongside the schema.
-    #[allow(clippy::no_effect_underscore_binding)]
     let _exhaustive = |k: MemoryKind| match k {
         MemoryKind::Sqlite
         | MemoryKind::Markdown
         | MemoryKind::Postgres
         | MemoryKind::Qdrant
-        | MemoryKind::Lucid
         | MemoryKind::None => (),
     };
     variants
@@ -1118,8 +1115,7 @@ pub struct QuickstartPane {
     /// Hit-rect of the main selector list, populated each draw so
     /// clicks on selector rows route through `move_selection` /
     /// `open_modal_for`.
-    selector_list_rect: Option<Rect>,
-    selector_row_rects: Vec<Rect>,
+    selector_list_rect: Rect,
     leave_requested: bool,
     dismissal_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -1143,8 +1139,7 @@ impl QuickstartPane {
             model_catalog_rx: None,
             modal_rect: None,
             modal_row_rects: Vec::new(),
-            selector_list_rect: None,
-            selector_row_rects: Vec::new(),
+            selector_list_rect: Rect::default(),
             leave_requested: false,
             dismissal_task: None,
         }
@@ -1194,7 +1189,11 @@ impl QuickstartPane {
             .split(area);
 
         self.draw_title(frame, chunks[0]);
-        self.draw_selector_list(frame, chunks[1]);
+        // A centered form must not leave fragments of the checklist on
+        // either side. Keep the title and status, and restore the list on close.
+        if self.active_modal.is_none() {
+            self.draw_selector_list(frame, chunks[1]);
+        }
         self.draw_status_strip(frame, chunks[2]);
 
         if let Some(modal) = &self.active_modal {
@@ -1355,12 +1354,13 @@ impl QuickstartPane {
         // No modal: selector list + status strip clicks.
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((idx, _r)) = self
-                    .selector_row_rects
-                    .iter()
-                    .enumerate()
-                    .find(|(_, r)| in_rect(col, row, **r))
-                {
+                if let Some(idx) = crate::mouse::visible_list_index(
+                    col,
+                    row,
+                    self.selector_list_rect,
+                    self.list_state.offset(),
+                    Selector::ALL.len(),
+                ) {
                     self.list_state.select(Some(idx));
                     if let Some(sel) = Selector::ALL.get(idx).copied() {
                         self.last_step = Some(sel.step());
@@ -2448,54 +2448,56 @@ impl QuickstartPane {
 
     fn draw_title(&self, frame: &mut Frame, area: Rect) {
         let title = Paragraph::new(Line::from(vec![
-            Span::styled(crate::i18n::t("zc-quickstart-title"), theme::accent_style()),
-            Span::raw("  — create one working agent end-to-end."),
+            Span::styled(
+                format!(" {}", crate::i18n::t("zc-quickstart-title")),
+                theme::title_style(),
+            ),
+            Span::styled(
+                "  — create one working agent end-to-end.",
+                theme::dim_style(),
+            ),
         ]));
         frame.render_widget(title, area);
     }
 
     fn draw_selector_list(&mut self, frame: &mut Frame, area: Rect) {
+        let labels = Selector::ALL.map(Selector::title);
+        let label_width = labels
+            .iter()
+            .map(|label| crate::display_width::display_width(label))
+            .max()
+            .unwrap_or_default();
         let items: Vec<ListItem> = Selector::ALL
             .iter()
-            .map(|sel| {
+            .zip(labels)
+            .map(|(sel, label)| {
                 let satisfied = self.form.selector_is_complete(*sel, &self.last_errors);
                 let glyph_style = if satisfied {
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD)
+                    theme::success_style().add_modifier(Modifier::BOLD)
                 } else {
                     theme::dim_style()
                 };
                 let glyph = if satisfied { "[✓]" } else { "[ ]" };
-                let title_style = theme::heading_style();
-                let summary_style = theme::dim_style();
+                let gap =
+                    label_width.saturating_sub(crate::display_width::display_width(&label)) + 2;
                 ListItem::new(Line::from(vec![
                     Span::styled(format!(" {glyph}  "), glyph_style),
-                    Span::styled(format!("{:18}", sel.title()), title_style),
-                    Span::styled("  ", summary_style),
-                    Span::styled(self.form.summary(*sel), summary_style),
+                    Span::styled(label, theme::body_style()),
+                    Span::raw(" ".repeat(gap)),
+                    Span::styled(self.form.summary(*sel), theme::dim_style()),
                 ]))
             })
             .collect();
 
-        let block = theme::panel_block(" Selectors ").padding(Padding::horizontal(1));
+        let block = theme::panel_block("Selectors").padding(Padding::new(2, 2, 0, 1));
         let inner = block.inner(area);
-        // Record per-row rects for mouse hit testing. Each ListItem is
-        // one row; clipping at `inner.height` lines up with what the
-        // List widget will actually paint.
-        self.selector_list_rect = Some(inner);
-        self.selector_row_rects = (0..Selector::ALL.len())
-            .map(|i| {
-                let y = inner.y.saturating_add(i as u16);
-                Rect::new(inner.x, y, inner.width, 1)
-            })
-            .collect();
         let list = List::default()
             .items(items)
             .block(block)
-            .highlight_style(theme::selected_style())
+            .highlight_style(theme::selected_bg_style())
             .highlight_symbol(" › ");
-        frame.render_stateful_widget(list, area, &mut self.list_state);
+        crate::widgets::render_panel_list(frame, list, area, &mut self.list_state);
+        self.selector_list_rect = inner;
     }
 
     fn draw_status_strip(&self, frame: &mut Frame, area: Rect) {
@@ -2539,20 +2541,17 @@ impl QuickstartPane {
             crate::i18n::t_args("zc-quickstart-status-hint", &[("chord", "c")])
         };
         let style = if self.applied_alias.is_some() || can_create {
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD)
+            theme::success_style().add_modifier(Modifier::BOLD)
         } else if !self.last_errors.is_empty() {
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            theme::status_error_style().add_modifier(Modifier::BOLD)
         } else {
             theme::dim_style()
         };
-        let block = theme::panel_block("").padding(Padding::horizontal(1));
-        let p = Paragraph::new(label)
-            .style(style)
-            .block(block)
-            .wrap(Wrap { trim: true });
-        frame.render_widget(p, area);
+        let hint = Paragraph::new(Span::styled(label, style)).wrap(Wrap { trim: true });
+        let height = hint.line_count(area.width.saturating_sub(4).max(1));
+        let top = usize::from(area.height).saturating_sub(height) / 2;
+        let block = theme::drawer_block("").padding(Padding::new(2, 2, top as u16, 0));
+        frame.render_widget(hint.block(block), area);
     }
 }
 
@@ -3355,10 +3354,8 @@ fn draw_modal(
     };
 
     let box_w = area.width.saturating_sub(8).min(80);
-    let block = theme::modal_block(&title).padding(Padding::horizontal(1));
-    // Width left for wrapped text inside the block (its borders plus the
-    // horizontal padding). Measured off the block so it tracks any future
-    // border/padding change rather than hard-coding `box_w - 4`.
+    let block = theme::drawer_block(&title).padding(Padding::new(2, 2, 0, 1));
+    // Measure the same inset used by rendering and pointer projection.
     let inner_width = block
         .inner(Rect::new(area.x, area.y, box_w, area.height))
         .width;
@@ -3376,7 +3373,7 @@ fn draw_modal(
     }
     row_starts.push(acc);
     let body_rows = acc;
-    // content rows + top/bottom border + footer row (+1 slack).
+    // Content rows + heading + footer + bottom inset (+1 slack).
     let box_h = (header_rows.saturating_add(body_rows).saturating_add(4))
         .min(area.height.saturating_sub(4));
     let x = area.x + area.width.saturating_sub(box_w) / 2;
@@ -3445,18 +3442,16 @@ fn draw_modal(
 
     if effective_header_h > 0 {
         frame.render_widget(
-            Paragraph::new(header_lines)
-                .style(theme::fill_style())
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(header_lines).wrap(Wrap { trim: false }),
             header_rect,
         );
     }
 
     let body = Paragraph::new(body_lines)
-        .style(theme::fill_style())
         .wrap(Wrap { trim: false })
         .scroll((scroll_offset, 0));
     frame.render_widget(body, body_rect);
+    crate::widgets::render_scroll_track(frame, body_rect, body_rows.into(), scroll_offset.into());
 
     let footer_rect = Rect::new(
         inner.x,
@@ -3465,7 +3460,7 @@ fn draw_modal(
         1,
     );
     frame.render_widget(
-        Paragraph::new(Span::styled(footer, theme::dim_style())).style(theme::fill_style()),
+        Paragraph::new(Span::styled(footer, theme::dim_style())),
         footer_rect,
     );
 
@@ -4898,6 +4893,35 @@ mod tests {
             ],
             cursor,
         })
+    }
+
+    #[tokio::test]
+    async fn short_checklist_click_opens_the_visible_selector_only() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(tx),
+        )));
+        let mut pane = QuickstartPane::new(rpc, Default::default());
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        pane.keep_selector_selected(Selector::Submit);
+        terminal
+            .draw(|frame| pane.draw(frame, frame.area()))
+            .unwrap();
+        let inner = pane.selector_list_rect;
+        assert_eq!(inner.height, 3);
+        let click = |row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x + 3,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let area = terminal.backend().buffer().area;
+        pane.handle_mouse(click(inner.bottom()), area).await;
+        assert!(pane.active_modal.is_none());
+        pane.handle_mouse(click(inner.y + 1), area).await;
+        assert!(matches!(pane.active_modal, Some(Modal::Agent(_))));
     }
 
     #[test]
