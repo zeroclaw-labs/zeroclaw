@@ -9,12 +9,15 @@ tokio::task_local! {
 
 /// Per-call execution inputs supplied by the turn owner.
 ///
-/// The token is a handle to the owner's cancellation state. Spawned tasks do
-/// not inherit the task-local scope; capture the context or a child token
-/// before spawning work that should stop with the call.
+/// The token is a handle to the owner's cancellation state. The optional
+/// agent alias identifies the agent executing this call, not the agent that
+/// constructed the tool or the principal that initiated the turn. Spawned
+/// tasks do not inherit the task-local scope; pass the context explicitly
+/// when continuing the same call.
 #[derive(Debug, Clone, Default)]
 pub struct ToolExecutionContext {
     cancellation_token: Option<CancellationToken>,
+    agent_alias: Option<std::sync::Arc<str>>,
 }
 
 /// The execution future was dropped because its owner cancelled the call.
@@ -24,7 +27,24 @@ pub struct ToolExecutionCancelled;
 
 impl ToolExecutionContext {
     pub fn new(cancellation_token: Option<CancellationToken>) -> Self {
-        Self { cancellation_token }
+        Self {
+            cancellation_token,
+            agent_alias: None,
+        }
+    }
+
+    /// Bind the effective agent selected by the host for this call. An
+    /// unscoped turn supplies `None`; never derive this from tool arguments.
+    #[must_use]
+    pub fn with_agent_alias(mut self, alias: Option<&str>) -> Self {
+        self.agent_alias = alias
+            .filter(|alias| !alias.trim().is_empty())
+            .map(Into::into);
+        self
+    }
+
+    pub fn agent_alias(&self) -> Option<&str> {
+        self.agent_alias.as_deref()
     }
 
     pub fn cancellation_token(&self) -> Option<&CancellationToken> {
@@ -38,8 +58,9 @@ impl ToolExecutionContext {
 
     /// Scope the future and drop it when the token is cancelled.
     ///
-    /// An empty context masks any outer token. Cancellation wins when both
-    /// branches are ready, and a pre-cancelled token never polls the future.
+    /// An empty context masks any outer token and agent. Cancellation wins
+    /// when both branches are ready, and a pre-cancelled token never polls
+    /// the future.
     /// Dropping a future does not undo side effects or await child cleanup.
     pub async fn run<T>(
         &self,
@@ -542,27 +563,32 @@ pub fn invocation_trigger_matches(haystack_lower: &str, trigger_lower: &str) -> 
         return false;
     }
     // `find` returns a byte offset of a valid substring, so `start` and
-    // `start + trigger.len()` are always char boundaries — the surrounding
-    // slices below are safe to index.
+    // `start + trigger.len()` are always char boundaries and every split below
+    // succeeds; a failed split would end the search as "no match".
     let mut search_start = 0;
-    while let Some(rel) = haystack_lower[search_start..].find(trigger_lower) {
+    while let Some(rel) = haystack_lower
+        .split_at_checked(search_start)
+        .and_then(|(_, rest)| rest.find(trigger_lower))
+    {
         let start = search_start + rel;
-        let end = start + trigger_lower.len();
-        let left_ok = haystack_lower[..start]
+        let Some((before, from_start)) = haystack_lower.split_at_checked(start) else {
+            break;
+        };
+        let Some(after) = from_start.strip_prefix(trigger_lower) else {
+            break;
+        };
+        let left_ok = before
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric());
-        let right_ok = haystack_lower[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = after.chars().next().is_none_or(|c| !c.is_alphanumeric());
         if left_ok && right_ok {
             return true;
         }
         // Advance one whole character past this occurrence's start so the next
-        // slice index stays on a boundary (byte + 1 could split a multibyte
-        // character and panic).
-        match haystack_lower[start..].chars().next() {
+        // search starts on a boundary (byte + 1 could split a multibyte
+        // character).
+        match from_start.chars().next() {
             Some(c) => search_start = start + c.len_utf8(),
             None => break,
         }
@@ -604,6 +630,14 @@ pub trait Tool: Send + Sync + crate::attribution::Attributable {
     /// describes implementation support, not a stored authorization decision.
     fn requires_unrestricted_principal(&self) -> bool {
         false
+    }
+
+    /// The tool this one runs on the caller's behalf, when it is a wrapper
+    /// under another name, such as a skill's builtin tool. Excluding that
+    /// tool excludes the wrapper too. Delegating wrappers forward the inner
+    /// tool's value, as with `requires_unrestricted_principal`.
+    fn wrapped_tool_name(&self) -> Option<&str> {
+        None
     }
 
     /// Tool name (used in LLM function calling)
@@ -703,7 +737,8 @@ mod tests {
     async fn tool_context_masks_and_restores_nested_scopes() {
         assert!(ToolExecutionContext::current().is_none());
         let token = CancellationToken::new();
-        let context = ToolExecutionContext::new(Some(token.clone()));
+        let context =
+            ToolExecutionContext::new(Some(token.clone())).with_agent_alias(Some("Parent"));
         let observed = context
             .run(async {
                 assert!(
@@ -712,8 +747,13 @@ mod tests {
                         .cancellation_token()
                         .is_some()
                 );
+                assert_eq!(
+                    ToolExecutionContext::current().unwrap().agent_alias(),
+                    Some("Parent")
+                );
                 let error = ToolExecutionContext::default()
                     .run::<()>(async {
+                        assert_eq!(ToolExecutionContext::current().unwrap().agent_alias(), None);
                         assert!(
                             ToolExecutionContext::current()
                                 .unwrap()
@@ -728,6 +768,10 @@ mod tests {
                     .await
                     .unwrap_err();
                 assert_eq!(error.to_string(), "inner failure");
+                assert_eq!(
+                    ToolExecutionContext::current().unwrap().agent_alias(),
+                    Some("Parent")
+                );
                 Ok(ToolExecutionContext::current()
                     .unwrap()
                     .cancellation_token()
