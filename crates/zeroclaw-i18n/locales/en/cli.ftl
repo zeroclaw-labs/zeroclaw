@@ -1291,7 +1291,7 @@ cli-config-auth-reason-handshake = the daemon handshake failed ({$detail})
 cli-config-auth-reason-unreachable = a daemon may be running, but its endpoint could not be reached ({$detail})
 cli-config-auth-reason-other-daemon = the daemon answering at the socket is not the one for this configuration ({$detail})
 cli-config-auth-reason-owner-unconfirmed = another ZeroClaw process holds this configuration ({$detail}) but no daemon heartbeat confirms it; a daemon that is still starting may not see this edit until its next reload
-cli-config-auth-reason-unverified = the CLI does not verify which process serves the daemon's named pipe, so it did not send the edit
+cli-config-auth-reason-unverified = the CLI could not verify which process serves the daemon's named pipe ({$detail}), so it did not send the edit
 cli-config-auth-reason-offline = this command writes config.toml directly
 cli-config-auth-reason-not-replayable = this write is one the daemon's config methods do not take, so the CLI wrote config.toml itself
 cli-config-review-hint = Run `zeroclaw config list` to review, then set required fields.
@@ -1824,6 +1824,10 @@ tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+tool-shell-verification-missing-tests = No passing or failing tests were reported. Check the test runner's discovery configuration and test paths, then rerun a command that executes tests before claiming completion.
+tool-shell-verification-conflicting-result = The process exited successfully but its test summary reports failures. Investigate the discrepancy before claiming completion.
+tool-shell-verification-missing-proof = The Throng report did not establish independent proof. Inspect the local report and configure appropriate acceptance tests if needed.
+tool-shell-verification-failed-proof = Throng's independent proof tests failed. Inspect the reported failures, correct the change, and rerun local verification.
 
 # ── Tool arguments a tool's schema does not declare ──
 # Returned to the model when a call carries a top-level argument the tool does
@@ -1879,6 +1883,17 @@ channel-telegram-approval-ack-denied = Denied
 channel-telegram-approval-ack-not-accepted = Approval not accepted
 channel-telegram-approval-ack-unknown = Unknown action
 channel-telegram-approval-ack-already-resolved = Approval already resolved
+channel-zulip-approval-approved = ✅ Approved.
+channel-zulip-approval-approved-session = ✅ Approved for this session.
+channel-zulip-approval-denied = ❌ Denied.
+channel-zulip-approval-expired = ⏱ Expired, denied.
+channel-zulip-approval-unreachable = ❌ Denied (no answer could be received).
+channel-zulip-approval-reminder = An approval is still waiting here ({ $tokens }). React with :{ $approve_emoji }: or :{ $deny_emoji }: on the prompt, or reply `{ $yes_command }` / `{ $no_command }`.
+channel-zulip-gate-choice-approve = approve
+channel-zulip-gate-choice-deny = deny
+channel-zulip-gate-details = Details
+channel-zulip-gate-reply-hint = Or reply `{ $approve_command }` / `{ $deny_command }`.
+channel-zulip-unknown-user = user { $id }
 channel-telegram-model-picker-provider-title = Current: { $provider } / { $model }
     Choose a provider:
 channel-telegram-model-picker-model-title = Choose a model from { $provider }:
@@ -1976,6 +1991,8 @@ turn-repeated-failure-exhausted = The recovery retry failed with the same result
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
 
 rpc-scoped-credentials-managed = Use the operator credential-management API to change credential records; no RPC configuration change was saved.
+
+tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly

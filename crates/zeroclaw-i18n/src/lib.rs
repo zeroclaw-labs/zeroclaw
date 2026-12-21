@@ -1823,6 +1823,76 @@ mod tests {
     }
 
     #[test]
+    fn zulip_channel_strings_keep_commands_and_emoji_in_all_locales() {
+        // The commands and emoji names are what the Zulip channel matches on
+        // replies and reactions, so a translation must carry them verbatim.
+        let cases = [
+            ("channel-zulip-approval-approved", &[][..], &["✅"][..]),
+            (
+                "channel-zulip-approval-approved-session",
+                &[][..],
+                &["✅"][..],
+            ),
+            ("channel-zulip-approval-denied", &[][..], &["❌"][..]),
+            ("channel-zulip-approval-expired", &[][..], &["⏱"][..]),
+            ("channel-zulip-approval-unreachable", &[][..], &["❌"][..]),
+            (
+                "channel-zulip-approval-reminder",
+                &[
+                    ("tokens", "`ab12`"),
+                    ("approve_emoji", "check"),
+                    ("deny_emoji", "cross_mark"),
+                    ("yes_command", "ab12 yes"),
+                    ("no_command", "ab12 no"),
+                ][..],
+                &[
+                    "`ab12`",
+                    ":check:",
+                    ":cross_mark:",
+                    "`ab12 yes`",
+                    "`ab12 no`",
+                ][..],
+            ),
+            ("channel-zulip-gate-choice-approve", &[][..], &[][..]),
+            ("channel-zulip-gate-choice-deny", &[][..], &[][..]),
+            ("channel-zulip-gate-details", &[][..], &[][..]),
+            (
+                "channel-zulip-gate-reply-hint",
+                &[
+                    ("approve_command", "approve run-1"),
+                    ("deny_command", "deny run-1"),
+                ][..],
+                &["`approve run-1`", "`deny run-1`"][..],
+            ),
+            (
+                "channel-zulip-unknown-user",
+                &[("id", "42")][..],
+                &["42"][..],
+            ),
+        ];
+
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for &(key, args, expected_parts) in &cases {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                assert!(!value.trim().is_empty(), "{key} is empty in {locale}");
+                for &expected in expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{key} in {locale} should preserve {expected:?}; got: {value:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn daemon_startup_cli_strings_format_in_all_locales() {
         let url = "http://127.0.0.1:42617";
         let path = "/tmp/zeroclaw-test/daemon.sock";

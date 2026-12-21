@@ -327,6 +327,14 @@ tool-web-search-tool-error-sofya-config-parse = Failed to parse config file { $p
 tool-web-search-tool-error-sofya-config-parse-line = , line={ $line }
 tool-web-search-tool-error-sofya-invalid-response = Invalid Sofya API response
 tool-web-search-tool-sofya-no-title = No title
+tool-web-search-tool-error-searchapi-api-key-not-configured = SearchApi API key not configured. Set [web_search] searchapi_api_key in config.toml (or ZEROCLAW_web_search__searchapi_api_key). Obtain one at https://www.searchapi.io
+tool-web-search-tool-error-searchapi-api-key-decrypted-empty = SearchApi API key not configured (decrypted value is empty)
+tool-web-search-tool-error-searchapi-config-read = Failed to read config file { $path } for SearchApi API key: { $error }
+tool-web-search-tool-error-searchapi-config-parse = Failed to parse config file { $path } for SearchApi API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
+tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
+tool-web-search-tool-searchapi-no-title = No title
 tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
 tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
 tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
@@ -385,6 +393,16 @@ tool-http-credential-alias = Credential alias must contain 1 to 64 ASCII letters
 tool-http-credential-not-granted = HTTP Request is not authorized to use this credential
 tool-http-request-authenticated-response-truncated = [Truncated authenticated response omitted]
 tool-http-credential-exclusive = Choose credential or auth_secret, not both
+
+# Task-owned SSH transport lifecycle
+tool-ssh-task-start-failed = Cannot start the task SSH owner
+tool-ssh-task-stderr-pipe = Task SSH owner has no diagnostic pipe
+tool-ssh-task-readiness-pipe = Task SSH owner has no readiness pipe
+tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
+tool-ssh-task-readiness-invalid = Invalid task SSH readiness
+tool-ssh-task-readiness-failed = Task SSH owner exited without readiness
+tool-ssh-task-state-directory = Task SSH owner omitted state directory
+
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 
 tool-send-via-description-background =
