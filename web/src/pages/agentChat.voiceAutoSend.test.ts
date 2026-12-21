@@ -75,7 +75,7 @@ async function openChat(): Promise<ReactTestRenderer> {
   await act(async () => {
     r = create(createElement(MemoryRouter, { initialEntries: ['/agent/main'] },
       createElement(Routes, null, createElement(Route, { path: '/agent/:alias', element: createElement(AgentChat) }))),
-      { createNodeMock: () => ({ getClientRects: () => [1], parentElement: null, focus() {}, scrollIntoView() {}, style: {}, scrollHeight: 0 }) });
+      { createNodeMock: () => ({ getClientRects: () => [1], querySelector: () => null, parentElement: null, focus() {}, scrollIntoView() {}, style: {}, scrollHeight: 0 }) });
   });
   await settle();
   for (const ws of FakeWebSocket.instances) { ws.readyState = 1; await act(async () => { ws.onopen?.(); }); }

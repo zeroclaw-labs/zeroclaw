@@ -21,7 +21,7 @@ use zeroclaw_api::jsonrpc::{
 use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall};
 use zeroclaw_api::plan::PlanEntry;
 use zeroclaw_config::schema::{Config, ResolvedContextLimits};
-use zeroclaw_infra::acp_session_store::AcpSessionStore;
+use zeroclaw_infra::acp_session_store::{AcpSessionData, AcpSessionRestore, AcpSessionStore};
 use zeroclaw_memory::Memory;
 use zeroclaw_providers::SafeguardFallbackNotice;
 use zeroclaw_providers::turn_accounting::{
@@ -520,8 +520,8 @@ impl AcpServer {
             policy.resolved_enable_mcp(config, agent_alias),
             policy.exclude_memory,
             &capabilities,
-            self.sop_engine.clone(),
-            self.sop_audit.clone(),
+            self.sop_engine.clone().map(Into::into),
+            self.sop_audit.clone().map(Into::into),
             self.canvas_store.clone(),
             self.store.clone(),
             live,
@@ -831,6 +831,8 @@ impl AcpServer {
             "session/cancel" => self.handle_session_cancel(&request.params).await,
             "session/event" | "session/update" => self.handle_session_event(&request.params).await,
             "_zeroclaw/session/steer" => self.handle_session_steer(&request.params).await,
+            "_zeroclaw/session/rename" => self.handle_session_rename(&request.params).await,
+            "_zeroclaw/session/list" => self.handle_session_list().await,
             _ => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -1021,7 +1023,7 @@ impl AcpServer {
     /// The process/connection default is intentionally omitted: restore accepts
     /// only a session ID and must not let launcher or transport input rebind a
     /// persisted workspace/history to a different agent.
-    fn resolve_restore_agent_alias(config: &Config, persisted_agent_alias: &str) -> String {
+    pub fn resolve_restore_agent_alias(config: &Config, persisted_agent_alias: &str) -> String {
         Self::alias_if_dispatchable(config, persisted_agent_alias)
             .or_else(|| {
                 config
@@ -1384,6 +1386,109 @@ impl AcpServer {
         }))
     }
 
+    async fn handle_session_list(&self) -> RpcResult {
+        // The current ACP server carries unscoped sessions only.
+        let store = self.store.clone().ok_or_else(|| RpcError {
+            code: INTERNAL_ERROR,
+            message: "ACP session storage is unavailable".into(),
+            data: None,
+        })?;
+        let rows = tokio::task::spawn_blocking(move || store.list_sessions_owned(None)).await;
+        let Ok(Ok(rows)) = rows else {
+            return Err(RpcError {
+                code: INTERNAL_ERROR,
+                message: "Failed to list ACP sessions".into(),
+                data: None,
+            });
+        };
+        let sessions: Vec<_> = rows
+            .into_iter()
+            .map(|(session, name)| {
+                serde_json::json!({
+                    "sessionId": session.session_uuid,
+                    "name": name,
+                    "agentAlias": session.agent_alias,
+                    "workspaceDir": session.workspace_dir,
+                    "messageCount": session.message_count,
+                    "createdAt": session.created_at,
+                    "lastActivity": session.last_activity,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({"sessions": sessions}))
+    }
+
+    async fn handle_session_rename(&self, params: &Value) -> RpcResult {
+        let session_id = params["sessionId"].as_str().filter(|id| !id.is_empty());
+        let name = params["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let (Some(session_id), Some(name)) = (session_id, name) else {
+            return Err(RpcError {
+                code: INVALID_PARAMS,
+                message: "Non-empty sessionId and name are required".into(),
+                data: None,
+            });
+        };
+        use zeroclaw_api::session_keys::MAX_SESSION_NAME_CHARS;
+        if name.chars().count() > MAX_SESSION_NAME_CHARS {
+            return Err(RpcError {
+                code: INVALID_PARAMS,
+                message: format!("session name exceeds {MAX_SESSION_NAME_CHARS} characters"),
+                data: None,
+            });
+        }
+        let store = self.store.clone().ok_or_else(|| RpcError {
+            code: INTERNAL_ERROR,
+            message: "ACP session storage is unavailable".into(),
+            data: None,
+        })?;
+        let id = session_id.to_owned();
+        let persisted_name = name.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            store.rename_session_authorized(&id, &persisted_name, None, |_| Ok(()))
+        })
+        .await;
+        match result {
+            Ok(Ok(true)) => Ok(serde_json::json!({"sessionId": session_id, "name": name})),
+            Ok(Ok(false)) => Err(RpcError {
+                code: FORBIDDEN,
+                message: "Session cannot be renamed".into(),
+                data: None,
+            }),
+            _ => Err(RpcError {
+                code: INTERNAL_ERROR,
+                message: "Failed to rename ACP session".into(),
+                data: None,
+            }),
+        }
+    }
+
+    fn load_unscoped_session_for_restore(
+        store: &AcpSessionStore,
+        session_id: &str,
+    ) -> Result<Box<AcpSessionData>, RpcError> {
+        match store.load_session_for_restore_owned(session_id, None) {
+            Ok(Some(AcpSessionRestore::Restorable(data))) => Ok(data),
+            Ok(Some(AcpSessionRestore::Missing)) => Err(RpcError {
+                code: SESSION_NOT_FOUND,
+                message: format!("Session not found: {session_id}"),
+                data: None,
+            }),
+            Ok(None) | Ok(Some(AcpSessionRestore::Killed)) => Err(RpcError {
+                code: FORBIDDEN,
+                message: format!("Session cannot be restored: {session_id}"),
+                data: None,
+            }),
+            Err(error) => Err(RpcError {
+                code: INTERNAL_ERROR,
+                message: format!("Failed to load session: {error}"),
+                data: None,
+            }),
+        }
+    }
+
     async fn handle_session_load(&self, params: &Value) -> RpcResult {
         let session_id = params
             .get("sessionId")
@@ -1460,25 +1565,9 @@ impl AcpServer {
             loading.insert(session_id.clone());
         }
 
-        // Flatten both the SQLite error and the not-found case into a single
-        // Result so the cleanup match below runs for every failure after the
-        // reservation was inserted.
-        let data = store
-            .load_session(&session_id)
-            .map_err(|e| RpcError {
-                code: INTERNAL_ERROR,
-                message: format!("Failed to load session: {e}"),
-                data: None,
-            })
-            .and_then(|opt| {
-                opt.ok_or_else(|| RpcError {
-                    code: SESSION_NOT_FOUND,
-                    message: format!("Session not found: {session_id}"),
-                    data: None,
-                })
-            });
+        let data = Self::load_unscoped_session_for_restore(store, &session_id);
 
-        // On error (SQLite failure or not-found), release the reservation.
+        // Every restore failure releases the reserved slot.
         let data = match data {
             Ok(d) => d,
             Err(e) => {
@@ -1808,22 +1897,9 @@ impl AcpServer {
             loading.insert(session_id.clone());
         }
 
-        let data = store
-            .load_session(&session_id)
-            .map_err(|e| RpcError {
-                code: INTERNAL_ERROR,
-                message: format!("Failed to load session: {e}"),
-                data: None,
-            })
-            .and_then(|opt| {
-                opt.ok_or_else(|| RpcError {
-                    code: SESSION_NOT_FOUND,
-                    message: format!("Session not found: {session_id}"),
-                    data: None,
-                })
-            });
+        let data = Self::load_unscoped_session_for_restore(store, &session_id);
 
-        // On error (SQLite failure or not-found), release the reservation.
+        // Every restore failure releases the reserved slot.
         let data = match data {
             Ok(d) => d,
             Err(e) => {
@@ -2711,6 +2787,7 @@ impl AcpServer {
             let consolidation_config = self.config_snapshot();
             let memory_config = consolidation_config.memory.clone();
             let assistant_resp = result_text.clone();
+            let record_session_id = session_id.clone();
             zeroclaw_spawn::spawn!(async move {
                 let Some((model_provider, model, temperature)) = build_consolidation_model(
                     &consolidation_config,
@@ -2718,14 +2795,19 @@ impl AcpServer {
                     &consolidation_model,
                 ) else {
                     ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_category(::zeroclaw_log::EventCategory::Channel),
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                            .with_category(::zeroclaw_log::EventCategory::Channel)
+                            .with_attrs(::serde_json::json!({
+                                "session_id": record_session_id,
+                                "reason": "no consolidation model",
+                            })),
                         "ACP memory consolidation skipped"
                     );
                     return;
                 };
-                if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
+                let mut report = zeroclaw_memory::consolidation::ConsolidationReport::default();
+                let result = zeroclaw_memory::consolidation::consolidate_turn_reporting(
                     model_provider.as_ref(),
                     &model,
                     temperature,
@@ -2733,17 +2815,33 @@ impl AcpServer {
                     &memory_config,
                     &user_prompt_for_consolidation,
                     &assistant_resp,
+                    &mut report,
                 )
-                .await
-                {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_category(::zeroclaw_log::EventCategory::Channel)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "ACP memory consolidation skipped"
-                    );
-                }
+                .await;
+                // Keys only, never memory content: the record that links
+                // each stored row to its session.
+                let mut attrs = ::serde_json::json!({
+                    "session_id": record_session_id,
+                    "daily_key": report.daily_key,
+                    "core_keys": report.core_keys,
+                    "merged_keys": report.merged_keys,
+                    "duplicates_skipped": report.duplicates_skipped,
+                });
+                let outcome = match result {
+                    Ok(()) => ::zeroclaw_log::EventOutcome::Success,
+                    Err(e) => {
+                        attrs["error"] = ::serde_json::Value::String(format!("{e}"));
+                        ::zeroclaw_log::EventOutcome::Failure
+                    }
+                };
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                        .with_category(::zeroclaw_log::EventCategory::Channel)
+                        .with_outcome(outcome)
+                        .with_attrs(attrs),
+                    "ACP memory consolidation recorded"
+                );
             });
         }
 
@@ -3879,11 +3977,9 @@ fn to_acp_raw_input(name: &str, args: &Value) -> Value {
             let new_text = args.get("new_string").cloned().unwrap_or(Value::Null);
             serde_json::json!({ "path": path, "oldText": old_text, "newText": new_text })
         }
-        "file_write" => {
-            let path = args.get("path").cloned().unwrap_or(Value::Null);
-            let new_text = args.get("content").cloned().unwrap_or(Value::Null);
-            serde_json::json!({ "path": path, "newText": new_text })
-        }
+        // Keep write arguments as input, not an ACP creation diff. There is no
+        // oldText evidence, even when replaying a successfully completed call.
+        "file_write" => args.clone(),
         _ => args.clone(),
     }
 }
@@ -3896,11 +3992,7 @@ fn to_acp_content(name: &str, args: &Value) -> Value {
             let new_text = args.get("new_string").cloned().unwrap_or(Value::Null);
             serde_json::json!([{ "type": "diff", "path": path, "oldText": old_text, "newText": new_text }])
         }
-        "file_write" => {
-            let path = args.get("path").cloned().unwrap_or(Value::Null);
-            let new_text = args.get("content").cloned().unwrap_or(Value::Null);
-            serde_json::json!([{ "type": "diff", "path": path, "newText": new_text }])
-        }
+        "file_write" => serde_json::json!([]),
         _ => serde_json::json!([]),
     }
 }
@@ -4001,6 +4093,7 @@ fn map_tool_kind(name: &str) -> &'static str {
         | "hardware_memory_map"
         | "hardware_memory_read"
         | "image_info"
+        | "read_image"
         | "linkedin"
         | "microsoft365"
         | "model_routing_config"
@@ -5383,7 +5476,6 @@ mod tests {
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn session_new_agent_init_failure_log_is_attributed_and_redacted() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -6915,7 +7007,7 @@ mod tests {
     }
 
     #[test]
-    fn file_write_raw_input_uses_acp_diff_field_names() {
+    fn file_write_input_does_not_claim_a_creation_diff() {
         let call = notification_for_turn_event(
             "sid",
             &TurnEvent::ToolCall {
@@ -6930,26 +7022,33 @@ mod tests {
         let v = serde_json::to_value(call.unwrap()).unwrap();
         let raw = &v["params"]["update"]["rawInput"];
         assert_eq!(raw["path"], "src/new.rs");
-        assert_eq!(raw["newText"], "fn main() {}");
+        assert_eq!(raw["content"], "fn main() {}");
         assert!(
             raw.get("oldText").is_none(),
             "oldText must not appear in file_write rawInput"
         );
         assert!(
-            raw.get("content").is_none(),
-            "content must not appear in rawInput"
+            raw.get("newText").is_none(),
+            "write input must not imply a creation diff"
         );
 
-        let content = &v["params"]["update"]["content"];
-        assert!(content.is_array(), "file_write must emit a content array");
-        let diff = &content[0];
-        assert_eq!(diff["type"], "diff");
-        assert_eq!(diff["path"], "src/new.rs");
-        assert_eq!(diff["newText"], "fn main() {}");
-        assert!(
-            diff.get("oldText").is_none(),
-            "oldText must be absent for file_write diff"
-        );
+        assert!(v["params"]["update"].get("content").is_none());
+        // History replay must make the same decision as a live pending call.
+        let history = ConversationMessage::AssistantToolCalls {
+            text: None,
+            tool_calls: vec![zeroclaw_api::model_provider::ToolCall {
+                id: "tc-2".into(),
+                name: "file_write".into(),
+                arguments: serde_json::json!({"path": "src/new.rs", "content": "fn main() {}"})
+                    .to_string(),
+                extra_content: None,
+            }],
+            reasoning_content: None,
+        };
+        let replay = history_notifications_for_message("sid", &history, &mut HashMap::new());
+        let replay = serde_json::to_value(&replay[0]).unwrap();
+        assert!(replay["params"]["update"].get("content").is_none());
+        assert_eq!(replay["params"]["update"]["rawInput"], *raw);
     }
 
     #[test]
@@ -7055,6 +7154,7 @@ mod tests {
             tool_call_id: "tc-replay".into(),
             content: " M acp_server.rs".into(),
             tool_name: "shell".into(),
+            session_prompt_tool_result: false,
         }]);
         let result_notes = history_notifications_for_message("sid", &result, &mut titles);
         assert_eq!(
@@ -8164,6 +8264,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "toolu_read_1".to_string(),
                 content: "port = 8080".to_string(),
                 tool_name: "read_file".to_string(),
@@ -8252,6 +8353,7 @@ mod tests {
                 reasoning_content: None,
             }),
             seed_row(ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
@@ -8269,6 +8371,7 @@ mod tests {
         })];
         partial.push(seed_row(ConversationMessage::ToolResults(vec![
             ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
@@ -8702,6 +8805,110 @@ mod tests {
             )),
             "the oldest trimmed turn must not survive in the durable store: {:?}",
             stored.messages
+        );
+    }
+
+    /// `(content, created_at)` of a session's `acp_messages` rows in id order,
+    /// read straight from the database file: no store reader exposes the time.
+    fn acp_message_times(workspace: &std::path::Path, session_uuid: &str) -> Vec<(String, String)> {
+        let conn =
+            rusqlite::Connection::open(workspace.join("sessions").join("acp-sessions.db")).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.content, m.created_at
+                   FROM acp_messages m JOIN acp_sessions s ON s.id = m.session_id
+                  WHERE s.session_uuid = ?1 ORDER BY m.id",
+            )
+            .unwrap();
+        stmt.query_map([session_uuid], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn session_load_restore_trim_keeps_created_at_of_the_retained_rows() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        let session_id = "session-load-restore-trim-times";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        let over_cap = vec![
+            ConversationMessage::Chat(ChatMessage::user("turn one request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn one answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn two request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn two answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn three request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn three answer")),
+        ];
+        store
+            .replace_messages_and_breadcrumb(session_id, &over_cap, false)
+            .unwrap();
+        let before = acp_message_times(cwd.path(), session_id);
+        assert_eq!(before.len(), 6);
+
+        let mut config = make_test_config(cwd.path());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .max_history_messages = Some(2);
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": session_id}))
+            .await
+            .expect("session/load must succeed");
+
+        let after = acp_message_times(cwd.path(), session_id);
+        let time_of = |rows: &[(String, String)], text: &str| {
+            rows.iter()
+                .find(|(content, _)| content == text)
+                .map(|(_, created_at)| created_at.clone())
+        };
+        for text in [
+            "turn two request",
+            "turn two answer",
+            "turn three request",
+            "turn three answer",
+        ] {
+            assert!(
+                time_of(&after, text).is_some(),
+                "{text} must survive the trim: {after:?}"
+            );
+            assert_eq!(
+                time_of(&after, text),
+                time_of(&before, text),
+                "{text} keeps the time it was first persisted"
+            );
+        }
+        assert!(
+            time_of(&after, "turn one request").is_none(),
+            "the trimmed turn is gone: {after:?}"
+        );
+        // The breadcrumb row is new: stamped when the trim happened.
+        assert_eq!(
+            after.len(),
+            5,
+            "breadcrumb plus two retained turns: {after:?}"
+        );
+        assert!(
+            !after[0].0.starts_with("turn "),
+            "the first row is the breadcrumb: {after:?}"
+        );
+        assert!(
+            after[0].1 > before[5].1,
+            "the breadcrumb is stamped after every row that already existed: {after:?}"
         );
     }
 
@@ -12073,5 +12280,74 @@ mod tests {
         )
         .expect_err("WebChat session ids must be UUIDs");
         assert_eq!(error.code, INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn unscoped_restore_distinguishes_missing_and_forbidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AcpSessionStore::new(dir.path()).unwrap();
+        store
+            .create_session("foreign", "alpha", "/tmp", Some("owner"))
+            .unwrap();
+        store
+            .create_session("killed", "alpha", "/tmp", None)
+            .unwrap();
+        store.create_session("live", "alpha", "/tmp", None).unwrap();
+        assert!(store.mark_session_killed("killed").unwrap());
+        let server = AcpServer::new_with_store(
+            Config::default(),
+            AcpServerConfig::default(),
+            Arc::new(store),
+        );
+        for (id, code) in [
+            ("missing", SESSION_NOT_FOUND),
+            ("foreign", FORBIDDEN),
+            ("killed", FORBIDDEN),
+        ] {
+            let params = serde_json::json!({"sessionId": id});
+            assert_eq!(
+                server.handle_session_load(&params).await.unwrap_err().code,
+                code
+            );
+            assert_eq!(
+                server
+                    .handle_session_resume(&params)
+                    .await
+                    .unwrap_err()
+                    .code,
+                code
+            );
+        }
+        assert!(server.loading_sessions.lock().await.is_empty());
+        for id in ["foreign", "killed"] {
+            let params = serde_json::json!({"sessionId": id, "name": "Project"});
+            assert_eq!(
+                server
+                    .handle_session_rename(&params)
+                    .await
+                    .unwrap_err()
+                    .code,
+                FORBIDDEN
+            );
+        }
+        let too_long = serde_json::json!({"sessionId": "live", "name": "å".repeat(201)});
+        assert_eq!(
+            server
+                .handle_session_rename(&too_long)
+                .await
+                .unwrap_err()
+                .code,
+            INVALID_PARAMS
+        );
+        let params = serde_json::json!({"sessionId": "live", "name": " Project "});
+        assert_eq!(
+            server.handle_session_rename(&params).await.unwrap(),
+            serde_json::json!({"sessionId": "live", "name": "Project"})
+        );
+        let list = server.handle_session_list().await.unwrap();
+        let sessions = list["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["sessionId"], "live");
+        assert_eq!(sessions[0]["name"], "Project");
     }
 }

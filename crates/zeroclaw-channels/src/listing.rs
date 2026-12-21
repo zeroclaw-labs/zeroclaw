@@ -19,6 +19,11 @@ struct ChannelCompileSpec {
 // in the config crate's canonical channel inventory and that keys do not drift.
 const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
     ChannelCompileSpec {
+        schema_name: Some("XMPP"),
+        type_keys: &["xmpp"],
+        compiled: cfg!(feature = "channel-xmpp"),
+    },
+    ChannelCompileSpec {
         schema_name: Some("Telegram"),
         type_keys: &["telegram"],
         compiled: cfg!(feature = "channel-telegram"),
@@ -37,6 +42,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         schema_name: Some("Mattermost"),
         type_keys: &["mattermost"],
         compiled: cfg!(feature = "channel-mattermost"),
+    },
+    ChannelCompileSpec {
+        schema_name: Some("Zulip"),
+        type_keys: &["zulip"],
+        compiled: cfg!(feature = "channel-zulip"),
     },
     ChannelCompileSpec {
         schema_name: Some("iMessage"),
@@ -441,16 +451,7 @@ mod tests {
 
     #[test]
     fn channel_compile_specs_cover_schema_channel_types() {
-        let out_of_scope = BTreeSet::from([
-            // Voice duplex is a gateway event-stream config surface, not a
-            // `zeroclaw-channels` Channel implementation with its own feature.
-            "voice_duplex",
-        ]);
-
         for channel_type in zeroclaw_config::schema::v2::V3_CHANNEL_TYPES {
-            if out_of_scope.contains(channel_type) {
-                continue;
-            }
             let kebab = channel_type.replace('_', "-");
             assert!(
                 CHANNEL_COMPILE_SPECS.iter().any(|spec| spec
