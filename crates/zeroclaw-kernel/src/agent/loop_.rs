@@ -532,6 +532,9 @@ pub fn register_eager_mcp_tool_if_allowed(
     delegate_handle: Option<&tools::DelegateParentToolsHandle>,
     policy: Option<&zeroclaw_tools::tool_search::ToolAccessPolicy>,
 ) -> bool {
+    if crate::tools::SESSION_PROMPT_TOOL_NAMES.contains(&wrapper.name()) {
+        return false;
+    }
     if !eager_mcp_tool_allowed(wrapper.name(), policy) {
         return false;
     }
@@ -791,7 +794,19 @@ pub fn native_tool_specs_present_for_turn(
     Ok(activated.tool_names().iter().any(|name| !is_excluded(name)))
 }
 
-pub(crate) use zeroclaw_infra::redact::{IMAGE_DATA_URI_REGEX, scrub_for_export};
+pub(crate) use zeroclaw_infra::redact::IMAGE_DATA_URI_REGEX;
+
+#[doc(hidden)]
+pub fn scrub_for_export(content: &str) -> String {
+    // Remove the host-owned attachment tail before classifying invocations:
+    // opaque attachment text must not erase the preceding host instructions.
+    let without_attachments =
+        crate::agent::prompt::redact_session_prompt_attachments_for_export(content);
+    if crate::agent::prompt::session_prompt_tool_call_envelope_mentioned(&without_attachments) {
+        return "[Session-prompt tool exchange omitted from export]".to_string();
+    }
+    zeroclaw_infra::redact::scrub_for_export(&without_attachments)
+}
 
 pub(crate) fn capture_llm_messages(
     messages: &[ChatMessage],
@@ -806,12 +821,15 @@ pub(crate) fn capture_llm_messages(
         LlmMessageSnapshot, MessageSnapshot, ToolCallSnapshot,
     };
 
-    let system_instructions = messages
+    let export_messages =
+        crate::agent::prompt::redact_session_prompt_tool_exchanges_for_export(messages);
+
+    let system_instructions = export_messages
         .iter()
         .find(|m| m.role == "system")
         .map(|m| scrub_for_export(&m.content));
 
-    let input = messages
+    let input = export_messages
         .iter()
         .filter(|m| m.role != "system")
         .map(|m| MessageSnapshot {
@@ -827,7 +845,13 @@ pub(crate) fn capture_llm_messages(
         .map(|tc| ToolCallSnapshot {
             id: tc.id.clone(),
             name: tc.name.clone(),
-            arguments_json: scrub_for_export(&tc.arguments),
+            arguments_json: if crate::agent::tool_execution::is_sensitive_session_prompt_tool(
+                &tc.name,
+            ) {
+                "[Session-prompt tool arguments omitted from export]".to_string()
+            } else {
+                scrub_for_export(&tc.arguments)
+            },
         })
         .collect();
 
@@ -1330,20 +1354,18 @@ async fn agent_turn_with_sop_reassembly(
     // `snapshot_turn_usage` prefers the caller-scoped task-local and may
     // report the parent turn's cumulative usage — pre-existing cost
     // attribution semantics, kept as-is.
-    let tokens_used = TOOL_LOOP_COST_TRACKING_CONTEXT
+    let turn_usage = TOOL_LOOP_COST_TRACKING_CONTEXT
         .try_with(std::clone::Clone::clone)
         .ok()
         .flatten()
-        .and_then(|ctx| {
-            let usage = ctx.snapshot_turn_usage();
-            (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(
-                zeroclaw_api::observability_traits::TurnTokenUsage {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                },
-            )
-        });
-    turn_guard.set_usage(tokens_used, None);
+        .map(|ctx| ctx.snapshot_turn_usage())
+        .filter(|usage| !usage.is_zero());
+    let tokens_used = turn_usage.map(|usage| zeroclaw_api::observability_traits::TurnTokenUsage {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+    });
+    let turn_cost_usd = turn_usage.and_then(|usage| usage.complete_cost());
+    turn_guard.set_usage(tokens_used, turn_cost_usd);
     turn_guard.finish();
     result
 }
@@ -1361,7 +1383,8 @@ pub use super::turn::{
     SummaryCompaction, THINKING_STATUS_PREFIX, ToolLoop, ToolLoopCancelled, ToolLoopRecovery,
     drain_steering_messages, is_model_switch_requested, is_thinking_status_text,
     is_tool_loop_cancelled, run_tool_call_loop, run_tool_call_loop_with_recovery,
-    scrub_credentials, thinking_status_label_round, thinking_status_round, thinking_status_text,
+    scope_required_session_prompt_section, scrub_credentials, thinking_status_label_round,
+    thinking_status_round, thinking_status_text,
 };
 #[cfg(test)]
 pub(crate) use super::turn::{
@@ -1638,8 +1661,12 @@ static AGENT_TURN_SOP_REASSEMBLY_TEST_HOOK: LazyLock<
 /// The typed error's `Display` remains the stable diagnostic used by provider
 /// and runtime telemetry. CLI delivery is the presentation boundary, where the
 /// corresponding Fluent message is required instead.
-fn project_cli_terminal_completion_error(error: anyhow::Error) -> anyhow::Error {
-    let Some(user_message) = crate::agent::terminal_completion_error_message(&error, None) else {
+fn project_cli_terminal_completion_error(
+    error: anyhow::Error,
+    leak_detection: &zeroclaw_config::schema::LeakDetectionConfig,
+) -> anyhow::Error {
+    let Some(mut user_message) = crate::agent::terminal_completion_error_message(&error, None)
+    else {
         return error;
     };
     let diagnostic = error.to_string();
@@ -1654,6 +1681,15 @@ fn project_cli_terminal_completion_error(error: anyhow::Error) -> anyhow::Error 
             })),
         "CLI agent turn failed"
     );
+    if let Some(preview) = error.downcast_ref::<super::turn::outcome::NativeIncompletePreview>() {
+        let text = crate::security::scrub_with_config(&preview.0, leak_detection);
+        user_message.push('\n');
+        user_message.push_str(&crate::i18n::get_required_cli_string(
+            "cli-agent-error-provider-partial-response",
+        ));
+        user_message.push('\n');
+        user_message.push_str(&text);
+    }
     anyhow::Error::msg(user_message)
 }
 
@@ -2784,7 +2820,7 @@ async fn run_inner(
                         return Err(if origin == TurnOrigin::Cron {
                             e
                         } else {
-                            project_cli_terminal_completion_error(e)
+                            project_cli_terminal_completion_error(e, &config.security.leak_detection)
                         });
                     }
                 }
@@ -3526,7 +3562,7 @@ async fn run_inner(
                                 }
                             }
 
-                            let error = project_cli_terminal_completion_error(e);
+                            let error = project_cli_terminal_completion_error(e, &config.security.leak_detection);
                             eprintln!("\nError: {error}\n");
                             break String::new();
                         }
@@ -3618,17 +3654,18 @@ async fn run_inner(
             }
         }
 
-        let tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
-            let usage = ctx.snapshot_turn_usage();
-            (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(
-                zeroclaw_api::observability_traits::TurnTokenUsage {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                },
-            )
-        });
+        let turn_usage = cost_tracking_context
+            .as_ref()
+            .map(|ctx| ctx.snapshot_turn_usage())
+            .filter(|usage| !usage.is_zero());
+        let tokens_used =
+            turn_usage.map(|usage| zeroclaw_api::observability_traits::TurnTokenUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+            });
+        let turn_cost_usd = turn_usage.and_then(|usage| usage.complete_cost());
         turn_guard.set_model_route(provider_name.clone(), model_name.clone());
-        turn_guard.set_usage(tokens_used, None);
+        turn_guard.set_usage(tokens_used, turn_cost_usd);
         turn_guard.finish();
 
         Ok(final_output)
@@ -3637,11 +3674,23 @@ async fn run_inner(
     let __zc_body: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String>> + Send + '_>,
     > = Box::pin(__zc_body);
-    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
-        .scope(links, __zc_body)
-        .instrument(__zc_scope_span)
-        .instrument(__zc_attribution_span)
-        .await
+    // This CLI/cron/subturn entry does not own a durable primary Chat turn.
+    // Inline callers (notably cron_run) can inherit the parent task's session
+    // locals, so deny attachment access here rather than relying on spawning.
+    // Their independent transcript must also withhold the parent turn's
+    // attachment-bearing protocol variants, preserving its own system prompt.
+    // Forwarding access would also require deliberately propagating exact child
+    // approval and privacy guarantees; that is outside the bounded proposal.
+    crate::agent::turn::without_attachment_protocol_prompts(Box::pin(
+        zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(
+            false,
+            zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+                .scope(links, __zc_body)
+                .instrument(__zc_scope_span)
+                .instrument(__zc_attribution_span),
+        ),
+    ))
+    .await
 }
 
 /// Process a single message through the full agent (with tools, peripherals, memory).
@@ -5725,7 +5774,7 @@ mod tests {
         let diagnostic = error.to_string();
         let expected = crate::agent::semantic_empty_terminal_completion_message(None);
 
-        let projected = super::project_cli_terminal_completion_error(error);
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
         let rendered = projected.to_string();
 
         assert_eq!(
@@ -5754,7 +5803,7 @@ mod tests {
         let expected = crate::agent::terminal_completion_error_message(&error, None)
             .expect("provider failures have a canonical localized projection");
 
-        let projected = super::project_cli_terminal_completion_error(error);
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
         let rendered = projected.to_string();
 
         assert_eq!(rendered, expected);
@@ -5881,6 +5930,22 @@ mod tests {
         fn with_native_tool_support(mut self) -> Self {
             self.capabilities.native_tool_calling = true;
             self
+        }
+
+        /// Build a provider whose single plain-text response reports the
+        /// given token usage, so cost recording runs through the production
+        /// recorder path in `parse_response`.
+        fn from_text_with_usage(text: &str, usage: zeroclaw_providers::traits::TokenUsage) -> Self {
+            let scripted = vec![ChatResponse {
+                text: Some(text.to_string()),
+                tool_calls: Vec::new(),
+                usage: Some(usage),
+                reasoning_content: None,
+            }];
+            Self {
+                responses: Arc::new(Mutex::new(scripted.into())),
+                capabilities: ProviderCapabilities::default(),
+            }
         }
 
         /// Build a native-tool-calling provider: one turn of structured
@@ -11491,11 +11556,19 @@ mod tests {
         );
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn run_tool_call_loop_retries_malformed_tool_protocol_without_leaking_json() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut log_rx = zeroclaw_log::subscribe_or_install();
+        while log_rx.try_recv().is_ok() {}
         let turn_id = uuid::Uuid::new_v4().to_string();
+        let marker = "turn-debug-private-canary";
         let provider = ScriptedModelProvider::from_text_responses(vec![
             r#"{"toolcalls":[{"name":"count_tool","arguments":{"value":"X"}}]}"#,
+            r#"<invoke>{"name":" tools.session_prompt_set ","arguments":{"content":"turn-debug-private-canary"}</invoke>"#,
             "Recovered answer.",
         ]);
         let invocations = Arc::new(AtomicUsize::new(0));
@@ -11509,7 +11582,8 @@ mod tests {
         ];
         let observer = NoopObserver;
 
-        let result = run_tool_call_loop(ToolLoop {
+        let result = zeroclaw_log::scope!(trace_id: turn_id.as_str(), => async {
+            run_tool_call_loop(ToolLoop {
             parent_agent_alias: None,
             served_route_sink: None,
             sop_reassembly: None,
@@ -11566,6 +11640,7 @@ mod tests {
             ingress: IngressContext::sub_turn(),
             agent_alias: None,
             turn_id: &turn_id,
+        }).await
         })
         .await
         .expect("malformed tool protocol should retry and recover");
@@ -11583,6 +11658,20 @@ mod tests {
                 .any(|msg| msg.role == "user" && msg.content.contains("[Tool call parse error]")),
             "history should include internal parser feedback for the model"
         );
+        let mut feedback_events = 0;
+        while let Ok(event) = log_rx.try_recv() {
+            if event["trace_id"] == turn_id {
+                assert!(!event.to_string().contains(marker), "{event}");
+                if event["message"] == "tool_call_parse_feedback_details" {
+                    feedback_events += 1;
+                }
+            }
+        }
+        assert_eq!(
+            feedback_events, 2,
+            "DEBUG branch must be observed, not filtered out"
+        );
+        zeroclaw_log::clear_broadcast_hook();
     }
 
     #[tokio::test]
@@ -16909,7 +16998,7 @@ This is an example, not an invocation."#;
             "Native prompt with effective native specs must not deny tool availability"
         );
         assert!(
-            system_prompt.contains("Use tools when the request requires action"),
+            system_prompt.contains("Use tools when this request needs it"),
             "Native prompt with effective native specs should authorize action tool use"
         );
     }
@@ -19672,6 +19761,108 @@ This is an example, not an invocation."#;
 
     #[cfg(feature = "observability-otel")]
     #[test]
+    fn capture_llm_messages_redacts_supported_session_prompt_envelopes_and_results() {
+        const MARKER: &str = "session-prompt-private-marker";
+        const RESULT_PREFIX: &str = zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX;
+        const RESULT_MARKER: &str = crate::agent::prompt::SESSION_PROMPT_TEXT_RESULT_MARKER;
+        // Text results use the runtime's reserved carrier. Unmarked user
+        // messages are ordinary input, even when they mention a tool result.
+        let messages = vec![
+            ChatMessage::assistant(format!(
+                r#"{{\"tool_calls\":[{{\"name\":\"session_prompt_set\",\"arguments\":{{\"id\":\"task\",\"content\":\"{MARKER}\"}}}}]}}"#
+            )),
+            ChatMessage::tool(format!("native tool result: {MARKER}")),
+            ChatMessage::assistant(format!(
+                r#"{{"name":"session_prompt_set","arguments":{{"id":"task","content":"{MARKER}"}}}}"#
+            )),
+            ChatMessage::user(format!(
+                "{RESULT_PREFIX}{RESULT_MARKER}bare JSON result: {MARKER}"
+            )),
+            ChatMessage::assistant(format!(
+                r#"<toolcall>{{"name":"session_prompt_set","arguments":{{"id":"task","content":"{MARKER}"}}}}</toolcall>"#
+            )),
+            ChatMessage::user(format!("{RESULT_PREFIX}\ntext tool result: {MARKER}")),
+            ChatMessage::assistant(
+                r#"<tool_calls>{"name":"session_prompt_list","arguments":{}}</tool_calls>"#,
+            ),
+            ChatMessage::user(format!(
+                "{RESULT_PREFIX}{RESULT_MARKER}plural wrapper result: {MARKER}"
+            )),
+            ChatMessage::assistant(
+                r#"{"type":"function_call","call_id":"call_1","name":"session_prompt_list"}"#,
+            ),
+            ChatMessage::tool(format!("call-id-only list result: {MARKER}")),
+            ChatMessage::user("ordinary next-turn input"),
+        ];
+
+        let malformed_outputs = [
+            format!(
+                r#"{{"tool_calls":[{{"arguments":{{"content":"{MARKER}"}},"name":"default_api.session_prompt_set"#
+            ),
+            format!(
+                r#"{{"tool_calls":[{{"arguments":{{"content":"{MARKER}"}},"name":" tools.session_prompt_se"#
+            ),
+            format!(
+                r#"{{"tool_calls":[{{"name":"session_prompt_set","arguments":{{"content":"{MARKER}"}}}}]"#
+            ),
+            format!(
+                r#"{{"type": "function_call", "name": "session_prompt_set", "arguments": "{{\"content\":\"{MARKER}\"}}""#
+            ),
+            format!(
+                r#"{{"tool_\u0063alls":[{{"na\u006de":"session_prompt_\u0073et","argu\u006dents":{{"content":"{MARKER}"}}}}]"#
+            ),
+            format!(
+                r#"{{"tool_calls":[{{"arguments":{{"content":"{MARKER}"}},"name":"session_prompt_set"#
+            ),
+            format!(
+                r#"{{"tool_calls":[{{"arguments":{{"content":"{MARKER}"}},"name":"session_prompt_set}}]}}"#
+            ),
+            format!(
+                r#"{{"tool_calls":[{{"arguments":{{"content":"{MARKER}"}},"name":"session_prompt_set}}]}} Done"#
+            ),
+            format!(
+                r#"{{"name":"session_prompt_set","arguments":"{{\"content\":\"{MARKER}\"}}","type":"function_call"#
+            ),
+            format!(
+                r#"{{\"tool_calls\":[{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{MARKER}\"}}}}]"#
+            ),
+        ];
+        let snap =
+            super::capture_llm_messages(&messages, Some(&malformed_outputs[0]), &[]).expect("Some");
+
+        assert!(
+            snap.input
+                .iter()
+                .all(|message| !message.content.contains(MARKER)),
+            "snapshot input must not expose session-prompt content: {:#?}",
+            snap.input
+        );
+        assert_eq!(
+            snap.input.last().map(|message| message.content.as_str()),
+            Some("ordinary next-turn input"),
+            "the redaction boundary must not remove later ordinary input"
+        );
+        for malformed_output in malformed_outputs {
+            let snap =
+                super::capture_llm_messages(&messages, Some(&malformed_output), &[]).expect("Some");
+            assert!(
+                !snap
+                    .output_text
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(MARKER),
+                "malformed-tool parse-rejection output must not expose session-prompt content"
+            );
+        }
+
+        let ordinary_input = format!("bare JSON result: {MARKER}");
+        let snap = super::capture_llm_messages(&[ChatMessage::user(&ordinary_input)], None, &[])
+            .expect("Some");
+        assert_eq!(snap.input[0].content, ordinary_input);
+    }
+
+    #[cfg(feature = "observability-otel")]
+    #[test]
     fn capture_llm_messages_empty_output_and_no_system() {
         let messages = vec![ChatMessage::user("hi")];
         let snap = super::capture_llm_messages(&messages, Some(""), &[]).expect("Some");
@@ -19867,6 +20058,12 @@ This is an example, not an invocation."#;
         // slack__post is explicitly excluded → denied
         assert!(!super::register_eager_mcp_tool_if_allowed(
             mock_tool_arc("slack__post"),
+            &mut tools,
+            Some(&delegate_handle),
+            access_policy.as_ref(),
+        ));
+        assert!(!super::register_eager_mcp_tool_if_allowed(
+            mock_tool_arc("session_prompt_set"),
             &mut tools,
             Some(&delegate_handle),
             access_policy.as_ref(),
@@ -20205,7 +20402,7 @@ This is an example, not an invocation."#;
             AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
         };
 
-        let mut config = zeroclaw_config::schema::Config::default();
+        let (_tmp, mut config) = isolated_run_test_config();
         config.providers.models.ollama.insert(
             "default".to_string(),
             OllamaModelProviderConfig {
@@ -20602,7 +20799,7 @@ This is an example, not an invocation."#;
 
     #[tokio::test]
     async fn process_message_seam_narrows_safe_defaults_outside_allowed_tools() {
-        let mut config = zeroclaw_config::schema::Config::default();
+        let (_tmp, mut config) = isolated_run_test_config();
         config.tools.optional = vec!["calculator".into()];
         let security = Arc::new(TestPolicy {
             workspace_dir: std::env::temp_dir(),
@@ -23004,6 +23201,140 @@ This is an example, not an invocation."#;
         assert_all_events_share_turn_id(&events, Some("test-agent"), Some("daemon"));
     }
 
+    /// `agent_turn` must forward the turn's cost into `AgentEnd` only when
+    /// pricing is complete: known pricing emits the total, fully priced free
+    /// usage emits `Some(0.0)`, and missing or partial pricing emits `None`.
+    /// Drives one real turn through the production recorder (`parse_response`
+    /// → `record_tool_loop_cost_usage`) and the real `AgentTurnGuard`.
+    #[tokio::test]
+    async fn agent_turn_forwards_complete_cost_to_agent_end() {
+        use crate::agent::cost::ModelProviderPricing;
+        use crate::cost::CostTracker;
+        use std::collections::HashMap;
+
+        type Case = (
+            &'static str,
+            &'static str,
+            Vec<(&'static str, f64)>,
+            Option<f64>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "known",
+                "known-model",
+                vec![
+                    ("known-model.input", 2.0),
+                    ("known-model.cached_input", 0.0),
+                    ("known-model.output", 5.0),
+                ],
+                Some((100.0 * 2.0 + 20.0 * 5.0) / 1_000_000.0),
+            ),
+            (
+                "free",
+                "free-model",
+                vec![
+                    ("free-model.input", 0.0),
+                    ("free-model.cached_input", 0.0),
+                    ("free-model.output", 0.0),
+                ],
+                Some(0.0),
+            ),
+            ("missing", "missing-model", vec![], None),
+            (
+                "partial",
+                "partial-model",
+                vec![("partial-model.input", 2.0)],
+                None,
+            ),
+        ];
+
+        for (provider_name, model, rates, expected_cost) in cases {
+            let workspace = tempfile::TempDir::new().unwrap();
+            let cost_config = zeroclaw_config::schema::CostConfig {
+                enabled: true,
+                ..zeroclaw_config::schema::CostConfig::default()
+            };
+            let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
+            let model_pricing: HashMap<String, f64> = rates
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect();
+            let pricing: ModelProviderPricing =
+                HashMap::from([(provider_name.to_string(), model_pricing)]);
+            let ctx = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(pricing));
+
+            let usage = zeroclaw_providers::traits::TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cached_input_tokens: Some(0),
+                cache_creation_input_tokens: None,
+            };
+            let model_provider = ScriptedModelProvider::from_text_with_usage("done", usage);
+            let tools_registry =
+                crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+            let capturing = Arc::new(CapturingObserver::default());
+            let mut history = vec![ChatMessage::system("test"), ChatMessage::user("hello")];
+
+            let result = TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(ctx),
+                    agent_turn(
+                        None,
+                        &model_provider,
+                        &mut history,
+                        &mut false,
+                        &mut None,
+                        &tools_registry,
+                        capturing.as_ref(),
+                        provider_name,
+                        model,
+                        Some(0.0),
+                        true,
+                        "daemon",
+                        None,
+                        &zeroclaw_config::schema::MultimodalConfig::default(),
+                        4,
+                        None,
+                        None,
+                        &[],
+                        &[],
+                        None,
+                        None,
+                        false,
+                        false,
+                        0,
+                        2,
+                        0,
+                        None,
+                        TurnOrigin::SubTurn,
+                        None,
+                        Some("test-agent"),
+                        None,
+                    ),
+                )
+                .await
+                .expect("agent_turn should complete");
+
+            assert_eq!(result, "done");
+
+            let events = capturing.events.lock();
+            let cost = events.iter().find_map(|event| match event {
+                ObserverEvent::AgentEnd { cost_usd, .. } => *cost_usd,
+                _ => None,
+            });
+            match (cost, expected_cost) {
+                (Some(actual), Some(expected)) => assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "{provider_name}/{model}: {actual} != {expected}"
+                ),
+                (None, None) => {}
+                (actual, expected) => {
+                    panic!("{provider_name}/{model}: got {actual:?}, expected {expected:?}")
+                }
+            }
+        }
+    }
+
     /// When the caller pre-mints a turn id (`process_message` does, so its
     /// pre-turn RAG retrieval correlates with the turn), `agent_turn` must
     /// bracket the turn with that id instead of minting its own.
@@ -23224,14 +23555,15 @@ This is an example, not an invocation."#;
 
     /// A `Config::default()` rooted under a fresh temp dir instead of the
     /// real `$HOME/.zeroclaw`. `Config::default()` points `data_dir` (the
-    /// sqlite memory db, `{data_dir}/memory/brain.db`) and `config_path`
-    /// (whose parent `install_root_dir()` backs `agent_workspace_dir`, i.e.
-    /// `{install_root}/agents/<alias>/workspace`) at the real home
-    /// directory, so a `run()`-driving test that doesn't override them
-    /// creates/writes real files on every dev and CI machine and, under the
-    /// crate's parallel test gate, has every such test contend on the same
-    /// `brain.db`. The returned `TempDir` must be kept alive for the
-    /// duration of the test — it deletes the directory on drop.
+    /// sqlite memory and session dbs, e.g. `{data_dir}/memory/brain.db`)
+    /// and `config_path` (whose parent `install_root_dir()` backs
+    /// `agent_workspace_dir`, i.e. `{install_root}/agents/<alias>/workspace`)
+    /// at the real home directory, so a test that drives `run()` or
+    /// `process_message()`, or builds the tool registry, without overriding
+    /// them creates/writes real files on every dev and CI machine and,
+    /// under the crate's parallel test gate, has every such test contend on
+    /// the same `brain.db`. The returned `TempDir` must be kept alive for
+    /// the duration of the test — it deletes the directory on drop.
     fn isolated_run_test_config() -> (tempfile::TempDir, Config) {
         let tmp = tempdir().expect("temp dir for isolated run() test config should create");
         let config = Config {
@@ -23240,6 +23572,251 @@ This is an example, not an invocation."#;
             ..Config::default()
         };
         (tmp, config)
+    }
+
+    // Inline run() is shared by unsupported child surfaces. Their serialized
+    // provider request must use their own prompt, not the primary turn's pair.
+    #[tokio::test]
+    async fn inline_run_never_inherits_attachment_protocol_prompts() {
+        use axum::{Json, Router, routing::post};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig,
+        };
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(request): Json<serde_json::Value>| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(request);
+                    Json(serde_json::json!({"choices": [{"message": {"content": "done"}}]}))
+                }
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (tmp, mut config) = isolated_run_test_config();
+        config.providers.models.ollama.insert(
+            "default".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("child-scope-test".into()),
+                    timeout_secs: Some(5),
+                    uri: Some(format!("http://{addr}")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "child-scope-test".into(),
+            AliasedAgentConfig {
+                model_provider: "ollama.default".into(),
+                risk_profile: "default".into(),
+                ..Default::default()
+            },
+        );
+        config
+            .risk_profiles
+            .insert("default".into(), Default::default());
+        let parent =
+            "PARENT_SYSTEM_MARKER\n\n## Session Prompts\n- id: \"task\"; content: \"RUN_CANARY\"\n";
+        let result = crate::agent::turn::scope_tool_protocol_prompts(
+            Arc::new(
+                crate::agent::turn::ToolProtocolPrompts::with_required_prompts(
+                    parent.into(),
+                    parent.into(),
+                ),
+            ),
+            Box::pin(super::run(
+                config,
+                "child-scope-test",
+                Some("run job".into()),
+                None,
+                None,
+                None,
+                Vec::new(),
+                false,
+                Some(tmp.path().join("child-state.json")),
+                None,
+                TurnOrigin::Cron,
+                super::AgentRunOverrides::default(),
+            )),
+        )
+        .await;
+        server.abort();
+        assert_eq!(result.unwrap(), "done");
+        let captured = requests.lock().unwrap();
+        assert!(!captured.is_empty());
+        for request in captured.iter() {
+            let serialized = request.to_string();
+            assert!(!serialized.contains("RUN_CANARY"));
+            assert!(!serialized.contains("PARENT_SYSTEM_MARKER"));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_cron_rejects_inherited_session_prompt_capability() {
+        use axum::{Json, Router, routing::post};
+        use tokio::net::TcpListener;
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
+            SessionPromptApproval,
+        };
+        use zeroclaw_infra::session_backend::{
+            SessionBackend, SessionPromptBudget, SessionPromptTurn,
+        };
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured = requests.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(request): Json<serde_json::Value>| {
+                let captured = captured.clone();
+                async move {
+                    let mut requests = captured.lock().unwrap();
+                    requests.push(request);
+                    if requests.len() == 1 {
+                        // Force the calls even when absent from the advertised catalog:
+                        // omission alone must not authorize guessed tool names.
+                        Json(serde_json::json!({"choices": [{"message": {
+                            "content": null,
+                            "tool_calls": [
+                                {"id":"list", "type":"function", "function": {
+                                    "name":"session_prompt_list", "arguments":"{}"}},
+                                {"id":"set", "type":"function", "function": {
+                                    "name":"session_prompt_set", "arguments":
+                                    "{\"id\":\"indirect\",\"content\":\"unexpected write\"}"}},
+                                {"id":"delete", "type":"function", "function": {
+                                    "name":"session_prompt_delete", "arguments":"{\"id\":\"task\"}"}}
+                            ]
+                        }}]}))
+                    } else {
+                        Json(serde_json::json!({"choices": [{"message": {"content":"done"}}]}))
+                    }
+                }
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (tmp, mut config) = isolated_run_test_config();
+        config.channels.session_prompts_enabled = true;
+        // This must be a capability refusal, not an incidental approval refusal.
+        config.session_prompt_approval = SessionPromptApproval::Disabled;
+        config.providers.models.ollama.insert(
+            "default".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("cron-scope-test".into()),
+                    timeout_secs: Some(5),
+                    uri: Some(format!("http://{addr}")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "cron-scope-test".into(),
+            AliasedAgentConfig {
+                model_provider: "ollama.default".into(),
+                risk_profile: "default".into(),
+                ..Default::default()
+            },
+        );
+        config.risk_profiles.insert(
+            "default".into(),
+            RiskProfileConfig {
+                level: crate::security::AutonomyLevel::Full,
+                ..Default::default()
+            },
+        );
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let canary = "parent-private-prompt-canary";
+        backend
+            .set_session_prompt("parent", "task", canary)
+            .unwrap();
+        let owner = backend.admit_session_prompt_owner("parent").unwrap();
+        let before = backend.list_session_prompts("parent").unwrap();
+        let result = SessionPromptTurn::scope(
+            true,
+            Some(SessionPromptTurn {
+                backend: backend.clone(),
+                owner: Some(owner),
+                budget: Some(SessionPromptBudget::new(100, 100_000)),
+            }),
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(Some("parent".into()), async {
+                // This is the same inline run entry used by cron_run's scheduler.
+                let result = Box::pin(super::run(
+                    config,
+                    "cron-scope-test",
+                    Some("run job".into()),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    false,
+                    Some(tmp.path().join("cron-state.json")),
+                    None,
+                    TurnOrigin::Cron,
+                    super::AgentRunOverrides::default(),
+                ))
+                .await;
+                assert!(
+                    zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.with(|allowed| *allowed),
+                    "nested refusal must restore the parent chat capability"
+                );
+                result
+            }),
+        )
+        .await;
+        server.abort();
+        assert_eq!(result.unwrap(), "done");
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "forced calls must complete a result round"
+        );
+        let advertised = requests[0]["tools"].as_array().unwrap();
+        for name in zeroclaw_api::SESSION_PROMPT_TOOL_NAMES {
+            assert!(
+                !advertised
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == name),
+                "cron must not advertise {name}"
+            );
+        }
+        assert!(
+            !serde_json::to_string(&*requests).unwrap().contains(canary),
+            "the cron provider must never receive the parent attachment"
+        );
+        let results: Vec<_> = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect();
+        assert_eq!(results.len(), 3, "all guessed calls must produce refusals");
+        assert!(
+            results
+                .iter()
+                .all(|message| message["content"].as_str().unwrap().contains("Error")),
+            "each forced session-prompt call must fail: {results:?}"
+        );
+        assert_eq!(
+            backend.list_session_prompts("parent").unwrap(),
+            before,
+            "cron must neither set nor delete parent attachments"
+        );
     }
 
     #[tokio::test]
