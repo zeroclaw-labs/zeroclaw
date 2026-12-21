@@ -305,6 +305,15 @@ async fn publish_inbox_relays(client: &Client) {
     );
 }
 
+/// Aborts the wrapped task when dropped, tying it to the scope that holds it.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Nostr channel supporting NIP-04 (legacy) and NIP-17 (gift-wrapped) private messages.
 /// Replies use the same protocol the sender used. Unsolicited sends default to NIP-17.
 pub struct NostrChannel {
@@ -614,7 +623,11 @@ impl Channel for NostrChannel {
         let mut notifications = self.client.notifications();
         // Replaceable, so publishing on every start leaves one list per relay.
         let client = self.client.clone();
-        ::zeroclaw_spawn::spawn!(async move { publish_inbox_relays(&client).await });
+        // Held until listen returns or is dropped, so a stopped channel does
+        // not keep retrying.
+        let _publisher = AbortOnDrop(::zeroclaw_spawn::spawn!(async move {
+            publish_inbox_relays(&client).await;
+        }));
         let subscribed = self
             .client
             .subscribe(filter, None)
@@ -1670,5 +1683,84 @@ mod tests {
         let listed: Vec<&RelayUrl> = nip17::extract_relay_list(&list).collect();
         assert_eq!(listed, vec![&RelayUrl::parse(&url).unwrap()]);
         listener.abort();
+    }
+
+    /// Start a relay on localhost that refuses every EVENT; returns its URL
+    /// and the number of EVENTs it received.
+    async fn spawn_refusing_relay() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+        let received = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&received);
+        ::zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let count = Arc::clone(&count);
+                ::zeroclaw_spawn::spawn!(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(frame)) = ws.next().await {
+                        let Message::Text(text) = frame else {
+                            continue;
+                        };
+                        let msg: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                        if msg[0] != "EVENT" {
+                            continue;
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let reply =
+                            serde_json::json!(["OK", msg[1]["id"], false, "blocked: refused"]);
+                        if ws.send(Message::text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, received)
+    }
+
+    #[tokio::test]
+    async fn dropped_listener_stops_relay_list_retries() {
+        use std::sync::atomic::Ordering;
+
+        let (url, received) = spawn_refusing_relay().await;
+        // Kept alive past the listener, so its client could still publish.
+        let ch = NostrChannel::new(
+            &Keys::generate().secret_key().to_secret_hex(),
+            vec![url],
+            "nostr_test_alias",
+            Arc::new(|| vec!["*".to_string()]),
+        )
+        .await
+        .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+
+        // Drop the listen future after the first refusal, as the channel
+        // supervisor does on cancellation.
+        tokio::select! {
+            result = ch.listen(tx) => panic!("listener returned: {result:?}"),
+            () = async {
+                while received.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(Duration::from_secs(15)) => panic!("no publish within 15 s"),
+        }
+
+        // Skip past several retry intervals, leaving real time after each for
+        // a retry to reach the relay.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::pause();
+            tokio::time::advance(INBOX_RELAYS_RETRY_INTERVAL).await;
+            tokio::time::resume();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(received.load(Ordering::SeqCst), 1);
     }
 }
