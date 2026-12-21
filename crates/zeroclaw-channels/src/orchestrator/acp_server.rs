@@ -520,8 +520,8 @@ impl AcpServer {
             policy.resolved_enable_mcp(config, agent_alias),
             policy.exclude_memory,
             &capabilities,
-            self.sop_engine.clone(),
-            self.sop_audit.clone(),
+            self.sop_engine.clone().map(Into::into),
+            self.sop_audit.clone().map(Into::into),
             self.canvas_store.clone(),
             self.store.clone(),
             live,
@@ -3955,11 +3955,9 @@ fn to_acp_raw_input(name: &str, args: &Value) -> Value {
             let new_text = args.get("new_string").cloned().unwrap_or(Value::Null);
             serde_json::json!({ "path": path, "oldText": old_text, "newText": new_text })
         }
-        "file_write" => {
-            let path = args.get("path").cloned().unwrap_or(Value::Null);
-            let new_text = args.get("content").cloned().unwrap_or(Value::Null);
-            serde_json::json!({ "path": path, "newText": new_text })
-        }
+        // Keep write arguments as input, not an ACP creation diff. There is no
+        // oldText evidence, even when replaying a successfully completed call.
+        "file_write" => args.clone(),
         _ => args.clone(),
     }
 }
@@ -3972,11 +3970,7 @@ fn to_acp_content(name: &str, args: &Value) -> Value {
             let new_text = args.get("new_string").cloned().unwrap_or(Value::Null);
             serde_json::json!([{ "type": "diff", "path": path, "oldText": old_text, "newText": new_text }])
         }
-        "file_write" => {
-            let path = args.get("path").cloned().unwrap_or(Value::Null);
-            let new_text = args.get("content").cloned().unwrap_or(Value::Null);
-            serde_json::json!([{ "type": "diff", "path": path, "newText": new_text }])
-        }
+        "file_write" => serde_json::json!([]),
         _ => serde_json::json!([]),
     }
 }
@@ -4077,6 +4071,7 @@ fn map_tool_kind(name: &str) -> &'static str {
         | "hardware_memory_map"
         | "hardware_memory_read"
         | "image_info"
+        | "read_image"
         | "linkedin"
         | "microsoft365"
         | "model_routing_config"
@@ -5459,7 +5454,6 @@ mod tests {
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn session_new_agent_init_failure_log_is_attributed_and_redacted() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -6991,7 +6985,7 @@ mod tests {
     }
 
     #[test]
-    fn file_write_raw_input_uses_acp_diff_field_names() {
+    fn file_write_input_does_not_claim_a_creation_diff() {
         let call = notification_for_turn_event(
             "sid",
             &TurnEvent::ToolCall {
@@ -7006,26 +7000,33 @@ mod tests {
         let v = serde_json::to_value(call.unwrap()).unwrap();
         let raw = &v["params"]["update"]["rawInput"];
         assert_eq!(raw["path"], "src/new.rs");
-        assert_eq!(raw["newText"], "fn main() {}");
+        assert_eq!(raw["content"], "fn main() {}");
         assert!(
             raw.get("oldText").is_none(),
             "oldText must not appear in file_write rawInput"
         );
         assert!(
-            raw.get("content").is_none(),
-            "content must not appear in rawInput"
+            raw.get("newText").is_none(),
+            "write input must not imply a creation diff"
         );
 
-        let content = &v["params"]["update"]["content"];
-        assert!(content.is_array(), "file_write must emit a content array");
-        let diff = &content[0];
-        assert_eq!(diff["type"], "diff");
-        assert_eq!(diff["path"], "src/new.rs");
-        assert_eq!(diff["newText"], "fn main() {}");
-        assert!(
-            diff.get("oldText").is_none(),
-            "oldText must be absent for file_write diff"
-        );
+        assert!(v["params"]["update"].get("content").is_none());
+        // History replay must make the same decision as a live pending call.
+        let history = ConversationMessage::AssistantToolCalls {
+            text: None,
+            tool_calls: vec![zeroclaw_api::model_provider::ToolCall {
+                id: "tc-2".into(),
+                name: "file_write".into(),
+                arguments: serde_json::json!({"path": "src/new.rs", "content": "fn main() {}"})
+                    .to_string(),
+                extra_content: None,
+            }],
+            reasoning_content: None,
+        };
+        let replay = history_notifications_for_message("sid", &history, &mut HashMap::new());
+        let replay = serde_json::to_value(&replay[0]).unwrap();
+        assert!(replay["params"]["update"].get("content").is_none());
+        assert_eq!(replay["params"]["update"]["rawInput"], *raw);
     }
 
     #[test]
@@ -7131,6 +7132,7 @@ mod tests {
             tool_call_id: "tc-replay".into(),
             content: " M acp_server.rs".into(),
             tool_name: "shell".into(),
+            session_prompt_tool_result: false,
         }]);
         let result_notes = history_notifications_for_message("sid", &result, &mut titles);
         assert_eq!(
@@ -8240,6 +8242,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "toolu_read_1".to_string(),
                 content: "port = 8080".to_string(),
                 tool_name: "read_file".to_string(),
@@ -8328,6 +8331,7 @@ mod tests {
                 reasoning_content: None,
             }),
             seed_row(ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
@@ -8345,6 +8349,7 @@ mod tests {
         })];
         partial.push(seed_row(ConversationMessage::ToolResults(vec![
             ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
@@ -8778,6 +8783,110 @@ mod tests {
             )),
             "the oldest trimmed turn must not survive in the durable store: {:?}",
             stored.messages
+        );
+    }
+
+    /// `(content, created_at)` of a session's `acp_messages` rows in id order,
+    /// read straight from the database file: no store reader exposes the time.
+    fn acp_message_times(workspace: &std::path::Path, session_uuid: &str) -> Vec<(String, String)> {
+        let conn =
+            rusqlite::Connection::open(workspace.join("sessions").join("acp-sessions.db")).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.content, m.created_at
+                   FROM acp_messages m JOIN acp_sessions s ON s.id = m.session_id
+                  WHERE s.session_uuid = ?1 ORDER BY m.id",
+            )
+            .unwrap();
+        stmt.query_map([session_uuid], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn session_load_restore_trim_keeps_created_at_of_the_retained_rows() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        let session_id = "session-load-restore-trim-times";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        let over_cap = vec![
+            ConversationMessage::Chat(ChatMessage::user("turn one request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn one answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn two request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn two answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn three request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn three answer")),
+        ];
+        store
+            .replace_messages_and_breadcrumb(session_id, &over_cap, false)
+            .unwrap();
+        let before = acp_message_times(cwd.path(), session_id);
+        assert_eq!(before.len(), 6);
+
+        let mut config = make_test_config(cwd.path());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .max_history_messages = Some(2);
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": session_id}))
+            .await
+            .expect("session/load must succeed");
+
+        let after = acp_message_times(cwd.path(), session_id);
+        let time_of = |rows: &[(String, String)], text: &str| {
+            rows.iter()
+                .find(|(content, _)| content == text)
+                .map(|(_, created_at)| created_at.clone())
+        };
+        for text in [
+            "turn two request",
+            "turn two answer",
+            "turn three request",
+            "turn three answer",
+        ] {
+            assert!(
+                time_of(&after, text).is_some(),
+                "{text} must survive the trim: {after:?}"
+            );
+            assert_eq!(
+                time_of(&after, text),
+                time_of(&before, text),
+                "{text} keeps the time it was first persisted"
+            );
+        }
+        assert!(
+            time_of(&after, "turn one request").is_none(),
+            "the trimmed turn is gone: {after:?}"
+        );
+        // The breadcrumb row is new: stamped when the trim happened.
+        assert_eq!(
+            after.len(),
+            5,
+            "breadcrumb plus two retained turns: {after:?}"
+        );
+        assert!(
+            !after[0].0.starts_with("turn "),
+            "the first row is the breadcrumb: {after:?}"
+        );
+        assert!(
+            after[0].1 > before[5].1,
+            "the breadcrumb is stamped after every row that already existed: {after:?}"
         );
     }
 

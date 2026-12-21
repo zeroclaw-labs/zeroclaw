@@ -12,6 +12,83 @@ use zeroclaw_infra::acp_session_store::{
     AcpSessionAccess, AcpSessionData, AcpSessionStore, AcpSessionSummary,
 };
 use zeroclaw_infra::session_backend::SessionBackend;
+use zeroclaw_infra::session_prompts::{SessionPromptSetOutcome, validate_prompt};
+
+static SESSION_PROMPT_LIST_DESCRIPTION: OnceLock<String> = OnceLock::new();
+static SESSION_PROMPT_SET_DESCRIPTION: OnceLock<String> = OnceLock::new();
+static SESSION_PROMPT_DELETE_DESCRIPTION: OnceLock<String> = OnceLock::new();
+
+fn session_prompt_tool_msg(key: &str) -> String {
+    crate::i18n::get_required_tool_string(key)
+}
+
+fn session_prompt_tool_msg_with_args(key: &str, args: &[(&str, &str)]) -> String {
+    crate::i18n::get_required_tool_string_with_args(key, args)
+}
+
+fn current_session_prompt_key() -> Result<String, ToolResult> {
+    let allowed = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+        .try_with(|allowed| *allowed)
+        .unwrap_or(false);
+    if !allowed {
+        return Err(ToolResult {
+            success: false,
+            output: ToolOutput::default(),
+            error: Some(session_prompt_tool_msg(
+                "tool-session-prompt-error-no-context",
+            )),
+        });
+    }
+    zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .ok_or_else(|| ToolResult {
+            success: false,
+            output: ToolOutput::default(),
+            error: Some(session_prompt_tool_msg(
+                "tool-session-prompt-error-no-context",
+            )),
+        })
+}
+
+fn current_session_backend() -> Result<Arc<dyn SessionBackend>, ToolResult> {
+    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
+        .try_with(|turn| turn.as_ref().map(|turn| turn.backend.clone()))
+        .ok()
+        .flatten()
+        .ok_or_else(|| ToolResult {
+            success: false,
+            output: ToolOutput::default(),
+            error: Some(session_prompt_tool_msg(
+                "tool-session-prompt-error-no-backend",
+            )),
+        })
+}
+
+fn current_session_prompt_budget() -> Option<zeroclaw_infra::session_backend::SessionPromptBudget> {
+    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
+        .try_with(|turn| turn.as_ref().and_then(|turn| turn.budget))
+        .ok()
+        .flatten()
+}
+
+fn current_session_prompt_owner(
+    key: &str,
+) -> Result<zeroclaw_infra::session_backend::SessionPromptOwner, ToolResult> {
+    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
+        .try_with(|turn| turn.as_ref().and_then(|turn| turn.owner.clone()))
+        .ok()
+        .flatten()
+        .filter(|owner| owner.belongs_to(key))
+        .ok_or_else(|| ToolResult {
+            success: false,
+            output: ToolOutput::default(),
+            error: Some(session_prompt_tool_msg(
+                "tool-session-prompt-error-no-context",
+            )),
+        })
+}
 
 static SESSIONS_SEND_DESCRIPTION: OnceLock<String> = OnceLock::new();
 
@@ -303,7 +380,6 @@ impl Tool for SessionsListTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
-        #[allow(clippy::cast_possible_truncation)]
         let limit = args
             .get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -461,7 +537,6 @@ impl Tool for SessionsHistoryTool {
             return Ok(error.into_tool_result());
         }
 
-        #[allow(clippy::cast_possible_truncation)]
         let limit = args
             .get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -700,26 +775,46 @@ impl Tool for SessionsSendTool {
             }
         }
 
-        let Some(target_session_key) =
-            resolve_existing_session_key(self.backend.as_ref(), session_id)
-        else {
-            return Ok(session_not_found(session_id));
+        let requested = session_id.trim();
+        let gateway_key = format!("gw_{requested}");
+        let keys: &[&str] = if requested.starts_with("gw_") {
+            &[requested]
+        } else {
+            &[requested, &gateway_key]
         };
+        let target = match Arc::clone(&self.backend).admit_existing_append(
+            keys,
+            zeroclaw_infra::session_backend::AppendKeyLookup::Listed,
+        ) {
+            Ok(Some(target)) => target,
+            Ok(None) => return Ok(session_not_found(session_id)),
+            Err(error) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(tool_msg_with_args(
+                        "tool-sessions-send-error-append",
+                        &[("error", &error.to_string())],
+                    )),
+                });
+            }
+        };
+        let target_session_key = target.key();
 
         let chat_msg = zeroclaw_api::model_provider::ChatMessage::user(message);
 
-        match self.backend.append(&target_session_key, &chat_msg) {
-            Ok(()) => {
+        match target.append(&chat_msg, &|_| Ok(Box::new(())), false, &mut || {}) {
+            Ok(_) => {
                 let output = if target_session_key == session_id.trim() {
                     tool_msg_with_args(
                         "tool-sessions-send-output-appended",
-                        &[("session_id", &target_session_key)],
+                        &[("session_id", target_session_key)],
                     )
                 } else {
                     tool_msg_with_args(
                         "tool-sessions-send-output-appended-alias",
                         &[
-                            ("session_id", &target_session_key),
+                            ("session_id", target_session_key),
                             ("requested_id", session_id),
                         ],
                     )
@@ -730,6 +825,7 @@ impl Tool for SessionsSendTool {
                     error: None,
                 })
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(session_not_found(session_id)),
             Err(e) => Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -831,11 +927,278 @@ impl Tool for SessionsCurrentTool {
     }
 }
 
+// ── Session prompt attachment tools ────────────────────────────────
+
+/// Lists prompt attachments for the active chat session only.
+pub struct SessionPromptListTool {
+    security: Arc<SecurityPolicy>,
+}
+
+impl SessionPromptListTool {
+    pub fn new(security: Arc<SecurityPolicy>) -> Self {
+        Self { security }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionPromptListTool {
+    fn name(&self) -> &str {
+        "session_prompt_list"
+    }
+
+    fn description(&self) -> &str {
+        SESSION_PROMPT_LIST_DESCRIPTION
+            .get_or_init(|| session_prompt_tool_msg("tool-session-prompt-list"))
+            .as_str()
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        if let Err(error) = self
+            .security
+            .enforce_tool_operation(ToolOperation::Read, self.name())
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(error),
+            });
+        }
+        let key = match current_session_prompt_key() {
+            Ok(key) => key,
+            Err(result) => return Ok(result),
+        };
+        let backend = match current_session_backend() {
+            Ok(backend) => backend,
+            Err(result) => return Ok(result),
+        };
+        let owner = match current_session_prompt_owner(&key) {
+            Ok(owner) => owner,
+            Err(result) => return Ok(result),
+        };
+        match backend.list_session_prompts_for_owner(&owner) {
+            Ok(prompts) => Ok(ToolResult {
+                success: true,
+                output: serde_json::to_string(
+                    &prompts
+                        .iter()
+                        .map(|prompt| json!({"id": prompt.id, "content": prompt.content}))
+                        .collect::<Vec<_>>(),
+                )?
+                .into(),
+                error: None,
+            }),
+            Err(error) => Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(session_prompt_tool_msg_with_args(
+                    "tool-session-prompt-error-list",
+                    &[("err", &error.to_string())],
+                )),
+            }),
+        }
+    }
+}
+
+/// Creates or replaces one prompt attachment for the active chat session only.
+pub struct SessionPromptSetTool {
+    security: Arc<SecurityPolicy>,
+}
+
+impl SessionPromptSetTool {
+    pub fn new(security: Arc<SecurityPolicy>) -> Self {
+        Self { security }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionPromptSetTool {
+    fn name(&self) -> &str {
+        "session_prompt_set"
+    }
+    fn description(&self) -> &str {
+        SESSION_PROMPT_SET_DESCRIPTION
+            .get_or_init(|| session_prompt_tool_msg("tool-session-prompt-set"))
+            .as_str()
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({"type": "object", "properties": {
+            "id": {"type": "string", "description": session_prompt_tool_msg("tool-session-prompt-param-id")},
+            "content": {"type": "string", "description": session_prompt_tool_msg("tool-session-prompt-param-content")}
+        }, "required": ["id", "content"]})
+    }
+    async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        if let Err(error) = self
+            .security
+            .enforce_tool_operation(ToolOperation::Act, self.name())
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(error),
+            });
+        }
+        let Some(id) = args.get("id").and_then(serde_json::Value::as_str) else {
+            anyhow::bail!(session_prompt_tool_msg(
+                "tool-session-prompt-error-missing-id"
+            ));
+        };
+        let Some(content) = args.get("content").and_then(serde_json::Value::as_str) else {
+            anyhow::bail!(session_prompt_tool_msg(
+                "tool-session-prompt-error-missing-content"
+            ));
+        };
+        let key = match current_session_prompt_key() {
+            Ok(key) => key,
+            Err(result) => return Ok(result),
+        };
+        let backend = match current_session_backend() {
+            Ok(backend) => backend,
+            Err(result) => return Ok(result),
+        };
+        let (id, content) = match validate_prompt(id, content) {
+            Ok(values) => values,
+            Err(error) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(session_prompt_tool_msg_with_args(
+                        "tool-session-prompt-error-set",
+                        &[("err", &error.to_string())],
+                    )),
+                });
+            }
+        };
+        let owner = match current_session_prompt_owner(&key) {
+            Ok(owner) => owner,
+            Err(result) => return Ok(result),
+        };
+        match backend.set_session_prompt_for_owner(
+            &owner,
+            &id,
+            &content,
+            current_session_prompt_budget(),
+        ) {
+            Ok(SessionPromptSetOutcome::Created) => Ok(ToolResult {
+                success: true,
+                output: session_prompt_tool_msg_with_args(
+                    "tool-session-prompt-set-created",
+                    &[("id", &id)],
+                )
+                .into(),
+                error: None,
+            }),
+            Ok(SessionPromptSetOutcome::Updated) => Ok(ToolResult {
+                success: true,
+                output: session_prompt_tool_msg_with_args(
+                    "tool-session-prompt-set-updated",
+                    &[("id", &id)],
+                )
+                .into(),
+                error: None,
+            }),
+            Err(error) => Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(session_prompt_tool_msg_with_args(
+                    "tool-session-prompt-error-set",
+                    &[("err", &error.to_string())],
+                )),
+            }),
+        }
+    }
+}
+
+/// Deletes one prompt attachment from the active chat session only.
+pub struct SessionPromptDeleteTool {
+    security: Arc<SecurityPolicy>,
+}
+
+impl SessionPromptDeleteTool {
+    pub fn new(security: Arc<SecurityPolicy>) -> Self {
+        Self { security }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionPromptDeleteTool {
+    fn name(&self) -> &str {
+        "session_prompt_delete"
+    }
+    fn description(&self) -> &str {
+        SESSION_PROMPT_DELETE_DESCRIPTION
+            .get_or_init(|| session_prompt_tool_msg("tool-session-prompt-delete"))
+            .as_str()
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({"type": "object", "properties": {"id": {"type": "string", "description": session_prompt_tool_msg("tool-session-prompt-param-id")}}, "required": ["id"]})
+    }
+    async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        if let Err(error) = self
+            .security
+            .enforce_tool_operation(ToolOperation::Act, self.name())
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(error),
+            });
+        }
+        let Some(id) = args.get("id").and_then(serde_json::Value::as_str) else {
+            anyhow::bail!(session_prompt_tool_msg(
+                "tool-session-prompt-error-missing-id"
+            ));
+        };
+        let key = match current_session_prompt_key() {
+            Ok(key) => key,
+            Err(result) => return Ok(result),
+        };
+        let backend = match current_session_backend() {
+            Ok(backend) => backend,
+            Err(result) => return Ok(result),
+        };
+        let owner = match current_session_prompt_owner(&key) {
+            Ok(owner) => owner,
+            Err(result) => return Ok(result),
+        };
+        match backend.delete_session_prompt_for_owner(&owner, id) {
+            Ok(true) => Ok(ToolResult {
+                success: true,
+                output: session_prompt_tool_msg_with_args(
+                    "tool-session-prompt-delete-success",
+                    &[("id", id)],
+                )
+                .into(),
+                error: None,
+            }),
+            Ok(false) => Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(session_prompt_tool_msg_with_args(
+                    "tool-session-prompt-error-missing",
+                    &[("id", id)],
+                )),
+            }),
+            Err(error) => Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(session_prompt_tool_msg_with_args(
+                    "tool-session-prompt-error-delete",
+                    &[("err", &error.to_string())],
+                )),
+            }),
+        }
+    }
+}
+
 // ── SessionResetTool ────────────────────────────────────────────────
 
-/// Resets a session by clearing its message history. The session key
-/// remains valid for new messages. Useful for cleaning up stale
-/// conversations without deleting the session entry itself.
+/// Resets a session by clearing its message history and session-prompt
+/// attachments. The session key remains valid for new messages. Useful for
+/// cleaning up stale conversations without deleting the session entry itself.
 pub struct SessionResetTool {
     backend: Arc<dyn SessionBackend>,
     security: Arc<SecurityPolicy>,
@@ -937,7 +1300,7 @@ impl Tool for SessionResetTool {
                 .unwrap_or_else(|| session_id.trim().to_string()),
         };
 
-        match self.backend.clear_messages(&target_session_key) {
+        match self.backend.reset_session(&target_session_key) {
             Ok(0) => Ok(ToolResult {
                 success: true,
                 output: format!("Session '{target_session_key}' is already empty.").into(),
@@ -1105,6 +1468,7 @@ mod tests {
     use tempfile::TempDir;
     use zeroclaw_api::model_provider::ChatMessage;
     use zeroclaw_infra::session_backend::SessionMetadata;
+    use zeroclaw_infra::session_prompts::render_session_prompts;
     use zeroclaw_infra::session_store::SessionStore;
 
     fn test_security() -> Arc<SecurityPolicy> {
@@ -1211,6 +1575,7 @@ mod tests {
         SessionMetadata {
             key: key.to_string(),
             name: None,
+            title: None,
             created_at: Utc::now(),
             last_activity: Utc::now(),
             message_count,
@@ -1618,6 +1983,237 @@ mod tests {
         let result = tool.execute(json!({})).await.unwrap();
         assert!(!result.success);
         assert!(result.error.unwrap().contains("No active session context"));
+    }
+
+    async fn scope_prompt_test<T>(
+        backend: &Arc<dyn SessionBackend>,
+        key: &str,
+        owner: Option<zeroclaw_infra::session_backend::SessionPromptOwner>,
+        budget: Option<zeroclaw_infra::session_backend::SessionPromptBudget>,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        use zeroclaw_infra::session_backend::SessionPromptTurn;
+        SessionPromptTurn::scope(
+            true,
+            Some(SessionPromptTurn {
+                backend: backend.clone(),
+                owner,
+                budget,
+            }),
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(Some(key.to_owned()), future),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn session_prompt_tools_are_scoped_to_the_current_session() {
+        let tmp = TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        backend
+            .append("first", &ChatMessage::user("hello"))
+            .unwrap();
+        backend
+            .append("second", &ChatMessage::user("hello"))
+            .unwrap();
+
+        let set = SessionPromptSetTool::new(test_security());
+        let result = scope_prompt_test(
+            &backend,
+            "first",
+            Some(backend.admit_session_prompt_owner("first").unwrap()),
+            None,
+            set.execute(json!({"id": "task", "content": "keep first"})),
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert_eq!(backend.list_session_prompts("second").unwrap().len(), 0);
+
+        let list = SessionPromptListTool::new(test_security());
+        let result = scope_prompt_test(
+            &backend,
+            "first",
+            Some(backend.admit_session_prompt_owner("first").unwrap()),
+            None,
+            list.execute(json!({})),
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert!(result.output.contains("keep first"));
+
+        let delete = SessionPromptDeleteTool::new(test_security());
+        let result = scope_prompt_test(
+            &backend,
+            "first",
+            Some(backend.admit_session_prompt_owner("first").unwrap()),
+            None,
+            delete.execute(json!({"id": "task"})),
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert!(backend.list_session_prompts("first").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_prompt_set_cannot_recreate_an_owner_deleted_during_the_turn() {
+        let tmp = TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        backend
+            .append("channel-session", &ChatMessage::user("start task"))
+            .unwrap();
+        let set = SessionPromptSetTool::new(test_security());
+
+        let result = scope_prompt_test(
+            &backend,
+            "channel-session",
+            Some(
+                backend
+                    .admit_session_prompt_owner("channel-session")
+                    .unwrap(),
+            ),
+            None,
+            async {
+                // Deletion wins after turn admission but before a
+                // late model-selected mutation reaches storage.
+                backend.delete_session("channel-session").unwrap();
+                set.execute(json!({"id": "task", "content": "obsolete task"}))
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !result.success,
+            "a deleted owner must reject the stale write"
+        );
+        assert!(!backend.session_exists("channel-session"));
+        assert!(
+            backend
+                .list_session_prompts("channel-session")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_set_rejects_an_over_budget_collection_without_writing() {
+        let tmp = TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        backend
+            .set_session_prompt("first", "task", "keep current")
+            .unwrap();
+        let current = render_session_prompts(&backend.list_session_prompts("first").unwrap());
+        let host_prompt_chars = 100;
+        let budget = zeroclaw_infra::session_backend::SessionPromptBudget::new(
+            host_prompt_chars,
+            host_prompt_chars + current.chars().count() + 2,
+        );
+
+        let set = SessionPromptSetTool::new(test_security());
+        let result = scope_prompt_test(
+            &backend,
+            "first",
+            Some(backend.admit_session_prompt_owner("first").unwrap()),
+            Some(budget),
+            set.execute(json!({"id": "task", "content": "would make the collection too large"})),
+        )
+        .await
+        .unwrap();
+
+        assert!(!result.success);
+        assert!(result.error.is_some(), "rejection must report a tool error");
+        let prompts = backend.list_session_prompts("first").unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].content, "keep current");
+    }
+
+    #[tokio::test]
+    async fn session_prompt_tools_cannot_access_a_same_key_successor() {
+        let tmp = TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let owner = backend.admit_session_prompt_owner("chat").unwrap();
+        backend
+            .set_session_prompt_for_owner(&owner, "task", "original", None)
+            .unwrap();
+        backend.delete_session("chat").unwrap();
+        let successor = backend.admit_session_prompt_owner("chat").unwrap();
+        backend
+            .set_session_prompt_for_owner(&successor, "task", "replacement", None)
+            .unwrap();
+        scope_prompt_test(&backend, "chat", Some(owner), None, async {
+            assert!(
+                !SessionPromptListTool::new(test_security())
+                    .execute(json!({}))
+                    .await
+                    .unwrap()
+                    .success
+            );
+            assert!(
+                !SessionPromptSetTool::new(test_security())
+                    .execute(json!({"id":"task","content":"stale"}))
+                    .await
+                    .unwrap()
+                    .success
+            );
+            assert!(
+                !SessionPromptDeleteTool::new(test_security())
+                    .execute(json!({"id":"task"}))
+                    .await
+                    .unwrap()
+                    .success
+            );
+        })
+        .await;
+        assert_eq!(
+            backend.list_session_prompts("chat").unwrap()[0].content,
+            "replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_tools_reject_auxiliary_calls_without_session_scope() {
+        let tmp = TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let tool = SessionPromptListTool::new(test_security());
+
+        let result = tool.execute(json!({})).await.unwrap();
+        assert!(!result.success);
+        assert!(
+            result
+                .error
+                .unwrap()
+                .contains("No active chat-session context")
+        );
+
+        let result = scope_prompt_test(
+            &backend,
+            "parent-chat",
+            None,
+            None,
+            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, tool.execute(json!({}))),
+        )
+        .await
+        .unwrap();
+        assert!(!result.success);
+        assert!(
+            result
+                .error
+                .unwrap()
+                .contains("No active chat-session context")
+        );
     }
 
     #[tokio::test]
@@ -2232,6 +2828,7 @@ mod tests {
         let old_chat = SessionMetadata {
             key: "telegram__old".into(),
             name: None,
+            title: None,
             created_at: Utc::now() - chrono::Duration::days(2),
             last_activity: Utc::now() - chrono::Duration::days(1),
             message_count: 1,

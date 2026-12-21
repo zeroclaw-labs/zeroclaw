@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { AgentProvider } from '@/contexts/AgentContext';
 import { AgentChatInner, type AgentChatStatus } from '@/pages/AgentChat';
 import { ChatTabBar, type TabIndicator, type WorkspaceLayout } from '@/components/ChatTabBar';
-import { basePath } from '@/lib/basePath';
 import {
   applySessionChange,
   loadPersisted,
@@ -13,7 +13,7 @@ import {
   type ChatTab,
   type PersistedState,
 } from '@/pages/chatWorkspace.state';
-import { splitUrlPrompt } from '@/pages/chatUrlPrompt.logic';
+import { readChatUrl } from '@/pages/chatUrlPrompt.logic';
 
 interface PaneStatus {
   /** Last message count the workspace has "seen" while this alias was visible. */
@@ -24,6 +24,75 @@ interface PaneStatus {
   streaming: boolean;
   /** New messages arrived while this alias was hidden. */
   unread: boolean;
+}
+
+type SplitKeys = PersistedState['splitKeys'];
+type SplitSlot = 0 | 1;
+
+type WorkspaceState = Omit<PersistedState, 'version'> & {
+  /** The focused split slot when we left Split, while Tabs can select any chat. */
+  lastSplitSlot: SplitSlot;
+  /** The pane assigned to the current router navigation. */
+  routePane: { locationKey: string; paneKey: string };
+};
+
+/** Fill missing slots without moving a surviving companion. */
+function restoreSplitKeys(
+  tabs: ChatTab[],
+  saved: SplitKeys,
+  activeKey: string,
+  layout: WorkspaceLayout,
+): SplitKeys {
+  if (!saved[1]) {
+    // With no saved pair, start the first split with the active chat.
+    const companion = layout === 'split' ? tabs.find((tab) => tab.key !== activeKey)?.key : undefined;
+    return [activeKey, companion ?? null];
+  }
+  const left = tabs.find((tab) => tab.key === saved[0])?.key;
+  const right = tabs.find((tab) => tab.key === saved[1] && tab.key !== left)?.key;
+  const pick = (other: string | undefined) =>
+    tabs.find((tab) => tab.key === activeKey && tab.key !== other)?.key ??
+    tabs.find((tab) => tab.key !== other)?.key;
+  const first = left ?? pick(right) ?? right ?? '';
+  const second = right && right !== first ? right : pick(first) ?? null;
+  return first === saved[0] && second === saved[1] ? saved : [first, second];
+}
+
+function showInSplit(pair: SplitKeys, key: string, slot: SplitSlot): SplitKeys {
+  if (pair.includes(key)) return pair;
+  if (pair[1] === null || slot === 1) return [pair[0], key];
+  return [key, pair[1]];
+}
+
+function activateChat(state: WorkspaceState, key: string): WorkspaceState {
+  if (key === state.activeKey || !state.tabs.some((tab) => tab.key === key)) return state;
+  const splitKeys = state.layout === 'split'
+    ? showInSplit(state.splitKeys, key, state.activeKey === state.splitKeys[1] ? 1 : 0)
+    : state.splitKeys;
+  return { ...state, activeKey: key, splitKeys };
+}
+
+function restoreWorkspace(
+  initialAlias: string,
+  locationKey: string,
+  allowedAliases?: ReadonlySet<string>,
+): WorkspaceState {
+  const persisted = loadPersisted();
+  const restored = (persisted.tabs ?? []).filter((tab) => !allowedAliases || allowedAliases.has(tab.alias));
+  // A deep link opens the existing pane for its alias, or adds one if needed.
+  const tabs = restored.some((tab) => tab.alias === initialAlias)
+    ? restored
+    : [...restored, makeTab(initialAlias)];
+  // Choose the route's tab before the first render. Prefer the saved pane on
+  // reload so two tabs for the same alias resume the right conversation.
+  const activeTab = tabs.find((tab) => tab.key === persisted.activeKey && tab.alias === initialAlias) ??
+    tabs.find((tab) => tab.alias === initialAlias);
+  const activeKey = activeTab?.key ?? '';
+  const layout = persisted.layout ?? 'tabs';
+  const pair = restoreSplitKeys(tabs, persisted.splitKeys ?? ['', null], activeKey, layout);
+  const lastSplitSlot = pair[1] === persisted.activeKey ? 1 : 0;
+  const splitKeys = layout === 'split' ? showInSplit(pair, activeKey, lastSplitSlot) : pair;
+  return { tabs, activeKey, layout, splitKeys, lastSplitSlot, routePane: { locationKey, paneKey: activeKey } };
 }
 
 export interface ChatWorkspaceProps {
@@ -46,64 +115,32 @@ export interface ChatWorkspaceProps {
  * and its socket only closes — when its tab is explicitly closed.
  */
 export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWorkspaceProps) {
-  const persisted = useRef<Partial<PersistedState>>(loadPersisted());
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [workspace, setWorkspace] = useState(() => restoreWorkspace(initialAlias, location.key, allowedAliases));
+  const { tabs, activeKey, layout, splitKeys, routePane } = workspace;
+  const routePaneIsCurrent = routePane.locationKey === location.key;
+  const workspaceRef = useRef(workspace);
+  useEffect(() => { workspaceRef.current = workspace; }, [workspace]);
 
-  const [tabs, setTabs] = useState<ChatTab[]>(() => {
-    const stored = (persisted.current.tabs ?? []).filter(
-      (tb) => !allowedAliases || allowedAliases.has(tb.alias),
-    );
-    // The route's agent is always open, but only add it when it is not already
-    // there — a deep link should land on the existing pane, not fork a new one.
-    return stored.some((tb) => tb.alias === initialAlias)
-      ? stored
-      : [...stored, makeTab(initialAlias)];
-  });
-  // Resolved up front rather than in an effect: an empty first commit would
-  // activate tabs[0] and replaceState the URL to the wrong agent before the
-  // route settled. Prefer the pane that was active when the workspace was
-  // stored, so reloading with two panes of one agent returns to the right one.
-  const [activeKey, setActiveKey] = useState<string>(() => {
-    const preferred = persisted.current.activeKey;
-    const match =
-      tabs.find((tb) => tb.key === preferred && tb.alias === initialAlias) ??
-      tabs.find((tb) => tb.alias === initialAlias);
-    return match?.key ?? tabs[0]?.key ?? '';
-  });
-  // A prompt the page URL carried (`/agent/<alias>?q=…`), for the pane the link
-  // opened: the one active on mount. It is read once here and handed over once
-  // by `takeUrlPrompt`, which also drops the parameter from the address bar, so
-  // neither a reload nor StrictMode's second effect run puts the text in twice.
-  const [urlPrompt] = useState(() => ({
-    paneKey: activeKey,
-    text: splitUrlPrompt(window.location.search).prompt,
-  }));
-  const urlPromptTakenRef = useRef(false);
-  const takeUrlPrompt = useCallback((): string | null => {
-    if (urlPromptTakenRef.current) return null;
-    urlPromptTakenRef.current = true;
-    const { search } = splitUrlPrompt(window.location.search);
-    if (search !== window.location.search) {
-      const rest = `${window.location.pathname}${search}${window.location.hash}`;
-      try { window.history.replaceState(window.history.state, '', rest); } catch { /* noop */ }
-    }
-    return urlPrompt.text;
-  }, [urlPrompt]);
-  const [layout, setLayout] = useState<WorkspaceLayout>(persisted.current.layout ?? 'tabs');
-  const [splitKeys, setSplitKeys] = useState<[string, string | null]>(
-    persisted.current.splitKeys ?? ['', null],
-  );
-
-  const tabsRef = useRef(tabs);
-  useEffect(() => { tabsRef.current = tabs; }, [tabs]);
-
-  const activeKeyRef = useRef(activeKey);
-  useEffect(() => { activeKeyRef.current = activeKey; }, [activeKey]);
+  const urlRequest = useMemo(() => {
+    const link = readChatUrl(location.pathname, location.search);
+    if (!link) return undefined;
+    return {
+      fresh: link.fresh,
+      prompt: link.prompt,
+      finish: () => navigate({ pathname: link.pathname, search: link.search, hash: location.hash }, {
+        replace: true, state: location.state,
+      }),
+    };
+  }, [location, navigate]);
 
   // Resolve the active tab, tolerating a stored key that no longer exists.
   const activeTab = useMemo(
     () => tabs.find((tb) => tb.key === activeKey) ?? tabs[0],
     [tabs, activeKey],
   );
+  const promptPaneKey = routePaneIsCurrent && activeTab?.alias === initialAlias ? routePane.paneKey : undefined;
 
   // Per-alias streaming / unread bookkeeping. Kept in a ref (source of truth,
   // mutated synchronously from onStatus) plus mirrored to state for rendering.
@@ -114,25 +151,23 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
   // there (top/bottom) instead of side-by-side; see the split container below.
   const effectiveLayout: WorkspaceLayout = layout;
 
-  // The two aliases shown in split. Default the second to the next open chat
-  // after the active one (or the active itself if it's the only chat).
-  const resolvedSplit = useMemo<[string, string | null]>(() => {
-    const has = (k: string | null): boolean => !!k && tabs.some((tb) => tb.key === k);
-    const left = has(splitKeys[0]) ? splitKeys[0] : (activeTab?.key ?? '');
-    let right = splitKeys[1];
-    if (!has(right) || right === left) {
-      right = tabs.find((tb) => tb.key !== left)?.key ?? null;
-    }
-    return [left, right];
-  }, [splitKeys, tabs, activeTab]);
-
   // Keys of the panes currently visible (so background panes can be `hidden`).
   const visibleKeys = useMemo<Set<string>>(() => {
     if (effectiveLayout === 'split') {
-      return new Set([resolvedSplit[0], resolvedSplit[1]].filter(Boolean) as string[]);
+      return new Set(splitKeys.filter((key): key is string => !!key));
     }
     return new Set(activeTab ? [activeTab.key] : []);
-  }, [effectiveLayout, resolvedSplit, activeTab]);
+  }, [effectiveLayout, splitKeys, activeTab]);
+
+  // Tab bar order is independent of split slots. Keep the visible panes in
+  // their on-screen and keyboard order, with stable keys for every provider.
+  const paneTabs = useMemo(() => {
+    if (effectiveLayout !== 'split') return tabs;
+    const pair = splitKeys
+      .map((key) => tabs.find((tab) => tab.key === key))
+      .filter((tab) => tab !== undefined);
+    return [...pair, ...tabs.filter((tab) => !visibleKeys.has(tab.key))];
+  }, [effectiveLayout, splitKeys, tabs, visibleKeys]);
 
   // Recompute the rendered indicator map from the status ref. An alias that is
   // currently visible is never shown as unread.
@@ -192,27 +227,28 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
     syncIndicators();
   }, [visibleKeys, syncIndicators]);
 
-  // Open + activate the route alias on mount and on every change, without
-  // remounting the workspace (the workspace is keyed by nothing volatile).
-  // Activates the agent's FIRST open pane rather than forking another: a deep
-  // link means "show me this agent", not "give me one more of it".
+  // A link stays with the pane chosen when the location changed, even if
+  // focus moves to another pane of the same agent while hydration is pending.
   useEffect(() => {
-    // Already showing this agent — including on mount, where the initial state
-    // above resolved it. Bailing keeps this idempotent under StrictMode's
-    // double-invoked effects, which would otherwise re-activate the agent's
-    // first pane and undo the restored selection.
-    const current = tabsRef.current.find((tb) => tb.key === activeKeyRef.current);
-    if (current?.alias === initialAlias) return;
-
-    const existing = tabsRef.current.find((tb) => tb.alias === initialAlias);
-    if (existing) {
-      setActiveKey(existing.key);
+    if (routePaneIsCurrent) {
+      if (activeTab && activeTab.alias !== initialAlias) {
+        navigate(`/agent/${encodeURIComponent(activeTab.alias)}`, { replace: true });
+      } else if (urlRequest && !tabs.some((tab) => tab.key === routePane.paneKey)) {
+        // The operator closed the target pane while its link was pending.
+        urlRequest.finish();
+      }
       return;
     }
-    const tab = makeTab(initialAlias);
-    setTabs((prev) => (prev.some((tb) => tb.alias === initialAlias) ? prev : [...prev, tab]));
-    setActiveKey(tab.key);
-  }, [initialAlias]);
+
+    const tab = tabs.find((tb) => tb.key === activeKey && tb.alias === initialAlias)
+      ?? tabs.find((tb) => tb.alias === initialAlias)
+      ?? makeTab(initialAlias);
+    setWorkspace((prev) => {
+      if (prev.routePane.locationKey === location.key) return prev;
+      const next = prev.tabs.some((tb) => tb.key === tab.key) ? prev : { ...prev, tabs: [...prev.tabs, tab] };
+      return { ...activateChat(next, tab.key), routePane: { locationKey: location.key, paneKey: tab.key } };
+    });
+  }, [activeKey, activeTab, initialAlias, location.key, navigate, routePane, routePaneIsCurrent, tabs, urlRequest]);
 
   // Persist workspace shape on any structural change.
   useEffect(() => {
@@ -222,14 +258,17 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
       tabs,
       activeKey: activeTab.key,
       layout,
-      splitKeys: resolvedSplit,
+      splitKeys,
     };
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot)); } catch { /* noop */ }
-  }, [tabs, activeTab, layout, resolvedSplit]);
+    try {
+      const value = JSON.stringify(snapshot);
+      if (localStorage.getItem(STORAGE_KEY) !== value) localStorage.setItem(STORAGE_KEY, value);
+    } catch { /* noop */ }
+  }, [tabs, activeTab, layout, splitKeys]);
 
   /** Record the conversation a pane moved to, so a reload restores it there. */
   const handleSessionChange = useCallback((key: string, sessionId: string) => {
-    setTabs((prev) => applySessionChange(prev, key, sessionId));
+    setWorkspace((prev) => ({ ...prev, tabs: applySessionChange(prev.tabs, key, sessionId) }));
   }, []);
 
   /**
@@ -257,25 +296,9 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
     return fn;
   }, [handleSessionChange]);
 
-  // Mirror the active alias to the URL via history.replaceState only — never a
-  // React Router navigate, which would remount AgentChat and kill connections.
-  useEffect(() => {
-    // Include the reverse-proxy prefix so `target` matches the real
-    // `window.location.pathname` under a gateway base path (e.g. "/zeroclaw").
-    // Without it the comparison would never match, firing replaceState every
-    // render and rewriting the bar to a prefix-less path that breaks
-    // reload/deep-link (Router's basename no longer matches). basePath is
-    // already normalized to "" (root) or a no-trailing-slash prefix, so plain
-    // concatenation can't produce a double slash.
-    const target = `${basePath}/agent/${activeTab?.alias ?? initialAlias}`;
-    if (window.location.pathname !== target) {
-      try { window.history.replaceState(window.history.state, '', target); } catch { /* noop */ }
-    }
-  }, [activeTab, initialAlias]);
-
   // ── Tab bar handlers ──────────────────────────────────────────────────
   const selectTab = useCallback((key: string) => {
-    setActiveKey(key);
+    setWorkspace((prev) => activateChat(prev, key));
   }, []);
 
   /**
@@ -287,22 +310,22 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
   // Mint the tab outside the updater: React double-invokes updaters in
   // StrictMode, which would generate two keys and activate the discarded one.
   const openChat = useCallback((alias: string) => {
-    const tab = tabForOpenRequest(tabsRef.current, alias);
-    setTabs((prev) => [...prev, tab]);
-    setActiveKey(tab.key);
+    const tab = tabForOpenRequest(workspaceRef.current.tabs, alias);
+    setWorkspace((prev) => activateChat({ ...prev, tabs: [...prev.tabs, tab] }, tab.key));
   }, []);
 
   const closeChat = useCallback((key: string) => {
-    const prev = tabsRef.current;
-    if (prev.length <= 1) return; // never close the last chat
-    const next = prev.filter((tb) => tb.key !== key);
-    setTabs(next);
-
-    // If we closed the active pane, move activation to a neighbour.
-    setActiveKey((cur) => {
-      if (cur !== key) return cur;
-      const idx = prev.findIndex((tb) => tb.key === key);
-      return next[Math.min(idx, next.length - 1)]?.key ?? next[0]?.key ?? cur;
+    if (workspaceRef.current.tabs.length <= 1) return;
+    setWorkspace((prev) => {
+      const idx = prev.tabs.findIndex((tb) => tb.key === key);
+      if (idx < 0 || prev.tabs.length <= 1) return prev;
+      const tabs = prev.tabs.filter((tb) => tb.key !== key);
+      // If we closed the active pane, move activation to a neighbour.
+      const activeKey = prev.activeKey === key
+        ? tabs[Math.min(idx, tabs.length - 1)]?.key ?? prev.activeKey
+        : prev.activeKey;
+      const splitKeys = restoreSplitKeys(tabs, prev.splitKeys, activeKey, prev.layout);
+      return { ...prev, tabs, activeKey, splitKeys };
     });
 
     delete statusRef.current[key];
@@ -312,15 +335,16 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
   }, [syncIndicators]);
 
   const toggleLayout = useCallback(() => {
-    setLayout((l) => (l === 'split' ? 'tabs' : 'split'));
-    // Seed split with the active pane + the next open one when entering split.
-    setSplitKeys((prev) => {
-      const left = activeTab?.key ?? '';
-      const right = tabs.find((tb) => tb.key !== left)?.key ?? null;
-      const prevRightOpen = prev[1] && tabs.some((tb) => tb.key === prev[1]);
-      return prev[0] === left && prevRightOpen ? prev : [left, right];
+    setWorkspace((prev) => {
+      if (prev.layout === 'split') {
+        const lastSplitSlot = prev.activeKey === prev.splitKeys[1] ? 1 : 0;
+        return { ...prev, layout: 'tabs', lastSplitSlot };
+      }
+      const pair = restoreSplitKeys(prev.tabs, prev.splitKeys, prev.activeKey, 'split');
+      const splitKeys = showInSplit(pair, prev.activeKey, prev.lastSplitSlot);
+      return { ...prev, layout: 'split', splitKeys };
     });
-  }, [activeTab, tabs]);
+  }, []);
 
   // Split is only offered when there are >= 2 panes.
   const splitDisabled = tabs.length < 2;
@@ -358,13 +382,13 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
       {/* Content area. Every open chat is mounted here at all times; only CSS
           visibility changes between tab/layout switches, so background sockets
           stay alive. In split layout the two visible panes share the width. */}
-      <div className={effectiveLayout === 'split' ? 'flex flex-col md:flex-row flex-1 min-h-0 divide-y md:divide-y-0 md:divide-x divide-pc-border' : 'flex-1 min-h-0'}>
-        {tabs.map((tab) => {
+      <div className={effectiveLayout === 'split' ? 'flex flex-col md:flex-row flex-1 min-h-0' : 'flex-1 min-h-0'}>
+        {paneTabs.map((tab) => {
           const visible = visibleKeys.has(tab.key);
           // In split, each visible pane takes an equal share of the row.
           const paneClass = visible
             ? effectiveLayout === 'split'
-              ? 'flex flex-col flex-1 min-w-0 min-h-0'
+              ? `flex flex-col flex-1 min-w-0 min-h-0${tab.key === splitKeys[1] ? ' border-t md:border-t-0 md:border-l border-pc-border' : ''}`
               : 'flex flex-col h-full'
             : 'hidden';
           return (
@@ -389,7 +413,7 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
                 <AgentChatInner
                   agentAlias={tab.alias}
                   onStatus={onStatusFor(tab.key)}
-                  takeUrlPrompt={tab.key === urlPrompt.paneKey ? takeUrlPrompt : undefined}
+                  urlRequest={tab.key === promptPaneKey ? urlRequest : undefined}
                 />
               </AgentProvider>
             </div>

@@ -101,12 +101,23 @@ Real-time delivery via Google Cloud Pub/Sub, no polling.
 
 {{#secret-config channels.gmail_push.<alias>.oauth_token}}
 
+A `webhook_secret` that begins with `enc2:` or `enc:` is read as stored
+ciphertext, not as the secret itself, and normally stops the config from
+loading. Choose a secret without either
+prefix, or store an existing one in 1Password and set `webhook_secret` to its
+`op://vault/item/field` reference.
+
 ### Setup
 
 1. Create a Google Cloud project, enable Gmail API and Pub/Sub API
 2. Create a Pub/Sub topic the Gmail service can publish to, set it as `topic`
-3. Authorize the agent's Gmail access and store the resulting token via the secret path above
-4. The agent watches for new-mail notifications and routes them to the bound agent
+3. Configure a non-empty `webhook_secret` and point your Pub/Sub push subscription
+   endpoint at `https://<your-gateway-host>/webhook/gmail?token=<webhook_secret>`
+   (or send `Authorization: Bearer <webhook_secret>` from an authenticating proxy).
+   Requests to `/webhook/gmail` fail closed with HTTP `401` when `webhook_secret`
+   is empty.
+4. Authorize the agent's Gmail access and store the resulting token via the secret path above
+5. The agent watches for new-mail notifications and routes them to the bound agent
 
 Gmail Push sends through the Gmail API using its own `oauth_token`, independently
 of SMTP. Omitting `smtp_host` and `from_address` disables sending only for an
@@ -130,9 +141,24 @@ To send plain text only (no HTML part, for clients or setups that prefer it), se
 
 When attachments are present the body alternatives are wrapped in an outer `multipart/mixed`.
 
+The HTML part is built from Markdown structure only, because the agent's text can be steered by the mail it answers:
+
+- Raw HTML inside the Markdown is not sent as markup: inline tags are dropped (their text stays), `<br>` becomes a line break, and a raw HTML block is shown as text.
+- Images are kept only when they are inline attachments (`cid:`) or `https` URLs on `html_image_domains`; any other image is reduced to its alt text. A remote image is fetched by the reader's mail client, so an arbitrary one could carry data out in its URL.
+- Links are kept for `http`, `https`, `mailto` and `tel` targets only.
+
+```toml
+[channels.email.assistant]
+html_image_domains = ["example.com"]   # also covers www.example.com
+```
+
 ## Attachment handling
 
-Inbound attachments are stored under `<workspace>/attachments/<conversation>/`. The agent gets file paths in its context and can read them via the `file_read` tool. Filenames are taken from the `Content-Disposition` header first, falling back to the `Content-Type` `name` parameter.
+Inbound attachments that are neither images nor audio (PDFs, spreadsheets, text files and so on) are saved under the channel's workspace as `<workspace>/email_files/<message-key>_<n>_<filename>`, where the key is a short form of the Message-ID plus a hash of it, the same layout as `telegram_files/` and `matrix_files/`. The message the agent receives carries one `[Document: <filename>] <path>` line per saved file, so the agent can open it later with the `file_read` tool. Text attachments are saved too, even when the email also has a body.
+
+Filenames are taken from the `Content-Disposition` header first, falling back to the `Content-Type` `name` parameter. Any directory part and leading dots are removed, long names are shortened so the whole saved name fits in 255 bytes, and an existing file is never replaced. Only mail from an allowed sender is saved. If `email_files/` resolves outside the workspace (for example through a symlink), nothing is saved and the email reaches the agent as it did before files were saved; a file that fails to write is handled the same way.
+
+Images and audio are not saved; they go through the media pipeline. Saved files are not cleaned up automatically. `max_attachment_bytes` still bounds the total size accepted per email.
 
 Outbound attachments are sent from the bytes supplied with each attachment. The Email channel treats the attachment filename as display metadata, not as a local path. Integrations that intentionally send a local file must validate or constrain the path and load it explicitly with `MediaAttachment::from_file` before sending.
 

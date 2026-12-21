@@ -49,6 +49,8 @@ Direction matters. For example, a contact points to the client with `contact_of`
 
 The `knowledge` tool supports general memory actions such as `capture`, `search`, `relate`, `suggest`, `expert_find`, `lessons_extract`, and `graph_stats`.
 
+For text queries, `search` returns up to 20 results in relevance order. Each result must match `filters.project`, `filters.node_type` and every tag in `filters.tags` when supplied. Higher-ranked nodes that fail a filter do not count toward the limit.
+
 The relationship-oriented actions are:
 
 | Action | Required field | Use |

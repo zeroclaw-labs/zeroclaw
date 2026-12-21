@@ -485,8 +485,8 @@ pub async fn submit_pairing_enhanced(
                 hex::encode(hash)
             };
 
-            if let Some(ref registry) = state.device_registry {
-                if let Err(e) = registry.register(
+            if let Some(ref registry) = state.device_registry
+                && let Err(e) = registry.register(
                     token_hash.clone(),
                     DeviceInfo {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -497,26 +497,26 @@ pub async fn submit_pairing_enhanced(
                         ip_address: Some(client_id),
                         capabilities: None,
                     },
-                ) {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                        "device registry insert failed after successful pairing; rolling back in-process token"
-                    );
-                    state.pairing.revoke_token_hash(&token_hash);
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({
-                            "paired": false,
-                            "persisted": false,
-                            "error": format!("Device registry error: {e}"),
-                            "message": "Pairing failed; the in-process token was not retained.",
-                        })),
-                    )
-                        .into_response();
-                }
+                )
+            {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+                    "device registry insert failed after successful pairing; rolling back in-process token"
+                );
+                state.pairing.revoke_token_hash(&token_hash);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "paired": false,
+                        "persisted": false,
+                        "error": format!("Device registry error: {e}"),
+                        "message": "Pairing failed; the in-process token was not retained.",
+                    })),
+                )
+                    .into_response();
             }
             if let Err(e) = super::persist_pairing_tokens(&state).await {
                 ::zeroclaw_log::record!(
@@ -652,7 +652,13 @@ pub(crate) fn revocation_not_admitted(
 
 /// Recheck the operator under the config writer before either device route
 /// removes a credential. Keep the verified cookie for a rotation's later mint.
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error arm is an axum Response that both callers return to the client as is"
+    )
+)]
 async fn revoke_operator_device(
     state: &AppState,
     headers: &HeaderMap,
