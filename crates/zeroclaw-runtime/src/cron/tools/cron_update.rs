@@ -1010,8 +1010,20 @@ mod tests {
             .unwrap();
 
         assert!(!result.success, "a different room must be rejected");
+        let error = result.error.expect("rejection carries an error");
+        assert!(error.contains("!abc:example.test"), "{error}");
         let stored = cron::get_job(&cfg, &job.id).unwrap();
         assert_eq!(stored.delivery.mode, "none");
+
+        let result = tool
+            .execute(delivery_patch(
+                &job.id,
+                "matrix.default",
+                "!AbC:example.test",
+            ))
+            .await
+            .unwrap();
+        assert!(result.success, "listed room: {:?}", result.error);
     }
 
     #[tokio::test]
@@ -1030,8 +1042,16 @@ mod tests {
             !result.success,
             "bare `email` may resolve to another account"
         );
+        let error = result.error.expect("rejection carries an error");
+        assert!(error.contains("ops@example.test"), "{error}");
         let stored = cron::get_job(&cfg, &job.id).unwrap();
         assert_eq!(stored.delivery.mode, "none");
+
+        let result = tool
+            .execute(delivery_patch(&job.id, "email.work", "ops@example.test"))
+            .await
+            .unwrap();
+        assert!(result.success, "named instance: {:?}", result.error);
     }
 
     #[tokio::test]

@@ -1505,7 +1505,19 @@ mod tests {
             .unwrap();
 
         assert!(!result.success, "a different room must be rejected");
+        let error = result.error.expect("rejection carries an error");
+        assert!(error.contains("!abc:example.test"), "{error}");
         assert!(cron::list_jobs(&cfg).unwrap().is_empty());
+
+        let result = tool
+            .execute(announce_args(
+                "agent",
+                "matrix.default",
+                "!AbC:example.test",
+            ))
+            .await
+            .unwrap();
+        assert!(result.success, "listed room: {:?}", result.error);
     }
 
     #[tokio::test]
@@ -1523,7 +1535,15 @@ mod tests {
             !result.success,
             "bare `email` may resolve to another account"
         );
+        let error = result.error.expect("rejection carries an error");
+        assert!(error.contains("ops@example.test"), "{error}");
         assert!(cron::list_jobs(&cfg).unwrap().is_empty());
+
+        let result = tool
+            .execute(announce_args("agent", "email.work", "ops@example.test"))
+            .await
+            .unwrap();
+        assert!(result.success, "named instance: {:?}", result.error);
     }
 
     #[tokio::test]
