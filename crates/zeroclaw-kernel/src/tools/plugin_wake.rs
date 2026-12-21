@@ -468,6 +468,25 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
             return Err(AgentWakeError::AccessDenied);
         }
 
+        // Ask the emergency stop before spending a rate token, admitting the
+        // target or registering a task, so a wake the stop would refuse is
+        // never reported as accepted. The worker asks again when each turn
+        // begins, for a turn that was waiting when the stop was engaged.
+        if let Err(denied) = wake_turn_refusal() {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "plugin": scope.id().package(),
+                        "agent": target_agent,
+                        "reason": denied.to_string(),
+                    })),
+                "plugin wake refused: the emergency stop is engaged"
+            );
+            return Err(AgentWakeError::Unavailable);
+        }
+
         let instance_key = scope
             .id()
             .config_entry_key()
@@ -1583,6 +1602,53 @@ mod tests {
         // A refused wake registers nothing.
         let tasks = tasks_for(store.as_ref(), "recipient").await;
         assert_eq!(tasks.len(), 1, "only the admitted wake registered a task");
+    }
+
+    /// A wake the stop refuses is answered `Unavailable` before it spends the
+    /// instance's rate token or registers a task, so it is never reported as
+    /// accepted and does not leave the plugin rate-limited after a resume.
+    #[tokio::test]
+    async fn a_wake_is_refused_unavailable_while_the_stop_refuses_work() {
+        let workspace = tempfile::TempDir::new().expect("temp data dir");
+        let mut config = base_config(workspace.path());
+        config.plugins.entries = vec![entry(&instance_key(), &["recipient"], Some(1))];
+        let control_plane =
+            ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
+        let store = Arc::clone(&control_plane.store);
+        let coordinator = Arc::new(SharedWakeCoordinator::new());
+        let backend = RuntimeAgentWakeBackend::for_tests(
+            Arc::new(config),
+            None,
+            None,
+            Some(control_plane),
+            Arc::clone(&coordinator),
+        );
+
+        let gate = crate::test_gates::WorkDeniedAfter::new(0);
+        assert_eq!(
+            zeroclaw_api::dispatch_gate::with_scoped_gate(
+                gate.clone(),
+                backend.wake(&scope(), Some("sender"), "recipient", "during the stop"),
+            )
+            .await,
+            Err(AgentWakeError::Unavailable),
+            "a refusing gate refuses the wake itself"
+        );
+        assert_eq!(gate.checks(), 1, "the wake asked the stop once");
+        assert!(
+            tasks_for(store.as_ref(), "recipient").await.is_empty(),
+            "a refused wake registers nothing"
+        );
+
+        assert_eq!(
+            backend
+                .wake(&scope(), Some("sender"), "recipient", "after the resume")
+                .await,
+            Ok(()),
+            "the refused wake spent no token, so the only one is still there"
+        );
+        await_slots_released(&coordinator).await;
+        assert_eq!(tasks_for(store.as_ref(), "recipient").await.len(), 1);
     }
 
     #[tokio::test]

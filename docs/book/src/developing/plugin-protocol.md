@@ -486,7 +486,7 @@ turn for a configured agent alias:
 wake: func(target-agent: string, prompt: string) -> result<_, dispatch-error>;
 ```
 
-Every call passes five host-owned checks before spawning a turn:
+Every call passes six host-owned checks before spawning a turn:
 
 1. **Frame and budget:** only `ToolExecute` frames with remaining host-call
    budget may call `wake`; static metadata exports and exhausted frames return
@@ -499,14 +499,17 @@ Every call passes five host-owned checks before spawning a turn:
    such as peer-agent messages or background delegations) carry a task-local hop
    depth capped at `MAX_PLUGIN_WAKE_DEPTH` (`2`), refusing deeper wake chains
    with `access-denied`.
-4. **Live operator grant:** the runtime reads `plugins.entries.<key>.dispatch_agents`
+4. **Emergency stop:** while the daemon's emergency stop is engaged at
+   `kill-all`, `wake` returns `unavailable` before it spends a rate token,
+   admits the target or registers a task. A tool freeze does not refuse it.
+5. **Live operator grant:** the runtime reads `plugins.entries.<key>.dispatch_agents`
    and `dispatch_rate_per_min` from live config on every call (default empty
    target list and `30` wakes/min; `"*"` allows any enabled agent). Targets
    outside the grant return `access-denied`; disabled or missing agents return
    `unknown-agent`. A grant that names an agent follows that agent when it is
    renamed and is removed when the agent is deleted; a `"*"` grant is left as
    it is.
-5. **Coalescing and rate limit:** wakes for an `(instance, target)` pair already
+6. **Coalescing and rate limit:** wakes for an `(instance, target)` pair already
    running a plugin wake turn coalesce into at most one pending follow-up turn
    (retaining the latest prompt, caller attribution and the caller's live config, so a follow-up queued after a reload reads the new policy). The first pending
    wake reserves one token before returning success; later overwrites share
@@ -545,7 +548,11 @@ turn exists only in memory until its follow-up registers. If the process exits
 first, that prompt is lost and the per-instance rate bucket starts fresh on the
 next boot. Boot recovery marks a registered task abandoned by the previous
 process `Lost`, but it cannot replay its prompt. A plugin that needs delivery
-across restarts must keep its own record and wake again.
+across restarts must keep its own record and wake again. An accepted wake
+whose turn begins while the emergency stop is engaged at `kill-all` (a
+follow-up that was pending when the stop was engaged) makes no model call:
+its task record is settled as failed with the refusal, and it does not run
+again once the stop is lifted.
 
 **Woken turns keep the caller's headless SOP step scope.** A wake issued from
 inside a headless SOP step carries that step's tool scope into the woken turn,
