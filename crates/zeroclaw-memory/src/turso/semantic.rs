@@ -363,6 +363,95 @@ mod tests {
         m
     }
     #[tokio::test]
+    async fn time_bounded_recall_compares_rfc3339_instants() -> Result<()> {
+        use crate::ExportFilter;
+
+        // Same instants as the SQLite regression: two inclusive endpoints,
+        // an interior hit, and two decoys that sort inside the window as text.
+        let rows = [
+            ("a", "2026-09-26T12:00:00+08:00"),
+            ("b", "2026-09-26T04:30:00.123456789+00:00"),
+            ("c", "2026-09-26T01:00:00-04:00"),
+            ("d", "2026-09-26T04:30:00+08:00"),
+            ("e", "2026-09-26T05:00:00.001Z"),
+        ];
+        let since = Some("2026-09-26T04:00:00Z");
+        let until = Some("2026-09-26T05:00:00Z");
+        let room = Some("room");
+        let filter = ExportFilter {
+            since: since.map(str::to_owned),
+            until: until.map(str::to_owned),
+            session_id: room.map(str::to_owned),
+            ..Default::default()
+        };
+        let keys = |hits: Vec<MemoryEntry>| {
+            let mut keys: Vec<_> = hits.into_iter().map(|e| e.key).collect();
+            keys.sort_unstable();
+            keys
+        };
+        for journal in [TursoJournalMode::Wal, TursoJournalMode::Mvcc] {
+            for hybrid in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let m = if hybrid {
+                    db_with_journal(dir.path(), journal)
+                } else {
+                    TursoMemory::new(dir.path(), journal)
+                };
+                let scope = PrincipalScope::new("reader");
+                let owner = m.ensure_agent_uuid("orchard").await?;
+                let conn = m.connection().await?;
+                for (key, timestamp) in rows {
+                    m.store_with_agent(key, "mariner", Core, room, None, None, Some(&owner))
+                        .await?;
+                    m.store_for_principal(&scope, key, "mariner", Core, room)
+                        .await?;
+                    for table in ["shared", "private"] {
+                        conn.execute(
+                            format!("UPDATE {table} SET created_at=? WHERE key=?"),
+                            [timestamp, key],
+                        )
+                        .await?;
+                    }
+                }
+                for q in ["*", "mariner"] {
+                    let hits = m
+                        .recall_for_agents(&[&owner], q, 10, room, since, until)
+                        .await?;
+                    assert_eq!(
+                        keys(hits),
+                        ["a", "b", "c"],
+                        "{journal:?} hybrid={hybrid} {q}"
+                    );
+                    let private = m
+                        .recall_for_principal(&scope, q, 10, room, since, until)
+                        .await?;
+                    assert_eq!(keys(private), ["a", "b", "c"]);
+                    // The same instant in two offsets is a non-empty window, even at LIMIT 1.
+                    let end = Some("2026-09-25T21:00:00-07:00");
+                    let hit = m
+                        .recall_for_agents(&[&owner], q, 1, room, since, end)
+                        .await?;
+                    assert_eq!(keys(hit), ["a"]);
+                }
+                assert_eq!(keys(m.export(&filter).await?), ["a", "b", "c"]);
+                assert_eq!(
+                    keys(m.export_for_principal(&scope, &filter).await?),
+                    ["a", "b", "c"]
+                );
+                assert_eq!(
+                    keys(m.recall("*", 10, None, since, None).await?),
+                    ["a", "b", "c", "e"]
+                );
+                assert_eq!(
+                    keys(m.recall("*", 10, None, None, until).await?),
+                    ["a", "b", "c", "d"]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn retired_keys_reject_writes_without_losing_history() -> Result<()> {
         for journal in [TursoJournalMode::Wal, TursoJournalMode::Mvcc] {
             for hybrid in [false, true] {

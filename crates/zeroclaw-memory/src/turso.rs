@@ -349,16 +349,10 @@ impl TursoMemory {
             "category=?",
             filter.category.as_ref().map(ToString::to_string).as_deref(),
         );
-        predicate(
+        created_at_bounds(
             &mut sql,
             &mut args,
-            "created_at>=?",
             filter.since.as_deref(),
-        );
-        predicate(
-            &mut sql,
-            &mut args,
-            "created_at<=?",
             filter.until.as_deref(),
         );
         if let Some(text) = text.filter(|s| !is_recent_recall_query(s)) {
@@ -394,6 +388,26 @@ fn predicate(sql: &mut String, args: &mut Vec<Value>, fixed: &str, value: Option
     }
 }
 
+// Match SQLite's inclusive time bounds before ranking or LIMIT. A timestamp
+// and its bound can use different offsets. Keep text ordering for legacy values
+// the engine cannot parse, reusing the same bound parameter in both comparisons.
+fn created_at_bounds(
+    sql: &mut String,
+    args: &mut Vec<Value>,
+    since: Option<&str>,
+    until: Option<&str>,
+) {
+    for (op, bound) in [(">=", since), ("<=", until)] {
+        if let Some(value) = bound {
+            args.push(value.into());
+            let idx = args.len();
+            sql.push_str(&format!(
+                " AND COALESCE(julianday(created_at) {op} julianday(?{idx}), created_at {op} ?{idx})"
+            ));
+        }
+    }
+}
+
 struct RecallScope<'a> {
     agents: &'a [&'a str],
     sid: Option<&'a str>,
@@ -415,8 +429,7 @@ impl RecallScope<'_> {
             "session_id=?"
         };
         predicate(sql, args, session, self.sid);
-        predicate(sql, args, "created_at>=?", self.since);
-        predicate(sql, args, "created_at<=?", self.until);
+        created_at_bounds(sql, args, self.since, self.until);
     }
 }
 
@@ -634,11 +647,10 @@ impl Memory for TursoMemory {
             ),
             ("session_id=?", f.session_id.as_deref()),
             ("namespace=?", f.namespace.as_deref()),
-            ("created_at>=?", f.since.as_deref()),
-            ("created_at<=?", f.until.as_deref()),
         ] {
             predicate(&mut sql, &mut args, cond, val);
         }
+        created_at_bounds(&mut sql, &mut args, f.since.as_deref(), f.until.as_deref());
         sql.push_str(" ORDER BY created_at,id");
         self.read(sql, args, None).await
     }
