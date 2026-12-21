@@ -15295,6 +15295,7 @@ fn build_channel_by_id(
                     mm.mention_only.unwrap_or(false),
                 )
                 .with_team_ids(mm.team_ids.clone())
+                .with_attachment_config(config_arc.clone())
                 .with_discover_dms(mm.discover_dms.unwrap_or(true))
                 .with_listen_mode(mm.listen_mode)
                 .with_approval_timeout_secs(mm.approval_timeout_secs)
@@ -17048,6 +17049,7 @@ fn collect_configured_channels_with_authority(
                         mm.mention_only.unwrap_or(false),
                     )
                     .with_team_ids(mm.team_ids.clone())
+                    .with_attachment_config(config_arc.clone())
                     .with_discover_dms(mm.discover_dms.unwrap_or(true))
                     .with_proxy_url(mm.proxy_url.clone())
                     .with_transcription_manager(
@@ -57288,6 +57290,107 @@ This is an example JSON object for profile settings."#;
     }
 
     #[cfg(feature = "channel-mattermost")]
+    #[tokio::test]
+    async fn mattermost_file_only_post_reaches_provider_and_replies_in_thread() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(
+            r#"
+            [channels.mattermost.default]
+            enabled = true
+            url = "http://localhost"
+            bot_token = "test-token"
+            max_file_size_mb = 1
+            [peer_groups.room]
+            channel = "mattermost.default"
+            external_peers = ["peer"]
+            [agents.owner]
+            enabled = true
+            channels = ["mattermost.default"]
+        "#,
+        )
+        .unwrap();
+        config.channels.mattermost.get_mut("default").unwrap().url = server.uri();
+        config.agents.get_mut("owner").unwrap().workspace.path = Some(workspace.path().into());
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+        let channel = collect_configured_channels(&live, "test", &[], None, None, None)
+            .into_iter()
+            .find(|c| c.channel.name() == "mattermost")
+            .unwrap()
+            .channel;
+        for (endpoint, body) in [
+            (
+                "users/me",
+                serde_json::json!({"id":"bot","username":"zerobot"}),
+            ),
+            (
+                "users/me/channels",
+                serde_json::json!([{"id":"room","type":"D"}]),
+            ),
+            (
+                "channels/room/posts",
+                serde_json::json!({"posts":{"post":{
+                    "id":"post", "channel_id":"room", "user_id":"peer", "create_at":i64::MAX,
+                    "message":"", "file_ids":["report"]
+                }}}),
+            ),
+        ] {
+            Mock::given(path(format!("/api/v4/{endpoint}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/api/v4/files/report"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"rows")
+                    .insert_header("Content-Disposition", "attachment; filename=\"report.csv\""),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v4/posts"))
+            .and(body_partial_json(serde_json::json!({
+                "channel_id":"room", "root_id":"post", "message":"response-1"
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":"reply"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let msg = tokio::select! {
+            result = channel.listen(tx) => panic!("listener exited: {result:?}"),
+            msg = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => msg.unwrap().unwrap(),
+        };
+        let target = msg.attachments[0].marker_target().unwrap().to_owned();
+        assert!(target.ends_with("_report.csv"));
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let ctx = peer_prompt_test_context(
+            HashMap::from([("mattermost".into(), channel)]),
+            provider.clone(),
+            Arc::new(config),
+            Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
+            ),
+        );
+        process_channel_message(ctx, msg, CancellationToken::new()).await;
+        assert!(
+            provider
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .any(|(role, text)| role == "user" && text.contains(&target))
+        );
+    }
+
+    #[cfg(feature = "channel-mattermost")]
     #[test]
     fn collect_configured_channels_includes_mattermost_when_configured() {
         let mut config = Config::default();
@@ -57312,6 +57415,7 @@ This is an example JSON object for profile settings."#;
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                ..Default::default()
             },
         );
         // A channel is only collected when an enabled agent references it.
@@ -57363,6 +57467,7 @@ This is an example JSON object for profile settings."#;
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                ..Default::default()
             },
         );
         config.agents.clear();

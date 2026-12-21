@@ -14461,6 +14461,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cap-fs-ext",
  "cap-std",
  "cbc 0.2.1",
  "chrono",
