@@ -166,7 +166,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, or DeepSeek |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, or Context.dev (no key required) |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -184,6 +184,37 @@ where they may be retained and used to train Parallel's models under its
 [Privacy Policy](https://parallel.ai/privacy-policy). Searches return source
 links and excerpts. Anonymous access is rate limited and requires no API key or
 MCP bundle. The built-in tool calls only `web_search`.
+
+### Context.dev provider
+
+To look up public references without provisioning an API key, select
+[Context.dev web search](https://docs.context.dev/api-reference/web-scraping/search)
+in `config.toml` on a build with `tools-external`.
+
+```toml
+[web_search]
+enabled = true
+search_provider = "contextdev"
+max_results = 3
+```
+
+Restart ZeroClaw and ask it to search for the Rust standard library documentation.
+Each `web_search_tool` call sends the first 500 characters of the trimmed query and
+the result limit to Context.dev. Keep private information out of queries.
+The tool returns links, titles and available descriptions without fetching the
+linked pages. [Anonymous access](https://docs.context.dev/keyless) is rate limited
+and supports up to ten web results. A rate limit surfaces as a search error.
+ZeroClaw does not retry the query with a different provider.
+
+This example runs one public search from a source checkout without starting an agent.
+
+```sh
+cargo test -p zeroclaw-tools --features tools-external --lib contextdev_live -- --ignored --nocapture
+```
+
+The output should include `(via Context.dev)` and a numbered list of sources.
+To switch back, restore your previous `search_provider` or remove the setting
+to use DuckDuckGo.
 
 ### Keenable provider
 

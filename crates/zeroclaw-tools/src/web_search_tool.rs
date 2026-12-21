@@ -1,4 +1,5 @@
 mod autom;
+mod contextdev;
 mod parallel;
 mod perplexity;
 mod searchapi;
@@ -256,7 +257,7 @@ impl SerplyConfigParseFailure {
 /// Tavily (requires API key), SearXNG (self-hosted, requires instance URL),
 /// Jina AI (requires API key), Bocha AI (requires API key, Chinese-friendly),
 /// AnySearch (optional API key; anonymous access has a lower quota),
-/// Serply (Google web results, requires API key), Parallel (keyless), Keenable
+/// Serply (Google web results, requires API key), Parallel (keyless), Context.dev (keyless), Keenable
 /// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
 /// (requires API key), SpecStream (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
 /// or Yahoo results, requires API key), Sofya (requires API key), SearchApi
@@ -3144,6 +3145,9 @@ impl WebSearchTool {
             WebSearchProviderRoute::AnySearch => self.search_anysearch(query).await?,
             WebSearchProviderRoute::Serply => self.search_serply(query).await?,
             WebSearchProviderRoute::Parallel => self.search_parallel(parallel::URL, query).await?,
+            WebSearchProviderRoute::ContextDev => {
+                self.search_contextdev(contextdev::URL, query).await?
+            }
             WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
             WebSearchProviderRoute::SpecStream => self.search_specstream(query).await?,
