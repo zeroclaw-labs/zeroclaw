@@ -76,6 +76,7 @@ pub struct ThinkingConfig {
     pub default_level: ThinkingLevel,
     /// Enables provider-native thinking. Budgeted levels retain their token
     /// budgets; supported OpenAI models receive reasoning effort for every level.
+    /// Other OpenAI-style providers get a per-turn effort for non-default levels.
     #[serde(default)]
     pub native_thinking: bool,
     #[serde(default)]
@@ -107,6 +108,22 @@ impl ThinkingConfig {
                 .copied()
                 .unwrap_or(default),
         )
+    }
+
+    /// Per-turn `reasoning_effort` for OpenAI-style providers. Set only with
+    /// `native_thinking` and for a level other than `default_level`, whose
+    /// turns keep `runtime.reasoning_effort` or the provider's default.
+    pub fn reasoning_effort_for(&self, level: ThinkingLevel) -> Option<&'static str> {
+        if !self.native_thinking || level == self.default_level {
+            return None;
+        }
+        Some(match level {
+            ThinkingLevel::Off | ThinkingLevel::Minimal => "minimal",
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::Max => "xhigh",
+        })
     }
 
     pub fn warn_unknown_budget_keys(&self) {
@@ -574,8 +591,27 @@ pub struct EmailConfig {
     pub smtp_host: Option<String>,
     #[serde(default = "default_smtp_port")]
     pub smtp_port: u16,
+    /// Connect to SMTP over implicit TLS (SMTPS, usually port 465). When
+    /// both this and `smtp_starttls` are `false`, SMTP is plain text.
     #[serde(default = "default_true")]
     pub smtp_tls: bool,
+    /// Connect to SMTP in plain text and upgrade with STARTTLS, which must
+    /// succeed before credentials are sent (typically port 587, e.g.
+    /// `smtp.office365.com`). Takes precedence over `smtp_tls`.
+    #[serde(default)]
+    pub smtp_starttls: bool,
+    /// Absolute path to a PEM-encoded CA certificate or bundle to trust in
+    /// addition to the bundled web PKI roots, for IMAP and for SMTP over TLS
+    /// (a mail server signed by a private CA). Shell expansion (e.g. `~`) is
+    /// not performed.
+    ///
+    /// Certificate and hostname verification remain enabled. The path must
+    /// name a regular file no larger than 1 MiB; a missing, unreadable,
+    /// empty, oversized, non-regular, or invalid file fails the connection
+    /// rather than falling back to the default roots. Plain-text SMTP
+    /// (`smtp_tls = false` and `smtp_starttls = false`) does not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_cert_path: Option<String>,
     #[serde(default)]
     pub smtp_username: Option<String>,
     #[secret]
@@ -654,6 +690,8 @@ impl Default for EmailConfig {
             smtp_host: None,
             smtp_port: default_smtp_port(),
             smtp_tls: true,
+            smtp_starttls: false,
+            tls_ca_cert_path: None,
             smtp_username: None,
             smtp_password: None,
             username: String::new(),
@@ -1113,6 +1151,43 @@ mod tests {
     #[test]
     fn thinking_level_default_is_medium() {
         assert_eq!(ThinkingLevel::default(), ThinkingLevel::Medium);
+    }
+
+    #[test]
+    fn reasoning_effort_for_maps_levels_only_with_native_thinking() {
+        let config = ThinkingConfig {
+            default_level: ThinkingLevel::High,
+            native_thinking: true,
+            ..ThinkingConfig::default()
+        };
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Off),
+            Some("minimal")
+        );
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Minimal),
+            Some("minimal")
+        );
+        assert_eq!(config.reasoning_effort_for(ThinkingLevel::Low), Some("low"));
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Medium),
+            Some("medium")
+        );
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::High),
+            None,
+            "the default level keeps the provider's configured effort"
+        );
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Max),
+            Some("xhigh")
+        );
+
+        let prompt_only = ThinkingConfig {
+            native_thinking: false,
+            ..config
+        };
+        assert_eq!(prompt_only.reasoning_effort_for(ThinkingLevel::Max), None);
     }
 
     #[test]
