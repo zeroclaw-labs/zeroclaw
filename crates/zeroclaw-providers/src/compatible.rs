@@ -2151,7 +2151,9 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+    Ok(value
+        .filter(serde_json::Value::is_object)
+        .and_then(|value| serde_json::from_value(value).ok()))
 }
 
 fn normalize_token_count_value(value: serde_json::Value) -> Option<u64> {
@@ -15524,7 +15526,7 @@ mod tests {
 
     #[test]
     fn usage_info_ignores_malformed_completion_tokens_details() {
-        for details in [r#""n/a""#, "[]", "7"] {
+        for details in [r#""n/a""#, "[]", "[123]", "7"] {
             let json = format!(
                 r#"{{
                     "choices": [{{"message": {{"content": "OK"}}}}],
