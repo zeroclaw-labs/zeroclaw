@@ -645,6 +645,27 @@ model = "..."
 api_key = "..."
 ```
 
+**Opper**: slot `opper`. The EU-hosted AI gateway, with models from 50+
+providers behind one OpenAI-compatible endpoint. The endpoint is
+`https://api.opper.ai/v3/compat` with bearer-token auth. Model IDs are bare
+pool names, for example `claude-sonnet-4-6` or `gpt-5.4-mini`, and Opper picks
+the route for each request. A `provider/model` ID such as
+`anthropic/claude-sonnet-4-6` pins one route. Without a key, the model picker
+lists Opper's models from models.dev. Once a key is set, ZeroClaw lists models
+from Opper's live `/models` endpoint. Key from
+[platform.opper.ai](https://platform.opper.ai). Use the canonical `opper` slot
+only. `opper-ai` and `opper_ai` are not runtime aliases.
+
+```toml
+[providers.models.opper.default]
+model = "claude-sonnet-4-6"
+api_key = "..."
+```
+
+To bridge an existing `OPPER_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__opper__default__api_key="$OPPER_API_KEY"`.
+
 **Standard Compute**: slot `standardcompute`. OpenAI-compatible endpoint
 `https://api.stdcmpt.com/v1` with bearer-token auth; monthly plans with a fixed
 compute budget. The model `standardcompute` routes each request to one of the
@@ -706,6 +727,30 @@ Set the key through the typed profile's environment override:
 
 ```sh
 export ZEROCLAW_providers__models__lowrefusal__default__api_key="$LOWREFUSAL_API_KEY"
+```
+
+**Hopscotch** uses the `hopscotch` slot for OpenAI Chat Completions. It is an
+OpenAI-compatible LLM router; model ids are pinned as `provider/model` (for
+example `z-ai/glm-5.3` or `google-aistudio/gemini-4-neon`), and the keyed
+`GET /v1/models` endpoint lists them. Create an
+[API key](https://platform.hopscotchlabs.ai/keys) first. The default API base is
+`https://api.hopscotchlabs.ai/v1`. Hopscotch has no embeddings endpoint, so use
+another provider for embeddings.
+
+```toml
+schema_version = 4
+
+[providers.models.hopscotch.default]
+model = "z-ai/glm-5.3"
+
+[agents.main]
+model_provider = "hopscotch.default"
+```
+
+Set the key through the typed profile's environment override:
+
+```sh
+export ZEROCLAW_providers__models__hopscotch__default__api_key="$HOPSCOTCH_API_KEY"
 ```
 
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM

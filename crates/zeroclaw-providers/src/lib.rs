@@ -9,6 +9,7 @@ pub mod azure_openai;
 pub mod bedrock;
 pub mod catalog;
 pub mod compatible;
+mod conversation_affinity;
 pub mod copilot;
 pub mod decision;
 pub mod dispatch;
@@ -752,7 +753,8 @@ pub struct ModelProviderRuntimeOptions {
     /// `ModelProviderConfig::reasoning_effort_passthrough`.
     pub reasoning_effort_passthrough: bool,
     /// HTTP request timeout in seconds for LLM model_provider API calls.
-    /// `None` uses the model_provider's built-in default (120s for compatible model_providers).
+    /// `None` uses the model_provider's built-in default (120s for compatible
+    /// model_providers, 600s for a non-streamed call to Anthropic's own API).
     pub provider_timeout_secs: Option<u64>,
     /// Extra HTTP headers to include in model_provider API requests.
     pub extra_headers: std::collections::HashMap<String, String>,
@@ -920,7 +922,7 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
         reasoning_enabled: config.runtime.reasoning_enabled,
         reasoning_effort: config.runtime.reasoning_effort.clone(),
         reasoning_effort_passthrough: entry.is_some_and(|e| e.reasoning_effort_passthrough),
-        provider_timeout_secs: Some(entry.and_then(|e| e.timeout_secs).unwrap_or(120)),
+        provider_timeout_secs: entry.and_then(|e| e.timeout_secs),
         extra_headers: entry.map(|e| e.extra_headers.clone()).unwrap_or_default(),
         api_path: None,
         provider_max_tokens: entry.and_then(|e| e.max_tokens),
@@ -2343,10 +2345,12 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("vercel", "Vercel AI Gateway", false),
             ("cloudflare", "Cloudflare AI", false),
             ("atlascloud", "Atlas Cloud", false),
+            ("opper", "Opper", false),
             ("standardcompute", "Standard Compute", false),
             ("cheaperinference", "Cheaper Inference", false),
             ("bf16", "bf16.ai", false),
             ("lowrefusal", "LowRefusal", false),
+            ("hopscotch", "Hopscotch", false),
             ("obscurify", "Obscurify.ai", false),
             ("inference_net", "Inference.net", false),
             ("martllm", "MartLLM", false),
@@ -2629,6 +2633,40 @@ mod tests {
     }
 
     #[test]
+    fn resolve_opper_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("OPPER_API_KEY", Some("  opper-env-key  "));
+        assert!(resolve_model_provider_credential("opper", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("opper", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+        assert!(resolve_model_provider_credential("openrouter", None).is_none());
+    }
+
+    #[test]
+    fn opper_uses_canonical_provider_id_only() {
+        assert_eq!(canonicalize_v2_model_provider_name("opper"), "opper");
+        for alias in ["opper-ai", "opper_ai", "opperai"] {
+            assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+        }
+    }
+
+    #[test]
+    fn opper_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let opper = providers
+            .iter()
+            .find(|provider| provider.name == "opper")
+            .expect("Opper provider should be listed");
+        assert_eq!(opper.display_name, "Opper");
+        assert!(
+            create_model_provider("opper", Some("provider-test-credential")).is_ok(),
+            "Opper should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
     fn standardcompute_provider_is_listed_and_constructible() {
         let providers = list_model_providers();
         let standardcompute = providers
@@ -2676,6 +2714,75 @@ mod tests {
         assert!(
             create_model_provider("bf16", Some("sk-bf16-v1-test")).is_ok(),
             "bf16.ai should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn hopscotch_provider_lists_models_and_chats_with_alias_credentials() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "z-ai/glm-5.3";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "hopscotch" && provider.display_name == "Hopscotch"
+        }));
+        assert_eq!(
+            default_model_provider_url("hopscotch"),
+            Some("https://api.hopscotchlabs.ai/v1")
+        );
+
+        let server = MockServer::start().await;
+        let base_url = format!("{}/v1", server.uri());
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.hopscotch.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.providers.models.hopscotch["default"]
+                .base
+                .model
+                .as_deref(),
+            Some(MODEL)
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let configured = create_model_provider_from_ref_with_model(&config, "hopscotch.default")
+            .expect("Hopscotch should construct from its typed alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured.provider.list_models().await.unwrap(),
+            vec![MODEL.to_owned()]
+        );
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
         );
     }
 
@@ -3750,6 +3857,32 @@ model = "{MODEL}"
         );
     }
 
+    /// An unset `timeout_secs` stays `None`, so each family's builder applies
+    /// its own default instead of a 120-second value filled in here.
+    #[test]
+    fn provider_runtime_options_from_config_leaves_unset_timeout_to_the_family() {
+        use zeroclaw_config::schema::{AnthropicModelProviderConfig, ModelProviderConfig};
+        let mut config = zeroclaw_config::schema::Config::default();
+        for (alias, timeout_secs) in [("unset", None), ("set", Some(45))] {
+            config.providers.models.anthropic.insert(
+                alias.to_string(),
+                AnthropicModelProviderConfig {
+                    base: ModelProviderConfig {
+                        timeout_secs,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+
+        for (alias, expected) in [("unset", None), ("set", Some(45))] {
+            let entry = config.providers.models.find("anthropic", alias);
+            let options = model_provider_runtime_options_from_model_provider_entry(&config, entry);
+            assert_eq!(options.provider_timeout_secs, expected, "alias {alias}");
+        }
+    }
+
     #[test]
     fn provider_runtime_options_from_config_propagates_tls_ca_cert_path() {
         // Regression guard: tls_ca_cert_path on a ModelProviderConfig entry must
@@ -4329,6 +4462,10 @@ model = "{MODEL}"
         assert_eq!(
             default_model_provider_url("crusoe"),
             Some("https://api.inference.crusoecloud.com/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("opper"),
+            Some("https://api.opper.ai/v3/compat")
         );
         assert_eq!(
             default_model_provider_url("cheaperinference"),

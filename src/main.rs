@@ -927,26 +927,19 @@ fn patch_batch_is_delegatable(entries: usize, replayable: bool) -> bool {
 #[cfg(feature = "agent-runtime")]
 fn daemon_commit_api_error(err: &anyhow::Error) -> ConfigApiError {
     use config_publication::CommitFailure;
-    #[cfg(unix)]
     use zeroclaw_api::jsonrpc::error_codes::INVALID_PARAMS;
 
     let message = err.to_string();
     match err.downcast_ref::<CommitFailure>() {
-        #[cfg(unix)]
         Some(CommitFailure::Rejected { code, .. }) if *code == i64::from(INVALID_PARAMS) => {
             ConfigApiError::new(ConfigApiCode::ValidationFailed, message)
         }
-        #[cfg(unix)]
-        Some(CommitFailure::Forbidden { .. }) => {
-            ConfigApiError::new(ConfigApiCode::ValidationFailed, message)
-        }
-        Some(CommitFailure::PolicyWouldNotCompile { .. }) => {
+        Some(CommitFailure::Forbidden { .. } | CommitFailure::PolicyWouldNotCompile { .. }) => {
             ConfigApiError::new(ConfigApiCode::ValidationFailed, message)
         }
         Some(CommitFailure::UncheckableTest { path }) => {
             ConfigApiError::new(ConfigApiCode::OpNotSupported, message).with_path(path)
         }
-        #[cfg(unix)]
         Some(CommitFailure::Unknown { path }) => {
             ConfigApiError::new(ConfigApiCode::InternalError, message).with_path(path)
         }
@@ -1528,6 +1521,7 @@ an explicit IANA timezone.
 
 Examples:
   zeroclaw cron list
+  zeroclaw cron runs --limit 10
   zeroclaw cron add '0 9 * * 1-5' 'Good morning' --agent sentinel --prompt --tz America/New_York
   zeroclaw cron add '*/30 * * * *' 'Check system health' --agent sentinel --prompt
   zeroclaw cron add '*/5 * * * *' 'echo ok' --agent sentinel
@@ -9436,6 +9430,24 @@ fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
                 ))
             })
         });
+        let cmd = cmd.mut_subcommand("migrate", |cmd| {
+            cmd.mut_subcommand("session-ownership", |mut cmd| {
+                for (id, key) in [
+                    ("list", "cli-migrate-session-ownership-list-help"),
+                    ("claim", "cli-migrate-session-ownership-claim-help"),
+                    (
+                        "agent_alias",
+                        "cli-migrate-session-ownership-agent-alias-help",
+                    ),
+                    ("yes", "cli-migrate-session-ownership-yes-help"),
+                ] {
+                    cmd = cmd.mut_arg(id, |arg| {
+                        arg.help(crate::i18n::get_required_cli_string(key))
+                    });
+                }
+                cmd
+            })
+        });
         apply_cmd_translations(cmd, "cli")
     }
     #[cfg(not(feature = "agent-runtime"))]
@@ -10912,10 +10924,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     {
         zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
-            |config, channel, target, thread_id, output| {
+            |config, channel, target, thread_id, unfurl, output| {
                 Box::pin(async move {
                     zeroclaw_channels::orchestrator::deliver_announcement(
-                        &config, &channel, &target, thread_id, &output,
+                        &config, &channel, &target, thread_id, unfurl, &output,
                     )
                     .await
                 })
@@ -21920,64 +21932,61 @@ mod tests {
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn config_patch_reports_a_daemon_verdict_with_the_matching_api_error() {
-        #[cfg(unix)]
-        {
-            use zeroclaw_api::jsonrpc::error_codes::{INTERNAL_ERROR, INVALID_PARAMS};
+        use zeroclaw_api::jsonrpc::error_codes::{INTERNAL_ERROR, INVALID_PARAMS};
 
-            let rejected = |code: i32| -> anyhow::Error {
-                config_publication::CommitFailure::Rejected {
-                    message: "users.bob.permission_profiles is required".into(),
-                    code: i64::from(code),
-                    suggest_patch: false,
-                }
-                .into()
-            };
-            let invalid = daemon_commit_api_error(&rejected(INVALID_PARAMS));
-            assert_eq!(invalid.code, ConfigApiCode::ValidationFailed);
-            assert!(
-                invalid
-                    .message
-                    .contains("users.bob.permission_profiles is required"),
-                "{}",
-                invalid.message
-            );
-            assert_eq!(invalid.path, None);
-            assert_eq!(
-                daemon_commit_api_error(&rejected(INTERNAL_ERROR)).code,
-                ConfigApiCode::InternalError,
-                "a rejection for another reason than the edit's validity is internal"
-            );
-
-            let unknown: anyhow::Error = config_publication::CommitFailure::Unknown {
-                path: "users.bob.uid".into(),
+        let rejected = |code: i32| -> anyhow::Error {
+            config_publication::CommitFailure::Rejected {
+                message: "users.bob.permission_profiles is required".into(),
+                code: i64::from(code),
+                suggest_patch: false,
             }
-            .into();
-            let unknown = daemon_commit_api_error(&unknown);
-            assert_eq!(unknown.code, ConfigApiCode::InternalError);
-            assert_eq!(
-                unknown.path.as_deref(),
-                Some("users.bob.uid"),
-                "an unknown outcome names the property to check"
-            );
+            .into()
+        };
+        let invalid = daemon_commit_api_error(&rejected(INVALID_PARAMS));
+        assert_eq!(invalid.code, ConfigApiCode::ValidationFailed);
+        assert!(
+            invalid
+                .message
+                .contains("users.bob.permission_profiles is required"),
+            "{}",
+            invalid.message
+        );
+        assert_eq!(invalid.path, None);
+        assert_eq!(
+            daemon_commit_api_error(&rejected(INTERNAL_ERROR)).code,
+            ConfigApiCode::InternalError,
+            "a rejection for another reason than the edit's validity is internal"
+        );
 
-            let forbidden: anyhow::Error = config_publication::CommitFailure::Forbidden {
-                message: "Principal is not granted config:update".into(),
-            }
-            .into();
-            let forbidden = daemon_commit_api_error(&forbidden);
-            assert_eq!(
-                forbidden.code,
-                ConfigApiCode::ValidationFailed,
-                "a refusal of the bound principal is a verdict on the edit, not a server fault"
-            );
-            assert!(
-                forbidden
-                    .message
-                    .contains("Principal is not granted config:update"),
-                "{}",
-                forbidden.message
-            );
+        let unknown: anyhow::Error = config_publication::CommitFailure::Unknown {
+            path: "users.bob.uid".into(),
         }
+        .into();
+        let unknown = daemon_commit_api_error(&unknown);
+        assert_eq!(unknown.code, ConfigApiCode::InternalError);
+        assert_eq!(
+            unknown.path.as_deref(),
+            Some("users.bob.uid"),
+            "an unknown outcome names the property to check"
+        );
+
+        let forbidden: anyhow::Error = config_publication::CommitFailure::Forbidden {
+            message: "Principal is not granted config:update".into(),
+        }
+        .into();
+        let forbidden = daemon_commit_api_error(&forbidden);
+        assert_eq!(
+            forbidden.code,
+            ConfigApiCode::ValidationFailed,
+            "a refusal of the bound principal is a verdict on the edit, not a server fault"
+        );
+        assert!(
+            forbidden
+                .message
+                .contains("Principal is not granted config:update"),
+            "{}",
+            forbidden.message
+        );
 
         let uncheckable: anyhow::Error = config_publication::CommitFailure::UncheckableTest {
             path: "users.bob.permission_profiles".into(),

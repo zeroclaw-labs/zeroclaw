@@ -1576,6 +1576,31 @@ mod tests {
             }
         });
 
+        for (encrypt, key_ready) in [(false, true), (true, false)] {
+            let blocked_dir = tempfile::tempdir().unwrap();
+            let mut blocked = paired_config();
+            blocked.config_path = blocked_dir.path().join("config.toml");
+            blocked.data_dir = blocked_dir.path().join("data");
+            blocked.secrets.encrypt = encrypt;
+            if key_ready {
+                zeroclaw_config::secrets::SecretStore::new(blocked_dir.path(), true)
+                    .encrypt("initialize-fixture-key")
+                    .unwrap();
+            }
+            let blocked_router = router_for(blocked);
+            let (status, body) = send(
+                &blocked_router,
+                "POST",
+                url,
+                OPERATOR.0,
+                OPERATOR.1,
+                Some(create.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+            assert!(!blocked_dir.path().join("config.toml").exists());
+        }
+
         assert_eq!(
             send(&router, "GET", url, SCOPED.0, SCOPED.1, None).await.0,
             StatusCode::FORBIDDEN
@@ -2092,15 +2117,44 @@ type = "string"
         let endpoint = "/api/config/http-credentials";
         let (_, catalog) = send(&router, "GET", endpoint, OPERATOR.0, OPERATOR.1, None).await;
         let revision = catalog["credentials"][0]["revision"].clone();
-        let rotated = store
-            .encrypt(&credential("new-synthetic-value").to_string())
-            .unwrap();
+        // Pause an in-flight grant after its initial disk snapshot, then
+        // rotate and revoke the credential before the actual save reads disk.
+        let gate = crate::api_config::test_pre_save_pause_gate::arm(config_path.clone());
+        let router_for_save = router.clone();
+        let mutation = serde_json::json!({"name":"rotated", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":true}});
+        let save = zeroclaw_spawn::spawn!(async move {
+            send(
+                &router_for_save,
+                "POST",
+                endpoint,
+                OPERATOR.0,
+                OPERATOR.1,
+                Some(mutation),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait_paused())
+            .await
+            .expect("request must reach the pre-save pause");
+
+        let mut rotated_record = credential("new-synthetic-value");
+        rotated_record["http_use_allowed"] = serde_json::json!(false);
+        let rotated = store.encrypt(&rotated_record.to_string()).unwrap();
         let mut disk: toml::Value =
             toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         disk["http_request"]["scoped_credentials"]["rotated"] =
             toml::Value::String(rotated.clone());
         let external = toml::to_string(&disk).unwrap();
         std::fs::write(&config_path, &external).unwrap();
+        gate.release();
+        let (status, body) = save.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "config_changed_externally");
+        assert!(!body.to_string().contains("synthetic-value"));
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), external);
+        let (_, catalog_after) = send(&router, "GET", endpoint, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(catalog_after["credentials"][0]["revision"], revision);
+
         for mutation in [
             serde_json::json!({"name":"rotated", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":false}}),
             serde_json::json!({"name":"rotated", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":true}}),
@@ -2128,7 +2182,7 @@ type = "string"
             store
                 .decrypt(&actual.http_request.scoped_credentials["rotated"])
                 .unwrap(),
-            credential("new-synthetic-value").to_string()
+            rotated_record.to_string()
         );
     }
 
@@ -2171,6 +2225,43 @@ type = "string"
         for (actual, allowed) in expected {
             assert_eq!(actual, serde_json::json!(allowed));
         }
+
+        // A different authentication kind must clear the grant even if the
+        // canonical origin remains the same.
+        let (_, catalog) = send(&router, "GET", path, OPERATOR.0, OPERATOR.1, None).await;
+        let grant = serde_json::json!({
+            "operation":"replace", "name":"example",
+            "permissions":{"expected_revision":catalog["credentials"][0]["revision"], "http_use_allowed":true}
+        });
+        assert_eq!(
+            send(&router, "POST", path, OPERATOR.0, OPERATOR.1, Some(grant))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let replace_kind = serde_json::json!({
+            "operation":"replace", "name":"example", "credential":{
+                "origin":"https://two.example", "http_use_allowed":true,
+                "auth":{"kind":"user_password", "username":"fixture-user", "password":"fixture-password"}
+            }
+        });
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                path,
+                OPERATOR.0,
+                OPERATOR.1,
+                Some(replace_kind)
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, catalog) = send(&router, "GET", path, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(catalog["credentials"][0]["kind"], "user_password");
+        assert_eq!(catalog["credentials"][0]["http_use_allowed"], false);
     }
 
     #[tokio::test]

@@ -144,18 +144,18 @@ interface RawResult {
 const inFlightGets = new Map<string, Promise<RawResult>>();
 
 /**
- * Drop any in-flight coalesced GET for `path` and its query variants so the
- * next caller performs a fresh request. Callers already awaiting the shared
- * request still receive its payload; a read started after a mutation cannot
+ * Drop any in-flight coalesced GET for `path` so the next caller performs a
+ * fresh request. Callers already awaiting the shared request still receive
+ * its payload; the point is that a read started after a mutation can never
  * attach to a request that began before it and report pre-mutation state as
  * the newest result. Mutating endpoints call this for the listings they
  * affect.
  */
-function invalidateInFlightGet(path: string): void {
+function invalidateInFlightGet(path: string, includeQueries = false): void {
   const url = `${apiOrigin}${basePath}${path}`;
   for (const key of [...inFlightGets.keys()]) {
     const requestUrl = key.slice(key.indexOf(" ") + 1);
-    if (requestUrl === url || requestUrl.startsWith(`${url}?`)) {
+    if (requestUrl === url || (includeQueries && requestUrl.startsWith(`${url}?`))) {
       inFlightGets.delete(key);
     }
   }
@@ -691,7 +691,8 @@ export async function patchConfig(
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
   });
-  invalidateInFlightGet("/api/config/list");
+  // A post-save property list must not join a GET that started before commit.
+  if (result.saved) invalidateInFlightGet("/api/config/list", true);
   // Config structure changed: notify listeners (e.g. the ⌘K search index)
   // so they can invalidate caches. Decoupled via a browser event to avoid a
   // circular import (configSearch.ts imports from this module).

@@ -108,3 +108,5 @@ pub mod xmpp;
 
 #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
 mod xmpp_omemo;
+#[cfg(feature = "channel-zulip")]
+pub mod zulip;
