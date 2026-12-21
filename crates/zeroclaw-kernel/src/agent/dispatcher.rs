@@ -5,6 +5,8 @@ use zeroclaw_api::media::RenderedMarker;
 use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
 use zeroclaw_providers::{ChatMessage, ChatResponse, ConversationMessage, ToolResultMessage};
 
+use super::prompt::{SESSION_PROMPT_HISTORY_RESULT_KEY, SESSION_PROMPT_TEXT_RESULT_MARKER};
+
 #[derive(Debug, Clone)]
 pub struct ParsedToolCall {
     pub name: String,
@@ -40,14 +42,12 @@ impl XmlToolDispatcher {
         let mut calls = Vec::new();
         let mut remaining = cleaned.as_str();
 
-        while let Some(start) = remaining.find("<tool_call>") {
-            let before = &remaining[..start];
+        while let Some((before, after_open)) = remaining.split_once("<tool_call>") {
             if !before.trim().is_empty() {
                 text_parts.push(before.trim().to_string());
             }
 
-            if let Some(end) = remaining[start..].find("</tool_call>") {
-                let inner = &remaining[start + 11..start + end];
+            if let Some((inner, after_close)) = after_open.split_once("</tool_call>") {
                 match serde_json::from_str::<Value>(inner.trim()) {
                     Ok(parsed) => {
                         let name = parsed
@@ -56,7 +56,7 @@ impl XmlToolDispatcher {
                             .unwrap_or("")
                             .to_string();
                         if name.is_empty() {
-                            remaining = &remaining[start + end + 12..];
+                            remaining = after_close;
                             continue;
                         }
                         let arguments = parsed
@@ -83,7 +83,7 @@ impl XmlToolDispatcher {
                         );
                     }
                 }
-                remaining = &remaining[start + end + 12..];
+                remaining = after_close;
             } else {
                 break;
             }
@@ -119,6 +119,12 @@ impl ToolDispatcher for XmlToolDispatcher {
                 "<tool_result name=\"{}\" status=\"{}\">\n{}\n</tool_result>",
                 result.name, status, result.output
             );
+        }
+        if results
+            .iter()
+            .any(|result| zeroclaw_api::SESSION_PROMPT_TOOL_NAMES.contains(&result.name.as_str()))
+        {
+            content.insert_str(0, SESSION_PROMPT_TEXT_RESULT_MARKER);
         }
         ConversationMessage::Chat(ChatMessage::user(render_prompt_tool_carrier(
             &content,
@@ -165,6 +171,12 @@ impl ToolDispatcher for XmlToolDispatcher {
                             result.tool_call_id, result.content
                         );
                     }
+                    if results
+                        .iter()
+                        .any(|result| result.session_prompt_tool_result)
+                    {
+                        content.insert_str(0, SESSION_PROMPT_TEXT_RESULT_MARKER);
+                    }
                     vec![ChatMessage::user(render_prompt_tool_carrier(
                         &content,
                         &attachments,
@@ -203,6 +215,8 @@ impl ToolDispatcher for NativeToolDispatcher {
         let messages = results
             .iter()
             .map(|result| ToolResultMessage {
+                session_prompt_tool_result: zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
+                    .contains(&result.name.as_str()),
                 tool_call_id: result
                     .tool_call_id
                     .clone()
@@ -250,14 +264,15 @@ impl ToolDispatcher for NativeToolDispatcher {
                         // always present) with no inferred attachments: a
                         // bare image path in stored tool text stays text.
                         let attachments: Vec<RenderedMarker> = Vec::new();
-                        ChatMessage::tool(
-                            serde_json::json!({
-                                "tool_call_id": result.tool_call_id,
-                                "content": result.content,
-                                "attachments": render_native_attachments(&attachments),
-                            })
-                            .to_string(),
-                        )
+                        let mut envelope = serde_json::json!({
+                            "tool_call_id": result.tool_call_id,
+                            "content": result.content,
+                            "attachments": render_native_attachments(&attachments),
+                        });
+                        if result.session_prompt_tool_result {
+                            envelope[SESSION_PROMPT_HISTORY_RESULT_KEY] = Value::Bool(true);
+                        }
+                        ChatMessage::tool(envelope.to_string())
                     })
                     .collect(),
             })
@@ -607,6 +622,7 @@ mod tests {
         let native = NativeToolDispatcher;
 
         let history = vec![ConversationMessage::ToolResults(vec![ToolResultMessage {
+            session_prompt_tool_result: false,
             tool_call_id: "tc1".into(),
             content: format!("Saved image to {path}"),
             tool_name: String::new(),

@@ -90,6 +90,8 @@ pub struct ApprovalManager {
     auto_approve: HashSet<String>,
     /// Tools that always need approval, ignoring session allowlist.
     always_ask: HashSet<String>,
+    /// `always_ask` entries inherited from bounded delegation callers.
+    caller_always_ask: HashSet<String>,
     /// Autonomy level from config.
     autonomy_level: AutonomyLevel,
     /// When `true`, tools that would require interactive approval are
@@ -105,6 +107,12 @@ pub struct ApprovalManager {
     session_allowlist: Mutex<HashSet<String>>,
     /// Audit trail of approval decisions.
     audit_log: Mutex<Vec<ApprovalLogEntry>>,
+    /// Per-value character limit for approval prompts, from the risk profile.
+    preview_chars: usize,
+}
+
+fn lists_tool(entries: &HashSet<String>, tool_name: &str) -> bool {
+    entries.contains("*") || entries.contains(tool_name)
 }
 
 fn normalized_always_ask(entries: &[String]) -> HashSet<String> {
@@ -122,12 +130,14 @@ impl ApprovalManager {
         Self {
             auto_approve: risk_profile.auto_approve.iter().cloned().collect(),
             always_ask: normalized_always_ask(&risk_profile.always_ask),
+            caller_always_ask: HashSet::new(),
             autonomy_level: risk_profile.level,
             non_interactive: false,
             non_interactive_shell_requires_approval: false,
             propagate_runtime_command_approval: true,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: risk_profile.approval_preview_chars,
         }
     }
 
@@ -135,12 +145,14 @@ impl ApprovalManager {
         Self {
             auto_approve: risk_profile.auto_approve.iter().cloned().collect(),
             always_ask: normalized_always_ask(&risk_profile.always_ask),
+            caller_always_ask: HashSet::new(),
             autonomy_level: risk_profile.level,
             non_interactive: true,
             non_interactive_shell_requires_approval: false,
             propagate_runtime_command_approval: true,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: risk_profile.approval_preview_chars,
         }
     }
 
@@ -148,8 +160,12 @@ impl ApprovalManager {
     ///
     /// The target profile decides whether the child may invoke a tool, but it
     /// cannot grant command-specific approval to caller-owned command tools.
-    pub fn for_bounded_non_interactive(risk_profile: &RiskProfileConfig) -> Self {
+    pub fn for_bounded_non_interactive(
+        risk_profile: &RiskProfileConfig,
+        caller_always_ask: &[String],
+    ) -> Self {
         Self {
+            caller_always_ask: normalized_always_ask(caller_always_ask),
             propagate_runtime_command_approval: false,
             ..Self::for_non_interactive(risk_profile)
         }
@@ -159,12 +175,14 @@ impl ApprovalManager {
         Self {
             auto_approve: risk_profile.auto_approve.iter().cloned().collect(),
             always_ask: normalized_always_ask(&risk_profile.always_ask),
+            caller_always_ask: HashSet::new(),
             autonomy_level: risk_profile.level,
             non_interactive: true,
             non_interactive_shell_requires_approval: true,
             propagate_runtime_command_approval: true,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: risk_profile.approval_preview_chars,
         }
     }
 
@@ -182,12 +200,14 @@ impl ApprovalManager {
         Self {
             auto_approve: risk_profile.auto_approve.iter().cloned().collect(),
             always_ask: normalized_always_ask(&risk_profile.always_ask),
+            caller_always_ask: self.caller_always_ask.clone(),
             autonomy_level: risk_profile.level,
             non_interactive: self.non_interactive,
             non_interactive_shell_requires_approval: self.non_interactive_shell_requires_approval,
             propagate_runtime_command_approval: self.propagate_runtime_command_approval,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: risk_profile.approval_preview_chars,
         }
     }
 
@@ -199,12 +219,14 @@ impl ApprovalManager {
         Self {
             auto_approve: self.auto_approve.clone(),
             always_ask: self.always_ask.clone(),
+            caller_always_ask: self.caller_always_ask.clone(),
             autonomy_level: self.autonomy_level,
             non_interactive: self.non_interactive,
             non_interactive_shell_requires_approval: self.non_interactive_shell_requires_approval,
             propagate_runtime_command_approval: self.propagate_runtime_command_approval,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: self.preview_chars,
         }
     }
 
@@ -218,6 +240,16 @@ impl ApprovalManager {
         self.propagate_runtime_command_approval
     }
 
+    /// Whether `tool_name` proceeds without a prompt only because the profile
+    /// lists it in `auto_approve`. That lets the tool itself run, but nobody
+    /// approved the command it carries, so callers must not forward it as a
+    /// runtime command approval.
+    pub fn is_auto_approved_by_policy(&self, tool_name: &str) -> bool {
+        self.autonomy_level != AutonomyLevel::Full
+            && self.approval_requirement(tool_name) == ApprovalRequirement::Approved
+            && (self.auto_approve.contains("*") || self.auto_approve.contains(tool_name))
+    }
+
     /// The autonomy level this manager enforces. Prompt rendering reads the
     /// same policy the execution gate consults so the two cannot diverge.
     pub fn autonomy_level(&self) -> AutonomyLevel {
@@ -229,9 +261,17 @@ impl ApprovalManager {
     /// The manager stores these as a set because enforcement is order-blind;
     /// prompts need a stable ordering instead.
     pub fn always_ask_tools(&self) -> Vec<String> {
-        let mut tools: Vec<String> = self.always_ask.iter().cloned().collect();
+        let mut tools: Vec<String> = self
+            .always_ask
+            .union(&self.caller_always_ask)
+            .cloned()
+            .collect();
         tools.sort();
         tools
+    }
+
+    fn always_asks(&self, tool_name: &str) -> bool {
+        lists_tool(&self.always_ask, tool_name) || lists_tool(&self.caller_always_ask, tool_name)
     }
 
     /// Check whether a tool call requires interactive approval.
@@ -241,6 +281,11 @@ impl ApprovalManager {
     }
 
     pub fn approval_requirement(&self, tool_name: &str) -> ApprovalRequirement {
+        // ReadOnly still runs read tools, so a caller limit must apply first.
+        if lists_tool(&self.caller_always_ask, tool_name) {
+            return ApprovalRequirement::Prompt;
+        }
+
         // ReadOnly blocks everything — handled elsewhere; no prompt needed.
         if self.autonomy_level == AutonomyLevel::ReadOnly {
             return ApprovalRequirement::NotRequired;
@@ -248,7 +293,7 @@ impl ApprovalManager {
 
         // always_ask overrides everything, including Full autonomy — an operator
         // who explicitly lists a tool here wants a prompt regardless of level.
-        if self.always_ask.contains("*") || self.always_ask.contains(tool_name) {
+        if self.always_asks(tool_name) {
             return ApprovalRequirement::Prompt;
         }
 
@@ -288,8 +333,7 @@ impl ApprovalManager {
         self.non_interactive
             && self.non_interactive_shell_requires_approval
             && tool_name == "shell"
-            && !self.always_ask.contains("*")
-            && !self.always_ask.contains(tool_name)
+            && !self.always_asks(tool_name)
             && self.approval_requirement(tool_name) == ApprovalRequirement::Prompt
     }
 
@@ -336,6 +380,29 @@ impl ApprovalManager {
     /// auto-deny in the tool-call loop before reaching this point.
     pub fn prompt_cli(&self, request: &ApprovalRequest) -> io::Result<ApprovalResponse> {
         prompt_cli_interactive(request)
+    }
+
+    /// Summarize tool arguments for a channel approval prompt, truncating each
+    /// value at the risk profile's `approval_preview_chars`.
+    pub fn preview_args(&self, args: &serde_json::Value) -> String {
+        summarize_args_with_limit(args, self.preview_chars)
+    }
+
+    /// Ask for a single-use confirmation without offering or recording an
+    /// "always" decision. Used for operations whose exact payload must be
+    /// confirmed every time, independent of the ordinary tool allowlist.
+    pub fn prompt_cli_once(&self, title: &str, details: &str) -> bool {
+        eprintln!();
+        eprintln!("🔐 {title}");
+        eprintln!("{details}");
+        eprint!(
+            "{}",
+            zeroclaw_i18n::get_required_cli_string("cli-approval-prompt-yesno")
+        );
+        let _ = io::stderr().flush();
+        read_cli_approval_line()
+            .map(|line| matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+            .unwrap_or(false)
     }
 }
 
@@ -418,6 +485,15 @@ fn read_approval_line_from<R: BufRead>(mut reader: R) -> io::Result<String> {
 }
 
 pub fn summarize_args(args: &serde_json::Value) -> String {
+    let limit = if args.is_object() {
+        zeroclaw_config::schema::DEFAULT_APPROVAL_PREVIEW_CHARS
+    } else {
+        120
+    };
+    summarize_args_with_limit(args, limit)
+}
+
+fn summarize_args_with_limit(args: &serde_json::Value, max_chars: usize) -> String {
     match args {
         serde_json::Value::Object(map) => {
             let mut parts: Vec<String> = Vec::with_capacity(map.len());
@@ -429,10 +505,10 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
                     "[redacted]".to_string()
                 } else {
                     match v {
-                        serde_json::Value::String(s) => truncate_for_summary(s, 80),
+                        serde_json::Value::String(s) => truncate_for_summary(s, max_chars),
                         other => {
                             let s = other.to_string();
-                            truncate_for_summary(&s, 80)
+                            truncate_for_summary(&s, max_chars)
                         }
                     }
                 };
@@ -447,10 +523,10 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
                     "[redacted]".to_string()
                 } else {
                     match v {
-                        serde_json::Value::String(s) => truncate_for_summary(s, 80),
+                        serde_json::Value::String(s) => truncate_for_summary(s, max_chars),
                         other => {
                             let s = other.to_string();
-                            truncate_for_summary(&s, 80)
+                            truncate_for_summary(&s, max_chars)
                         }
                     }
                 };
@@ -460,7 +536,7 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
         }
         other => {
             let s = other.to_string();
-            truncate_for_summary(&s, 120)
+            truncate_for_summary(&s, max_chars)
         }
     }
 }
@@ -766,7 +842,7 @@ mod tests {
         assert!(fresh.audit_log().is_empty());
         assert!(fresh.propagates_runtime_command_approval());
 
-        let bounded = ApprovalManager::for_bounded_non_interactive(&supervised_config());
+        let bounded = ApprovalManager::for_bounded_non_interactive(&supervised_config(), &[]);
         assert!(!bounded.for_new_turn().propagates_runtime_command_approval());
     }
 
@@ -821,7 +897,7 @@ mod tests {
 
         let log = mgr.audit_log();
         assert_eq!(log.len(), 1);
-        assert!(!log[0].timestamp.is_empty());
+        assert_ne!(log[0].timestamp, "");
         assert_eq!(log[0].channel, "telegram");
     }
 
@@ -871,6 +947,62 @@ mod tests {
         let args = serde_json::json!("just a string");
         let summary = summarize_args(&args);
         assert!(summary.contains("just a string"));
+    }
+
+    #[test]
+    fn short_preview_limit_applies_to_non_object_arguments() {
+        let profile = RiskProfileConfig {
+            approval_preview_chars: 4,
+            ..RiskProfileConfig::default()
+        };
+        let mgr = ApprovalManager::for_non_interactive(&profile);
+        let args = serde_json::json!([12345]);
+        assert_eq!(mgr.preview_args(&args), "[123…");
+        assert_eq!(summarize_args(&args), "[12345]");
+    }
+
+    #[test]
+    fn manager_preview_follows_the_risk_profile_preview_length() {
+        let args = serde_json::json!({ "content": "x".repeat(300) });
+
+        let default_mgr = ApprovalManager::for_non_interactive(&RiskProfileConfig::default());
+        assert_eq!(
+            default_mgr.preview_args(&args),
+            format!("content: {}…", "x".repeat(80))
+        );
+
+        let widened = RiskProfileConfig {
+            approval_preview_chars: 200,
+            ..RiskProfileConfig::default()
+        };
+        let mgr = ApprovalManager::for_non_interactive(&widened);
+        assert_eq!(
+            mgr.preview_args(&args),
+            format!("content: {}…", "x".repeat(200))
+        );
+        assert_eq!(
+            mgr.for_new_turn().preview_args(&args),
+            mgr.preview_args(&args),
+            "a new turn keeps the profile's preview length"
+        );
+        assert_eq!(
+            default_mgr
+                .derive_for_risk_profile(&widened)
+                .preview_args(&args),
+            mgr.preview_args(&args),
+            "a derived manager takes the preview length from the new profile"
+        );
+    }
+
+    #[test]
+    fn audit_log_keeps_the_default_summary_length() {
+        let mgr = ApprovalManager::for_non_interactive(&RiskProfileConfig {
+            approval_preview_chars: 200,
+            ..RiskProfileConfig::default()
+        });
+        let args = serde_json::json!({ "content": "x".repeat(300) });
+        mgr.record_decision("file_write", &args, &ApprovalResponse::No, "telegram");
+        assert_eq!(mgr.audit_log()[0].arguments_summary, summarize_args(&args));
     }
 
     // ── non-interactive (channel) mode ────────────────────────
@@ -1033,6 +1165,107 @@ mod tests {
             ApprovalRequirement::Prompt
         );
         assert_eq!(derived.always_ask_tools(), vec!["shell"]);
+    }
+
+    #[test]
+    fn bounded_caller_always_ask_overrides_target_approval() {
+        let full = RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            ..RiskProfileConfig::default()
+        };
+        let auto = RiskProfileConfig {
+            auto_approve: vec!["file_write".into(), "file_read".into()],
+            ..RiskProfileConfig::default()
+        };
+        for (case, target) in [("full", &full), ("auto_approve", &auto)] {
+            let mgr =
+                ApprovalManager::for_bounded_non_interactive(target, &[" file_write ".into()]);
+            assert_eq!(
+                mgr.approval_requirement("file_write"),
+                ApprovalRequirement::Prompt,
+                "{case}: a caller always_ask entry must not be approved by the target"
+            );
+            assert_eq!(
+                mgr.approval_requirement("file_read"),
+                ApprovalRequirement::Approved,
+                "{case}: tools the caller did not list keep the target decision"
+            );
+        }
+        let read_only = RiskProfileConfig {
+            level: AutonomyLevel::ReadOnly,
+            ..RiskProfileConfig::default()
+        };
+        let mgr = ApprovalManager::for_bounded_non_interactive(&read_only, &["file_read".into()]);
+        assert_eq!(
+            mgr.approval_requirement("file_read"),
+            ApprovalRequirement::Prompt,
+            "read_only: read tools still run, so the caller entry must apply"
+        );
+        assert_eq!(
+            mgr.approval_requirement("memory_recall"),
+            ApprovalRequirement::NotRequired
+        );
+    }
+
+    #[test]
+    fn bounded_caller_always_ask_wildcard_covers_every_tool() {
+        let full = RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            ..RiskProfileConfig::default()
+        };
+        let mgr = ApprovalManager::for_bounded_non_interactive(&full, &["*".into()]);
+        assert!(mgr.needs_approval("file_read"));
+        assert!(mgr.needs_approval("shell"));
+    }
+
+    #[test]
+    fn bounded_caller_always_ask_overrides_non_interactive_shell_pass_through() {
+        let supervised = RiskProfileConfig::default();
+        let plain = ApprovalManager::for_bounded_non_interactive(&supervised, &[]);
+        assert_eq!(
+            plain.approval_requirement("shell"),
+            ApprovalRequirement::NotRequired
+        );
+        let listed = ApprovalManager::for_bounded_non_interactive(&supervised, &["shell".into()]);
+        assert_eq!(
+            listed.approval_requirement("shell"),
+            ApprovalRequirement::Prompt
+        );
+    }
+
+    #[test]
+    fn bounded_caller_always_ask_survives_derive_and_new_turn() {
+        let full = RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            ..RiskProfileConfig::default()
+        };
+        let bounded = ApprovalManager::for_bounded_non_interactive(&full, &["file_write".into()]);
+        let derived = bounded.derive_for_risk_profile(&RiskProfileConfig {
+            auto_approve: vec!["*".into()],
+            ..RiskProfileConfig::default()
+        });
+        for (case, mgr) in [("derived", &derived), ("new_turn", &bounded.for_new_turn())] {
+            assert!(mgr.needs_approval("file_write"), "{case}");
+            assert_eq!(mgr.always_ask_tools(), vec!["file_write"], "{case}");
+        }
+    }
+
+    #[test]
+    fn caller_always_ask_is_empty_outside_bounded_children() {
+        let full = RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            ..RiskProfileConfig::default()
+        };
+        assert!(
+            ApprovalManager::for_non_interactive(&full)
+                .always_ask_tools()
+                .is_empty()
+        );
+        assert!(
+            ApprovalManager::from_risk_profile(&full)
+                .always_ask_tools()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1227,11 +1460,37 @@ mod tests {
             arguments_summary: "command: ls -la".into(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
         let json = serde_json::to_string(&req).unwrap();
         let parsed: ChannelApprovalRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.tool_name, "shell");
         assert_eq!(parsed.arguments_summary, "command: ls -la");
+        assert!(!parsed.strict_session_prompt_approval);
+    }
+
+    #[test]
+    fn strict_session_prompt_approval_marker_is_explicit() {
+        use zeroclaw_api::channel::ChannelApprovalRequest;
+
+        let strict = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "id=task".into(),
+            // The marker, not this unrelated field's shape, owns the policy.
+            raw_arguments: Some(serde_json::json!({"id": "task"})),
+            position: None,
+            strict_session_prompt_approval: true,
+        };
+        let ordinary = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "id=task".into(),
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: false,
+        };
+
+        assert!(zeroclaw_api::is_strict_session_prompt_approval(&strict));
+        assert!(!zeroclaw_api::is_strict_session_prompt_approval(&ordinary));
     }
 
     #[test]

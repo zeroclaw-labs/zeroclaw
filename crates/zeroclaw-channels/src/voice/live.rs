@@ -119,3 +119,25 @@ fn decode(event: Value) -> Result<LiveVoiceEvent> {
         _ => anyhow::bail!("live_voice_recognition_failed"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn full_audio_queue_reports_backpressure_after_one_second() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let audio = LiveVoiceAudio(tx);
+        audio.send_pcm(vec![1, 0]).await.unwrap();
+
+        let start = tokio::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(2), audio.send_pcm(vec![2, 0]))
+            .await
+            .expect("a stalled receiver must not block the adapter indefinitely")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "live_voice_audio_backpressure");
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert_eq!(rx.try_recv().unwrap(), vec![1, 0]);
+        assert!(rx.try_recv().is_err());
+    }
+}
