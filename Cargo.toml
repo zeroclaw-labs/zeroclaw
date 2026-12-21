@@ -89,6 +89,7 @@ zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.9.1" }
 zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.1" }
 zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.1", default-features = false }
 zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
+zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
 zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
@@ -395,7 +396,7 @@ channels-full = [
     "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
     "channel-line",
     "channel-slack", "channel-signal",
-    "channel-mattermost", "channel-xmpp", "channel-imessage",
+    "channel-mattermost", "channel-xmpp", "channel-zulip", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
     "channel-linq", "channel-nextcloud",
@@ -463,6 +464,7 @@ channel-slack = ["zeroclaw-channels/channel-slack"]
 channel-signal = ["zeroclaw-channels/channel-signal"]
 channel-mattermost = ["zeroclaw-channels/channel-mattermost"]
 channel-xmpp = ["zeroclaw-channels/channel-xmpp"]
+channel-zulip = ["zeroclaw-channels/channel-zulip"]
 channel-imessage = ["zeroclaw-channels/channel-imessage"]
 channel-dingtalk = ["zeroclaw-channels/channel-dingtalk"]
 channel-qq = ["zeroclaw-channels/channel-qq"]

@@ -36,6 +36,7 @@ tool-cron-runs = 列出某个 cron 任务的近期运行历史
 tool-cron-update = 修补现有的 cron 任务（schedule、command、prompt、enabled、delivery、model 等）
 tool-data-management = 共享数据目录保留预览和存储统计
 tool-delegate = 将子任务委托给专门的 agent。适用场景：某项任务受益于不同的模型（例如快速摘要、深度推理、代码生成）。默认情况下子 agent 运行单个提示词；当目标的运行时配置文件为 agentic 时，它可以通过经过筛选的工具调用循环进行迭代。
+tool-escalate-to-human = 向当前频道发送结构化消息，请求人工处理。紧急程度为高或严重时，还会通知 `[escalation] alert_channels` 中的频道。当前频道无法投递时，这些频道可作为备用渠道。当前频道不会重复收到同一警报。请求发送警报且不等待回复时，`alerted_to` 会列出接受警报的频道。列表为空表示只有当前频道收到了消息。启用 `wait_for_response` 可等待人工回复，成功时只返回回复内容。如果只有备用频道接受了消息，结果将列出这些频道，本轮无法收到回复。在这种情况下，请勿重复发送。
 tool-file-edit = 通过将精确匹配的字符串替换为新内容来编辑文件
 tool-file-download = 从配置的远程端点下载文件并将其写入代理的工作区。提供要获取的文档标识符和工作区相对目标路径；端点 URL 由主机配置固定，永远不受模型控制。字节直接流式写入磁盘，不会加载到模型上下文中。返回 HTTP 状态、写入的字节数和目标路径。
 tool-file-download-param-document-id = 要从配置的端点获取的文档标识符。
