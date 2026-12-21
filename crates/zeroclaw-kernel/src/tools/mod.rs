@@ -28,6 +28,7 @@ pub mod shell_env;
 pub use zeroclaw_infra::shell_output;
 pub mod spawn_subagent;
 mod subprocess_memory;
+mod task_ssh_sandbox;
 pub mod todo_write;
 pub(crate) mod undeclared_arguments;
 pub use zeroclaw_tools::verifiable_intent_tool as verifiable_intent;
@@ -1742,6 +1743,7 @@ fn runtime_shell_assembly(
         Some(&security.workspace_dir),
         &sandbox_extra_roots,
     );
+    let sandbox: Arc<dyn Sandbox> = Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox));
     let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
     RuntimeShellAssembly {
         shell_tool,
@@ -2635,11 +2637,10 @@ fn all_tools_with_runtime_on_thread(
         // that created the task. Daemon restart (process exit) naturally
         // clears it (orphaned routes are stale after a restart).
         let a2a_route_cache = zeroclaw_tools::a2a_client::shared_a2a_route_cache();
-        match A2aHttpClient::new(
+        match zeroclaw_tools::a2a_client::build_a2a_client(
             live,
             root_config.a2a.client.request_timeout_secs,
             a2a_zeroclaw_dir,
-            root_config.secrets.encrypt,
             a2a_route_cache,
         ) {
             Ok(client) => {

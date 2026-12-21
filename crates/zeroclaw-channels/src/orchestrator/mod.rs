@@ -255,10 +255,6 @@ const MAX_CONVERSATION_SENDERS: usize = 1000;
 /// direct webhook ingress so durable transcripts trim identically across the
 /// orchestrated and gateway-direct paths.
 pub const MAX_CHANNEL_HISTORY: usize = 50;
-/// Minimum user-message length (in chars) for auto-save to memory.
-/// Messages shorter than this (e.g. "ok", "thanks") are not stored,
-/// reducing noise in memory recall.
-const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
 const CURRENT_DATE_HEADING: &str = "## Current Date\n\n";
 const LEGACY_CURRENT_DATE_TIME_HEADING: &str = "## Current Date & Time\n\n";
 const WHATSAPP_OBSERVED_GROUP_MESSAGE_LABEL: &str = "Observed WhatsApp group message";
@@ -1907,6 +1903,26 @@ fn matrix_thread_history_key(
     );
     let digest = hex::encode(Sha256::digest(identity.as_bytes()));
     sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
+}
+
+/// Live resolver for a Zulip alias's `agent_topic_prefixes`, so a prefix
+/// removed from the config stops applying without a restart.
+#[cfg(feature = "channel-zulip")]
+fn zulip_agent_topic_prefixes(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    alias: &str,
+) -> Arc<dyn Fn() -> Vec<String> + Send + Sync> {
+    let cfg_arc = config_arc.clone();
+    let alias = alias.to_string();
+    Arc::new(move || {
+        cfg_arc
+            .read()
+            .channels
+            .zulip
+            .get(&alias)
+            .map(|zc| zc.agent_topic_prefixes.clone())
+            .unwrap_or_default()
+    })
 }
 
 /// History key for a Zulip conversation.
@@ -10905,7 +10921,7 @@ async fn process_channel_message_body(
     // collapse_inline_image_payloads downstream.
     let autosave_content = strip_inline_data_image_markers(&history_user_content);
     if ctx.auto_save_memory
-        && autosave_content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+        && zeroclaw_memory::meets_autosave_min_length(&autosave_content)
         && !zeroclaw_memory::should_skip_autosave_content(&autosave_content)
     {
         let autosave_key = runtime_conversation_memory_key(ctx.as_ref(), &msg);
@@ -12266,17 +12282,18 @@ async fn process_channel_message_body(
         outgoing_user_turn_composed_content.as_deref(),
     );
 
-    let turn_tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
-        let usage = ctx.snapshot_turn_usage();
-        (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(
-            zeroclaw_api::observability_traits::TurnTokenUsage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-            },
-        )
-    });
+    let turn_usage = cost_tracking_context
+        .as_ref()
+        .map(|ctx| ctx.snapshot_turn_usage())
+        .filter(|usage| !usage.is_zero());
+    let turn_tokens_used =
+        turn_usage.map(|usage| zeroclaw_api::observability_traits::TurnTokenUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+        });
+    let turn_cost_usd = turn_usage.and_then(|usage| usage.complete_cost());
     turn_guard.set_model_route(route.model_provider.clone(), route.model.clone());
-    turn_guard.set_usage(turn_tokens_used, None);
+    turn_guard.set_usage(turn_tokens_used, turn_cost_usd);
     turn_guard.finish();
 
     // Drop all senders so updater tasks can exit (rx.recv() returns None).
@@ -12603,7 +12620,7 @@ async fn process_channel_message_body(
             // agent's resolved temperature through unchanged — `None`
             // means the provider sends no `temperature` field (necessary
             // for models that reject it, e.g. claude-opus-4-7).
-            if ctx.auto_save_memory && msg.content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS {
+            if ctx.auto_save_memory && zeroclaw_memory::meets_autosave_min_length(&msg.content) {
                 let memory_strategy = Arc::clone(&ctx.memory_strategy);
                 let model_provider = Arc::clone(&ctx.model_provider);
                 let model = ctx.model.to_string();
@@ -15150,7 +15167,8 @@ fn build_channel_by_id(
                 .with_workspace_dir(workspace_dir)
                 .with_per_user_session(tg.per_user_session)
                 .with_approval_timeout_secs(tg.approval_timeout_secs)
-                .with_rich_messages(tg.rich_messages),
+                .with_rich_messages(tg.rich_messages)
+                .with_send_transcript(tg.send_transcript),
             ))
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -15311,6 +15329,7 @@ fn build_channel_by_id(
                 .with_stream_ids(&zc.stream_ids)?
                 .with_proxy_url(zc.proxy_url.clone())
                 .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, "default"))
                 .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?
                 .with_approval_timeout_secs(zc.approval_timeout_secs),
             ))
@@ -15991,9 +16010,16 @@ pub async fn send_channel_message(
         Err(err)
             if channel_id.contains('.') && err.downcast_ref::<UnknownChannelId>().is_some() =>
         {
-            deliver_announcement(config, channel_id, recipient, None, message)
-                .await
-                .with_context(|| format!("Failed to send message via {channel_id}"))?;
+            deliver_announcement(
+                config,
+                channel_id,
+                recipient,
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                message,
+            )
+            .await
+            .with_context(|| format!("Failed to send message via {channel_id}"))?;
             println!("Message sent via {channel_id}.");
             return Ok(());
         }
@@ -16835,7 +16861,8 @@ fn collect_configured_channels_with_authority(
                     .with_tool_command_specs(tool_specs.to_vec())
                     .with_per_user_session(tg.per_user_session)
                     .with_approval_timeout_secs(tg.approval_timeout_secs)
-                    .with_rich_messages(tg.rich_messages),
+                    .with_rich_messages(tg.rich_messages)
+                    .with_send_transcript(tg.send_transcript),
                 ),
                 tg,
             ),
@@ -17060,6 +17087,7 @@ fn collect_configured_channels_with_authority(
         .map(|c| {
             c.with_proxy_url(zc.proxy_url.clone())
                 .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, alias))
         })
         .and_then(|c| c.with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref()));
         let channel = match built {
@@ -20044,6 +20072,7 @@ pub async fn deliver_announcement(
     channel: &str,
     target: &str,
     thread_id: Option<String>,
+    unfurl: zeroclaw_api::channel::LinkUnfurl,
     output: &str,
 ) -> anyhow::Result<()> {
     use zeroclaw_api::channel::SendMessage;
@@ -20055,7 +20084,11 @@ pub async fn deliver_announcement(
     );
     let safe_output = ensure_nonempty_channel_reply(safe_output, output, channel, target);
 
-    let make_msg = |s: &str| SendMessage::new(s, target).in_thread(thread_id.clone());
+    let make_msg = |s: &str| {
+        SendMessage::new(s, target)
+            .in_thread(thread_id.clone())
+            .with_unfurl(unfurl)
+    };
 
     // Snapshot out of the sync RwLock before awaiting. Use the live
     // channel instance when available — critical for Matrix E2EE which
@@ -25454,6 +25487,7 @@ temperature = 0.3
             "wecom_ws.removed",
             "recipient",
             None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
             "message",
         )
         .await
@@ -25485,6 +25519,51 @@ temperature = 0.3
             .agents
             .insert("sales".into(), daemon_factory_agent(bindings, true));
         config
+    }
+
+    #[tokio::test]
+    async fn deliver_announcement_carries_unfurl_to_the_live_channel() {
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _restore = CronChannelRegistryRestore(previous);
+
+        let slack = Arc::new(SendMessageRecordingChannel {
+            channel_name: "slack",
+            ..SendMessageRecordingChannel::default()
+        });
+        let live: Arc<dyn Channel> = slack.clone();
+        let (_published, _lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+            display_name: "Slack",
+            alias: Some("default".to_string()),
+            channel: live,
+        }]);
+        let unfurl = zeroclaw_api::channel::LinkUnfurl {
+            links: Some(false),
+            media: None,
+        };
+
+        deliver_announcement(
+            &Config::default(),
+            "slack.default",
+            "U123",
+            None,
+            unfurl,
+            "digest with https://example.com/page",
+        )
+        .await
+        .expect("delivery through the live channel succeeds");
+
+        let sent = slack.sent_messages.lock().await;
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one message reaches the live channel"
+        );
+        assert_eq!(sent[0].recipient, "U123");
+        assert_eq!(sent[0].unfurl, unfurl);
     }
 
     #[tokio::test]
@@ -61893,6 +61972,7 @@ This is an example JSON object for profile settings."#;
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
@@ -61931,6 +62011,7 @@ This is an example JSON object for profile settings."#;
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         config
@@ -63624,6 +63705,7 @@ This is an example JSON object for profile settings."#;
             "plugin.libera",
             "#ops",
             None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
             &format!("[x](/download/{secret_two})"),
         )
         .await
@@ -67582,12 +67664,19 @@ Done."#;
         let config = zeroclaw_config::schema::Config::default();
 
         for channel in ["lark.default", "feishu.default"] {
-            let err = deliver_announcement(&config, channel, "oc_test_chat", None, "hi")
-                .await
-                .err()
-                .unwrap_or_else(|| {
-                    panic!("expected {channel} to bail because channel is not configured")
-                });
+            let err = deliver_announcement(
+                &config,
+                channel,
+                "oc_test_chat",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!("expected {channel} to bail because channel is not configured")
+            });
             let msg = format!("{err:#}");
             assert!(
                 !msg.contains("unsupported delivery channel"),
@@ -67605,9 +67694,16 @@ Done."#;
     async fn deliver_announcement_routes_email_to_email_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "email.default", "user@example.com", None, "hi")
-            .await
-            .expect_err("expected email.default to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "email.default",
+            "user@example.com",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected email.default to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -67624,9 +67720,16 @@ Done."#;
     async fn deliver_announcement_routes_qq_to_qq_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "qq.qq", "user:OPENID", None, "hi")
-            .await
-            .expect_err("expected qq.qq to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "qq.qq",
+            "user:OPENID",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected qq.qq to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -67682,6 +67785,7 @@ Done."#;
             "telegram.default",
             "42",
             None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
             "[DOCUMENT:note.txt]",
         )
         .await
@@ -67710,9 +67814,16 @@ Done."#;
             },
         );
 
-        let err = deliver_announcement(&config, "qq.work", "user:OPENID", None, "hi")
-            .await
-            .expect_err("a disabled qq alias must not be delivered to");
+        let err = deliver_announcement(
+            &config,
+            "qq.work",
+            "user:OPENID",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("a disabled qq alias must not be delivered to");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("[channels.qq.work] is disabled"),
@@ -67729,9 +67840,16 @@ Done."#;
     async fn deliver_announcement_routes_zulip_to_zulip_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "zulip.work", "stream:5:daily", None, "hi")
-            .await
-            .expect_err("expected zulip.work to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "zulip.work",
+            "stream:5:daily",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected zulip.work to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -67781,9 +67899,16 @@ Done."#;
             .await;
 
         let config = zulip_work_config(server.uri(), true);
-        deliver_announcement(&config, "zulip.work", "stream:5:daily report", None, "hi")
-            .await
-            .expect("a configured zulip alias must deliver");
+        deliver_announcement(
+            &config,
+            "zulip.work",
+            "stream:5:daily report",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect("a configured zulip alias must deliver");
     }
 
     #[tokio::test]
@@ -67793,9 +67918,16 @@ Done."#;
         // there instead of reaching a real server.
         let config = zulip_work_config("http://127.0.0.1:1".to_string(), false);
 
-        let err = deliver_announcement(&config, "zulip.work", "stream:5:daily", None, "hi")
-            .await
-            .expect_err("a disabled zulip alias must not be delivered to");
+        let err = deliver_announcement(
+            &config,
+            "zulip.work",
+            "stream:5:daily",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("a disabled zulip alias must not be delivered to");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("[channels.zulip.work] is disabled"),
@@ -67848,9 +67980,16 @@ Done."#;
             ("telegram.work", "[channels.telegram.work]"),
             ("webhook.work", "[channels.webhook.work]"),
         ] {
-            let err = deliver_announcement(&config, channel, "someone@example.invalid", None, "hi")
-                .await
-                .expect_err("a disabled instance must not be delivered to");
+            let err = deliver_announcement(
+                &config,
+                channel,
+                "someone@example.invalid",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            .expect_err("a disabled instance must not be delivered to");
             let msg = format!("{err:#}");
             assert!(
                 msg.contains(&format!(
@@ -67867,13 +68006,19 @@ Done."#;
         for channel in ["email.work", "telegram.work", "webhook.work"] {
             // The refused loopback port fails the send itself; what matters
             // is that the off-switch refusal is not what stopped it.
-            let msg =
-                match deliver_announcement(&config, channel, "someone@example.invalid", None, "hi")
-                    .await
-                {
-                    Ok(()) => String::new(),
-                    Err(err) => format!("{err:#}"),
-                };
+            let msg = match deliver_announcement(
+                &config,
+                channel,
+                "someone@example.invalid",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            {
+                Ok(()) => String::new(),
+                Err(err) => format!("{err:#}"),
+            };
             assert!(!msg.contains("is disabled"), "{channel}: {msg}");
         }
     }
@@ -67976,9 +68121,16 @@ Done."#;
     async fn deliver_announcement_routes_whatsapp_to_whatsapp_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "whatsapp.default", "+15551234567", None, "hi")
-            .await
-            .expect_err("expected whatsapp.default to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "whatsapp.default",
+            "+15551234567",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected whatsapp.default to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -68005,9 +68157,16 @@ Done."#;
             },
         );
 
-        let err = deliver_announcement(&config, "whatsapp.default", "+15551234567", None, "hi")
-            .await
-            .expect_err("expected WhatsApp Cloud config to be rejected for cron delivery");
+        let err = deliver_announcement(
+            &config,
+            "whatsapp.default",
+            "+15551234567",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected WhatsApp Cloud config to be rejected for cron delivery");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("WhatsApp channel send requires Web mode"),
@@ -68046,9 +68205,16 @@ Done."#;
             },
         );
 
-        let err = deliver_announcement(&config, "feishu.work", "oc_test_chat", None, "hi")
-            .await
-            .expect_err("expected bail when channel=feishu but use_feishu=false");
+        let err = deliver_announcement(
+            &config,
+            "feishu.work",
+            "oc_test_chat",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected bail when channel=feishu but use_feishu=false");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("use_feishu=false"),

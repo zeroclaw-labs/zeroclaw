@@ -4774,7 +4774,8 @@ mod tests {
         let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
-        let other_writer = async {
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
             wait_for_probe_request(&server).await;
             set_prop_as_another_writer(&tmp, "runtime.docker.cpu_limit", "2.5").await;
             let written = std::fs::read_to_string(&cfg_path).unwrap();
@@ -4782,7 +4783,7 @@ mod tests {
                 written.contains("cpu_limit") && written.contains("gpt-missing"),
                 "precondition: the other write landed while the probe was pending:\n{written}"
             );
-        };
+        });
         let (result, ()) = tokio::join!(
             tool.execute(json!({
                 "action": "set_default",

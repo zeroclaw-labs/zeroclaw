@@ -584,6 +584,10 @@ rpc_type! {
     pub struct MemoryListParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub category: Option<String>,
+        /// Session filter. As in `memory/store`, `sanitize_session_key` preserves
+        /// Unicode alphanumeric characters, `_`, and `-`. It replaces all other
+        /// characters with `_`. For example, `project.1` and `project_1` share
+        /// the same filter value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -610,6 +614,10 @@ rpc_type! {
         pub query: String,
         #[serde(default = "default_search_limit")]
         pub limit: usize,
+        /// Session filter. As in `memory/store`, `sanitize_session_key` preserves
+        /// Unicode alphanumeric characters, `_`, and `-`. It replaces all other
+        /// characters with `_`. For example, `project.1` and `project_1` share
+        /// the same filter value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -665,6 +673,10 @@ rpc_type! {
         pub content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub category: Option<String>,
+        /// Session ID stored with the entry. `sanitize_session_key` preserves
+        /// Unicode alphanumeric characters, `_`, and `-`. It replaces all other
+        /// characters with `_`. For example, `project.1` and `project_1` share
+        /// the same session scope.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
