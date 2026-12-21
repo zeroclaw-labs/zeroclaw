@@ -771,7 +771,7 @@ mod tests {
             let conn = mem.connection().lock();
             conn.execute(
                 "UPDATE memories SET superseded_by = 'new_entry_id' WHERE id = ?1",
-                rusqlite::params![old_id],
+                [&old_id],
             )
             .unwrap();
         }

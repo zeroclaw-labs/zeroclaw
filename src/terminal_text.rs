@@ -52,6 +52,26 @@ pub fn multi_line(text: &str) -> String {
     cleaned
 }
 
+/// Clean an identifier the operator may copy back into a command, such as a
+/// memory key. Escape sequences and invisible formatting characters are
+/// removed as in [`single_line`], but every space is kept as it is, so two
+/// keys that differ only in their spacing still print differently. Any other
+/// whitespace or control character is shown escaped (`\n`, `\t`, `\u{7}`)
+/// rather than dropped, for the same reason.
+#[must_use]
+pub fn exact_line(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = next_visible(&mut chars) {
+        if ch != ' ' && (ch.is_whitespace() || ch.is_control()) {
+            cleaned.extend(ch.escape_default());
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    cleaned
+}
+
 /// The next character that is not part of an escape sequence and is not an
 /// invisible formatting character. Plain control characters are returned for
 /// the caller to fold.
@@ -165,6 +185,15 @@ mod tests {
             single_line("  one\n\ttwo \r\n three\u{7} "),
             "one two three"
         );
+    }
+
+    #[test]
+    fn exact_line_keeps_spacing_and_shows_controls_escaped() {
+        assert_eq!(exact_line("team  plan"), "team  plan");
+        assert_ne!(exact_line("team  plan"), exact_line("team plan"));
+        assert_eq!(exact_line(" lead "), " lead ");
+        assert_eq!(exact_line("a\nb\tc\u{7}d"), "a\\nb\\tc\\u{7}d");
+        assert_eq!(exact_line("key\u{1b}[31m\u{202e}red"), "keyred");
     }
 
     #[test]
