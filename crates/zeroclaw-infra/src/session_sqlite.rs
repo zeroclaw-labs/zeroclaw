@@ -2296,27 +2296,31 @@ impl SessionBackend for SqliteSessionBackend {
     }
 
     fn clear_messages(&self, session_key: &str) -> std::io::Result<usize> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let transaction = conn.transaction().map_err(std::io::Error::other)?;
 
-        conn.execute(
-            "DELETE FROM sessions WHERE session_key = ?1",
-            params![session_key],
-        )
-        .map_err(std::io::Error::other)?;
-
-        let count = conn.changes() as usize;
+        let count = transaction
+            .execute(
+                "DELETE FROM sessions WHERE session_key = ?1",
+                params![session_key],
+            )
+            .map_err(std::io::Error::other)?;
 
         // Reset trim_breadcrumb to NULL (unrecorded) regardless of whether
         // any rows were deleted: a reset transcript has no synthetic marker,
         // and a stale recorded `true` on an already-empty session must not
         // survive to misclassify the next first message. A generated title
         // described the cleared transcript, so it goes too; a name stays.
-        conn.execute(
-            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL, title = NULL, transcript_generation = transcript_generation + 1 WHERE session_key = ?2",
-            params![Utc::now().to_rfc3339(), session_key],
-        )
-        .map_err(std::io::Error::other)?;
+        transaction
+            .execute(
+                "UPDATE session_metadata SET message_count = 0, last_activity = ?1,
+                 trim_breadcrumb = NULL, title = NULL,
+                 transcript_generation = transcript_generation + 1 WHERE session_key = ?2",
+                params![Utc::now().to_rfc3339(), session_key],
+            )
+            .map_err(std::io::Error::other)?;
 
+        transaction.commit().map_err(std::io::Error::other)?;
         Ok(count)
     }
 
@@ -5141,6 +5145,49 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM session_prompts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(attachment_count, 0);
+    }
+
+    #[test]
+    fn clear_messages_rolls_back_on_metadata_failure() {
+        let tmp = TempDir::new().unwrap();
+        let writer = SqliteSessionBackend::new(tmp.path()).unwrap();
+        writer
+            .append("s1", &ChatMessage::user("original message"))
+            .unwrap();
+        writer.set_session_prompt("s1", "task", "keep").unwrap();
+        let reader = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let generation = reader.transcript_token("s1").unwrap();
+        {
+            let conn = writer.conn.lock();
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER reject_clear BEFORE UPDATE OF transcript_generation \
+                 ON session_metadata BEGIN SELECT RAISE(ABORT, 'clear metadata failure'); END;",
+            )
+            .unwrap();
+        }
+
+        let error = writer.clear_messages("s1").unwrap_err();
+        assert!(error.to_string().contains("clear metadata failure"));
+        let rows = reader.try_load("s1").unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "metadata failure must not delete the transcript"
+        );
+        assert_eq!(rows[0].content, "original message");
+        assert_eq!(reader.transcript_token("s1"), Some(generation));
+        assert_eq!(reader.get_session_metadata("s1").unwrap().message_count, 1);
+
+        writer
+            .conn
+            .lock()
+            .execute_batch("DROP TRIGGER temp.reject_clear")
+            .unwrap();
+        assert_eq!(writer.clear_messages("s1").unwrap(), 1);
+        assert!(reader.try_load("s1").unwrap().is_empty());
+        assert_eq!(reader.get_session_metadata("s1").unwrap().message_count, 0);
+        assert_eq!(reader.transcript_token("s1"), Some(generation + 1));
+        assert_eq!(reader.list_session_prompts("s1").unwrap().len(), 1);
     }
 
     #[test]
