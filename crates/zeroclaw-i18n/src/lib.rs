@@ -566,6 +566,29 @@ mod tests {
     }
 
     #[test]
+    fn cron_runs_strings_format_in_every_builtin_locale() {
+        // The header interpolates the shown count, so it must format with
+        // the same argument the CLI passes; the none message takes none.
+        let keys: [(&str, &[(&str, &str)]); 2] = [
+            ("cli-cron-runs-header", &[("count", "2")][..]),
+            ("cli-cron-runs-none", &[][..]),
+        ];
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for (key, args) in keys {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                assert!(!value.trim().is_empty(), "{key} is empty in {locale}");
+            }
+        }
+    }
+
+    #[test]
     fn status_cli_strings_format_dynamic_entries() {
         let keys = [
             (
@@ -1787,6 +1810,35 @@ mod tests {
     }
 
     #[test]
+    fn status_memory_invalid_label_is_translated_in_every_locale() {
+        // `zeroclaw status` shows this when memory.backend names no backend.
+        // It must exist in every catalogue and be localized, not English.
+        const KEY: &str = "cli-status-memory-invalid";
+
+        let english = format_ftl_message(include_str!("../locales/en/cli.ftl"), "en", KEY, &[])
+            .unwrap_or_else(|| panic!("{KEY} should format in en"));
+        assert!(english.contains("memory.backend"), "en: {english:?}");
+
+        for (source, locale) in [
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            let value = format_ftl_message(source, locale, KEY, &[])
+                .unwrap_or_else(|| panic!("{KEY} should format in {locale}"));
+            assert!(
+                value.contains("memory.backend"),
+                "{KEY} in {locale} must keep the literal config key; got {value:?}"
+            );
+            assert_ne!(
+                value, english,
+                "{KEY} in {locale} is the English string verbatim"
+            );
+        }
+    }
+
+    #[test]
     fn channel_approval_group_visibility_warning_is_translated_in_every_locale() {
         // This warning is what tells an operator why a stranger's reply to a
         // group approval token will bounce, so a catalogue that omits it ships
@@ -2986,6 +3038,38 @@ mod tests {
     /// catalogue must say so in its own language, name the command in the
     /// refusal, and carry the `--help` and status wording that matches it. A
     /// catalogue that copies English fails as untranslated.
+    #[test]
+    fn cron_session_target_descriptions_are_translated_in_every_locale() {
+        let english_source = include_str!("../locales/en/cli.ftl");
+        for key in [
+            "tool-cron-add-param-session-target",
+            "tool-cron-update-param-session-target",
+        ] {
+            let english = format_ftl_message(english_source, "en", key, &[])
+                .unwrap_or_else(|| panic!("{key} should format in en"));
+            for (source, locale) in [
+                (include_str!("../locales/en/cli.ftl"), "en"),
+                (include_str!("../locales/es/cli.ftl"), "es"),
+                (include_str!("../locales/fr/cli.ftl"), "fr"),
+                (include_str!("../locales/ja/cli.ftl"), "ja"),
+                (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+            ] {
+                let value = format_ftl_message(source, locale, key, &[])
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                // The two values are wire names the model must send as written.
+                for wire in ["'isolated'", "'main'"] {
+                    assert!(
+                        value.contains(wire),
+                        "{key} in {locale} should keep {wire}; got: {value:?}"
+                    );
+                }
+                if locale != "en" {
+                    assert_ne!(value, english, "{key} should be translated in {locale}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn estop_not_enforced_strings_are_translated_in_every_locale() {
         let cases: [(&str, &[(&str, &str)]); 5] = [
