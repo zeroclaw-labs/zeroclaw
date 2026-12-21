@@ -2000,7 +2000,8 @@ pub(crate) fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<&To
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
                 cached_input_tokens: usage.cached_input_tokens,
-                cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                // RejectedAttemptUsage adds cache writes separately for native limits.
+                cache_creation_input_tokens: None,
                 reasoning_tokens: usage.reasoning_tokens,
                 provider_total_tokens: usage.provider_total_tokens,
                 provider_cost_usd: usage.provider_cost_usd.filter(|cost| cost.is_finite()),

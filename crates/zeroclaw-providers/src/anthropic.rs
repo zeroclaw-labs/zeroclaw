@@ -2548,6 +2548,13 @@ impl AnthropicModelProvider {
         );
     }
 
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "callers downcast the concrete error to recover usage and retry eligibility"
+        )
+    )]
     fn check_output_limit(
         response: &NativeChatResponse,
         native_thinking: bool,
