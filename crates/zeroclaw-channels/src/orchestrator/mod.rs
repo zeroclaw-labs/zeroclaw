@@ -24629,6 +24629,7 @@ fixture output",
             raw_estimated_tokens: 65_537,
             system_tokens: 0,
             tool_schema_tokens: 0,
+            window_is_compatibility_fallback: false,
         })
         .context("maximum context length; private provider diagnostics");
         assert!(!is_context_window_overflow_error(&error));
@@ -33004,11 +33005,18 @@ runtime_profile = "hinted"
         let history_key = conversation_history_key(&msg);
 
         let backend = Arc::new(FailingRewriteAndProvenanceBackend::default());
-        // A whole old turn (user + assistant), so a tiny `context_token_budget`
-        // forces the pre-dispatch gate to drop it before the (erroring)
-        // provider call, giving the resync below something real to detect.
-        let old_user_turn =
-            ChatMessage::user("pre-existing turn that must survive a failed resync");
+        // A whole old turn (user + assistant), so a `context_token_budget`
+        // below the request size forces the pre-dispatch gate to drop it
+        // before the (erroring) provider call, giving the resync below
+        // something real to detect. The old user message is padded so the
+        // request still exceeds the budget; the budget itself (1_000) stays
+        // above the non-droppable channel system-prompt floor, because the
+        // fail-closed floor gate would otherwise refuse the turn before any
+        // trim and this failed-resync path would never run.
+        let old_user_turn = ChatMessage::user(format!(
+            "pre-existing turn that must survive a failed resync {}",
+            "x".repeat(50_000)
+        ));
         let old_assistant_turn = ChatMessage::assistant("pre-existing reply".to_string());
         for turn in [&old_user_turn, &old_assistant_turn] {
             backend
@@ -33022,7 +33030,7 @@ runtime_profile = "hinted"
             backend.clone() as Arc<dyn SessionBackend>,
             channel,
             Arc::new(FormatErrorModelProvider),
-            1, // context_token_budget: force a whole-turn drop pre-dispatch
+            1_000, // context_token_budget: below the padded request, above the system floor
         );
         runtime_ctx
             .conversation_histories
@@ -33083,8 +33091,8 @@ runtime_profile = "hinted"
         (record, leads_with_marker, head_text)
     }
 
-    /// Runs one channel turn whose one-token context budget makes the tool
-    /// loop drop whole turns before dispatch. `seed` is written to `backend`
+    /// Runs a turn with room for the system prompt but not the last old
+    /// reply, forcing a whole-turn trim. `seed` is written to `backend`
     /// with `record` as its durable breadcrumb record and, when `cached`, also
     /// installed in the cache with the same record. A nonzero
     /// `max_history_messages` sets the cache's row cap.
@@ -33097,7 +33105,12 @@ runtime_profile = "hinted"
     ) -> (Arc<ChannelRuntimeContext>, String) {
         let msg = message_sent_hook_test_message();
         let history_key = conversation_history_key(&msg);
-        for turn in seed {
+        let mut seed = seed.to_vec();
+        seed.last_mut()
+            .expect("seed ends with the previous assistant reply")
+            .content
+            .push_str(&"x".repeat(50_000));
+        for turn in &seed {
             backend
                 .append(&history_key, turn)
                 .expect("seed durable turn");
@@ -33111,7 +33124,7 @@ runtime_profile = "hinted"
             backend,
             channel,
             Arc::new(DummyModelProvider),
-            1,
+            1_000,
         );
         if max_history_messages > 0 {
             Arc::get_mut(&mut runtime_ctx)
@@ -33127,7 +33140,7 @@ runtime_profile = "hinted"
                 .conversation_histories
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(history_key.clone(), seed.to_vec());
+                .push(history_key.clone(), seed);
             runtime_ctx
                 .history_crumb_flags
                 .lock()

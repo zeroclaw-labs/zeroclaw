@@ -498,6 +498,56 @@ The setting requires an Anthropic account enrolled in the
 request. Set `display = "off"` (or remove the field) to return to the
 previous wire behavior.
 
+## Per-turn reasoning effort (OpenAI-style providers)
+
+`runtime.reasoning_effort` fixes one effort for every request. With
+`native_thinking = true`, a turn whose thinking level differs from
+`default_level` also sends a matching effort to the `openai` Responses,
+Azure OpenAI, OpenAI-compatible, and Codex subscription providers. A turn
+gets a different level from an inline `/think:<level>` directive, a
+`/thinking <level>` session override, or a delegate agent's own thinking
+config.
+
+| Thinking level   | Reasoning effort |
+|------------------|------------------|
+| `off`, `minimal` | `minimal`        |
+| `low`            | `low`            |
+| `medium`         | `medium`         |
+| `high`           | `high`           |
+| `max`            | `xhigh`          |
+
+```toml
+[runtime]
+reasoning_effort = "medium"
+
+[runtime_profiles.default.thinking]
+default_level = "medium"
+native_thinking = true
+```
+
+With this profile, `/think:max` sends `xhigh` for that turn on the Azure
+OpenAI, OpenAI-compatible, and Codex subscription providers, and turns at
+`medium` send the configured `runtime.reasoning_effort` unchanged. Requests
+from configs without `native_thinking` are unchanged on those providers.
+
+The native `openai` Responses provider is different: it already maps the
+turn's thinking level, including `default_level`, through its model
+profile. A default-level turn can therefore replace `runtime.reasoning_effort`
+with the profile's effort for that level; for example, `default_level = "medium"`
+sends `medium` even when `runtime.reasoning_effort = "high"`.
+
+The per-turn effort is fitted to the model: only GPT-5 base models keep
+`minimal` (others get `low`), and only GPT-5.2 and later or `*-codex-max`
+models keep `xhigh` (others get `high`). `gpt-5.1-codex-mini` accepts only
+`medium` and `high`, so lower efforts become `medium`; `gpt-5-pro` accepts
+only `high`, and the GPT-5.2 and later Pro models start at `medium`, so
+lower efforts become `medium`. The Codex provider applies the same model
+bounds for its subscription models. A per-turn
+effort is only sent to OpenAI reasoning models (o-series and GPT-5, except
+`gpt-5*-chat-latest`); other models keep the configured effort, and
+OpenAI-compatible providers with `reasoning_effort_passthrough` forward it
+to any model.
+
 ## Prompt cache passthrough (chat-completions gateways)
 
 `cache_passthrough = true` on a chat-completions provider alias opts its
