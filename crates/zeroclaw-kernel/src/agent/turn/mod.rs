@@ -1187,7 +1187,7 @@ fn record_reported_budget_trim(
                 "dropped_messages": dropped_messages,
                 "kept_turns": kept_turns,
             })),
-        "context_budget_trim: dropped history before dispatch; reported usage is from the previous request"
+        "context_budget_trim: dropped history; reported usage is measured, projected usage is estimated before trimming"
     );
 }
 
