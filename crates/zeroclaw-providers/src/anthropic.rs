@@ -3318,7 +3318,6 @@ impl AnthropicModelProvider {
         let mut received_opening = false;
         let mut recovery_veto = native_thinking;
         let mut usage_untrusted = false;
-        let mut usage_malformed = false;
         let mut final_output_seen = false;
         let mut final_input_seen = false;
         let mut server_work_seen = false;
@@ -3473,7 +3472,8 @@ impl AnthropicModelProvider {
             match event_type {
                 "message_start" => {
                     let opening = event.get("message");
-                    let bad_opening = received_opening
+                    let duplicate_opening = received_opening;
+                    let bad_opening = duplicate_opening
                         || !opening.is_some_and(|message| {
                             message.get("id").and_then(|id| id.as_str()).is_some()
                                 && message.get("role").and_then(|role| role.as_str())
@@ -3492,9 +3492,11 @@ impl AnthropicModelProvider {
                         .and_then(|m| m.as_str())
                         .unwrap_or("unknown");
                     let usage = event.get("message").and_then(|m| m.get("usage"));
-                    let malformed = incomplete_usage.observe_sse(usage);
-                    usage_untrusted |= malformed;
-                    usage_malformed |= malformed;
+                    // A duplicate opening is not an authoritative replacement
+                    // for the earlier usage snapshot.
+                    if !duplicate_opening {
+                        usage_untrusted |= incomplete_usage.observe_sse(usage);
+                    }
                     let observed_input = usage
                         .and_then(|u| u.get("input_tokens"))
                         .and_then(|t| t.as_u64());
@@ -3504,13 +3506,13 @@ impl AnthropicModelProvider {
                     let observed_cache_create = usage
                         .and_then(|u| u.get("cache_creation_input_tokens"))
                         .and_then(|t| t.as_u64());
-                    if let Some(v) = observed_input {
+                    if !duplicate_opening && let Some(v) = observed_input {
                         input_tokens = Some(v);
                     }
-                    if let Some(v) = observed_cached {
+                    if !duplicate_opening && let Some(v) = observed_cached {
                         cached_input_tokens = Some(v);
                     }
-                    if let Some(v) = observed_cache_create {
+                    if !duplicate_opening && let Some(v) = observed_cache_create {
                         cache_creation_input_tokens = Some(v);
                     }
                     ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"model": model, "input_tokens": observed_input, "cached_input_tokens": observed_cached, "cache_creation_input_tokens": observed_cache_create})), "stream: message_start");
@@ -3680,9 +3682,7 @@ impl AnthropicModelProvider {
                     }
                 }
                 "message_delta" => {
-                    let malformed = incomplete_usage.observe_sse(event.get("usage"));
-                    usage_untrusted |= malformed;
-                    usage_malformed |= malformed;
+                    usage_untrusted |= incomplete_usage.observe_sse(event.get("usage"));
                     let delta_output = event
                         .pointer("/usage/output_tokens")
                         .and_then(serde_json::Value::as_u64)
@@ -3831,7 +3831,7 @@ impl AnthropicModelProvider {
                         let lower_bound = usage.clone();
                         // Only a delta establishes the final output count.
                         usage.output_tokens = output_tokens;
-                        if (usage_malformed
+                        if (usage_untrusted
                             || incomplete_usage.input_tokens.is_none()
                             || usage.input_tokens.is_none()
                             || output_tokens.is_none())
@@ -12524,6 +12524,90 @@ data: {\"type\":\"message_stop\"}\n\n";
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_stream_requires_trustworthy_sse_framing_for_accounting() {
+        use crate::dispatch::accounting::AttemptLease;
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome};
+        const OPEN: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n";
+        const DUPLICATE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":6,\"output_tokens\":1}}}\n\n";
+        const CONTENT: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+        const DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n";
+        const BAD: &str = "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":50\n\n";
+        const STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for (label, duplicate, bad, data_only, complete) in [
+            ("named valid", false, false, false, true),
+            ("data-only valid", false, false, true, true),
+            ("skipped delta", false, true, true, false),
+            ("duplicate opening", true, false, false, false),
+        ] {
+            let wire = [
+                OPEN,
+                if duplicate { DUPLICATE } else { "" },
+                CONTENT,
+                DELTA,
+                if bad { BAD } else { "" },
+                STOP,
+            ]
+            .concat();
+            let wire = if data_only {
+                wire.lines()
+                    .filter(|line| !line.starts_with("event:"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n"
+            } else {
+                wire
+            };
+            let scope = AccountedChatScope::new();
+            scope
+                .scope(async {
+                    let lease =
+                        AttemptLease::begin("anthropic.primary".into(), "model".into()).unwrap();
+                    let observer = lease.poll_scope(NativeIncompleteObserver::current).unwrap();
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+                    AnthropicModelProvider::read_anthropic_sse(
+                        wire.as_bytes(),
+                        &tx,
+                        "model",
+                        Some(observer),
+                        false,
+                    )
+                    .await;
+                    drop(tx);
+                    let mut text = String::new();
+                    while let Some(event) = rx.recv().await {
+                        match event.unwrap() {
+                            StreamEvent::TextDelta(chunk) => text.push_str(&chunk.delta),
+                            StreamEvent::Usage(usage) => lease.observe_stream_usage(usage),
+                            StreamEvent::Final => lease.finish_stream(),
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(text, "done", "{label}");
+                })
+                .await;
+            let report = scope.take();
+            let [attempt] = report.attempts() else {
+                panic!("{label}: {:?}", report.attempts())
+            };
+            let usage = match (attempt.outcome(), complete) {
+                (AttemptUsageOutcome::Complete(usage), true)
+                | (
+                    AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage),
+                    },
+                    false,
+                ) => usage,
+                other => panic!("{label}: {other:?}"),
+            };
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens),
+                (Some(20), Some(5)),
+                "{label}"
+            );
         }
     }
 
