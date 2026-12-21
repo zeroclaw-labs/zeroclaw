@@ -501,7 +501,8 @@ Every call passes six host-owned checks before spawning a turn:
    with `access-denied`.
 4. **Emergency stop:** while the daemon's emergency stop is engaged at
    `kill-all`, `wake` returns `unavailable` before it spends a rate token,
-   admits the target or registers a task. A tool freeze does not refuse it.
+   admits the target or registers a task, and asks again after waiting on
+   another wake's claim. A tool freeze does not refuse it.
 5. **Live operator grant:** the runtime reads `plugins.entries.<key>.dispatch_agents`
    and `dispatch_rate_per_min` from live config on every call (default empty
    target list and `30` wakes/min; `"*"` allows any enabled agent). Targets
@@ -549,8 +550,9 @@ first, that prompt is lost and the per-instance rate bucket starts fresh on the
 next boot. Boot recovery marks a registered task abandoned by the previous
 process `Lost`, but it cannot replay its prompt. A plugin that needs delivery
 across restarts must keep its own record and wake again. An accepted wake
-whose turn begins while the emergency stop is engaged at `kill-all` (a
-follow-up that was pending when the stop was engaged) makes no model call:
+whose turn begins while the emergency stop is engaged at `kill-all` (for
+example a follow-up that was pending when the stop was engaged) makes no model
+call:
 its task record is settled as failed with the refusal, and it does not run
 again once the stop is lifted.
 

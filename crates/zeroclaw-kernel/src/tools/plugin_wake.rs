@@ -472,20 +472,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
         // target or registering a task, so a wake the stop would refuse is
         // never reported as accepted. The worker asks again when each turn
         // begins, for a turn that was waiting when the stop was engaged.
-        if let Err(denied) = wake_turn_refusal() {
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "plugin": scope.id().package(),
-                        "agent": target_agent,
-                        "reason": denied.to_string(),
-                    })),
-                "plugin wake refused: the emergency stop is engaged"
-            );
-            return Err(AgentWakeError::Unavailable);
-        }
+        refuse_wake_while_stopped(scope.id().package(), target_agent)?;
 
         let instance_key = scope
             .id()
@@ -568,6 +555,9 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
             // `Err` is the expected wake-up: the claimant dropped the gate by
             // handing the slot to its worker or releasing it.
             let _ = claimant_settled.changed().await;
+            // The stop may have been engaged while this wake waited: ask
+            // again before it is queued or claims the slot.
+            refuse_wake_while_stopped(scope.id().package(), target_agent)?;
             // The wait can outlast an operator edit. Resolve the grant again
             // from live config before this wake claims the slot or is queued:
             // a target revoked, disabled or removed meanwhile is refused here,
@@ -1119,6 +1109,26 @@ fn wake_turn_refusal() -> std::result::Result<(), zeroclaw_api::dispatch_gate::D
     zeroclaw_api::dispatch_gate::check_work("plugin wake turn")
 }
 
+/// Refuse a wake call with `Unavailable` while the emergency stop refuses
+/// work, before the wake spends a token, is queued or registers a task.
+fn refuse_wake_while_stopped(package: &str, agent: &str) -> Result<(), AgentWakeError> {
+    let Err(denied) = wake_turn_refusal() else {
+        return Ok(());
+    };
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "plugin": package,
+                "agent": agent,
+                "reason": denied.to_string(),
+            })),
+        "plugin wake refused: the emergency stop is engaged"
+    );
+    Err(AgentWakeError::Unavailable)
+}
+
 /// Run `turn` unless the emergency stop refuses it. Asked when the turn
 /// begins, so the first turn and every coalesced follow-up ask on their own.
 /// A refused turn makes no model call; its `Err` settles the turn's durable
@@ -1203,9 +1213,10 @@ mod tests {
     };
     use zeroclaw_plugins::{PluginCapability, PluginManifest};
 
-    /// The wake worker runs every turn, the first and each coalesced
-    /// follow-up, through this; this pins what it asks and that a refused
-    /// turn never starts.
+    /// The wake worker wraps every turn, the first and each coalesced
+    /// follow-up, in this helper; this pins what it asks and that a refused
+    /// turn never starts. A scoped gate does not reach the spawned worker, so
+    /// the wrapping itself is not exercised here.
     #[tokio::test]
     async fn a_woken_turn_is_refused_while_the_stop_refuses_work() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1649,6 +1660,63 @@ mod tests {
         );
         await_slots_released(&coordinator).await;
         assert_eq!(tasks_for(store.as_ref(), "recipient").await.len(), 1);
+    }
+
+    /// A wake that waited on another wake's claim asks the stop again before
+    /// it is queued or claims the slot: a stop engaged while it waited
+    /// refuses it, and nothing is registered.
+    #[tokio::test]
+    async fn a_wake_that_waited_on_a_claim_asks_the_stop_again() {
+        let workspace = tempfile::TempDir::new().expect("temp data dir");
+        let mut config = base_config(workspace.path());
+        config.plugins.entries = vec![entry(&instance_key(), &["recipient"], None)];
+        let control_plane =
+            ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
+        let store = Arc::clone(&control_plane.store);
+        let coordinator = Arc::new(SharedWakeCoordinator::new());
+        let backend = RuntimeAgentWakeBackend::for_tests(
+            Arc::new(config),
+            None,
+            None,
+            Some(control_plane),
+            Arc::clone(&coordinator),
+        );
+
+        // Another wake holds the claim on the pair.
+        let (claim, _) = tokio::sync::watch::channel(());
+        coordinator
+            .slots
+            .lock()
+            .insert(pair(), WakeSlotState::Starting { gate: claim });
+
+        // The stop lets the first question through and refuses the next.
+        let gate = crate::test_gates::WorkDeniedAfter::new(1);
+        let caller = scope();
+        let release_the_claim = async {
+            await_contended(&coordinator, &pair()).await;
+            coordinator.slots.lock().remove(&pair());
+        };
+        let (refused, ()) = tokio::join!(
+            zeroclaw_api::dispatch_gate::with_scoped_gate(
+                gate.clone(),
+                backend.wake(&caller, Some("sender"), "recipient", "waited"),
+            ),
+            release_the_claim,
+        );
+        assert_eq!(refused, Err(AgentWakeError::Unavailable));
+        assert_eq!(
+            gate.checks(),
+            2,
+            "asked on arrival and again after the wait"
+        );
+        assert!(
+            tasks_for(store.as_ref(), "recipient").await.is_empty(),
+            "a wake refused after its wait registers nothing"
+        );
+        assert!(
+            coordinator.slots.lock().get(&pair()).is_none(),
+            "the refused wake leaves the pair unclaimed"
+        );
     }
 
     #[tokio::test]
