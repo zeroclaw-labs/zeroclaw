@@ -251,10 +251,19 @@ fn windows_jobs_pin_their_runners_and_recovery_pins_its_trusted_cache_writer() {
             "{name} must run on {WINDOWS_LABEL}"
         );
     }
+    let service = &blocks["ci.yml/windows-service-smoke"];
     assert!(
-        blocks["ci.yml/windows-service-smoke"].contains("    runs-on: windows-latest\n"),
-        "service smoke requires the GitHub-hosted Windows runner"
+        service.contains("    runs-on: windows-latest\n"),
+        "service smoke and user PATH tests require the GitHub-hosted Windows runner"
     );
+    for shell in ["powershell", "pwsh"] {
+        assert!(
+            service.contains(&format!(
+                "        shell: {shell}\n        run: ./scripts/ci/windows_prebuilt.test.ps1\n"
+            )),
+            "installer PATH tests must run under {shell} on the hosted Windows runner"
+        );
+    }
 
     let recovery = &blocks["ci.yml/windows-task-owner-recovery"];
     assert!(
