@@ -120,6 +120,11 @@ pub struct ChannelApprovalRequest {
     /// count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<ApprovalPosition>,
+    /// Thread of the originating conversation, for channels that post the
+    /// prompt inside it. Only meaningful for the origin recipient: routed
+    /// approvals clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
     /// Whether this request is the dedicated strict confirmation for a
     /// session-prompt mutation. This is explicit so downstream adapters do
     /// not infer policy from the presence or absence of `raw_arguments`.
@@ -1882,6 +1887,7 @@ mod tests {
             arguments_summary: "[FILE:report.txt]".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         assert!(
