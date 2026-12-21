@@ -77,8 +77,10 @@ struct Journal {
 impl Journal {
     fn prune(&mut self, now: i64) -> bool {
         let before = self.entries.len();
+        // A clock correction can put a recent entry ahead of wall time.
+        // Byte-based eviction still applies in insertion order.
         self.entries
-            .retain(|e| e.time > now - LIFETIME && e.time <= now);
+            .retain(|e| e.time > now.saturating_sub(LIFETIME));
         before != self.entries.len()
     }
 }
@@ -308,11 +310,8 @@ fn current(dir: &Dir, file: Name) -> Result<Vec<u8>> {
 }
 
 fn read_current(handle: cap_std::fs::File) -> Result<Vec<u8>> {
-    #[cfg(unix)]
-    {
-        use cap_std::fs::MetadataExt;
-        ensure!(handle.metadata()?.nlink() == 1);
-    }
+    use cap_fs_ext::MetadataExt;
+    ensure!(handle.metadata()?.nlink() == 1);
     let mut bytes = Vec::new();
     handle.take(MAX_TEXT as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= MAX_TEXT && std::str::from_utf8(&bytes).is_ok());
@@ -324,15 +323,36 @@ fn read_current(handle: cap_std::fs::File) -> Result<Vec<u8>> {
 fn same_entry(dir: &Dir, requested: &Path, canonical: &Path) -> Result<bool> {
     use cap_fs_ext::MetadataExt;
     let identity = |leaf: &Path| match dir.symlink_metadata(leaf) {
-        Ok(m) if m.is_file() && m.nlink() == 1 => Ok(Some((m.dev(), m.ino()))),
+        Ok(m) if m.is_file() => Ok(Some(m)),
         Ok(_) => Ok(None),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    let Some(id) = identity(requested)? else {
+    let (Some(a), Some(b)) = (identity(requested)?, identity(canonical)?) else {
         return Ok(false);
     };
-    Ok(identity(canonical)? == Some(id))
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Ok(false);
+    }
+    // Multiple links can mean either one case-insensitive entry with a
+    // link elsewhere, or two distinct entries on a case-sensitive volume.
+    // Only the latter is an independent write. Link safety belongs to the
+    // capture read, after enrollment and permissions have been checked.
+    if a.nlink() > 1 {
+        let mut found = false;
+        for entry in dir.entries()? {
+            if entry?
+                .file_name()
+                .eq_ignore_ascii_case(canonical.as_os_str())
+            {
+                if found {
+                    return Ok(false);
+                }
+                found = true;
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Keep the lock across read, edit and atomic replacement. No invocation
@@ -399,7 +419,7 @@ impl<'a> Capture<'a> {
             let identity = open_file_nofollow(dir, canonical)?;
             let a = requested.metadata()?;
             let b = identity.metadata()?;
-            if (a.dev(), a.ino()) != (b.dev(), b.ino()) || a.nlink() != 1 {
+            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
                 return Ok(());
             }
             Some(requested)
@@ -898,6 +918,50 @@ mod tests {
         let store = Store::open(&p, false)?.unwrap();
         let j: Journal = serde_json::from_slice(&store.dir.read(JOURNAL)?)?;
         assert!(!j.enabled && j.entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clock_rollback_keeps_recent_entries_until_normal_expiry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = policy(tmp.path());
+        enable(&p, &generate_key())?;
+        let store = Store::open(&p, false)?.unwrap();
+        let mut journal = store.read()?.unwrap();
+        store.preserve(&mut journal, Name::Soul, b"original")?;
+        let saved = journal.entries[0].time;
+        assert!(!journal.prune(saved - 3600));
+        assert!(!journal.prune(saved + LIFETIME - 1));
+        assert!(journal.prune(saved + LIFETIME));
+        assert!(journal.entries.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hard_linked_identity_requires_safe_capture_for_every_spelling() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = policy(tmp.path());
+        let root = &p.workspace_dir;
+        enable(&p, &generate_key())?;
+        let original = root.join("SOUL.md");
+        fs::write(&original, "original")?;
+        fs::hard_link(&original, root.join("other-link"))?;
+        let folded = root.join("soul.md").try_exists()?;
+        if !folded {
+            // Distinct directory entries can share an inode.
+            fs::hard_link(&original, root.join("soul.md"))?;
+        }
+        assert!(write(&p, "SOUL.md", "blocked").await.is_err());
+        let result = write(&p, "soul.md", "alternate").await;
+        if folded {
+            assert!(result.is_err());
+        } else {
+            result?;
+            assert_eq!(fs::read_to_string(root.join("soul.md"))?, "alternate");
+        }
+        assert_eq!(fs::read_to_string(&original)?, "original");
+        assert_eq!(fs::read_to_string(root.join("other-link"))?, "original");
+        assert!(status(&p)?.versions.is_empty());
         Ok(())
     }
 
