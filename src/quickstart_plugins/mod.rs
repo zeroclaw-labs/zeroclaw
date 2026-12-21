@@ -4103,7 +4103,7 @@ permissions = ["http_client"]
         assert!(prompter.output().contains(&expected));
         assert!(expected.contains(&format!("{FIXTURE_NAME}@{FIXTURE_VERSION}")));
         assert!(expected.contains("--registry") && expected.contains("--no-verify"));
-        assert!(workspace.installed_packages().is_empty());
+        assert_eq!(workspace.installed_packages(), [] as [String; 0]);
         server.verify().await;
     }
 
@@ -4129,7 +4129,7 @@ permissions = ["http_client"]
         assert!(output.contains(&zeroclaw::plugins::registry::registry_origin_label(origin)));
         assert!(!output.contains("sample-private"));
         assert!(!output.contains("--no-verify"));
-        assert!(workspace.installed_packages().is_empty());
+        assert_eq!(workspace.installed_packages(), [] as [String; 0]);
         server.verify().await;
     }
 
@@ -4156,7 +4156,7 @@ permissions = ["http_client"]
         assert!(!output.contains("ZC_REGISTRY_MARKER"));
         assert!(!output.contains("--no-verify"));
         assert!(!output.contains("# PowerShell only"));
-        assert!(workspace.installed_packages().is_empty());
+        assert_eq!(workspace.installed_packages(), [] as [String; 0]);
         server.verify().await;
     }
 
@@ -7059,9 +7059,9 @@ enum = ["", "auto"]
         )
         .await
         .unwrap();
-        assert!(row.selected.is_empty());
+        assert_eq!(row.selected, [] as [PluginChoice; 0]);
         assert!(prompter.output().contains("only one registry"));
-        assert!(workspace.installed_packages().is_empty());
+        assert_eq!(workspace.installed_packages(), [] as [String; 0]);
         a.verify().await;
         b.verify().await;
     }
