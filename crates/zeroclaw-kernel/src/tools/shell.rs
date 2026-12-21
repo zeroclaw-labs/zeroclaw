@@ -470,6 +470,13 @@ impl<'a> GuardedShell<'a> {
         &self,
         checked: WorkspaceCheckedCommand<'_>,
     ) -> Result<tokio::process::Command, GuardedShellError> {
+        // Host task SSH and OS-sandboxed commands are mutually exclusive in a
+        // daemon. The agent's own sandbox refuses this when it wraps. One a
+        // caller built another way is held to the rule here, before anything
+        // is built.
+        if let Some(refusal) = super::task_ssh_sandbox::os_sandbox_refusal(self.sandbox) {
+            return Err(GuardedShellError::Sandbox(refusal));
+        }
         let effective_path = self.effective_path();
         let mut cmd = self
             .runtime
@@ -1822,6 +1829,62 @@ mod tests {
             ["BASH_ENV", "ENV"],
             "the shell tool passes what the profile names"
         );
+    }
+
+    /// Host task SSH and OS-sandboxed commands are mutually exclusive in a
+    /// daemon. The guarded shell holds every caller to that whatever sandbox
+    /// it was handed: one that did not come from `agent_shell_sandbox` does
+    /// not carry the rule itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guarded_shell_refuses_an_os_sandbox_beside_host_task_ssh() {
+        let launcher_dir = tempfile::tempdir().unwrap();
+        let sandbox =
+            guarded_spawn_test_support::RecordingLauncherSandbox::new(launcher_dir.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let security = SecurityPolicy {
+            workspace_dir: workspace.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        };
+        let runtime = NativeRuntime::new();
+        let build = |sandbox: &dyn Sandbox| {
+            let guarded = GuardedShell::new(&security, &runtime, sandbox);
+            let shell = guarded.command_shell();
+            let checked = guarded
+                .check_paths("echo probe", shell)
+                .expect("no path argument to refuse");
+            guarded.build(checked)
+        };
+
+        assert!(
+            build(&sandbox).is_ok(),
+            "with no host task SSH the sandboxed command builds"
+        );
+        zeroclaw_tools::task_ssh::scope_inherited(
+            Some(zeroclaw_tools::task_ssh::SshTask {
+                id: "synthetic-task".into(),
+                state_dir: "synthetic-state".into(),
+            }),
+            async {
+                match build(&sandbox) {
+                    Err(GuardedShellError::Sandbox(refusal)) => {
+                        assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
+                        assert_eq!(
+                            refusal.to_string(),
+                            crate::i18n::get_required_cli_string(
+                                "tool-shell-ssh-broker-sandbox-unsupported"
+                            )
+                        );
+                    }
+                    _ => panic!("an OS sandbox beside host task SSH must be refused"),
+                }
+                assert!(
+                    build(&crate::security::NoopSandbox).is_ok(),
+                    "with no OS sandbox the rule does not apply"
+                );
+            },
+        )
+        .await;
     }
 
     #[test]

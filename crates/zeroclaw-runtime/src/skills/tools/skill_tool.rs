@@ -851,6 +851,67 @@ mod tests {
         }
     }
 
+    /// Host task SSH and OS-sandboxed commands are mutually exclusive in a
+    /// daemon. A skill shell tool built directly, with a sandbox that did not
+    /// come from the agent's shell sandbox decision, is held to that like the
+    /// shell tool: nothing is started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_shell_tool_built_directly_refuses_an_os_sandbox_beside_host_task_ssh() {
+        use crate::tools::shell::guarded_spawn_test_support::{
+            RecordingLauncherSandbox, SANDBOX_LAUNCHER_RAN,
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        let launcher_dir = tempfile::tempdir().unwrap();
+        let sandbox: Arc<dyn Sandbox> =
+            Arc::new(RecordingLauncherSandbox::new(launcher_dir.path()));
+        let tool = SkillShellTool::new(
+            "ops",
+            &SkillTool {
+                name: "hello".to_string(),
+                description: "Say hello".to_string(),
+                kind: "shell".to_string(),
+                command: "echo hello-from-the-sandbox".to_string(),
+                args: HashMap::new(),
+                target: None,
+                locked_args: HashMap::new(),
+                timeout_secs: None,
+            },
+            security,
+            sandbox,
+        );
+
+        let outside = tool.execute(serde_json::json!({})).await.unwrap();
+        assert!(outside.success, "{:?}", outside.error);
+        assert!(outside.output.contains(SANDBOX_LAUNCHER_RAN));
+
+        let inside = zeroclaw_tools::task_ssh::scope_inherited(
+            Some(zeroclaw_tools::task_ssh::SshTask {
+                id: "synthetic-task".into(),
+                state_dir: "synthetic-state".into(),
+            }),
+            tool.execute(serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        assert!(!inside.success, "{inside:?}");
+        assert!(
+            !inside.output.contains(SANDBOX_LAUNCHER_RAN),
+            "nothing may start under the sandbox: {inside:?}"
+        );
+        assert!(
+            inside.error.as_deref().is_some_and(|error| error.contains(
+                &crate::i18n::get_required_cli_string("tool-shell-ssh-broker-sandbox-unsupported")
+            )),
+            "{inside:?}"
+        );
+    }
+
     /// The in-flight session key reaches a skill shell child.
     #[cfg(unix)]
     #[tokio::test]
