@@ -2501,8 +2501,19 @@ impl DelegateTool {
             .servers
             .iter()
             .any(|server| server.deny_delegate_inheritance);
-        if any_withheld && matches!(name, "tool_search" | "mcp_resources" | "mcp_prompts") {
+        if any_withheld && name == "tool_search" {
             return true;
+        }
+        if any_withheld && matches!(name, "mcp_resources" | "mcp_prompts") {
+            // These tools share the parent's connected registry. Check server
+            // names directly because a resource-only server may have no tools.
+            let Some(registry) = registry else {
+                return true;
+            };
+            let connected = registry.server_names();
+            return config.mcp.servers.iter().any(|server| {
+                server.deny_delegate_inheritance && connected.contains(&server.name)
+            });
         }
         config.mcp.servers.iter().any(|configured| {
             configured.deny_delegate_inheritance
@@ -16546,6 +16557,39 @@ mod tests {
                 "`{name}` is unrelated to the withheld server"
             );
         }
+    }
+
+    #[test]
+    fn bounded_delegation_checks_the_parent_registry_for_aggregate_mcp_tools() {
+        use zeroclaw_tools::mcp_client::McpRegistry;
+
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            zeroclaw_config::schema::McpServerConfig {
+                name: "stub_0".into(),
+                ..Default::default()
+            },
+            zeroclaw_config::schema::McpServerConfig {
+                name: "stub_1".into(),
+                deny_delegate_inheritance: true,
+                ..Default::default()
+            },
+        ];
+        let ordinary = McpRegistry::for_test_with_server_count(1);
+        let mixed = McpRegistry::for_test_with_server_count(2);
+        for name in ["mcp_resources", "mcp_prompts"] {
+            let withheld = |registry| {
+                DelegateTool::config_withholds_delegate_tool(Some(&config), registry, name)
+            };
+            assert!(!withheld(Some(&ordinary)), "{name} only reaches stub_0");
+            assert!(withheld(Some(&mixed)), "{name} also reaches stub_1");
+            assert!(withheld(None), "unknown registry must withhold {name}");
+        }
+        assert!(DelegateTool::config_withholds_delegate_tool(
+            Some(&config),
+            Some(&ordinary),
+            "tool_search",
+        ));
     }
 
     #[test]
