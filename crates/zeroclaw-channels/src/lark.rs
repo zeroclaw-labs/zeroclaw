@@ -1,7 +1,7 @@
 use aes::Aes256;
 use async_trait::async_trait;
 use base64::Engine as _;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
 use reqwest::multipart::{Form, Part};
@@ -231,6 +231,77 @@ fn should_refresh_last_recv(msg: &WsMsg) -> bool {
     matches!(msg, WsMsg::Binary(_) | WsMsg::Ping(_) | WsMsg::Pong(_))
 }
 
+// message_id → (fragment_slots, created_at) for multi-part reassembly
+type FragEntry = (Vec<Option<Vec<u8>>>, Instant);
+
+/// Most fragments a WS DATA frame may announce in its `sum` header. The
+/// count sizes the reassembly slots before any fragment arrives, so a frame
+/// claiming more is dropped as malformed.
+const MAX_LARK_WS_FRAGMENTS: usize = 1024;
+
+/// Feed one WS DATA frame into fragment reassembly. `sum` is the frame's raw
+/// `sum` header, empty when the frame has none. Returns the message payload
+/// once all announced fragments have arrived, or `None` while some are still
+/// missing or when the frame is dropped as malformed.
+fn reassemble_lark_ws_frame(
+    frag_cache: &mut HashMap<String, FragEntry>,
+    msg_id: &str,
+    sum: &str,
+    seq_num: usize,
+    payload: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    // A frame without the header is one whole message; a header that is not
+    // a count is malformed.
+    let sum = if sum.is_empty() {
+        1
+    } else if let Ok(sum) = sum.parse::<usize>() {
+        sum
+    } else {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+            "fragment count is not a number; frame dropped"
+        );
+        return None;
+    };
+    let sum = if sum == 0 { 1 } else { sum };
+    // The announced count is checked before anything else can make the frame
+    // count as a complete payload.
+    if sum > MAX_LARK_WS_FRAGMENTS {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"sum": sum, "max": MAX_LARK_WS_FRAGMENTS})),
+            "fragment count over limit; frame dropped"
+        );
+        return None;
+    }
+    if sum == 1 || msg_id.is_empty() || seq_num >= sum {
+        return Some(payload.unwrap_or_default().to_vec());
+    }
+    let entry = frag_cache
+        .entry(msg_id.to_string())
+        .or_insert_with(|| (vec![None; sum], Instant::now()));
+    if entry.0.len() != sum {
+        *entry = (vec![None; sum], Instant::now());
+    }
+    entry.0[seq_num] = payload.map(<[u8]>::to_vec);
+    if entry.0.iter().all(|s| s.is_some()) {
+        let full: Vec<u8> = entry
+            .0
+            .iter()
+            .flat_map(|s| s.as_deref().unwrap_or(&[]))
+            .copied()
+            .collect();
+        frag_cache.remove(msg_id);
+        Some(full)
+    } else {
+        None
+    }
+}
+
 /// Build an interactive card JSON string with a single markdown element.
 /// Uses Card JSON 2.0 structure so that headings, tables, blockquotes,
 /// and inline code render correctly.
@@ -415,7 +486,7 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
         end = next;
     }
     let mut out = String::with_capacity(end + suffix.len());
-    out.push_str(&text[..end]);
+    out.push_str(text.get(..end).unwrap_or_default());
     out.push_str(suffix);
     out
 }
@@ -423,43 +494,50 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
 /// Split markdown content into chunks that fit within the card size limit.
 /// Splits on line boundaries to avoid breaking markdown syntax.
 fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
-    if text.len() <= max_bytes {
+    if text.len() <= max_bytes || max_bytes == 0 {
         return vec![text];
     }
 
     let mut chunks = Vec::new();
     let mut start = 0;
 
-    while start < text.len() {
-        if start + max_bytes >= text.len() {
-            chunks.push(&text[start..]);
+    // `start` stays on a char boundary: it only ever takes a value checked
+    // with `is_char_boundary` below, or one whole character past the last.
+    while let Some(rest) = text.get(start..).filter(|rest| !rest.is_empty()) {
+        if text.len() - start <= max_bytes {
+            chunks.push(rest);
             break;
         }
 
-        let end = start + max_bytes;
-        let search_region = &text[start..end];
+        // Never cut at `start + max_bytes` directly: that byte may fall inside
+        // a multi-byte UTF-8 character. Walk back to the nearest character
+        // boundary first, then prefer a newline within the safe region.
+        let requested_end = start + max_bytes;
+        let end = (start..=requested_end)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(start);
+
+        if end <= start {
+            // `max_bytes` is smaller than the next character. Emit one whole
+            // character so the loop always makes progress.
+            let next = start + rest.chars().next().map_or(0, char::len_utf8);
+            chunks.push(text.get(start..next).unwrap_or_default());
+            start = next;
+            continue;
+        }
+
+        let search_region = text.get(start..end).unwrap_or_default();
         let split_at = search_region
             .rfind('\n')
             .map(|pos| start + pos + 1)
             .unwrap_or(end);
 
-        let split_at = if text.is_char_boundary(split_at) {
-            split_at
-        } else {
-            (start..split_at)
-                .rev()
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(start)
-        };
-
         if split_at <= start {
-            let forced = (end..=text.len())
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(text.len());
-            chunks.push(&text[start..forced]);
-            start = forced;
+            chunks.push(text.get(start..end).unwrap_or_default());
+            start = end;
         } else {
-            chunks.push(&text[start..split_at]);
+            chunks.push(text.get(start..split_at).unwrap_or_default());
             start = split_at;
         }
     }
@@ -609,17 +687,19 @@ fn validate_lark_marker_target(
         anyhow::Error::msg("Lark/Feishu channel was started without a workspace_dir")
     })?;
 
-    let workspace = std::fs::canonicalize(workspace).map_err(|err| {
+    let workspace_canon = std::fs::canonicalize(workspace).map_err(|err| {
         anyhow::Error::msg(format!(
             "canonicalize Lark/Feishu workspace_dir failed: {err}"
         ))
     })?;
-    let candidate = Path::new(trimmed);
-    let candidate = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        workspace.join(candidate)
-    };
+    let (candidate, _) = crate::util::check_workspace_attachment_path(
+        Path::new(trimmed),
+        workspace,
+        &workspace_canon,
+    )
+    .ok_or_else(|| {
+        anyhow::Error::msg("Lark/Feishu marker target resolves outside workspace_dir")
+    })?;
 
     let candidate = std::fs::canonicalize(&candidate).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -637,7 +717,7 @@ fn validate_lark_marker_target(
         }
     })?;
 
-    if !candidate.starts_with(&workspace) {
+    if !candidate.starts_with(&workspace_canon) {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -733,7 +813,7 @@ pub struct LarkChannel {
     /// blocks are folded into `[channels.lark]` with `use_feishu = true`.)
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Bot open_id resolved at runtime via `/bot/v3/info`.
     resolved_bot_open_id: Arc<StdRwLock<Option<String>>>,
@@ -752,7 +832,7 @@ pub struct LarkChannel {
     /// the orchestrator from `Config::channel_workspace_dir("lark.<alias>")`.
     workspace_dir: Option<PathBuf>,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// In-flight approval requests keyed by `approval_id` (UUID v4).
     /// Populated by `request_approval`, drained by `handle_card_action_event`.
     pending_approvals: Arc<tokio::sync::Mutex<std::collections::HashMap<String, PendingApproval>>>,
@@ -907,8 +987,9 @@ fn decrypt_lark_webhook_body(body: &[u8], encrypt_key: Option<&str>) -> anyhow::
     let key = Sha256::digest(encrypt_key.as_bytes());
     let iv = &encrypted[..16];
     let mut ciphertext = encrypted[16..].to_vec();
-    let plaintext = cbc::Decryptor::<Aes256>::new(&key, iv.into())
-        .decrypt_padded_mut::<Pkcs7>(&mut ciphertext)
+    let plaintext = cbc::Decryptor::<Aes256>::new_from_slices(&key, iv)
+        .map_err(|error| anyhow::Error::msg(format!("invalid webhook key or IV: {error}")))?
+        .decrypt_padded::<Pkcs7>(&mut ciphertext)
         .map_err(|error| {
             anyhow::Error::msg(format!("failed to decrypt webhook payload: {error}"))
         })?;
@@ -1253,7 +1334,7 @@ impl LarkChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -1263,7 +1344,7 @@ impl LarkChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -1416,7 +1497,6 @@ impl LarkChannel {
 
     /// WS long-connection event loop.  Returns Ok(()) when the connection closes
     /// (the caller reconnects).
-    #[allow(clippy::too_many_lines)]
     async fn listen_ws(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         self.ensure_bot_open_id().await;
         let (wss_url, client_config) = self.get_ws_endpoint().await?;
@@ -1480,8 +1560,6 @@ impl LarkChannel {
         {
             anyhow::bail!("initial ping failed");
         }
-        // message_id → (fragment_slots, created_at) for multi-part reassembly
-        type FragEntry = (Vec<Option<Vec<u8>>>, Instant);
         let mut frag_cache: HashMap<String, FragEntry> = HashMap::new();
 
         loop {
@@ -1552,7 +1630,7 @@ impl LarkChannel {
                     // DATA frame
                     let msg_type = frame.header_value("type").to_string();
                     let msg_id   = frame.header_value("message_id").to_string();
-                    let sum      = frame.header_value("sum").parse::<usize>().unwrap_or(1);
+                    let sum      = frame.header_value("sum");
                     let seq_num  = frame.header_value("seq").parse::<usize>().unwrap_or(0);
 
                     // ACK immediately (Feishu requires within 3 s)
@@ -1564,22 +1642,9 @@ impl LarkChannel {
                     }
 
                     // Fragment reassembly
-                    let sum = if sum == 0 { 1 } else { sum };
-                    let payload: Vec<u8> = if sum == 1 || msg_id.is_empty() || seq_num >= sum {
-                        frame.payload.clone().unwrap_or_default()
-                    } else {
-                        let entry = frag_cache.entry(msg_id.clone())
-                            .or_insert_with(|| (vec![None; sum], Instant::now()));
-                        if entry.0.len() != sum { *entry = (vec![None; sum], Instant::now()); }
-                        entry.0[seq_num] = frame.payload.clone();
-                        if entry.0.iter().all(|s| s.is_some()) {
-                            let full: Vec<u8> = entry.0.iter()
-                                .flat_map(|s| s.as_deref().unwrap_or(&[]))
-                                .copied().collect();
-                            frag_cache.remove(&msg_id);
-                            full
-                        } else { continue; }
-                    };
+                    let Some(payload) = reassemble_lark_ws_frame(
+                        &mut frag_cache, &msg_id, sum, seq_num, frame.payload.as_deref(),
+                    ) else { continue; };
 
                     if msg_type != "event" { continue; }
 
@@ -2278,7 +2343,7 @@ impl LarkChannel {
         &self,
         message_id: &str,
         content: &str,
-        manager: &super::transcription::TranscriptionManager,
+        manager: &zeroclaw_providers::transcription::TranscriptionManager,
     ) -> Option<String> {
         let file_key = serde_json::from_str::<serde_json::Value>(content)
             .ok()
@@ -3178,6 +3243,10 @@ impl Channel for LarkChannel {
         recipient: &str,
         request: &zeroclaw_api::channel::ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        // This approval card interprets its body as Markdown, not literal data.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let approval_id = Uuid::new_v4().to_string();
         let card = build_approval_card(
             &approval_id,
@@ -4060,7 +4129,7 @@ fn lark_is_text_filename(name: &str) -> bool {
 fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
     if text.len() > 50_000 {
         let end = text.floor_char_boundary(50_000);
-        format!("{}...\n[truncated]", &text[..end])
+        format!("{}...\n[truncated]", text.get(..end).unwrap_or_default())
     } else {
         text.into_owned()
     }
@@ -4303,6 +4372,35 @@ fn should_respond_in_group(
 mod tests {
     use super::*;
     use axum::{body::to_bytes, extract::State, http::StatusCode};
+
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let server = wiremock::MockServer::start().await;
+        let mut channel = make_channel();
+        channel.api_base_override = Some(server.uri());
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("chat", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        assert!(channel.pending_approvals.lock().await.is_empty());
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("HTTP requests")
+                .is_empty()
+        );
+    }
 
     fn with_bot_open_id(ch: LarkChannel, bot_open_id: &str) -> LarkChannel {
         ch.set_resolved_bot_open_id(Some(bot_open_id.to_string()));
@@ -4659,6 +4757,104 @@ mod tests {
     }
 
     #[test]
+    fn lark_ws_fragments_reassemble_in_any_order() {
+        let mut cache = HashMap::new();
+        assert_eq!(
+            reassemble_lark_ws_frame(&mut cache, "m1", "2", 1, Some(b"lo")),
+            None
+        );
+        assert_eq!(
+            reassemble_lark_ws_frame(&mut cache, "m1", "2", 0, Some(b"hel")),
+            Some(b"hello".to_vec())
+        );
+        assert!(cache.is_empty());
+        assert_eq!(
+            reassemble_lark_ws_frame(&mut cache, "m2", "1", 0, Some(b"whole")),
+            Some(b"whole".to_vec())
+        );
+    }
+
+    #[test]
+    fn lark_ws_fragment_count_over_the_cap_drops_the_frame() {
+        let mut cache = HashMap::new();
+        let max = MAX_LARK_WS_FRAGMENTS.to_string();
+        for sum in [
+            (MAX_LARK_WS_FRAGMENTS + 1).to_string(),
+            usize::MAX.to_string(),
+        ] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, "m1", &sum, 0, Some(b"part")),
+                None,
+                "sum={sum}"
+            );
+            assert!(cache.is_empty(), "sum={sum} must not allocate slots");
+        }
+
+        assert_eq!(
+            reassemble_lark_ws_frame(&mut cache, "m1", &max, 0, Some(b"part")),
+            None
+        );
+        assert_eq!(cache["m1"].0.len(), MAX_LARK_WS_FRAGMENTS);
+    }
+
+    #[test]
+    fn lark_ws_fragment_count_is_checked_before_a_frame_counts_as_complete() {
+        let mut cache = HashMap::new();
+        let over = (MAX_LARK_WS_FRAGMENTS + 1).to_string();
+        // An empty message id, or a sequence number past the count, used to
+        // make the frame a complete payload before the count was looked at.
+        for (msg_id, seq) in [
+            ("", 0),
+            ("m1", MAX_LARK_WS_FRAGMENTS + 1),
+            ("m1", usize::MAX),
+        ] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, msg_id, &over, seq, Some(b"{}")),
+                None,
+                "msg_id={msg_id:?} seq={seq}"
+            );
+        }
+        assert!(cache.is_empty());
+
+        // Within the cap those frames are still taken whole, as before.
+        let max = MAX_LARK_WS_FRAGMENTS.to_string();
+        for (msg_id, seq) in [("", 0), ("m1", MAX_LARK_WS_FRAGMENTS)] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, msg_id, &max, seq, Some(b"{}")),
+                Some(b"{}".to_vec()),
+                "msg_id={msg_id:?} seq={seq}"
+            );
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn lark_ws_malformed_fragment_count_drops_the_frame() {
+        let mut cache = HashMap::new();
+        for sum in ["abc", "-1", "1.5", " 2", "2 ", "18446744073709551616"] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, "m1", sum, 0, Some(b"{}")),
+                None,
+                "sum={sum:?}"
+            );
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn lark_ws_missing_fragment_count_means_one_whole_frame() {
+        let mut cache = HashMap::new();
+        for sum in ["", "0", "1"] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, "m1", sum, 0, Some(b"{}")),
+                Some(b"{}".to_vec()),
+                "sum={sum:?}"
+            );
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[test]
     fn lark_outgoing_media_kind_maps_shared_marker_kinds() {
         assert_eq!(
             LarkOutgoingMediaKind::from_marker_kind("image"),
@@ -4695,18 +4891,25 @@ mod tests {
 
     #[test]
     fn lark_marker_target_rejects_workspace_escape() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let outside = tempfile::tempdir().expect("outside");
-        let file = outside.path().join("secret.txt");
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        let file = root.path().join("secret.txt");
         std::fs::write(&file, b"secret").expect("write outside file");
 
-        let err = validate_lark_marker_target(&file.to_string_lossy(), Some(workspace.path()))
-            .expect_err("outside workspace must be refused");
+        for target in [file.to_str().expect("utf8 path"), "../missing.png"] {
+            let err = validate_lark_marker_target(target, Some(&workspace))
+                .expect_err("outside workspace must be refused");
+            assert!(err.to_string().contains("outside workspace_dir"), "{err}");
+        }
+    }
 
-        assert!(
-            err.to_string().contains("outside workspace_dir"),
-            "expected workspace escape error, got: {err}"
-        );
+    #[test]
+    fn lark_marker_target_reports_missing_workspace_file() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let err = validate_lark_marker_target("missing.png", Some(workspace.path())).unwrap_err();
+
+        assert!(err.to_string().contains("not found on disk"), "{err}");
     }
 
     #[test]
@@ -5871,6 +6074,54 @@ mod tests {
     }
 
     #[test]
+    fn split_markdown_chunks_cuts_multibyte_text_on_char_boundaries() {
+        // The card limit is a byte budget and 28_000 is not a multiple of 3,
+        // so a long CJK reply puts the cut inside a character.
+        let text = "中".repeat(10_000);
+        let chunks = split_markdown_chunks(&text, LARK_CARD_MARKDOWN_MAX_BYTES);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), 9_333);
+        assert_eq!(chunks.concat(), text);
+
+        // A newline inside the budget is still preferred over the byte cut.
+        let text = format!("日本語\n{}", "語".repeat(5));
+        assert_eq!(
+            split_markdown_chunks(&text, 8),
+            vec!["日本", "語\n", "語語", "語語", "語"]
+        );
+    }
+
+    #[test]
+    fn split_markdown_chunks_never_panics_inside_multibyte_char() {
+        let text = "好".repeat(100);
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+            assert!(!chunk.is_empty());
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_handles_multibyte_after_newline() {
+        let text = format!("{}\n{}", "a".repeat(8), "好".repeat(10));
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_zero_budget_returns_whole_text() {
+        let text = "好好好";
+        assert_eq!(split_markdown_chunks(text, 0), vec![text]);
+    }
+
+    #[test]
     fn lark_manager_none_when_transcription_not_configured() {
         let ch = make_channel();
         assert!(ch.transcription_manager.is_none());
@@ -6027,6 +6278,7 @@ mod tests {
         let tc = zeroclaw_config::schema::TranscriptionConfig {
             enabled: true,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: "http://localhost:0/v1/transcribe".to_string(),
                 bearer_token: Some("unused".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -6111,6 +6363,7 @@ mod tests {
         let config = zeroclaw_config::schema::TranscriptionConfig {
             enabled: true,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: format!("{}/v1/transcribe", whisper_server.uri()),
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -6685,14 +6938,15 @@ mod tests {
         }
 
         fn encrypted_body(plaintext: &[u8], encrypt_key: &str) -> Vec<u8> {
-            use cbc::cipher::{BlockEncryptMut, block_padding::Pkcs7};
+            use cbc::cipher::{BlockModeEncrypt, block_padding::Pkcs7};
 
             let key = Sha256::digest(encrypt_key.as_bytes());
             let iv = [0x42; 16];
             let mut ciphertext = vec![0; plaintext.len() + 16];
             ciphertext[..plaintext.len()].copy_from_slice(plaintext);
-            let ciphertext = cbc::Encryptor::<Aes256>::new(&key, (&iv).into())
-                .encrypt_padded_mut::<Pkcs7>(&mut ciphertext, plaintext.len())
+            let ciphertext = cbc::Encryptor::<Aes256>::new_from_slices(&key, &iv)
+                .unwrap()
+                .encrypt_padded::<Pkcs7>(&mut ciphertext, plaintext.len())
                 .unwrap();
             let mut encrypted = iv.to_vec();
             encrypted.extend_from_slice(ciphertext);
@@ -7057,6 +7311,7 @@ mod tests {
                 ch.request_approval_attributed(
                     "oc_test_chat",
                     &ChannelApprovalRequest {
+                        strict_session_prompt_approval: false,
                         tool_name: "demo_tool".to_string(),
                         arguments_summary: "demo args".to_string(),
                         raw_arguments: None,

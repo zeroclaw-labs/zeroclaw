@@ -567,8 +567,11 @@ impl Visit for ScopeSpanCollector {
 
 fn strip_outer_quotes(s: &str) -> String {
     let trimmed = s.trim();
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        return trimmed[1..trimmed.len() - 1].to_string();
+    if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return inner.to_string();
     }
     trimmed.to_string()
 }
@@ -614,7 +617,10 @@ mod e2e_tests {
 
     static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the test locks serialize tests on the shared subscriber and writer across awaits"
+    )]
     #[tokio::test]
     async fn attribution_span_populates_alias_bound_fields() {
         // Hold both the subscriber lock and the writer lock: this test
@@ -824,7 +830,10 @@ mod e2e_tests {
         crate::clear_broadcast_hook();
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the test locks serialize tests on the shared subscriber and writer across awaits"
+    )]
     #[tokio::test]
     async fn system_role_span_populates_system_alias() {
         let _subscriber_guard = TEST_LOCK.lock();
@@ -888,7 +897,10 @@ mod e2e_tests {
         crate::clear_broadcast_hook();
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the test locks serialize tests on the shared subscriber and writer across awaits"
+    )]
     #[tokio::test]
     async fn scope_promotes_sop_run_id_to_attribution() {
         let _subscriber_guard = TEST_LOCK.lock();
@@ -944,7 +956,10 @@ mod e2e_tests {
     /// copy (deep-merged into `attributes`) through the full `record!` →
     /// layer → writer pipeline. The at-rest exclusion is covered by
     /// `writer::tests::ephemeral_attributes_reach_broadcast_but_never_disk`.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the test locks serialize tests on the shared subscriber and writer across awaits"
+    )]
     #[tokio::test]
     async fn with_ephemeral_attrs_reaches_broadcast_merged() {
         let _subscriber_guard = TEST_LOCK.lock();
@@ -1002,7 +1017,10 @@ mod e2e_tests {
     /// promoted by the layer into the native top-level `trace_id` field (so
     /// `?trace_id=` filters match), while ALSO remaining inside `attributes`
     /// for the observer bridge.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the test locks serialize tests on the shared subscriber and writer across awaits"
+    )]
     #[tokio::test]
     async fn with_attrs_trace_id_promoted_to_native_field() {
         let _subscriber_guard = TEST_LOCK.lock();

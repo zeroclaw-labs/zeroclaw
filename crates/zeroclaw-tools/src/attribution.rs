@@ -2,6 +2,7 @@
 //! crate. Each invocation surfaces `Role::Tool(ToolKind::*)` and uses
 //! the tool's `name()` as its alias so log emissions can attribute
 //! tool activity with the same `<kind>.<alias>` composite the rest of
+//! the workspace uses.
 
 use zeroclaw_api::attribution::{ToolKind, ToolProvenance};
 use zeroclaw_api::tool_attribution;
@@ -36,8 +37,6 @@ use crate::file_edit::FileEditTool;
 use crate::file_upload::FileUploadTool;
 use crate::file_upload_bundle::FileUploadBundleTool;
 use crate::file_write::FileWriteTool;
-#[cfg(feature = "tool-gemini-cli")]
-use crate::gemini_cli::GeminiCliTool;
 use crate::git_forge::GitForgeTool;
 use crate::git_operations::GitOperationsTool;
 use crate::glob_search::GlobSearchTool;
@@ -77,18 +76,20 @@ use crate::proxy_config::ProxyConfigTool;
 #[cfg(feature = "tools-external")]
 use crate::pushover::PushoverTool;
 use crate::reaction::ReactionTool;
+use crate::read_image::ReadImageTool;
 #[cfg(feature = "tool-project-intel")]
 use crate::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]
 use crate::screenshot::ScreenshotTool;
 use crate::send_via::SendViaTool;
 use crate::sessions::{
-    SessionDeleteTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
-    SessionsListTool, SessionsSendTool,
+    SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool, SessionPromptSetTool,
+    SessionResetTool, SessionsCurrentTool, SessionsHistoryTool, SessionsListTool, SessionsSendTool,
 };
 #[cfg(feature = "tools-external")]
 use crate::text_browser::TextBrowserTool;
 use crate::tool_search::ToolSearchTool;
+use crate::verifiable_intent_tool::VerifiableIntentTool;
 #[cfg(feature = "tools-external")]
 use crate::weather_tool::WeatherTool;
 use crate::web_fetch::WebFetchTool;
@@ -125,8 +126,6 @@ tool_attribution!(FileEditTool, ToolKind::Plugin);
 tool_attribution!(FileUploadTool, ToolKind::Plugin);
 tool_attribution!(FileUploadBundleTool, ToolKind::Plugin);
 tool_attribution!(FileWriteTool, ToolKind::Plugin);
-#[cfg(feature = "tool-gemini-cli")]
-tool_attribution!(GeminiCliTool, ToolKind::Plugin);
 tool_attribution!(GitOperationsTool, ToolKind::Shell);
 tool_attribution!(GitForgeTool, ToolKind::Plugin);
 tool_attribution!(GlobSearchTool, ToolKind::Search);
@@ -139,6 +138,7 @@ tool_attribution!(HttpRequestTool, ToolKind::HttpRequest);
 #[cfg(feature = "tools-external")]
 tool_attribution!(ImageGenTool, ToolKind::Plugin);
 tool_attribution!(ImageInfoTool, ToolKind::Plugin);
+tool_attribution!(ReadImageTool, ToolKind::Plugin);
 #[cfg(feature = "tool-jira")]
 tool_attribution!(JiraTool, ToolKind::Plugin);
 tool_attribution!(KnowledgeTool, ToolKind::Plugin);
@@ -172,6 +172,9 @@ tool_attribution!(ReportTemplateTool, ToolKind::Plugin);
 tool_attribution!(ScreenshotTool, ToolKind::Plugin);
 tool_attribution!(SendViaTool, ToolKind::Plugin);
 tool_attribution!(SessionDeleteTool, ToolKind::Plugin);
+tool_attribution!(SessionPromptDeleteTool, ToolKind::Plugin);
+tool_attribution!(SessionPromptListTool, ToolKind::Plugin);
+tool_attribution!(SessionPromptSetTool, ToolKind::Plugin);
 tool_attribution!(SessionResetTool, ToolKind::Plugin);
 tool_attribution!(SessionsCurrentTool, ToolKind::Plugin);
 tool_attribution!(SessionsHistoryTool, ToolKind::Plugin);
@@ -180,6 +183,7 @@ tool_attribution!(SessionsSendTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(TextBrowserTool, ToolKind::Plugin);
 tool_attribution!(ToolSearchTool, ToolKind::Search);
+tool_attribution!(VerifiableIntentTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(WeatherTool, ToolKind::Plugin);
 tool_attribution!(WebFetchTool, ToolKind::FetchUrl);
