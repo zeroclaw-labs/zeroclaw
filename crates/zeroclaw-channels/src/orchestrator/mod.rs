@@ -10779,6 +10779,7 @@ async fn process_channel_message_body(
             enabled: le_config.enabled,
             max_links: le_config.max_links,
             timeout_secs: le_config.timeout_secs,
+            nat64_prefixes: ctx.prompt_config.security.nat64_prefixes.clone(),
         };
         let enriched = link_enricher::enrich_message(&msg.content, &enricher_cfg).await;
         if enriched != msg.content {

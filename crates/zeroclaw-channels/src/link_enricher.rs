@@ -2,10 +2,16 @@
 //! and prepends summaries so the agent has link context without explicit tool calls.
 
 use regex::Regex;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use zeroclaw_config::schema::{ProxyConfig, ProxyScope};
+use zeroclaw_infra::net_guard::{self, Nat64Prefix, PrivateNetworkAccess, ResolvedDestination};
 
 const MAX_REDIRECTS: usize = 5;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_SERVICE_KEY: &str = "channel.link_enricher";
 
 /// Configuration for the link enricher pipeline stage.
 #[derive(Debug, Clone)]
@@ -13,6 +19,9 @@ pub struct LinkEnricherConfig {
     pub enabled: bool,
     pub max_links: usize,
     pub timeout_secs: u64,
+    /// The deployment's `security.nat64_prefixes`, so an address a NAT64
+    /// translator maps into private space is refused like the private address.
+    pub nat64_prefixes: Vec<String>,
 }
 
 impl Default for LinkEnricherConfig {
@@ -21,6 +30,7 @@ impl Default for LinkEnricherConfig {
             enabled: false,
             max_links: 3,
             timeout_secs: 10,
+            nat64_prefixes: Vec::new(),
         }
     }
 }
@@ -45,8 +55,12 @@ pub fn extract_urls(text: &str, max: usize) -> Vec<String> {
     seen
 }
 
-/// Returns `true` if the URL points to a private/local address that should be
-/// blocked for SSRF protection.
+/// Returns `true` if the URL itself names a private/local address that should
+/// be blocked for SSRF protection.
+///
+/// This only reads the URL. A public-looking name can still resolve to a
+/// private address; the fetch path checks the resolved addresses and dials
+/// only those.
 pub fn is_ssrf_target(url: &str) -> bool {
     reqwest::Url::parse(url).map_or(true, |url| is_blocked_url(&url))
 }
@@ -60,38 +74,107 @@ fn is_blocked_url(url: &reqwest::Url) -> bool {
         return true;
     };
     let canonical_host = host.trim_end_matches('.');
-    canonical_host.is_empty() || zeroclaw_infra::net_guard::is_private_or_local_host(canonical_host)
+    canonical_host.is_empty() || net_guard::is_private_or_local_host(canonical_host)
 }
 
-fn redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if is_blocked_url(attempt.url()) {
-            return attempt.error(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Link-enricher redirect target is not a public HTTP(S) URL",
-            ));
+/// A URL whose host was resolved and checked, with the addresses to dial.
+///
+/// The request goes to `destination.addresses()` only: reqwest is told to
+/// use them for the host instead of resolving it again, so a DNS answer that
+/// changes between the check and the connection (DNS rebinding) is never
+/// dialed.
+struct PinnedTarget {
+    url: reqwest::Url,
+    destination: ResolvedDestination,
+}
+
+impl PinnedTarget {
+    /// Check `addresses`, the DNS answer for `url`'s host, and keep them.
+    /// Returns `None` when the URL is not HTTP(S) or the answer is not
+    /// allowed under `access` (cloud metadata is refused either way).
+    fn new(
+        mut url: reqwest::Url,
+        addresses: impl IntoIterator<Item = SocketAddr>,
+        access: PrivateNetworkAccess,
+        nat64_prefixes: &[Nat64Prefix],
+    ) -> Option<Self> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
         }
-
-        reqwest::redirect::Policy::limited(MAX_REDIRECTS).redirect(attempt)
-    })
+        let port = url.port_or_known_default()?;
+        let host = match url.host()? {
+            url::Host::Domain(domain) => domain.to_string(),
+            url::Host::Ipv4(ip) => ip.to_string(),
+            url::Host::Ipv6(ip) => ip.to_string(),
+        };
+        let destination =
+            ResolvedDestination::new(&host, port, addresses, access, nat64_prefixes).ok()?;
+        // Request the canonical host (no trailing dot, lowercase), which is
+        // the name the pin is registered under.
+        if matches!(url.host(), Some(url::Host::Domain(_)))
+            && url.host_str() != Some(destination.host())
+        {
+            url.set_host(Some(destination.host())).ok()?;
+        }
+        Some(Self { url, destination })
+    }
 }
 
-fn http_client_builder(timeout_secs: u64) -> reqwest::ClientBuilder {
-    // The SSRF redirect policy and identity stay as they are; only the
-    // deployment's runtime proxy is applied on top, like every other
-    // outbound client in this crate.
-    zeroclaw_config::schema::apply_runtime_proxy_to_builder(
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .connect_timeout(Duration::from_secs(5))
-            .redirect(redirect_policy())
-            .user_agent("ZeroClaw/0.1 (link-enricher)"),
-        "channel.link_enricher",
-    )
+/// Resolve `url`'s host and accept it only if every address is public.
+async fn resolve_public(url: reqwest::Url, nat64_prefixes: &[Nat64Prefix]) -> Option<PinnedTarget> {
+    // A literal private host is refused before any DNS query is sent for it.
+    if is_blocked_url(&url) {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    let addresses: Vec<SocketAddr> = match url.host()? {
+        url::Host::Domain(domain) => tokio::net::lookup_host((domain, port))
+            .await
+            .ok()?
+            .collect(),
+        url::Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
+        url::Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
+    };
+    PinnedTarget::new(url, addresses, PrivateNetworkAccess::Deny, nat64_prefixes)
 }
 
-fn http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
-    http_client_builder(timeout_secs).build()
+/// Whether the runtime proxy would carry link-enricher requests. A proxy
+/// resolves the host itself, so the checked addresses would not be the ones
+/// dialed; the enricher then fetches nothing.
+fn proxy_conflicts_with_dns_pinning(config: &ProxyConfig) -> bool {
+    (config.enabled && config.scope == ProxyScope::Environment)
+        || (config.has_any_proxy_url() && config.should_apply_to_service(PROXY_SERVICE_KEY))
+}
+
+/// A client for one request to `target`. It dials only the pinned addresses,
+/// uses no proxy and follows no redirects: [`fetch_link_summary`] checks each
+/// `Location` itself.
+fn pinned_client(target: &PinnedTarget, timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .connect_timeout(CONNECT_TIMEOUT.min(timeout))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("ZeroClaw/0.1 (link-enricher)");
+    let builder = if matches!(target.url.host(), Some(url::Host::Domain(_))) {
+        builder.resolve_to_addrs(target.destination.host(), target.destination.addresses())
+    } else {
+        // An IP literal is dialed as written, and `PinnedTarget::new` checked it.
+        builder
+    };
+    builder.build()
+}
+
+/// The `Location` of a redirect response, for the statuses reqwest follows.
+fn redirect_location(response: &reqwest::Response) -> Option<String> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
 }
 
 /// Extract the `<title>` tag content from HTML.
@@ -139,9 +222,45 @@ struct LinkSummary {
     snippet: String,
 }
 
-/// Fetch a single URL and extract a summary. Returns `None` on any failure.
-async fn fetch_link_summary(client: &reqwest::Client, url: &str) -> Option<LinkSummary> {
-    let response = client.get(url).send().await.ok()?;
+/// Fetch `url` and extract a summary. Returns `None` on any failure.
+///
+/// `resolve` checks a URL and pins its addresses; it runs for the first URL
+/// and for every redirect `Location`, so a hop to another host gets the same
+/// check and its own pin. At most [`MAX_REDIRECTS`] redirects are followed,
+/// and `timeout` bounds the whole chain, lookups included.
+async fn fetch_link_summary<R, F>(url: &str, timeout: Duration, resolve: R) -> Option<LinkSummary>
+where
+    R: Fn(reqwest::Url) -> F,
+    F: Future<Output = Option<PinnedTarget>>,
+{
+    let deadline = Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let first = reqwest::Url::parse(url).ok()?;
+    let mut target = tokio::time::timeout(remaining(), resolve(first))
+        .await
+        .ok()??;
+    for hop in 0..=MAX_REDIRECTS {
+        let left = remaining();
+        if left.is_zero() {
+            return None;
+        }
+        let client = pinned_client(&target, left).ok()?;
+        let response = client.get(target.url.clone()).send().await.ok()?;
+        let Some(location) = redirect_location(&response) else {
+            return summarize_response(response).await;
+        };
+        if hop == MAX_REDIRECTS {
+            return None;
+        }
+        let next = target.url.join(&location).ok()?;
+        target = tokio::time::timeout(remaining(), resolve(next))
+            .await
+            .ok()??;
+    }
+    None
+}
+
+async fn summarize_response(response: reqwest::Response) -> Option<LinkSummary> {
     if !response.status().is_success() {
         return None;
     }
@@ -182,7 +301,7 @@ pub async fn enrich_message(content: &str, config: &LinkEnricherConfig) -> Strin
         return content.to_string();
     }
 
-    // Filter out SSRF targets
+    // Filter out URLs that name a private host outright
     let safe_urls: Vec<&str> = urls
         .iter()
         .filter(|u| !is_ssrf_target(u))
@@ -192,14 +311,39 @@ pub async fn enrich_message(content: &str, config: &LinkEnricherConfig) -> Strin
         return content.to_string();
     }
 
-    let client = match http_client(config.timeout_secs) {
-        Ok(client) => client,
-        Err(_) => return content.to_string(),
-    };
+    if proxy_conflicts_with_dns_pinning(&zeroclaw_config::schema::runtime_proxy_config()) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"service": PROXY_SERVICE_KEY})),
+            "Link enricher: skipped, a runtime proxy would resolve link hosts itself; \
+             set proxy.scope = \"services\" without channel.link_enricher to enable it"
+        );
+        return content.to_string();
+    }
 
+    let nat64_prefixes =
+        match net_guard::parse_nat64_prefixes(&config.nat64_prefixes, "security.nat64_prefixes") {
+            Ok(prefixes) => prefixes,
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                    "Link enricher: skipped, security.nat64_prefixes is invalid"
+                );
+                return content.to_string();
+            }
+        };
+
+    let timeout = Duration::from_secs(config.timeout_secs);
     let mut enrichments = Vec::new();
     for url in safe_urls {
-        match fetch_link_summary(&client, url).await {
+        let summary =
+            fetch_link_summary(url, timeout, |next| resolve_public(next, &nat64_prefixes)).await;
+        match summary {
             Some(summary) => {
                 enrichments.push(format!("[Link: {} — {}]", summary.title, summary.snippet));
             }
@@ -351,6 +495,170 @@ mod tests {
         assert!(is_ssrf_target("http://.../"));
     }
 
+    // ── Resolved-address checks and pinning ─────────────────────────
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn url(raw: &str) -> reqwest::Url {
+        reqwest::Url::parse(raw).unwrap()
+    }
+
+    fn addr(raw: &str) -> SocketAddr {
+        raw.parse().unwrap()
+    }
+
+    /// Stands in for DNS in tests. `public.test` answers with `server` and is
+    /// treated as an allowed destination, so the local mock server can play a
+    /// public site. A `rebind*.test` name answers with `server` too, the way
+    /// an attacker's DNS points a public-looking name at a private address,
+    /// and goes through the production check. Every other host takes the
+    /// production path for literals and local names.
+    fn fake_dns(
+        server: SocketAddr,
+    ) -> impl Fn(reqwest::Url) -> std::pin::Pin<Box<dyn Future<Output = Option<PinnedTarget>>>>
+    {
+        move |next: reqwest::Url| {
+            Box::pin(async move {
+                let host = next
+                    .host_str()
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+                    .to_string();
+                if host == "public.test" {
+                    PinnedTarget::new(next, [server], PrivateNetworkAccess::Allow, &[])
+                } else if host.starts_with("rebind") {
+                    PinnedTarget::new(next, [server], PrivateNetworkAccess::Deny, &[])
+                } else {
+                    assert!(
+                        next.host_str()
+                            .is_some_and(|h| h.parse::<std::net::IpAddr>().is_ok()
+                                || h.trim_end_matches('.').ends_with("localhost")),
+                        "test must not send a real DNS query for {next}"
+                    );
+                    resolve_public(next, &[]).await
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn name_resolving_to_a_private_address_is_refused() {
+        for answer in [
+            "127.0.0.1:80",
+            "10.0.0.7:80",
+            "192.168.1.1:80",
+            "169.254.169.254:80",
+            "[::1]:80",
+            "[fd00::1]:80",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            assert!(
+                PinnedTarget::new(
+                    url("http://rebind.example/"),
+                    [addr(answer)],
+                    PrivateNetworkAccess::Deny,
+                    &[]
+                )
+                .is_none(),
+                "a public-looking name answering {answer} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_public_and_private_answer_is_refused() {
+        assert!(
+            PinnedTarget::new(
+                url("http://rebind.example/"),
+                [addr("93.184.216.34:80"), addr("127.0.0.1:80")],
+                PrivateNetworkAccess::Deny,
+                &[]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn public_answer_is_pinned_under_the_canonical_host() {
+        let target = PinnedTarget::new(
+            url("https://Example.COM./page"),
+            [addr("93.184.216.34:443")],
+            PrivateNetworkAccess::Deny,
+            &[],
+        )
+        .expect("public answer is allowed");
+        assert_eq!(target.url.as_str(), "https://example.com/page");
+        assert_eq!(target.destination.host(), "example.com");
+        assert_eq!(target.destination.addresses(), &[addr("93.184.216.34:443")]);
+    }
+
+    #[test]
+    fn metadata_answer_is_refused_even_when_private_access_is_allowed() {
+        assert!(
+            PinnedTarget::new(
+                url("http://public.test/"),
+                [addr("169.254.169.254:80")],
+                PrivateNetworkAccess::Allow,
+                &[]
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn link_to_a_name_resolving_to_loopback_is_never_fetched() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw("<title>Internal</title>", "text/html"),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let link = format!("http://rebind.test:{}/admin", server.address().port());
+        assert!(!is_ssrf_target(&link), "the name alone looks public");
+        assert!(
+            fetch_link_summary(&link, TIMEOUT, fake_dns(*server.address()))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_to_a_name_resolving_to_loopback_is_refused() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("http://rebind-hop.test:{port}/private")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/private"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let url = format!("http://public.test:{port}/start");
+        assert!(
+            fetch_link_summary(&url, TIMEOUT, fake_dns(*server.address()))
+                .await
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn redirect_policy_rejects_public_to_private_hop() {
         use wiremock::matchers::{method, path};
@@ -374,12 +682,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client_builder(5)
-            .resolve("public.test", *server.address())
-            .build()
-            .unwrap();
         let url = format!("http://public.test:{port}/start");
-        assert!(fetch_link_summary(&client, &url).await.is_none());
+        assert!(
+            fetch_link_summary(&url, TIMEOUT, fake_dns(*server.address()))
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -405,13 +713,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client_builder(5)
-            .resolve("public.test", *server.address())
-            .resolve("localhost..", *server.address())
-            .build()
-            .unwrap();
         let url = format!("http://public.test:{port}/start");
-        assert!(fetch_link_summary(&client, &url).await.is_none());
+        assert!(
+            fetch_link_summary(&url, TIMEOUT, fake_dns(*server.address()))
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -437,13 +744,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = http_client_builder(5)
-            .resolve("public.test.", *server.address())
-            .build()
-            .unwrap();
-        let summary = fetch_link_summary(&client, &format!("http://public.test.:{port}/start"))
-            .await
-            .expect("public redirect should succeed");
+        // `public.test.` is in no DNS: reaching the server proves the request
+        // dialed the pinned address instead of resolving the name again.
+        let summary = fetch_link_summary(
+            &format!("http://public.test.:{port}/start"),
+            TIMEOUT,
+            fake_dns(*server.address()),
+        )
+        .await
+        .expect("public redirect should succeed");
         assert_eq!(summary.title, "redirected");
     }
 
@@ -471,19 +780,13 @@ mod tests {
 
         let server = MockServer::start().await;
         mount_redirect_chain(&server, MAX_REDIRECTS).await;
-        let client = http_client_builder(5)
-            .resolve("public.test", *server.address())
-            .build()
-            .unwrap();
-        let response = client
-            .get(format!(
-                "http://public.test:{}/hop/0",
-                server.address().port()
-            ))
-            .send()
-            .await
-            .expect("five redirects should remain allowed");
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let url = format!("http://public.test:{}/hop/0", server.address().port());
+        assert!(
+            fetch_link_summary(&url, TIMEOUT, fake_dns(*server.address()))
+                .await
+                .is_some(),
+            "five redirects should remain allowed"
+        );
     }
 
     #[tokio::test]
@@ -492,19 +795,44 @@ mod tests {
 
         let server = MockServer::start().await;
         mount_redirect_chain(&server, MAX_REDIRECTS + 1).await;
-        let client = http_client_builder(5)
-            .resolve("public.test", *server.address())
-            .build()
-            .unwrap();
-        let error = client
-            .get(format!(
-                "http://public.test:{}/hop/0",
-                server.address().port()
-            ))
-            .send()
-            .await
-            .expect_err("sixth redirect must fail");
-        assert!(error.is_redirect());
+        let url = format!("http://public.test:{}/hop/0", server.address().port());
+        assert!(
+            fetch_link_summary(&url, TIMEOUT, fake_dns(*server.address()))
+                .await
+                .is_none(),
+            "sixth redirect must fail"
+        );
+    }
+
+    #[test]
+    fn runtime_proxy_disables_enrichment_only_when_it_applies() {
+        use zeroclaw_config::schema::ProxyScope;
+
+        let global_proxy = ProxyConfig {
+            enabled: true,
+            http_proxy: Some("http://proxy.example:8080".into()),
+            scope: ProxyScope::Zeroclaw,
+            ..ProxyConfig::default()
+        };
+        assert!(proxy_conflicts_with_dns_pinning(&global_proxy));
+
+        let environment_proxy = ProxyConfig {
+            enabled: true,
+            http_proxy: Some("http://proxy.example:8080".into()),
+            scope: ProxyScope::Environment,
+            ..ProxyConfig::default()
+        };
+        assert!(proxy_conflicts_with_dns_pinning(&environment_proxy));
+
+        let other_service_proxy = ProxyConfig {
+            enabled: true,
+            http_proxy: Some("http://proxy.example:8080".into()),
+            scope: ProxyScope::Services,
+            services: vec!["provider.openai".into()],
+            ..ProxyConfig::default()
+        };
+        assert!(!proxy_conflicts_with_dns_pinning(&other_service_proxy));
+        assert!(!proxy_conflicts_with_dns_pinning(&ProxyConfig::default()));
     }
 
     // ── Title extraction ────────────────────────────────────────────
@@ -591,6 +919,7 @@ mod tests {
             enabled: false,
             max_links: 3,
             timeout_secs: 10,
+            nat64_prefixes: Vec::new(),
         };
         let msg = "Check https://example.com for details";
         let result = enrich_message(msg, &config).await;
@@ -603,6 +932,7 @@ mod tests {
             enabled: true,
             max_links: 3,
             timeout_secs: 10,
+            nat64_prefixes: Vec::new(),
         };
         let msg = "No links in this message";
         let result = enrich_message(msg, &config).await;
@@ -615,6 +945,7 @@ mod tests {
             enabled: true,
             max_links: 3,
             timeout_secs: 10,
+            nat64_prefixes: Vec::new(),
         };
         let msg = "Try http://127.0.0.1/admin and http://192.168.1.1/router";
         let result = enrich_message(msg, &config).await;
@@ -646,10 +977,13 @@ mod tests {
             std::future::pending::<()>().await;
         });
 
-        let client = http_client_builder(10).build().unwrap();
         let summary = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            fetch_link_summary(&client, &format!("http://{addr}/")),
+            fetch_link_summary(
+                &format!("http://public.test:{}/", addr.port()),
+                Duration::from_secs(10),
+                fake_dns(addr),
+            ),
         )
         .await;
         server.abort();
