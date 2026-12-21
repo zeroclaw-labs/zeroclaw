@@ -2117,43 +2117,50 @@ type = "string"
         let endpoint = "/api/config/http-credentials";
         let (_, catalog) = send(&router, "GET", endpoint, OPERATOR.0, OPERATOR.1, None).await;
         let revision = catalog["credentials"][0]["revision"].clone();
-        // Pause an in-flight grant after its initial disk snapshot, then
-        // rotate and revoke the credential before the actual save reads disk.
-        let gate = crate::api_config::test_pre_save_pause_gate::arm(config_path.clone());
-        let router_for_save = router.clone();
-        let mutation = serde_json::json!({"name":"rotated", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":true}});
-        let save = zeroclaw_spawn::spawn!(async move {
-            send(
-                &router_for_save,
-                "POST",
-                endpoint,
-                OPERATOR.0,
-                OPERATOR.1,
-                Some(mutation),
-            )
-            .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait_paused())
-            .await
-            .expect("request must reach the pre-save pause");
-
+        let initial = std::fs::read_to_string(&config_path).unwrap();
+        let malformed = format!("{initial}\n[unclosed");
         let mut rotated_record = credential("new-synthetic-value");
         rotated_record["http_use_allowed"] = serde_json::json!(false);
         let rotated = store.encrypt(&rotated_record.to_string()).unwrap();
-        let mut disk: toml::Value =
-            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let mut disk: toml::Value = toml::from_str(&initial).unwrap();
         disk["http_request"]["scoped_credentials"]["rotated"] =
             toml::Value::String(rotated.clone());
         let external = toml::to_string(&disk).unwrap();
-        std::fs::write(&config_path, &external).unwrap();
-        gate.release();
-        let (status, body) = save.await.unwrap();
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "config_changed_externally");
-        assert!(!body.to_string().contains("synthetic-value"));
-        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), external);
-        let (_, catalog_after) = send(&router, "GET", endpoint, OPERATOR.0, OPERATOR.1, None).await;
-        assert_eq!(catalog_after["credentials"][0]["revision"], revision);
+
+        // Pause in-flight grants after their initial disk snapshot. A
+        // newer malformed document or a rotation and revocation must
+        // survive even if the actual save sees it first.
+        for updated in [&malformed, &external] {
+            std::fs::write(&config_path, &initial).unwrap();
+            let gate = crate::api_config::test_pre_save_pause_gate::arm(config_path.clone());
+            let router_for_save = router.clone();
+            let mutation = serde_json::json!({"name":"rotated", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":true}});
+            let save = zeroclaw_spawn::spawn!(async move {
+                send(
+                    &router_for_save,
+                    "POST",
+                    endpoint,
+                    OPERATOR.0,
+                    OPERATOR.1,
+                    Some(mutation),
+                )
+                .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait_paused())
+                .await
+                .expect("request must reach the pre-save pause");
+
+            std::fs::write(&config_path, updated).unwrap();
+            gate.release();
+            let (status, body) = save.await.unwrap();
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "config_changed_externally");
+            assert!(!body.to_string().contains("synthetic-value"));
+            assert_eq!(&std::fs::read_to_string(&config_path).unwrap(), updated);
+            let (_, catalog_after) =
+                send(&router, "GET", endpoint, OPERATOR.0, OPERATOR.1, None).await;
+            assert_eq!(catalog_after["credentials"][0]["revision"], revision);
+        }
 
         for mutation in [
             serde_json::json!({"name":"rotated", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":false}}),

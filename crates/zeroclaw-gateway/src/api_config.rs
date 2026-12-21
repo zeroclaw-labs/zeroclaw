@@ -797,15 +797,15 @@ async fn persist_and_swap_prepared(
     #[cfg(test)]
     test_pre_save_pause_gate::pause(&config_path).await;
 
-    let saved = if let Some((current, dirty_paths)) = credential_check {
+    let saved = if let Some((current, dirty_paths)) = &credential_check {
         // The incremental writer may read a newer file after our snapshot.
         // Check the same original document it will use to materialize the save.
         new_config
             .save_dirty_with_validation(&[], |original, _| {
                 ensure_scoped_credential_disk_unchanged(
-                    &current,
+                    current,
                     original.map(str::as_bytes),
-                    &dirty_paths,
+                    dirty_paths,
                 )
                 .map_err(Into::into)
             })
@@ -825,15 +825,21 @@ async fn persist_and_swap_prepared(
                 "device refresh fence could not be cleared after a failed config save; affected refresh stays unavailable"
             );
         }
-        if scoped_credential_mutation
-            && let Some(conflict) = e.downcast_ref::<ConfigApiError>()
-            && conflict.code == ConfigApiCode::ConfigChangedExternally
-        {
-            // Validation rejected the save before replacement. Restoring
-            // the earlier snapshot would destroy the external edit.
-            return Err(error_response(conflict.clone()));
-        }
-        if let Some(prev) = snapshot {
+        if let Some((current, dirty_paths)) = &credential_check {
+            if let Some(conflict) = e.downcast_ref::<ConfigApiError>()
+                && conflict.code == ConfigApiCode::ConfigChangedExternally
+            {
+                return Err(error_response(conflict.clone()));
+            }
+            // The atomic writer reports a visible replacement as success.
+            // A failure before validation can signal a newer, unreadable
+            // document. Never restore the earlier snapshot over that edit.
+            let actual = read_config_snapshot(&config_path)
+                .await
+                .map_err(error_response)?;
+            ensure_scoped_credential_disk_unchanged(current, actual.as_deref(), dirty_paths)
+                .map_err(error_response)?;
+        } else if let Some(prev) = snapshot {
             let _ = tokio::fs::write(&config_path, prev).await;
         }
         // When the path was absent, the atomic writer either leaves it absent
