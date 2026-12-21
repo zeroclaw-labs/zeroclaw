@@ -84,10 +84,10 @@ enum GitAccess {
 }
 
 impl GitAccess {
-    fn noun(self) -> &'static str {
+    fn denial_key(self) -> &'static str {
         match self {
-            Self::Read => "read",
-            Self::Write => "write",
+            Self::Read => "tool-git-operations-error-preflight-read-denied",
+            Self::Write => "tool-git-operations-error-preflight-write-denied",
         }
     }
 }
@@ -126,6 +126,13 @@ fn preflight_outcome(
         })),
     }
 }
+
+/// Config overrides for every mutating Git command. Pathset preflights list
+/// superproject entries only, so recursion into submodules (repository or
+/// user `submodule.recurse = true`) would rewrite nested files no preflight
+/// checked. Recursion is disabled instead: a checkout updates the gitlink
+/// and leaves the submodule's working tree untouched.
+const WRITE_GIT_CONFIG_OVERRIDES: &[&str] = &["-c", "submodule.recurse=false"];
 
 const READ_GIT_CONFIG_OVERRIDES: &[&str] = &[
     "-c",
@@ -1046,6 +1053,7 @@ impl GitOperationsTool {
         let boundary_env = Self::non_git_command_env_snapshot(command.as_std());
         Self::bind_git_worktree(command.as_std_mut(), &repository.root, &repository.git_dir);
         command
+            .args(WRITE_GIT_CONFIG_OVERRIDES)
             .args(args)
             .current_dir(Self::git_subprocess_current_dir(working_dir))
             .stdin(std::process::Stdio::null());
@@ -1128,10 +1136,10 @@ impl GitOperationsTool {
             return Ok(Vec::new());
         }
         if bytes.last() != Some(&0) {
-            anyhow::bail!(
-                "{operation} blocked: preflight could not prove the affected pathset \
-                 (NUL-delimited git output ended with trailing non-NUL bytes)"
-            );
+            anyhow::bail!(crate::i18n::get_required_tool_string_with_args(
+                "tool-git-operations-error-pathset-trailing-bytes",
+                &[("operation", operation)],
+            ));
         }
         let entries: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
         // Drop the terminal NUL's empty tail; any OTHER empty entry is a
@@ -1140,20 +1148,19 @@ impl GitOperationsTool {
         let mut paths = Vec::with_capacity(interior.len());
         for entry in interior {
             if entry.is_empty() {
-                anyhow::bail!(
-                    "{operation} blocked: preflight could not prove the affected pathset \
-                     (empty entry inside NUL-delimited git output)"
-                );
+                anyhow::bail!(crate::i18n::get_required_tool_string_with_args(
+                    "tool-git-operations-error-pathset-empty-entry",
+                    &[("operation", operation)],
+                ));
             }
             match std::str::from_utf8(entry) {
                 Ok(path) => paths.push(path.to_string()),
                 Err(_) => {
                     let lossy = String::from_utf8_lossy(entry).to_string();
-                    anyhow::bail!(
-                        "{operation} blocked: preflight could not prove the affected pathset \
-                         (repository path is not valid UTF-8: {lossy:?}); refusing to \
-                         authorize a pathname that cannot be matched exactly against the policy"
-                    );
+                    anyhow::bail!(crate::i18n::get_required_tool_string_with_args(
+                        "tool-git-operations-error-pathset-non-utf8",
+                        &[("operation", operation), ("path", &format!("{lossy:?}"))],
+                    ));
                 }
             }
         }
@@ -1170,14 +1177,14 @@ impl GitOperationsTool {
         args: &[&str],
         working_dir: &Path,
         operation: &str,
-        what: &str,
     ) -> anyhow::Result<(PathBuf, Vec<String>)> {
         let (root, bytes) = self
             .run_git_read_output(args, working_dir)
             .await
             .map_err(|e| {
-                anyhow::Error::msg(format!(
-                    "{operation} blocked: cannot determine which files it would {what}: {e}"
+                anyhow::Error::msg(crate::i18n::get_required_tool_string_with_args(
+                    "tool-git-operations-error-pathset-unlisted",
+                    &[("operation", operation), ("error", &e.to_string())],
                 ))
             })?;
         let paths = Self::decode_nul_path_list(&bytes, operation)?;
@@ -1192,6 +1199,12 @@ impl GitOperationsTool {
     /// `is_resolved_managed_store_writable`). The first denial aborts the
     /// whole operation, because a partially applied Git command cannot be
     /// rolled back from here.
+    ///
+    /// Git acts on the directory entry itself: it replaces or deletes a
+    /// tracked symlink rather than writing through it. Each path is passed
+    /// with only its parent resolved, so the policy sees the entry; the write
+    /// decision checks that entry as well as the followed target, so an
+    /// allowed target cannot authorize replacing a denied `.env` symlink.
     fn ensure_git_paths_allowed(
         &self,
         paths: &[String],
@@ -1201,16 +1214,23 @@ impl GitOperationsTool {
     ) -> anyhow::Result<()> {
         for relative in paths {
             let candidate = base.join(relative);
-            let resolved = zeroclaw_config::policy::canonicalize_best_effort(&candidate);
+            let entry = match (candidate.parent(), candidate.file_name()) {
+                (Some(parent), Some(name)) => {
+                    zeroclaw_config::policy::canonicalize_best_effort(parent).join(name)
+                }
+                _ => zeroclaw_config::policy::canonicalize_best_effort(&candidate),
+            };
             let allowed = match mode {
-                GitAccess::Read => self.security.is_resolved_path_readable(&resolved),
-                GitAccess::Write => self.security.is_resolved_path_allowed(&resolved),
+                GitAccess::Read => self.security.is_resolved_path_readable(&entry),
+                GitAccess::Write => self.security.is_resolved_path_allowed(&entry),
             };
             if !allowed {
-                return Err(anyhow::Error::new(PolicyDenial(format!(
-                    "{operation} blocked: '{relative}' is denied by the current {} policy",
-                    mode.noun()
-                ))));
+                return Err(anyhow::Error::new(PolicyDenial(
+                    crate::i18n::get_required_tool_string_with_args(
+                        mode.denial_key(),
+                        &[("operation", operation), ("path", relative)],
+                    ),
+                )));
             }
         }
         Ok(())
@@ -1245,9 +1265,7 @@ impl GitOperationsTool {
         }
         args.push("--");
         args.push(files);
-        let (root, paths) = self
-            .list_git_paths(&args, working_dir, "Diff", "read")
-            .await?;
+        let (root, paths) = self.list_git_paths(&args, working_dir, "Diff").await?;
         self.ensure_git_paths_allowed(&paths, &root, GitAccess::Read, "Diff")
     }
 
@@ -1270,9 +1288,7 @@ impl GitOperationsTool {
             "--",
         ];
         args.extend(pathspec.iter().map(String::as_str));
-        let (root, paths) = self
-            .list_git_paths(&args, working_dir, "Add", "stage")
-            .await?;
+        let (root, paths) = self.list_git_paths(&args, working_dir, "Add").await?;
         self.ensure_git_paths_allowed(&paths, &root, GitAccess::Read, "Add")
     }
 
@@ -1308,9 +1324,7 @@ impl GitOperationsTool {
             listing_ref,
             "--",
         ];
-        let (root, paths) = self
-            .list_git_paths(&args, working_dir, &operation, "overwrite")
-            .await?;
+        let (root, paths) = self.list_git_paths(&args, working_dir, &operation).await?;
         self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation)
     }
 
@@ -1320,11 +1334,16 @@ impl GitOperationsTool {
     /// untracked files it was created with (`git stash push -u`). Both halves
     /// list with `--no-renames`: a stashed rename restores (pop) or reverts
     /// (push) the source path as well as the destination, and rename detection
-    /// would list only the destination.
+    /// would list only the destination. With `keep_index`, push leaves the
+    /// index in place and rewrites the working tree to match it, so every
+    /// path where the working tree differs from the index is checked as well:
+    /// a file whose working-tree content equals `HEAD` but whose staged
+    /// content differs is absent from the `HEAD` listing yet gets rewritten.
     async fn preflight_stash(
         &self,
         action: &str,
         include_untracked: bool,
+        keep_index: bool,
         pathspec: &[String],
         working_dir: &Path,
     ) -> anyhow::Result<()> {
@@ -1346,9 +1365,7 @@ impl GitOperationsTool {
                 "--no-ext-diff",
                 "--no-textconv",
             ];
-            let (root, paths) = self
-                .list_git_paths(&args, working_dir, &operation, "restore")
-                .await?;
+            let (root, paths) = self.list_git_paths(&args, working_dir, &operation).await?;
             return self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation);
         }
 
@@ -1367,9 +1384,29 @@ impl GitOperationsTool {
         ];
         tracked_args.extend(pathspec.iter().map(String::as_str));
         let (root, paths) = self
-            .list_git_paths(&tracked_args, working_dir, &operation, "revert")
+            .list_git_paths(&tracked_args, working_dir, &operation)
             .await?;
         self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation)?;
+
+        if keep_index {
+            let mut index_args: Vec<&str> = vec![
+                "--no-optional-locks",
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-relative",
+                "--no-renames",
+                "--ignore-submodules=dirty",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+            ];
+            index_args.extend(pathspec.iter().map(String::as_str));
+            let (root, paths) = self
+                .list_git_paths(&index_args, working_dir, &operation)
+                .await?;
+            self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation)?;
+        }
 
         if include_untracked {
             let mut untracked_args: Vec<&str> = vec![
@@ -1383,7 +1420,7 @@ impl GitOperationsTool {
             ];
             untracked_args.extend(pathspec.iter().map(String::as_str));
             let (root, paths) = self
-                .list_git_paths(&untracked_args, working_dir, &operation, "remove")
+                .list_git_paths(&untracked_args, working_dir, &operation)
                 .await?;
             self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation)?;
         }
@@ -1929,7 +1966,7 @@ impl GitOperationsTool {
             reference,
         ];
         let (_, paths) = self
-            .list_git_paths(&args, working_dir, "Worktree add", "materialize")
+            .list_git_paths(&args, working_dir, "Worktree add")
             .await?;
         self.ensure_git_paths_allowed(&paths, target, GitAccess::Write, "Worktree add")
     }
@@ -1947,31 +1984,41 @@ impl GitOperationsTool {
 
         while let Some(dir) = pending.pop() {
             let mut entries = tokio::fs::read_dir(&dir).await.map_err(|e| {
-                anyhow::Error::msg(format!(
-                    "Worktree remove blocked: cannot enumerate '{}': {e}",
-                    dir.display()
+                anyhow::Error::msg(crate::i18n::get_required_tool_string_with_args(
+                    "tool-git-operations-error-worktree-remove-unlisted",
+                    &[
+                        ("path", &dir.display().to_string()),
+                        ("error", &e.to_string()),
+                    ],
                 ))
             })?;
             while let Some(entry) = entries.next_entry().await.map_err(|e| {
-                anyhow::Error::msg(format!(
-                    "Worktree remove blocked: cannot enumerate '{}': {e}",
-                    dir.display()
+                anyhow::Error::msg(crate::i18n::get_required_tool_string_with_args(
+                    "tool-git-operations-error-worktree-remove-unlisted",
+                    &[
+                        ("path", &dir.display().to_string()),
+                        ("error", &e.to_string()),
+                    ],
                 ))
             })? {
                 let path = entry.path();
                 let meta = tokio::fs::symlink_metadata(&path).await.map_err(|e| {
-                    anyhow::Error::msg(format!(
-                        "Worktree remove blocked: cannot inspect '{}': {e}",
-                        path.display()
+                    anyhow::Error::msg(crate::i18n::get_required_tool_string_with_args(
+                        "tool-git-operations-error-worktree-remove-uninspectable",
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("error", &e.to_string()),
+                        ],
                     ))
                 })?;
                 let relative = path.strip_prefix(target).unwrap_or(&path);
                 let name = relative.to_str().ok_or_else(|| {
-                    anyhow::Error::msg(format!(
-                        "Worktree remove blocked: preflight could not prove the affected \
-                         pathset (path is not valid UTF-8: {:?}); refusing to authorize a \
-                         pathname that cannot be matched exactly against the policy",
-                        path.to_string_lossy()
+                    anyhow::Error::msg(crate::i18n::get_required_tool_string_with_args(
+                        "tool-git-operations-error-pathset-non-utf8",
+                        &[
+                            ("operation", "Worktree remove"),
+                            ("path", &format!("{:?}", path.to_string_lossy())),
+                        ],
                     ))
                 })?;
                 affected.push(name.to_string());
@@ -2935,8 +2982,14 @@ impl GitOperationsTool {
                 // untracked files with `-u`), so its mutation set is checked
                 // against `deny_write` first, like `checkout`.
                 if let Some(refused) = preflight_outcome(
-                    self.preflight_stash(action, include_untracked, &pathspec, working_dir)
-                        .await,
+                    self.preflight_stash(
+                        action,
+                        include_untracked,
+                        keep_index,
+                        &pathspec,
+                        working_dir,
+                    )
+                    .await,
                     false,
                 )? {
                     return Ok(refused);
@@ -2959,7 +3012,8 @@ impl GitOperationsTool {
             "pop" => {
                 // `pop` always restores the entry's untracked half too.
                 if let Some(refused) = preflight_outcome(
-                    self.preflight_stash(action, true, &[], working_dir).await,
+                    self.preflight_stash(action, true, false, &[], working_dir)
+                        .await,
                     false,
                 )? {
                     return Ok(refused);
@@ -8624,6 +8678,151 @@ mod tests {
             String::from_utf8_lossy(&stashes.stdout).trim().is_empty(),
             "a blocked stash push must not have created a stash entry"
         );
+    }
+
+    #[tokio::test]
+    async fn stash_push_keep_index_is_refused_when_it_would_rewrite_a_denied_file() {
+        // HEAD and the working tree hold the same `.env`, the index holds a
+        // staged change. The HEAD listing is empty, but `stash push -k`
+        // rewrites the working tree to the staged content.
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &[".env"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "staged").unwrap();
+        run_git(&root, &["add", ".env"]);
+        std::fs::write(root.join(".env"), "initial").unwrap();
+        assert!(run_git(&root, &["diff", "--name-only", "HEAD"]).is_empty());
+
+        let tool = deny_write_git_tool(&root, ".env");
+        let result = tool
+            .execute(json!({"operation": "stash", "action": "push", "keep_index": true}))
+            .await
+            .unwrap();
+
+        assert!(
+            !result.success,
+            "stash push -k must be blocked when it would rewrite a deny_write file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "initial"
+        );
+        assert!(
+            run_git(&root, &["stash", "list"]).is_empty(),
+            "a blocked stash push must not have created a stash entry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkout_replacing_a_denied_symlink_entry_is_refused_before_git_runs() {
+        // A tracked `.env` symlink points at the allowed `notes.txt`. The
+        // target branch replaces the `.env` entry with a regular file, which
+        // Git does by replacing the link itself, not by writing through it.
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink("notes.txt", root.join(".env")).unwrap();
+        run_git(&root, &["add", ".env"]);
+        run_git(&root, &["commit", "-m", "link"]);
+        run_git(&root, &["checkout", "-b", "replace"]);
+        std::fs::remove_file(root.join(".env")).unwrap();
+        std::fs::write(root.join(".env"), "SECRET=replaced").unwrap();
+        run_git(&root, &["add", ".env"]);
+        run_git(&root, &["commit", "-m", "regular file"]);
+        run_git(&root, &["checkout", "master"]);
+        assert!(
+            std::fs::symlink_metadata(root.join(".env"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // The default write guardrails deny `.env` by name; nothing denies
+        // the link target. Only the entry check can refuse this checkout.
+        let profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        let tool =
+            test_tool_with_security(Arc::new(SecurityPolicy::from_risk_profile(&profile, &root)));
+        let result = tool
+            .execute(json!({"operation": "checkout", "branch": "replace"}))
+            .await
+            .unwrap();
+
+        assert!(
+            !result.success,
+            "checkout must be blocked when it would replace a deny_write symlink entry"
+        );
+        assert!(
+            std::fs::symlink_metadata(root.join(".env"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "a blocked checkout must leave the symlink entry in place"
+        );
+        assert_eq!(
+            run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "master"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_does_not_recurse_into_submodules_past_the_preflight() {
+        // With `submodule.recurse = true`, checkout would also rewrite files
+        // inside the submodule, which the superproject listing reports only
+        // as the gitlink entry. The tool disables recursion, so the denied
+        // nested file stays untouched.
+        let workspace = TempDir::new().unwrap();
+        let source = workspace.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        bootstrap_repo(&source, &["private.txt"]).await;
+        let first = run_git(&source, &["rev-parse", "HEAD"]);
+
+        let superproject = workspace.path().join("super");
+        std::fs::create_dir(&superproject).unwrap();
+        bootstrap_repo(&superproject, &[]).await;
+        let root = superproject.canonicalize().unwrap();
+        run_git(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                source.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        run_git(&root, &["commit", "-m", "add submodule"]);
+
+        std::fs::write(source.join("private.txt"), "changed").unwrap();
+        run_git(&source, &["commit", "-am", "change private"]);
+        let nested = root.join("sub");
+        run_git(&nested, &["fetch", "origin"]);
+        run_git(&nested, &["checkout", "--detach", "FETCH_HEAD"]);
+        run_git(&root, &["checkout", "-b", "bump"]);
+        run_git(&root, &["add", "sub"]);
+        run_git(&root, &["commit", "-m", "bump submodule"]);
+        run_git(&root, &["checkout", "master"]);
+        run_git(&nested, &["checkout", "--detach", &first]);
+        assert_eq!(
+            std::fs::read_to_string(nested.join("private.txt")).unwrap(),
+            "initial"
+        );
+        run_git(&root, &["config", "submodule.recurse", "true"]);
+
+        let tool = deny_write_git_tool(&root, "sub/private.txt");
+        let result = tool
+            .execute(json!({"operation": "checkout", "branch": "bump"}))
+            .await
+            .unwrap();
+
+        assert!(result.success, "checkout failed: {:?}", result.error);
+        assert_eq!(
+            std::fs::read_to_string(nested.join("private.txt")).unwrap(),
+            "initial",
+            "checkout must not rewrite a denied file inside a submodule"
+        );
+        assert_eq!(run_git(&nested, &["rev-parse", "HEAD"]), first);
     }
 
     #[tokio::test]

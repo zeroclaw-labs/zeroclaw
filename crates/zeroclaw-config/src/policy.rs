@@ -7074,6 +7074,18 @@ impl SecurityPolicy {
         // See `is_resolved_path_readable`: authorization compares the target,
         // allow roots, and forbidden entries only after the same resolution
         // step, and fails closed when no trustworthy target can be produced.
+        // The directory entry the write names, with only its parent resolved.
+        // When the final component is a symlink this differs from the
+        // followed target below. Denials apply to both spellings: replacing
+        // or writing through a denied `.env` link changes what software
+        // reading `.env` opens, whatever the link points at.
+        let entry = match (resolved.parent(), resolved.file_name()) {
+            (Some(parent), Some(name)) => match resolve_symlinked_path(parent) {
+                Some(parent) => parent.join(name),
+                None => return false,
+            },
+            _ => resolved.to_path_buf(),
+        };
         let Some(resolved_path) = resolve_symlinked_path(resolved) else {
             return false;
         };
@@ -7090,7 +7102,7 @@ impl SecurityPolicy {
         // grant, a guardrail exception, or the compat path below.
         for denied in &self.deny_write {
             let canonical = canonicalize_best_effort(denied);
-            if resolved.starts_with(&canonical) {
+            if resolved.starts_with(&canonical) || entry.starts_with(&canonical) {
                 return false;
             }
         }
@@ -7105,7 +7117,10 @@ impl SecurityPolicy {
         // workspace and every writable root, and EVERYWHERE when write is
         // unrestricted. A per-entry exception re-permits only the named
         // file or subtree — siblings stay denied.
-        if apply_guardrails && self.write_guardrail_denies(resolved) {
+        if apply_guardrails
+            && (self.write_guardrail_denies(resolved)
+                || (entry != resolved && self.write_guardrail_denies(&entry)))
+        {
             return false;
         }
 
@@ -15786,6 +15801,23 @@ mod tests {
             ..parent.clone()
         };
         assert!(child.ensure_no_escalation_beyond(&parent).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_guardrail_covers_a_symlink_entry_as_well_as_its_target() {
+        // A `.env` symlink points at an unguarded file. Writing or replacing
+        // the `.env` entry changes what software reading `.env` opens, so the
+        // guardrail applies to the entry spelling, not only to the target.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "notes").unwrap();
+        std::os::unix::fs::symlink("notes.txt", root.join(".env")).unwrap();
+        let profile = crate::schema::RiskProfileConfig::default();
+        let policy = SecurityPolicy::from_risk_profile(&profile, &root);
+
+        assert!(!policy.is_resolved_path_allowed(&root.join(".env")));
+        assert!(policy.is_resolved_path_allowed(&root.join("notes.txt")));
     }
 
     #[test]
