@@ -74,6 +74,8 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "nvidia" => (Some("nvidia"), Some("nvidia")),
         "vercel" => (Some("vercel"), None),
         "cloudflare" => (Some("cloudflare-ai-gateway"), None),
+        "opper" => (Some("opper"), None),
+        "standardcompute" => (Some("standardcompute"), None),
         // These families publish their own OpenAI-compatible model catalogs.
         "atlascloud" | "lowrefusal" => (None, None),
         // Obscurify.ai also serves a no-auth OpenAI-compatible `/models`
@@ -82,6 +84,13 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // Inference.net serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family`.
         "inference_net" => (None, None),
+        // LLMTR's public `/v1/models` is read by the constructed provider
+        // (`PUBLIC_MODEL_LISTING`). No models.dev or OpenRouter fallback, and
+        // no second live fetch in this table.
+        "llmtr" => (None, None),
+        // MartLLM serves a no-auth OpenAI-compatible `/models` endpoint,
+        // handled in `list_models_for_family`.
+        "martllm" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
@@ -95,7 +104,7 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
         | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
-        | "bf16" | "custom" => (None, None),
+        | "bf16" | "hopscotch" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -224,6 +233,13 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
     }
     if family == "inference_net" {
         return list_public_openai_models(INFERENCE_NET_CATALOG_URL).await;
+    }
+    if family == "martllm" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
     }
 
     if family == "lowrefusal" {
@@ -574,8 +590,22 @@ mod tests {
     }
 
     #[test]
+    fn standardcompute_family_uses_models_dev_catalog_source() {
+        let (md, or) = catalog_source_for("standardcompute").expect("standardcompute is canonical");
+        assert_eq!(md, Some("standardcompute"));
+        assert_eq!(or, None);
+    }
+
+    #[test]
     fn obscurify_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("obscurify").expect("obscurify is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn martllm_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("martllm").expect("martllm is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
@@ -591,6 +621,27 @@ mod tests {
     fn atlascloud_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("atlascloud").expect("atlascloud is canonical");
         assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn llmtr_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("llmtr").expect("llmtr is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn opper_family_uses_models_dev_catalog_source() {
+        use crate::factory::CompatFamilySpec;
+        use zeroclaw_config::schema::OpperModelProviderConfig;
+
+        let (md, or) = catalog_source_for("opper").expect("opper is canonical");
+        assert_eq!(md, Some("opper"));
+        assert_eq!(
+            md,
+            <OpperModelProviderConfig as CompatFamilySpec>::MODELS_DEV_KEY
+        );
         assert_eq!(or, None);
     }
 

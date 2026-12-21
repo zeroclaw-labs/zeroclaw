@@ -16,17 +16,24 @@ const SKILL_SHELL_TIMEOUT_SECS: u64 = 60;
 
 pub(crate) use crate::ports::skills::composed_tool_name;
 
-/// Name of the environment variable that carries the in-flight session key
-/// into skill shell tools.
+/// Name of the environment variable that carries the caller-visible session
+/// ID into skill shell tools.
 const SESSION_ID_ENV_VAR: &str = "ZEROCLAW_SESSION_ID";
 
-/// The session key for the current turn, or `None` when the turn is unscoped
-/// (one-shot / webhook). Empty keys are treated as absent.
+/// The caller-visible session ID for the current turn, or `None` when the turn
+/// is unscoped (one-shot / webhook). Fall back to the storage key for callers
+/// that do not provide a distinct ID; empty values are treated as absent.
 fn get_session_id() -> Option<String> {
-    zeroclaw_api::TOOL_LOOP_SESSION_KEY
+    zeroclaw_api::TOOL_LOOP_SESSION_ID
         .try_with(Clone::clone)
         .ok()
         .flatten()
+        .or_else(|| {
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok()
+                .flatten()
+        })
         .filter(|key| !key.is_empty())
 }
 
@@ -135,16 +142,20 @@ impl Tool for SkillShellTool {
 
         // Security validation — always requires explicit approval (approved=true)
         // since skill tools are user-defined and should be treated as medium-risk.
-        match self
-            .security
-            .validate_command_execution_in(&command, true, shell)
-        {
+        match self.security.validate_command_execution_in_dir(
+            &command,
+            true,
+            shell,
+            &self.security.workspace_dir,
+        ) {
             Ok(_) => {}
             Err(reason) => {
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(reason),
+                    error: Some(
+                        crate::tools::runtime_command_error::format_command_policy_error(reason),
+                    ),
                 });
             }
         }
@@ -484,12 +495,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_session_id_returns_scoped_session_key() {
+    async fn get_session_id_falls_back_to_scoped_storage_key() {
         let got = crate::agent::loop_::scope_session_key(Some("gw_abc-123".to_string()), async {
             get_session_id()
         })
         .await;
         assert_eq!(got, Some("gw_abc-123".to_string()));
+    }
+
+    #[tokio::test]
+    async fn get_session_id_prefers_caller_id_over_namespaced_storage_key() {
+        let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
+            .scope(Some("rpc_alpha".to_string()), async {
+                crate::agent::loop_::scope_session_key(Some("rpc_rpc_alpha".to_string()), async {
+                    get_session_id()
+                })
+                .await
+            })
+            .await;
+        assert_eq!(got.as_deref(), Some("rpc_alpha"));
     }
 
     #[test]
@@ -498,10 +522,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_session_id_none_for_empty_session_key() {
-        let got =
-            crate::agent::loop_::scope_session_key(Some(String::new()), async { get_session_id() })
-                .await;
+    async fn get_session_id_none_for_empty_caller_id_and_rpc_storage_key() {
+        let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
+            .scope(Some(String::new()), async {
+                crate::agent::loop_::scope_session_key(Some("rpc_".to_string()), async {
+                    get_session_id()
+                })
+                .await
+            })
+            .await;
         assert_eq!(got, None);
     }
 

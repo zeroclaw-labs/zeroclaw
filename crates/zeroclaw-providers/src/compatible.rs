@@ -107,6 +107,12 @@ pub struct OpenAiCompatibleModelProvider {
     api_path: Option<String>,
     /// Maximum output tokens to include in API requests.
     max_tokens: Option<u32>,
+    /// Nucleus sampling probability threshold (`0.0..=1.0`).
+    top_p: Option<f64>,
+    /// Top-K sampling token limit (`>= 0`).
+    top_k: Option<u32>,
+    /// Minimum probability threshold relative to the most likely token (`0.0..=1.0`).
+    min_p: Option<f64>,
     /// models.dev catalog key for this model_provider (e.g. "xai").
     /// When set, `list_models` fetches from the models.dev catalog.
     models_dev_key: Option<String>,
@@ -560,6 +566,9 @@ pub struct OpenAiCompatibleBuilder {
     thinking_passthrough: bool,
     api_path: Option<String>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     models_dev_key: Option<String>,
     openrouter_vendor_prefix: Option<String>,
     local_model_tool_sanitize: bool,
@@ -765,6 +774,24 @@ impl OpenAiCompatibleBuilder {
         self
     }
 
+    /// Set the nucleus sampling `top_p` threshold for API requests.
+    pub fn top_p(mut self, top_p: Option<f64>) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    /// Set the top-K sampling `top_k` token limit for API requests.
+    pub fn top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    /// Set the minimum probability `min_p` threshold for API requests.
+    pub fn min_p(mut self, min_p: Option<f64>) -> Self {
+        self.min_p = min_p;
+        self
+    }
+
     /// Set the models.dev catalog key for this model_provider.
     pub fn models_dev_key(mut self, key: &str) -> Self {
         self.models_dev_key = Some(key.to_string());
@@ -895,6 +922,9 @@ impl OpenAiCompatibleBuilder {
             thinking_passthrough: self.thinking_passthrough,
             api_path: self.api_path,
             max_tokens: self.max_tokens,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             models_dev_key: self.models_dev_key,
             openrouter_vendor_prefix: self.openrouter_vendor_prefix,
             local_model_tool_sanitize: self.local_model_tool_sanitize,
@@ -940,6 +970,9 @@ impl OpenAiCompatibleModelProvider {
             thinking_passthrough: false,
             api_path: None,
             max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             models_dev_key: None,
             openrouter_vendor_prefix: None,
             local_model_tool_sanitize: false,
@@ -1324,8 +1357,16 @@ impl OpenAiCompatibleModelProvider {
         self.merge_system_into_user || Self::model_requires_system_merge(model)
     }
 
-    fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
-        let effort = self.reasoning_effort.as_ref()?;
+    /// The `reasoning_effort` to send for `model`: this turn's effort fitted
+    /// to the model, else the configured one.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        let effort = turn_effort
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort))
+            .or(self.reasoning_effort.as_deref())?;
         // The name filter below exists because some OpenAI-compatible
         // backends reject unknown request params (HTTP 400 for
         // `reasoning_effort` on models they do not treat as reasoners).
@@ -1333,9 +1374,10 @@ impl OpenAiCompatibleModelProvider {
         // GLM/Kimi/DeepSeek/Qwen-style reasoners behind OpenAI-compatible
         // gateways commonly do — can bypass the filter per provider.
         if self.reasoning_effort_passthrough {
-            return Some(effort.clone());
+            return Some(effort.to_string());
         }
         if self.name == "MiniMax" && model.eq_ignore_ascii_case("MiniMax-M4") {
+            let effort = self.reasoning_effort.as_ref()?;
             return matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
                 .then(|| effort.clone());
         }
@@ -1344,21 +1386,10 @@ impl OpenAiCompatibleModelProvider {
             .next()
             .unwrap_or(model)
             .to_ascii_lowercase();
-        // gpt-5*-chat-latest (gpt-5-chat-latest, gpt-5.1-chat-latest, ...) are
-        // OpenAI's non-reasoning chat-router models; the Chat Completions API
-        // rejects reasoning_effort for them. Treat them as a distinct family, the
-        // same way the native openai.rs provider already special-cases them.
-        let is_gpt5_chat_latest = id.starts_with("gpt-5") && id.ends_with("-chat-latest");
-        let is_openai_reasoning_model = id == "o1"
-            || id.starts_with("o1-")
-            || id == "o3"
-            || id.starts_with("o3-")
-            || id == "o4"
-            || id.starts_with("o4-")
-            || (id.starts_with("gpt-5") && !is_gpt5_chat_latest);
         let is_likely_codex_supported = id.contains("codex") && id.starts_with("gpt-");
 
-        (is_openai_reasoning_model || is_likely_codex_supported).then(|| effort.clone())
+        (super::is_openai_reasoning_model(model) || is_likely_codex_supported)
+            .then(|| effort.to_string())
     }
 
     async fn resolve_credential(&self) -> anyhow::Result<Option<String>> {
@@ -1562,9 +1593,13 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages: api_messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: None,
             tools: None,
             tool_choice: None,
@@ -1619,6 +1654,22 @@ impl OpenAiCompatibleModelProvider {
                 );
                 anyhow::Error::msg(format!("No response from {}", self.name))
             })
+    }
+
+    /// Yield `configured` unless `self.extra_body` explicitly supplies `key`,
+    /// so `provider_extra` overrides win without emitting duplicate JSON keys
+    /// via `#[serde(flatten)]`.
+    fn effective_sampling_param<T: Copy>(&self, configured: Option<T>, key: &str) -> Option<T> {
+        if self
+            .extra_body
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|obj| obj.contains_key(key))
+        {
+            None
+        } else {
+            configured
+        }
     }
 
     fn thinking_request_object(
@@ -1795,6 +1846,12 @@ struct ApiChatRequest {
     messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2316,6 +2373,12 @@ struct NativeChatRequest<T = Vec<NativeToolSpec>> {
     messages: Vec<NativeMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3290,11 +3353,15 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             // Non-streaming path; `usage` is on the final response body, not
             // gated on `stream_options.include_usage`.
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: self.tool_stream_for_tools(has_tool_entries),
             tools,
             tool_choice,
@@ -3327,9 +3394,13 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: self.tool_stream_for_tools(has_tool_entries),
             tools,
             tool_choice: has_tool_entries.then(|| "auto".to_string()),
@@ -3359,6 +3430,10 @@ impl OpenAiCompatibleModelProvider {
 
     /// Streaming counterpart of [`Self::build_native_tool_chat_request`],
     /// used by `stream_chat` when native tools are present.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the non-streaming builder plus per-turn effort"
+    )]
     fn build_streaming_native_tool_request(
         &self,
         model: &str,
@@ -3370,6 +3445,7 @@ impl OpenAiCompatibleModelProvider {
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
         contents: Option<Vec<MessageContent>>,
+        turn_effort: Option<&'static str>,
     ) -> NativeChatRequest {
         // Guard on the converted tools being non-empty (not just the raw
         // input being non-empty): convert_tool_specs_for_model can sanitize
@@ -3405,7 +3481,10 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
+            reasoning_effort: self.reasoning_effort_for_model(model, turn_effort),
             tool_stream: if options_enabled {
                 self.tool_stream_for_tools(true)
             } else {
@@ -4576,9 +4655,13 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature,
+            top_p: self.effective_sampling_param(self.top_p, "top_p"),
+            top_k: self.effective_sampling_param(self.top_k, "top_k"),
+            min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: None,
             tools: None,
             tool_choice: None,
@@ -4822,8 +4905,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             .get("tools")
             .and_then(serde_json::Value::as_array)
             .map_or(0, Vec::len);
-        let reasoning_effort_omitted =
-            self.reasoning_effort.is_some() && payload.get("reasoning_effort").is_none();
+        let reasoning_effort_omitted = (self.reasoning_effort.is_some()
+            || zeroclaw_api::reasoning_effort_override().is_some())
+            && payload.get("reasoning_effort").is_none();
         let reasoning_effort_omission_reason =
             reasoning_effort_omitted.then_some("model_ineligible");
         if ::zeroclaw_log::debug_enabled() {
@@ -4972,9 +5056,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let provider = self.clone();
         // Resolved here, not in the spawned task: `spawn!` propagates the
-        // tracing span but not task-locals, so the conversation scope is
-        // unreadable past this point.
+        // tracing span but not task-locals, so the conversation and
+        // reasoning-effort scopes are unreadable past this point.
         let opencode_session = self.opencode_session_value();
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let messages_owned: Vec<ChatMessage> = request.messages.to_vec();
         let tools_owned: Option<Vec<zeroclaw_api::tool::ToolSpec>> =
             request.tools.map(<[zeroclaw_api::tool::ToolSpec]>::to_vec);
@@ -5017,9 +5102,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let tools = provider.convert_tool_specs_for_model(tools_owned.as_deref(), &model);
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = tools_count > 0;
-            let reasoning_effort = provider.reasoning_effort_for_model(&model);
-            let reasoning_effort_omitted =
-                provider.reasoning_effort.is_some() && reasoning_effort.is_none();
+            let reasoning_effort = provider.reasoning_effort_for_model(&model, turn_effort);
+            let reasoning_effort_omitted = (provider.reasoning_effort.is_some()
+                || turn_effort.is_some())
+                && reasoning_effort.is_none();
             let reasoning_effort_omission_reason =
                 reasoning_effort_omitted.then_some("model_ineligible");
 
@@ -5034,6 +5120,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     system_merged,
                     thinking_owned,
                     Some(prepared_contents),
+                    turn_effort,
                 ))
             } else {
                 let mut messages: Vec<Message> = effective_messages
@@ -5058,6 +5145,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     model: model.clone(),
                     messages,
                     temperature: shape.temperature,
+                    top_p: provider.effective_sampling_param(provider.top_p, "top_p"),
+                    top_k: provider.effective_sampling_param(provider.top_k, "top_k"),
+                    min_p: provider.effective_sampling_param(provider.min_p, "min_p"),
                     reasoning_effort: reasoning_effort.clone(),
                     tool_stream: if options_enabled {
                         provider.tool_stream_for_tools(false)
@@ -5226,9 +5316,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
     ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
         let provider = self.clone();
         // Resolved here, not in the spawned task: `spawn!` propagates the
-        // tracing span but not task-locals, so the conversation scope is
-        // unreadable past this point.
+        // tracing span but not task-locals, so the conversation and
+        // reasoning-effort scopes are unreadable past this point.
         let opencode_session = self.opencode_session_value();
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let system_prompt_owned: Option<String> = system_prompt.map(str::to_string);
         let message_owned = message.to_string();
         let model = model.to_string();
@@ -5303,11 +5394,14 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 model: model.clone(),
                 messages,
                 temperature,
+                top_p: provider.effective_sampling_param(provider.top_p, "top_p"),
+                top_k: provider.effective_sampling_param(provider.top_k, "top_k"),
+                min_p: provider.effective_sampling_param(provider.min_p, "min_p"),
                 stream: Some(options_enabled),
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
                 }),
-                reasoning_effort: provider.reasoning_effort_for_model(&model),
+                reasoning_effort: provider.reasoning_effort_for_model(&model, turn_effort),
                 tool_stream: None,
                 tools: None,
                 tool_choice: None,
@@ -5416,9 +5510,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
     ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
         let provider = self.clone();
         // Resolved here, not in the spawned task: `spawn!` propagates the
-        // tracing span but not task-locals, so the conversation scope is
-        // unreadable past this point.
+        // tracing span but not task-locals, so the conversation and
+        // reasoning-effort scopes are unreadable past this point.
         let opencode_session = self.opencode_session_value();
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let messages_owned: Vec<ChatMessage> = messages.to_vec();
         let model = model.to_string();
         let count_tokens = options.count_tokens;
@@ -5466,11 +5561,14 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 model: model.clone(),
                 messages: api_messages,
                 temperature,
+                top_p: provider.effective_sampling_param(provider.top_p, "top_p"),
+                top_k: provider.effective_sampling_param(provider.top_k, "top_k"),
+                min_p: provider.effective_sampling_param(provider.min_p, "min_p"),
                 stream: Some(options_enabled),
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
                 }),
-                reasoning_effort: provider.reasoning_effort_for_model(&model),
+                reasoning_effort: provider.reasoning_effort_for_model(&model, turn_effort),
                 tool_stream: None,
                 tools: None,
                 tool_choice: None,
@@ -7100,6 +7198,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -7132,6 +7231,7 @@ mod tests {
             true,
             false,
             false,
+            None,
             None,
             None,
         ))
@@ -7296,6 +7396,7 @@ mod tests {
             false,
             Some(params),
             None,
+            None,
         ))
         .unwrap();
         assert!(
@@ -7331,6 +7432,7 @@ mod tests {
             false,
             Some(params),
             None,
+            None,
         ))
         .unwrap();
         assert!(with_tools.get("thinking").is_none());
@@ -7345,6 +7447,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
             None,
         ))
         .unwrap();
@@ -8330,6 +8433,7 @@ mod tests {
             false,
             Some(params),
             None,
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8352,6 +8456,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
             None,
         ))
         .unwrap();
@@ -8756,6 +8861,7 @@ mod tests {
             false,
             Some(params),
             None,
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8784,6 +8890,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
             None,
         ))
         .unwrap();
@@ -9049,15 +9156,39 @@ mod tests {
             assert_eq!(body["model"], "MiniMax-M4");
             assert_eq!(body["reasoning_effort"], effort);
         }
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M3"), None);
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M40"), None);
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M3", None),
+            None
+        );
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M40", None),
+            None
+        );
+        provider.reasoning_effort = Some("xhigh".into());
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", Some("low")),
+            Some("xhigh".into())
+        );
         provider.reasoning_effort = Some("minimal".into());
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", None),
+            None
+        );
         provider.reasoning_effort = None;
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", None),
+            None
+        );
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", Some("high")),
+            None
+        );
         provider.name = "custom gateway".into();
         provider.reasoning_effort = Some("high".into());
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", None),
+            None
+        );
         server.abort();
     }
 
@@ -10735,6 +10866,9 @@ mod tests {
                 name: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(true),
             stream_options: Some(StreamOptionsBody {
                 include_usage: true,
@@ -10776,6 +10910,9 @@ mod tests {
             model: "gpt-4o".to_string(),
             messages: vec![],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -10798,6 +10935,9 @@ mod tests {
             model: "qwen".to_string(),
             messages: vec![],
             temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: None,
             stream_options: None,
             reasoning_effort: None,
@@ -10828,6 +10968,9 @@ mod tests {
             model: "qwen".to_string(),
             messages: vec![],
             temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: None,
             stream_options: None,
             reasoning_effort: None,
@@ -10888,6 +11031,9 @@ mod tests {
                 },
             ],
             temperature: Some(0.4),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -13388,6 +13534,9 @@ mod tests {
             model: "mistral-large-latest".to_string(),
             messages: provider.convert_messages_for_native(&messages, true),
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -13631,52 +13780,151 @@ mod tests {
             .build();
 
         assert_eq!(
-            model_provider.reasoning_effort_for_model("o1-preview"),
+            model_provider.reasoning_effort_for_model("o1-preview", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("openai/o3-mini"),
+            model_provider.reasoning_effort_for_model("openai/o3-mini", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("o4-mini"),
+            model_provider.reasoning_effort_for_model("o4-mini", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5"),
+            model_provider.reasoning_effort_for_model("gpt-5", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5.3-codex"),
+            model_provider.reasoning_effort_for_model("gpt-5.3-codex", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("openai/gpt-5"),
+            model_provider.reasoning_effort_for_model("openai/gpt-5", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5-chat-latest"),
+            model_provider.reasoning_effort_for_model("gpt-5-chat-latest", None),
             None,
             "gpt-5*-chat-latest are non-reasoning chat-router models and must not receive reasoning_effort",
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5.1-chat-latest"),
+            model_provider.reasoning_effort_for_model("gpt-5.1-chat-latest", None),
             None,
             "gpt-5*-chat-latest are non-reasoning chat-router models and must not receive reasoning_effort",
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-4-codex"),
+            model_provider.reasoning_effort_for_model("gpt-4-codex", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("llama-3-codex"),
+            model_provider.reasoning_effort_for_model("llama-3-codex", None),
             None,
             "generic codex-like model names must not receive OpenAI-only reasoning_effort",
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("llama-3.3-70b"),
+            model_provider.reasoning_effort_for_model("llama-3.3-70b", None),
             None
         );
+    }
+
+    #[test]
+    fn turn_reasoning_effort_wins_over_configured_and_fits_the_model() {
+        let configured = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+        let unconfigured = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let passthrough = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .with_reasoning_effort_passthrough()
+            .build();
+
+        assert_eq!(
+            configured.reasoning_effort_for_model("gpt-5", Some("high")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("o4-mini", Some("medium")),
+            Some("medium".to_string())
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("o4-mini", Some("xhigh")),
+            Some("high".to_string()),
+            "xhigh is clamped for models that reject it"
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("gpt-5.2", Some("xhigh")),
+            Some("xhigh".to_string())
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("llama-3.3-70b", Some("high")),
+            None,
+            "the model filter applies to the turn effort too"
+        );
+        assert_eq!(
+            passthrough.reasoning_effort_for_model("glm-4.6", Some("high")),
+            Some("high".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_request_carries_turn_reasoning_effort() {
+        use futures_util::StreamExt as _;
+
+        let (addr, bodies, server) = spawn_reasoning_rejecting_endpoint(true).await;
+        let provider = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url(&format!("http://{addr}"))
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+        let messages = vec![ChatMessage::user("hello")];
+
+        let events = zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(Some("high"), async {
+                provider
+                    .stream_chat(
+                        crate::traits::ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                            thinking_level: None,
+                        },
+                        "gpt-5",
+                        None,
+                        StreamOptions {
+                            enabled: true,
+                            count_tokens: false,
+                        },
+                    )
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .await;
+        assert!(events.iter().all(Result::is_ok));
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]
+                .get("reasoning_effort")
+                .and_then(serde_json::Value::as_str),
+            Some("high")
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -14253,6 +14501,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -14279,6 +14530,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -14316,6 +14570,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: Some(false),
             stream_options: None,
             reasoning_effort: None,
@@ -17908,6 +18165,9 @@ mod tests {
                 thinking_blocks: None,
             }],
             temperature,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             stream: None,
             stream_options: None,
             reasoning_effort: None,
@@ -17929,6 +18189,189 @@ mod tests {
             body.get("temperature").is_none(),
             "unset temperature must be omitted from the request body, got: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn sampling_params_reach_wire_across_chat_and_streaming_paths() {
+        use axum::{Json, Router, routing::post};
+        use futures_util::StreamExt as _;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use zeroclaw_api::tool::ToolSpec;
+
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |body: String| {
+                let captured = Arc::clone(&captured_for_route);
+                async move {
+                    let is_stream = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("stream").and_then(serde_json::Value::as_bool))
+                        .unwrap_or(false);
+                    captured.lock().unwrap().push(body);
+                    if is_stream {
+                        axum::response::IntoResponse::into_response((
+                            [("content-type", "text/event-stream")],
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+                        ))
+                    } else {
+                        axum::response::IntoResponse::into_response(Json(serde_json::json!({
+                            "choices": [{"message": {"content": "ok"}}]
+                        })))
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = OpenAiCompatibleModelProvider::builder("custom.local")
+            .display_name("Custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("k"))
+            .auth_style(AuthStyle::Bearer)
+            .top_p(Some(0.92))
+            .top_k(Some(0))
+            .min_p(Some(0.05))
+            .build();
+
+        let _ = provider
+            .chat_with_system(Some("sys"), "hello", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        let messages = vec![ChatMessage::user("hi")];
+        let tools = vec![ToolSpec::new(
+            "echo",
+            "Echo text",
+            serde_json::json!({"type": "object", "properties": {}}),
+        )];
+        let _ = provider
+            .chat(
+                ProviderChatRequest::new(&messages).with_tools(&tools),
+                "qwen3",
+                Some(0.7),
+            )
+            .await
+            .unwrap();
+
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "qwen3",
+            Some(0.7),
+            StreamOptions {
+                enabled: true,
+                count_tokens: false,
+            },
+        );
+        while stream.next().await.is_some() {}
+
+        let default_provider = OpenAiCompatibleModelProvider::builder("custom.default")
+            .display_name("Custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("k"))
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let _ = default_provider
+            .chat_with_system(None, "hello", "qwen3", None)
+            .await
+            .unwrap();
+
+        server.abort();
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        for (idx, raw) in bodies[..3].iter().enumerate() {
+            let json: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                json.get("top_p").and_then(serde_json::Value::as_f64),
+                Some(0.92),
+                "request {idx} missing top_p: {raw}"
+            );
+            assert_eq!(
+                json.get("top_k").and_then(serde_json::Value::as_u64),
+                Some(0),
+                "request {idx} missing top_k=0: {raw}"
+            );
+            assert_eq!(
+                json.get("min_p").and_then(serde_json::Value::as_f64),
+                Some(0.05),
+                "request {idx} missing min_p: {raw}"
+            );
+        }
+
+        let unset: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+        assert!(unset.get("top_p").is_none());
+        assert!(unset.get("top_k").is_none());
+        assert!(unset.get("min_p").is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_extra_overrides_sampling_params_without_duplicate_keys() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |body: String| {
+                let captured = Arc::clone(&captured_for_route);
+                async move {
+                    captured.lock().unwrap().push(body);
+                    Json(serde_json::json!({
+                        "choices": [{"message": {"content": "ok"}}]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = OpenAiCompatibleModelProvider::builder("custom.override")
+            .display_name("Custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(Some("k"))
+            .auth_style(AuthStyle::Bearer)
+            .top_p(Some(0.9))
+            .top_k(Some(40))
+            .min_p(Some(0.05))
+            .extra_body(serde_json::json!({
+                "top_p": 0.75,
+                "min_p": 0.1
+            }))
+            .build();
+
+        let _ = provider
+            .chat_with_system(None, "hello", "qwen3", None)
+            .await
+            .unwrap();
+        server.abort();
+
+        let raw = captured.lock().unwrap()[0].clone();
+        assert_eq!(
+            raw.matches("\"top_p\"").count(),
+            1,
+            "raw JSON must not emit duplicate top_p keys: {raw}"
+        );
+        assert_eq!(
+            raw.matches("\"min_p\"").count(),
+            1,
+            "raw JSON must not emit duplicate min_p keys: {raw}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["top_p"], serde_json::json!(0.75));
+        assert_eq!(json["top_k"], serde_json::json!(40));
+        assert_eq!(json["min_p"], serde_json::json!(0.1));
     }
 
     #[test]
