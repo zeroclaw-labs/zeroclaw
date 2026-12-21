@@ -19560,6 +19560,19 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                                 .is_some_and(|ns| ns.effective_ack_reactions())
                         })
                     };
+                    let inbox_relays: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                        let cfg_arc = config_arc.clone();
+                        let alias = alias.clone();
+                        Arc::new(move || {
+                            cfg_arc
+                                .read()
+                                .channels
+                                .nostr
+                                .get(&alias)
+                                .map(|ns| ns.inbox_relays.clone())
+                                .unwrap_or_default()
+                        })
+                    };
                     configured_channels.push(ConfiguredChannel {
                         display_name: "Nostr",
                         alias: Some(alias.clone()),
@@ -19567,6 +19580,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                             NostrChannel::new(&private_key, relays, alias, peer_resolver)
                                 .await?
                                 .with_ack_reactions(ack_reactions)
+                                .with_inbox_relays(inbox_relays)
                                 .with_data_dir(nostr_data_dir.clone()),
                         ),
                     });

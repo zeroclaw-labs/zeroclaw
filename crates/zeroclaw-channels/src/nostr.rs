@@ -249,17 +249,14 @@ fn inbox_relays_event(relays: impl IntoIterator<Item = RelayUrl>) -> EventBuilde
     EventBuilder::new(Kind::InboxRelays, "").tags(relays.into_iter().map(Tag::relay))
 }
 
-/// Publish the client's relays as its NIP-17 DM relay list, to all of them.
-/// NIP-17 clients send DMs only to the relays in this list. Relays that do
-/// not accept it are retried a bounded number of times, so one that is
-/// down at start still gets the list; what remains is logged.
-async fn publish_inbox_relays(client: &Client) {
-    let relays: Vec<RelayUrl> = client.relays().await.into_keys().collect();
-    if relays.is_empty() {
-        return;
-    }
+/// Publish `inbox_relays` as the bot's NIP-17 DM relay list, to every relay
+/// the client is connected to. NIP-17 clients send DMs only to the relays in
+/// this list. Relays that do not accept it are retried a bounded number of
+/// times, so one that is down at start still gets the list; the number that
+/// remain is logged, without their URLs, which may be private.
+async fn publish_inbox_relays(client: &Client, inbox_relays: Vec<RelayUrl>) {
     let event = match client
-        .sign_event_builder(inbox_relays_event(relays.iter().cloned()))
+        .sign_event_builder(inbox_relays_event(inbox_relays))
         .await
     {
         Ok(event) => event,
@@ -274,7 +271,7 @@ async fn publish_inbox_relays(client: &Client) {
             return;
         }
     };
-    let mut pending: HashSet<RelayUrl> = relays.into_iter().collect();
+    let mut pending: HashSet<RelayUrl> = client.relays().await.into_keys().collect();
     let mut last_error = None;
     for attempt in 1..=INBOX_RELAYS_ATTEMPTS {
         client
@@ -295,12 +292,13 @@ async fn publish_inbox_relays(client: &Client) {
             tokio::time::sleep(INBOX_RELAYS_RETRY_INTERVAL).await;
         }
     }
-    let failed: Vec<String> = pending.iter().map(ToString::to_string).collect();
     ::zeroclaw_log::record!(
         WARN,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-            .with_attrs(::serde_json::json!({ "relays": failed, "error": last_error })),
+            .with_attrs(
+                ::serde_json::json!({ "relays_failed": pending.len(), "error": last_error })
+            ),
         "Relays did not take the Nostr DM relay list"
     );
 }
@@ -328,6 +326,9 @@ pub struct NostrChannel {
     /// Tracks last-seen protocol per sender pubkey so replies match.
     sender_protocols: Arc<RwLock<HashMap<PublicKey, NostrProtocol>>>,
     ack_reactions: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Resolves the relay URLs to advertise as the bot's DM inbox, read at
+    /// each listen start. Empty advertises nothing.
+    inbox_relays: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Data dir holding the inbox cursor. Without it, messages sent while
     /// the channel was down are not caught up after a restart.
     data_dir: Option<PathBuf>,
@@ -367,6 +368,7 @@ impl NostrChannel {
             peer_resolver,
             sender_protocols: Arc::new(RwLock::new(HashMap::new())),
             ack_reactions: Arc::new(|| false),
+            inbox_relays: Arc::new(Vec::new),
             data_dir: None,
         })
     }
@@ -374,6 +376,37 @@ impl NostrChannel {
     pub fn with_ack_reactions(mut self, enabled: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.ack_reactions = enabled;
         self
+    }
+
+    pub fn with_inbox_relays(
+        mut self,
+        inbox_relays: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.inbox_relays = inbox_relays;
+        self
+    }
+
+    /// The relays to advertise as the bot's DM inbox. An invalid entry is
+    /// logged by position and disables advertising, so a partial list is
+    /// never published.
+    fn advertised_inbox_relays(&self) -> Vec<RelayUrl> {
+        let mut relays = Vec::new();
+        for (index, url) in (self.inbox_relays)().iter().enumerate() {
+            match RelayUrl::parse(url) {
+                Ok(url) => relays.push(url),
+                Err(_) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({ "index": index })),
+                        "Invalid relay URL in Nostr inbox_relays; not publishing a DM relay list"
+                    );
+                    return Vec::new();
+                }
+            }
+        }
+        relays
     }
 
     /// `None` unless acks are on and the rumor is a NIP-17 chat message
@@ -622,12 +655,15 @@ impl Channel for NostrChannel {
         // per event would drop catch-up events that arrive in a burst.
         let mut notifications = self.client.notifications();
         // Replaceable, so publishing on every start leaves one list per relay.
-        let client = self.client.clone();
-        // Held until listen returns or is dropped, so a stopped channel does
-        // not keep retrying.
-        let _publisher = AbortOnDrop(::zeroclaw_spawn::spawn!(async move {
-            publish_inbox_relays(&client).await;
-        }));
+        // The guard is held until listen returns or is dropped, so a stopped
+        // channel does not keep retrying.
+        let inbox_relays = self.advertised_inbox_relays();
+        let _publisher = (!inbox_relays.is_empty()).then(|| {
+            let client = self.client.clone();
+            AbortOnDrop(::zeroclaw_spawn::spawn!(async move {
+                publish_inbox_relays(&client, inbox_relays).await;
+            }))
+        });
         let subscribed = self
             .client
             .subscribe(filter, None)
@@ -1652,7 +1688,11 @@ mod tests {
                 Arc::new(|| vec!["*".to_string()]),
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .with_inbox_relays({
+                let url = url.clone();
+                Arc::new(move || vec![url.clone()])
+            }),
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let listener = ::zeroclaw_spawn::spawn!({
@@ -1683,6 +1723,78 @@ mod tests {
         let listed: Vec<&RelayUrl> = nip17::extract_relay_list(&list).collect();
         assert_eq!(listed, vec![&RelayUrl::parse(&url).unwrap()]);
         listener.abort();
+    }
+
+    /// Listen on two relays with `inbox_relays` until `done` holds for the
+    /// events each has accepted or `limit` passes, then return those events.
+    async fn published_while_listening(
+        relays: [(String, Arc<std::sync::Mutex<Vec<Event>>>); 2],
+        inbox_relays: Option<Vec<String>>,
+        limit: Duration,
+        done: impl Fn(&[Vec<Event>; 2]) -> bool,
+    ) -> [Vec<Event>; 2] {
+        let mut ch = NostrChannel::new(
+            &Keys::generate().secret_key().to_secret_hex(),
+            relays.iter().map(|(url, _)| url.clone()).collect(),
+            "nostr_test_alias",
+            Arc::new(|| vec!["*".to_string()]),
+        )
+        .await
+        .unwrap();
+        if let Some(inbox_relays) = inbox_relays {
+            ch = ch.with_inbox_relays(Arc::new(move || inbox_relays.clone()));
+        }
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let accepted = || [0, 1].map(|i: usize| relays[i].1.lock().unwrap().clone());
+        tokio::select! {
+            result = ch.listen(tx) => panic!("listener returned: {result:?}"),
+            () = async {
+                while !done(&accepted()) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(limit) => {}
+        }
+        accepted()
+    }
+
+    #[tokio::test]
+    async fn relay_list_names_only_the_advertised_relays() {
+        let private = spawn_auth_relay(vec![]).await;
+        let public = spawn_auth_relay(vec![]).await;
+        let public_url = public.0.clone();
+        let accepted = published_while_listening(
+            [private, public],
+            Some(vec![public_url.clone()]),
+            Duration::from_secs(15),
+            |accepted| accepted.iter().all(|events| !events.is_empty()),
+        )
+        .await;
+        for events in accepted {
+            let event = events.first().expect("no relay list within 15 s");
+            assert_eq!(event.kind, Kind::InboxRelays);
+            assert!(event.content.is_empty());
+            let tags: Vec<&[String]> = event.tags.iter().map(|t| t.as_slice()).collect();
+            let url = RelayUrl::parse(&public_url).unwrap().to_string();
+            assert_eq!(tags, vec![["relay".to_string(), url].as_slice()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_relay_list_is_published_without_valid_inbox_relays() {
+        for inbox_relays in [
+            None,
+            Some(vec!["wss://a.example".into(), "not a url".into()]),
+        ] {
+            let relays = [
+                spawn_auth_relay(vec![]).await,
+                spawn_auth_relay(vec![]).await,
+            ];
+            let accepted =
+                published_while_listening(relays, inbox_relays, Duration::from_secs(2), |_| false)
+                    .await;
+            assert_eq!(accepted, [vec![], vec![]]);
+        }
     }
 
     /// Start a relay on localhost that refuses every EVENT; returns its URL
@@ -1732,12 +1844,13 @@ mod tests {
         // Kept alive past the listener, so its client could still publish.
         let ch = NostrChannel::new(
             &Keys::generate().secret_key().to_secret_hex(),
-            vec![url],
+            vec![url.clone()],
             "nostr_test_alias",
             Arc::new(|| vec!["*".to_string()]),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .with_inbox_relays(Arc::new(move || vec![url.clone()]));
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
 
         // Drop the listen future after the first refusal, as the channel
