@@ -1171,6 +1171,7 @@ fn record_tool_context_collapse(
 
 fn record_reported_budget_trim(
     reported_input_tokens: usize,
+    projected_input_tokens: usize,
     context_token_budget: usize,
     dropped_messages: usize,
     kept_turns: usize,
@@ -1181,11 +1182,12 @@ fn record_reported_budget_trim(
             .with_category(::zeroclaw_log::EventCategory::Agent)
             .with_attrs(::serde_json::json!({
                 "reported_input_tokens": reported_input_tokens,
+                "projected_input_tokens": projected_input_tokens,
                 "context_token_budget": context_token_budget,
                 "dropped_messages": dropped_messages,
                 "kept_turns": kept_turns,
             })),
-        "context_budget_trim: dropped history to fit the reported budget"
+        "context_budget_trim: dropped history before dispatch; reported usage is from the previous request"
     );
 }
 
@@ -1500,7 +1502,8 @@ async fn enforce_reported_budget<'policy>(
         result.kept_turns = crate::agent::history_trim::count_turns(&trimmed).saturating_sub(1);
         record_reported_budget_trim(
             reported_input_tokens,
-            context_token_budget,
+            projected_pre_trim,
+            decision_budget,
             result.dropped_messages,
             result.kept_turns,
         );
@@ -2873,6 +2876,7 @@ async fn run_tool_call_loop_scoped<'a>(
             {
                 record_reported_budget_trim(
                     reported,
+                    tokens_before_dispatch,
                     trim_budget,
                     trim_result.dropped_messages,
                     trim_result.kept_turns,
