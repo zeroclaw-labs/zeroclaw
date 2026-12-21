@@ -47,8 +47,10 @@ In both listening modes, the bot fetches files from the configured Mattermost
 server after checking the sender and mention rules. An allowed direct message
 can contain just a file. The bot considers the first ten file IDs, with a
 combined limit of 20 MiB even if you set a higher budget. A failed download
-doesn't discard the caption or other files. Audio identified in post metadata
-continues to use the existing transcription settings.
+doesn't discard the caption or files already received. If a body exceeds the
+budget while streaming or the stream breaks, the bot skips remaining files.
+Audio identified in post metadata continues to use the existing transcription
+settings.
 
 Supported images go to the vision model within the multimodal size limit.
 Other files reach the agent as local paths. Only enable downloads for peers
@@ -60,6 +62,11 @@ It checks for expired files at startup and hourly while downloads are enabled.
 Retention defaults to seven days, with a minimum of one day. Older chat
 references can stop working after cleanup. Setting `max_file_size_mb = 0`
 stops downloads and cleanup. Remove any remaining cached files manually.
+
+The listener reads the current limits for each post and cleanup pass. Reload
+the daemon after changing the owning agent, workspace or server. Downloads
+and cleanup pause if the live configuration points to a different destination
+than the running listener.
 
 ## Channel discovery
 

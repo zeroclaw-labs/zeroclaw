@@ -15295,7 +15295,7 @@ fn build_channel_by_id(
                     mm.mention_only.unwrap_or(false),
                 )
                 .with_team_ids(mm.team_ids.clone())
-                .with_attachment_config(config_arc.clone())
+                .with_attachment_config(config_arc.clone(), &config)
                 .with_discover_dms(mm.discover_dms.unwrap_or(true))
                 .with_listen_mode(mm.listen_mode)
                 .with_approval_timeout_secs(mm.approval_timeout_secs)
@@ -15419,7 +15419,7 @@ fn build_channel_by_id(
                             if !config.tts.enabled {
                                 return None;
                             }
-                            let owner = resolve_agent_tts_owner(&config, &tts_channel_key);
+                            let owner = resolve_channel_owner(&config, &tts_channel_key);
                             Some(zeroclaw_providers::tts::TtsManager::from_config_for_agent(
                                 &config,
                                 owner.as_deref(),
@@ -16586,19 +16586,15 @@ fn build_configured_discord_channel(
     configure_discord_transcription(channel, config, &channel_key)
 }
 
-/// Resolve the enabled agent that owns `channel_key`, for binding that agent's
-/// `tts_provider`. Shares [`build_owner_by_channel_key`] with message dispatch
-/// and with [`resolve_agent_transcription_provider`], so synthesis can never
-/// select a different owner than the one the router delivers to: with two
-/// enabled agents bound to the same channel, sorted last-writer-wins picks one
-/// answer for both.
+/// Use the same ownership decision as dispatch for both bound and legacy
+/// channels, including sorted last-writer-wins for duplicate bindings.
 ///
 /// Returns `None` when no enabled agent owns the channel, which
 /// [`zeroclaw_providers::tts::TtsManager::from_config_for_agent`] treats as "fall back to
 /// the runtime-active agent" — collapsing that to an empty string would
 /// silently drop the fallback.
-#[cfg(feature = "channel-matrix")]
-fn resolve_agent_tts_owner(config: &Config, channel_key: &str) -> Option<String> {
+#[cfg(any(feature = "channel-matrix", feature = "channel-mattermost"))]
+pub(crate) fn resolve_channel_owner(config: &Config, channel_key: &str) -> Option<String> {
     let enabled_agents = enabled_agent_aliases(config);
     build_owner_by_channel_key(config, &enabled_agents, &[channel_key.to_string()])
         .get(channel_key)
@@ -16678,7 +16674,7 @@ pub(crate) fn build_configured_matrix_channel(
             if !config.tts.enabled {
                 return None;
             }
-            let owner = resolve_agent_tts_owner(&config, &tts_channel_key);
+            let owner = resolve_channel_owner(&config, &tts_channel_key);
             Some(zeroclaw_providers::tts::TtsManager::from_config_for_agent(
                 &config,
                 owner.as_deref(),
@@ -17049,7 +17045,7 @@ fn collect_configured_channels_with_authority(
                         mm.mention_only.unwrap_or(false),
                     )
                     .with_team_ids(mm.team_ids.clone())
-                    .with_attachment_config(config_arc.clone())
+                    .with_attachment_config(config_arc.clone(), &config)
                     .with_discover_dms(mm.discover_dms.unwrap_or(true))
                     .with_proxy_url(mm.proxy_url.clone())
                     .with_transcription_manager(
@@ -58518,7 +58514,7 @@ This is an example JSON object for profile settings."#;
 
         assert_eq!(dispatch_owner, Some("zeta"));
         assert_eq!(
-            resolve_agent_tts_owner(&config, "matrix.default").as_deref(),
+            resolve_channel_owner(&config, "matrix.default").as_deref(),
             dispatch_owner,
             "synthesis must bind the same owning agent the router delivers to"
         );
@@ -58550,7 +58546,7 @@ This is an example JSON object for profile settings."#;
             Some("legacy")
         );
         assert_eq!(
-            resolve_agent_tts_owner(&config, "matrix.default").as_deref(),
+            resolve_channel_owner(&config, "matrix.default").as_deref(),
             Some("legacy")
         );
     }
@@ -58573,7 +58569,7 @@ This is an example JSON object for profile settings."#;
             },
         );
 
-        assert_eq!(resolve_agent_tts_owner(&config, "matrix.default"), None);
+        assert_eq!(resolve_channel_owner(&config, "matrix.default"), None);
     }
 
     #[cfg(feature = "voice-wake")]

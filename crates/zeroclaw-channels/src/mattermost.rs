@@ -343,7 +343,7 @@ pub struct MattermostChannel {
     typing_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
-    attachment_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    attachment_config: Option<attachments::AttachmentSource>,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
     transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// How this channel receives inbound messages. Defaults to `Polling`.

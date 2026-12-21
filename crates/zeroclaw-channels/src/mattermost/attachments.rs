@@ -11,6 +11,15 @@ use uuid::Uuid;
 use zeroclaw_api::channel::ChannelMessage;
 use zeroclaw_api::media::{MarkerKind, MediaAttachment, RenderedMarker, image_mime_from_magic};
 use zeroclaw_config::live::LiveConfigHandle;
+use zeroclaw_config::schema::Config;
+
+// The dispatcher receiving this listener's messages belongs to one generation.
+// Never stage a file for a different route while a reload is pending.
+pub(super) struct AttachmentSource {
+    live: LiveConfigHandle,
+    owner: String,
+    workspace: PathBuf,
+}
 
 // Materialized for a single post or cleanup pass. The live alias and its
 // owning agent remain authoritative for both the policy and the workspace.
@@ -24,23 +33,42 @@ struct AttachmentCache {
 }
 
 impl MattermostChannel {
-    pub(crate) fn with_attachment_config(mut self, config: LiveConfigHandle) -> Self {
-        self.attachment_config = Some(config);
+    pub(crate) fn with_attachment_config(
+        mut self,
+        live: LiveConfigHandle,
+        config: &Config,
+    ) -> Self {
+        let key = format!("mattermost.{}", self.alias);
+        self.attachment_config =
+            crate::orchestrator::resolve_channel_owner(config, &key).map(|owner| {
+                AttachmentSource {
+                    live,
+                    workspace: config.agent_workspace_dir(&owner),
+                    owner,
+                }
+            });
         self
     }
 
     fn attachment_cache(&self) -> Option<AttachmentCache> {
-        let config = self.attachment_config.as_ref()?.read();
+        let source = self.attachment_config.as_ref()?;
+        let config = source.live.read();
         let mm = config.channels.mattermost.get(&self.alias)?;
         if !mm.enabled
             || mm.max_file_size_mb == 0
+            || mm.url.trim_end_matches('/') != self.base_url
             || zeroclaw_config::helpers::validate_alias_key(&self.alias).is_err()
         {
             return None;
         }
-        let agent = config.agent_for_channel(&format!("mattermost.{}", self.alias))?;
+        let key = format!("mattermost.{}", self.alias);
+        if crate::orchestrator::resolve_channel_owner(&config, &key)? != source.owner
+            || config.agent_workspace_dir(&source.owner) != source.workspace
+        {
+            return None;
+        }
         Some(AttachmentCache {
-            workspace: config.agent_workspace_dir(agent),
+            workspace: std::path::absolute(&source.workspace).ok()?,
             directory: format!("mattermost_files_{}", self.alias),
             budget: mm.max_file_size_mb.min(20) * 1024 * 1024,
             image_limit: config.multimodal.effective_limits().1 as u64 * 1024 * 1024,
@@ -99,7 +127,7 @@ impl MattermostChannel {
         &self,
         id: &str,
         metadata: Option<&Value>,
-        budget: u64,
+        budget: &mut u64,
     ) -> Result<MediaAttachment> {
         let response = self.file_response(id).await?;
         let name = metadata.and_then(|m| m["name"].as_str()).or_else(|| {
@@ -119,7 +147,7 @@ impl MattermostChannel {
             .and_then(|value| value.to_str().ok())
             .or_else(|| metadata.and_then(|m| m["mime_type"].as_str()))
             .map(str::to_owned);
-        let data = crate::util::read_response_body_limited(response, budget).await?;
+        let data = crate::util::read_response_body_with_budget(response, budget).await?;
         ensure!(!data.is_empty(), "empty Mattermost file");
         Ok(MediaAttachment {
             file_name,
@@ -157,10 +185,9 @@ impl MattermostChannel {
             let result = async {
                 let file = tokio::time::timeout_at(
                     deadline,
-                    self.download_file(id, metadata, cache.budget),
+                    self.download_file(id, metadata, &mut cache.budget),
                 )
                 .await??;
-                cache.budget -= file.data.len() as u64;
                 cache.save(file).await
             }
             .await;
@@ -295,7 +322,7 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    fn file_config(workspace: &std::path::Path) -> zeroclaw_config::live::LiveConfigHandle {
+    fn file_config(url: &str, workspace: &std::path::Path) -> Config {
         let mut config = zeroclaw_config::schema::Config::default();
         let mm = config
             .channels
@@ -303,15 +330,17 @@ mod tests {
             .entry("default".into())
             .or_default();
         mm.enabled = true;
+        mm.url = url.into();
         mm.max_file_size_mb = 1;
         let agent = config.agents.entry("owner".into()).or_default();
         agent.enabled = true;
         agent.channels = vec!["mattermost.default".into()];
         agent.workspace.path = Some(workspace.to_owned());
-        zeroclaw_config::live::LiveConfig::new(config).handle()
+        config
     }
 
     fn file_channel(url: String, workspace: &std::path::Path) -> MattermostChannel {
+        let config = file_config(&url, workspace);
         MattermostChannel::new(
             url,
             Some("token".into()),
@@ -323,7 +352,36 @@ mod tests {
             false,
             true,
         )
-        .with_attachment_config(file_config(workspace))
+        .with_attachment_config(
+            zeroclaw_config::live::LiveConfig::new(config.clone()).handle(),
+            &config,
+        )
+    }
+
+    #[test]
+    fn downloads_follow_dispatch_and_pause_on_rebinding() {
+        let mut config = file_config("", std::path::Path::new("first"));
+        let mut second = config.agents["owner"].clone();
+        second.workspace.path = Some("second".into());
+        config.agents.insert("second".into(), second);
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let channel = file_channel(String::new(), std::path::Path::new("unused"))
+            .with_attachment_config(live.handle(), &config);
+        assert_eq!(
+            channel.attachment_cache().unwrap().workspace,
+            std::path::absolute("second").unwrap()
+        );
+
+        config.agents.remove("second");
+        config.agents.get_mut("owner").unwrap().channels.clear();
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(channel.attachment_cache().is_none());
+        let rebuilt = channel.with_attachment_config(live.handle(), &config);
+        assert_eq!(
+            rebuilt.attachment_cache().unwrap().workspace,
+            std::path::absolute("first").unwrap()
+        );
     }
 
     #[tokio::test]
