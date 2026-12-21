@@ -73,8 +73,8 @@ async fn handle_reindex(config: &Config) -> Result<()> {
     let count = mem.reindex().await?;
     if count == 0 {
         println!(
-            "{} FTS rebuilt. No embeddings to fill in (either everything is already embedded or the backend has no embedder configured).",
-            style("✓").green()
+            "{}",
+            mt("cli-memory-reindex-zero", "Re-embedded 0 entries.")
         );
     } else {
         println!(
@@ -87,14 +87,27 @@ async fn handle_reindex(config: &Config) -> Result<()> {
 }
 
 fn create_cli_memory(config: &Config) -> Result<Box<dyn Memory>> {
-    let backend = backend_kind_from_dotted(&config.memory.backend);
+    use zeroclaw_config::multi_agent::MemoryBackendKind as AgentBackend;
 
-    match classify_memory_backend(&backend) {
-        MemoryBackendKind::None => {
-            bail!("Memory backend is 'none' (disabled). No entries to manage.");
-        }
-        _ => create_memory_for_migration(config),
+    let backend = classify_memory_backend(&backend_kind_from_dotted(&config.memory.backend));
+    if backend == MemoryBackendKind::None {
+        bail!("Memory backend is 'none' (disabled). No entries to manage.");
     }
+
+    // Markdown lives in the agent workspace. Keep the operator read policy
+    // and never choose between agents on a command with no agent selector.
+    if backend == MemoryBackendKind::Markdown
+        && config.agents.len() == 1
+        && let Some(alias) = config.resolved_runtime_agent_alias()
+        && let Some(agent) = config.agent(alias)
+        && agent.enabled
+        && agent.memory.backend == AgentBackend::Markdown
+    {
+        let mut local = config.clone();
+        local.data_dir = config.agent_workspace_dir(alias);
+        return create_memory_for_migration(&local);
+    }
+    create_memory_for_migration(config)
 }
 
 async fn handle_list(
@@ -307,7 +320,7 @@ fn unsupported_clear_backend_message(backend: &str) -> String {
     #[cfg(not(feature = "agent-runtime"))]
     {
         format!(
-            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite, lucid, or postgres)"
+            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite or postgres)"
         )
     }
 }
@@ -471,6 +484,90 @@ fn truncate_content(s: &str, max_len: usize) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn markdown_config(tmp: &TempDir, alias: &str) -> Config {
+        let mut config = Config::default();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.memory.backend = "markdown".into();
+        config.memory.hygiene_enabled = false;
+        config.agents.clear();
+        let agent = config.agents.entry(alias.into()).or_default();
+        agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::Markdown;
+        config
+    }
+
+    #[tokio::test]
+    async fn markdown_queries_read_the_only_agents_workspace() -> Result<()> {
+        use crate::MemoryCommands;
+
+        let tmp = TempDir::new()?;
+        let config = markdown_config(&tmp, "default");
+        let agent = zeroclaw_memory::create_memory_for_agent(&config, "default", None).await?;
+        agent
+            .store("plan", "agent note", MemoryCategory::Core, None)
+            .await?;
+        let stored = agent.list(None, None).await?;
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].content.contains("agent note"));
+
+        let list = || MemoryCommands::List {
+            category: None,
+            session: None,
+            limit: 10,
+            offset: 0,
+        };
+        handle_command(list(), &config).await?;
+        let before = create_cli_memory(&config)?.list(None, None).await?;
+
+        // The install-wide file has the same first key and a different count.
+        std::fs::create_dir_all(&config.data_dir)?;
+        std::fs::write(
+            config.data_dir.join("MEMORY.md"),
+            "- **plan**: other\n- extra\n",
+        )?;
+        handle_command(list(), &config).await?;
+        let key = stored[0].key.clone();
+        handle_command(MemoryCommands::Get { key: key.clone() }, &config).await?;
+        handle_command(MemoryCommands::Stats, &config).await?;
+
+        let cli = create_cli_memory(&config)?;
+        let after = cli.list(None, None).await?;
+        for entries in [before, after] {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].content, stored[0].content);
+        }
+        assert_eq!(cli.get(&key).await?.unwrap().content, stored[0].content);
+        assert_eq!(cli.count().await?, 1);
+        assert_eq!(create_memory_for_migration(&config)?.count().await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn markdown_queries_respect_custom_paths_and_agent_isolation() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut config = markdown_config(&tmp, "solo");
+        config.memory.backend = "markdown.default".into();
+        let custom = tmp.path().join("custom");
+        config.agents.get_mut("solo").unwrap().workspace.path = Some(custom.clone());
+        std::fs::create_dir_all(&custom)?;
+        std::fs::write(custom.join("MEMORY.md"), "- custom note\n")?;
+        let entries = create_cli_memory(&config)?.list(None, None).await?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, "custom note");
+
+        let agent = config.agents.entry("default".into()).or_default();
+        agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::Markdown;
+        let sibling = config.agent_workspace_dir("default");
+        std::fs::create_dir_all(&sibling)?;
+        std::fs::write(sibling.join("MEMORY.md"), "- sibling note\n")?;
+        assert_eq!(create_cli_memory(&config)?.count().await?, 0);
+
+        config.agents.remove("solo");
+        config.agents.get_mut("default").unwrap().enabled = false;
+        assert_eq!(create_cli_memory(&config)?.count().await?, 0);
+        Ok(())
+    }
 
     #[cfg(feature = "agent-runtime")]
     #[tokio::test]

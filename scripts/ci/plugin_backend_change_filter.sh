@@ -59,6 +59,7 @@ while IFS= read -r path; do
         Cargo.toml|Cargo.lock|\
         .github/workflows/ci.yml|\
         scripts/ci/plugin_backend_change_filter*.sh|\
+        scripts/ci/ensure_ci_base*.sh|\
         scripts/ci/plugin_artifact_smoke*.sh|\
         scripts/ci/plugin_smoke_provider*.py|\
         scripts/ci/build_plugin_smoke_packages.sh)

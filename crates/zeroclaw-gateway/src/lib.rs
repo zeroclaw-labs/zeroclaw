@@ -91,29 +91,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Gateway session key prefix to avoid collisions with channel sessions.
-pub(crate) const GW_SESSION_PREFIX: &str = "gw_";
-
-/// Return the canonical persistence key for a gateway session.
-///
-/// Persistence backends apply the shared filesystem-safe normalization so
-/// their in-memory and on-disk keys remain consistent.
-pub(crate) fn gateway_session_key(session_id: &str) -> String {
-    format!(
-        "{GW_SESSION_PREFIX}{}",
-        zeroclaw_api::session_keys::sanitize_session_key(session_id)
-    )
-}
-
-/// Return the process-local cancellation key for a gateway session.
-///
-/// Unlike persistence keys, cancellation keys must preserve the accepted
-/// session id verbatim: filesystem-safe normalization is lossy and would make
-/// distinct live sessions such as `team.alpha` and `team_alpha` cancel one
-/// another.
-pub(crate) fn gateway_cancel_key(session_id: &str) -> String {
-    format!("{GW_SESSION_PREFIX}{session_id}")
-}
+use zeroclaw_infra::gateway_session::GatewaySessionCoordination;
+pub(crate) use zeroclaw_infra::gateway_session::{
+    GW_SESSION_PREFIX, gateway_cancel_key, gateway_session_key, register_cancel_token,
+    remove_cancel_token_if_current,
+};
+pub use zeroclaw_infra::gateway_session::{GatewayCancellationEntry, GatewayCancellationRegistry};
 
 /// Backoff after a transient `accept()` error so the serve loop does not
 /// hot-spin while the condition (e.g. fd exhaustion) clears.
@@ -823,16 +806,13 @@ pub struct AppState {
     /// WebAuthn state for hardware key authentication (optional, requires `webauthn` feature)
     #[cfg(feature = "webauthn")]
     pub webauthn: Option<Arc<api_webauthn::WebAuthnState>>,
-    /// Per-session cancellation tokens for aborting in-flight agent responses.
-    /// Key is session_key (e.g. `gw_<session_id>`), value is the token for the
-    /// current turn. Entries are inserted before each turn and removed after
-    /// completion (normal or cancelled). The outer `Arc` provides turn identity
-    /// so late cleanup cannot remove a replacement turn's token.
-    pub cancel_tokens: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<String, Arc<tokio_util::sync::CancellationToken>>,
-        >,
-    >,
+    /// Per-session cancellation registry for in-flight agent responses.
+    ///
+    /// DELETE requests may arrive in the short interval after queue admission
+    /// but before WebSocket turns have registered their tokens. The registry
+    /// retains each generation-bound latch so an out-of-order stale request
+    /// cannot overwrite a successor's cancellation boundary.
+    pub cancel_tokens: Arc<std::sync::Mutex<GatewayCancellationRegistry>>,
     pub pending_reload: Arc<std::sync::atomic::AtomicBool>,
     /// TUI session registry from the daemon (for /api/tuis endpoint).
     /// `None` when the gateway runs standalone without a daemon.
@@ -870,6 +850,7 @@ impl AppState {
 
 /// Daemon-owned services whose lifecycle matches one supervised gateway run.
 pub struct GatewaySupervision {
+    session_coordination: Option<GatewaySessionCoordination>,
     readiness: Option<zeroclaw_runtime::daemon::GatewayReadinessReporter>,
     plugin_webhooks: Arc<zeroclaw_api::webhook::PluginWebhookRegistry>,
     authority: zeroclaw_runtime::LiveConfigAuthority,
@@ -897,7 +878,18 @@ impl GatewaySupervision {
             authority,
             sop_driver_handles,
             dashboard_ingress: None,
+            session_coordination: None,
         }
+    }
+
+    /// Carry the daemon generation's session coordination into the gateway.
+    #[must_use]
+    pub fn with_session_coordination(
+        mut self,
+        coordination: Option<GatewaySessionCoordination>,
+    ) -> Self {
+        self.session_coordination = coordination;
+        self
     }
 
     /// Serve the dashboard connections the relay bridge delivers to
@@ -963,6 +955,7 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
             "/api/config/reload-status",
             get(api_config::handle_reload_status),
         )
+        .route("/api/config/activity", get(api::handle_config_activity))
         .route("/api/config/templates", get(api_config::handle_templates))
         .route("/api/config/map-keys", get(api_config::handle_get_map_keys))
         .route(
@@ -1457,12 +1450,15 @@ pub async fn run_gateway_with_plugin_webhooks(
 ) -> Result<()> {
     zeroclaw_runtime::install_default_ports();
     let GatewaySupervision {
+        session_coordination,
         readiness,
         plugin_webhooks,
         authority,
         sop_driver_handles,
         dashboard_ingress,
     } = supervision;
+    let session_coordination =
+        session_coordination.unwrap_or_else(GatewaySessionCoordination::for_gateway);
     let (shared_pairing, shared_inbound_auth, shared_config, shared_cert_audit) =
         match daemon_authority {
             Some(authority) => (
@@ -2616,12 +2612,12 @@ pub async fn run_gateway_with_plugin_webhooks(
         node_registry,
         mdns_peer_registry,
         session_backend,
-        session_queue: Arc::new(session_queue::SessionActorQueue::new(8, 30, 600)),
+        session_queue: Arc::clone(session_coordination.queue()),
         device_registry,
         path_prefix: path_prefix.unwrap_or("").to_string(),
         web_dist_dir,
         canvas_store,
-        cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        cancel_tokens: Arc::clone(session_coordination.cancellations()),
         pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         tui_registry,
         sop_engine,
@@ -2652,6 +2648,43 @@ pub async fn run_gateway_with_plugin_webhooks(
             None
         },
     };
+
+    // Supervised gateways share this queue with RPC Chat deletion, while RPC
+    // keeps its separate depth-32 queue. Reclaim idle gateway actor slots
+    // and their tombstones here; connected WebSockets retain a lifecycle
+    // lease, so this cannot erase an incarnation still held by a socket.
+    {
+        let reaper_queue = Arc::clone(&state.session_queue);
+        let mut reaper_shutdown = state.shutdown_tx.subscribe();
+        zeroclaw_spawn::spawn!(async move {
+            const TICK: Duration = Duration::from_secs(60);
+            let mut interval = tokio::time::interval(TICK);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let queue_evicted = reaper_queue.evict_idle().await;
+                        if queue_evicted > 0 {
+                            ::zeroclaw_log::record!(
+                                INFO,
+                                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                    .with_category(::zeroclaw_log::EventCategory::Agent)
+                                    .with_attrs(::serde_json::json!({
+                                        "evicted_queue_slots": queue_evicted,
+                                    })),
+                                "Gateway session queue: released idle actor-queue slots"
+                            );
+                        }
+                    }
+                    changed = reaper_shutdown.changed() => {
+                        if changed.is_err() || *reaper_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let dashboard_layer_state = state.clone();
     // On every route that issues or redeems a pairing code: refused through a
@@ -3700,6 +3733,8 @@ struct GatewayChatDispatchCapture {
     message: String,
     session_id: Option<String>,
     agent_override: Option<String>,
+    link_conversation: Option<String>,
+    ingress: zeroclaw_api::ingress::IngressContext,
 }
 
 #[cfg(test)]
@@ -3769,6 +3804,8 @@ fn record_gateway_chat_dispatch_for_test(
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    link_conversation: Option<&str>,
+    ingress: &zeroclaw_api::ingress::IngressContext,
 ) {
     GATEWAY_CHAT_DISPATCH_CAPTURES
         .lock()
@@ -3777,19 +3814,41 @@ fn record_gateway_chat_dispatch_for_test(
             message: message.to_string(),
             session_id: session_id.map(ToString::to_string),
             agent_override: agent_override.map(ToString::to_string),
+            link_conversation: link_conversation.map(ToString::to_string),
+            ingress: ingress.clone(),
         });
 }
 
+/// Envelope for text a gateway caller sent: a webhook message, another
+/// agent's A2A request, or input that steers a WebSocket turn. Authenticating
+/// the caller does not establish who wrote the text, so it stays untrusted.
+pub(crate) fn external_gateway_ingress() -> zeroclaw_api::ingress::IngressContext {
+    use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass};
+
+    IngressContext {
+        source_class: SourceClass::External,
+        transport: Transport::Gateway,
+        trust: TrustClass::Untrusted,
+        ..IngressContext::interactive()
+    }
+}
+
+/// Run one chat turn for an external gateway caller. `message` counts as
+/// untrusted input, whichever route it came in on. `link_conversation` keys
+/// the links `web_fetch` may follow from earlier turns of the same
+/// conversation; `None` for a turn that has no earlier ones.
 pub(crate) async fn run_gateway_chat_with_tools(
     state: &AppState,
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    link_conversation: Option<&str>,
     prior_history: Vec<zeroclaw_providers::ChatMessage>,
 ) -> anyhow::Result<GatewayChatOutcome> {
     if let Some(err) = needs_quickstart_for(&state.model) {
         return Err(err);
     }
+    let ingress = external_gateway_ingress();
 
     // Tests exercise webhook infrastructure (idempotency, auth, autosave)
     // through handle_webhook, so dispatch to the mock model_provider directly
@@ -3801,7 +3860,13 @@ pub(crate) async fn run_gateway_chat_with_tools(
         // is only consumed by the production runtime path. The transcript
         // round-trip itself is covered by the webhook-ingress unit tests.
         let _ = &prior_history;
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
+        record_gateway_chat_dispatch_for_test(
+            message,
+            session_id,
+            agent_override,
+            link_conversation,
+            &ingress,
+        );
         let response = state
             .model_provider
             .chat_with_system(None, message, &state.model, state.temperature)
@@ -3852,19 +3917,23 @@ pub(crate) async fn run_gateway_chat_with_tools(
                 zeroclaw_runtime::agent::cost::TurnUsage::default(),
             ))
         });
+        let links = zeroclaw_runtime::agent::loop_::conversation_links(&config, link_conversation);
         let response = Box::pin(zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
             turn_usage.clone(),
             zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 cost_tracking_context,
-                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
-                    config,
-                    state.config.clone(),
-                    &agent_alias,
-                    message,
-                    session_id,
-                    zeroclaw_api::ingress::TurnOrigin::Interactive,
-                    Some(execution_admission),
-                    prior_history,
+                zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+                    links,
+                    zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
+                        config,
+                        state.config.clone(),
+                        &agent_alias,
+                        message,
+                        session_id,
+                        ingress,
+                        Some(execution_admission),
+                        prior_history,
+                    ),
                 ),
             ),
         ))
@@ -4398,6 +4467,7 @@ async fn handle_webhook(
         message,
         session_id.as_deref(),
         agent_override,
+        session_id.as_deref().map(gateway_session_key).as_deref(),
         Vec::new(),
     )
     .await
@@ -4528,58 +4598,10 @@ async fn send_sse_frame(
     }
 }
 
-/// Register the current turn for a gateway session and cancel any replaced
-/// turn before returning. Both HTTP/SSE and WebSocket transports share this
-/// registry, so replacement ownership must be identical at both edges.
-pub(crate) fn register_cancel_token(
-    cancel_tokens: &Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<String, Arc<tokio_util::sync::CancellationToken>>,
-        >,
-    >,
-    session_key: &str,
-    cancel_token: Arc<tokio_util::sync::CancellationToken>,
-) {
-    let previous_token = cancel_tokens
-        .lock()
-        .expect("cancel_tokens lock poisoned")
-        .insert(session_key.to_owned(), cancel_token);
-    if let Some(previous_token) = previous_token {
-        previous_token.cancel();
-    }
-}
-
-/// Remove a turn's registry entry only while it still owns the session key.
-/// A late completion from a replaced WS/SSE turn must never remove the newer
-/// turn's cancellation handle.
-pub(crate) fn remove_cancel_token_if_current(
-    cancel_tokens: &Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<String, Arc<tokio_util::sync::CancellationToken>>,
-        >,
-    >,
-    session_key: &str,
-    cancel_token: &Arc<tokio_util::sync::CancellationToken>,
-) {
-    let mut tokens = cancel_tokens.lock().expect("cancel_tokens lock poisoned");
-    if tokens
-        .get(session_key)
-        .is_some_and(|current| Arc::ptr_eq(current, cancel_token))
-    {
-        tokens.remove(session_key);
-    }
-}
-
-/// The cancellation a body holds when it owns its turn, which is every
-/// streamed turn that did not opt into `continue_on_disconnect`: leaving
-/// cancels it at once rather than at the next chunk.
+/// Cancels a streamed turn immediately when its owning body is dropped.
 struct OwnedTurnCancel {
     cancel_token: Arc<tokio_util::sync::CancellationToken>,
-    cancel_tokens: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<String, Arc<tokio_util::sync::CancellationToken>>,
-        >,
-    >,
+    cancel_tokens: Arc<std::sync::Mutex<GatewayCancellationRegistry>>,
     cancel_key: String,
 }
 
@@ -4587,7 +4609,7 @@ struct OwnedTurnCancel {
 /// when dropped. A turn that opted into `continue_on_disconnect` (with an
 /// `X-Session-Id`) is only viewed by its body: dropping it closes the frame
 /// queue, which the relay task reads as the viewer leaving, and the turn
-/// runs on until it ends or `POST /api/sessions/{id}/abort` cancels it.
+/// can run on after the client disconnects.
 struct SseClientStream {
     receiver: tokio::sync::mpsc::Receiver<SseFrame>,
     terminal_receiver: Option<tokio::sync::oneshot::Receiver<SseFrame>>,
@@ -4657,10 +4679,9 @@ impl futures_util::Stream for SseClientStream {
 /// cancels, the contract streamed webhook callers have always had. A caller
 /// that sends `continue_on_disconnect: true` with its `X-Session-Id` makes
 /// the stream a viewer instead, like a WebSocket: a disconnect mid-turn
-/// detaches, the turn runs to completion unattended and the token stays
-/// registered until it ends, so only `POST /api/sessions/{id}/abort`, or a
-/// newer turn on the same session, cancels it. The handler refuses the opt-in
-/// without a session, since nobody could abort such a turn.
+/// detaches and the token stays registered until the turn ends. An abort
+/// request, a replacement turn, or deletion of the registered session
+/// generation can cancel it. The handler requires a session ID for the opt-in.
 async fn run_gateway_chat_streaming_response(
     state: &AppState,
     message: &str,
@@ -4698,7 +4719,19 @@ async fn run_gateway_chat_streaming_response(
             )
         }
     };
-    register_cancel_token(&state.cancel_tokens, &cancel_key, Arc::clone(&cancel_token));
+    let ((), lifecycle_lease) = state
+        .session_queue
+        .capture_generation_with(&session_key, |generation| {
+            register_cancel_token(
+                &state.cancel_tokens,
+                &cancel_key,
+                &session_key,
+                generation,
+                Arc::clone(&cancel_token),
+            );
+        })
+        .await;
+    let lifecycle_lease = Arc::new(lifecycle_lease);
 
     let (frame_tx, frame_rx) = tokio::sync::mpsc::channel::<SseFrame>(16);
     let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel::<SseFrame>();
@@ -4710,7 +4743,9 @@ async fn run_gateway_chat_streaming_response(
     let alias_for_turn = agent_override.map(str::to_string);
     let session_key_for_turn = session_key.clone();
     let token_for_turn = Arc::clone(&cancel_token);
+    let turn_lease = Arc::clone(&lifecycle_lease);
     zeroclaw_spawn::spawn!(async move {
+        let _lifecycle_lease = turn_lease;
         let outcome = dispatch_gateway_turn_streaming(
             &state_for_turn,
             &message_owned,
@@ -4733,16 +4768,14 @@ async fn run_gateway_chat_streaming_response(
     let viewer_owns_turn = session_id.is_none() || !continue_on_disconnect;
     let token_for_body = Arc::clone(&cancel_token);
     zeroclaw_spawn::spawn!(async move {
+        let _lifecycle_lease = lifecycle_lease;
         let mut terminal_tx = Some(terminal_tx);
         let mut cumulative = String::new();
         // An opted-in body is a viewer of the turn, not its owner. Once the
         // client is gone (the frame queue's receiver dropped) this task stops
-        // sending frames but keeps draining `event_rx`, so the agent runs to
-        // completion: its memory writes, tool effects and usage records
-        // happen, although the webhook keeps no transcript of its text. Only
-        // the explicit abort path (`cancel_token`, reached through
-        // `POST /api/sessions/{id}/abort`) or a newer turn on the session
-        // cancels it. Any other body owns its turn: its leaving cancels.
+        // sending frames but keeps draining `event_rx` until the turn ends
+        // or is cancelled. The webhook keeps no transcript of detached text.
+        // For an owning body, disconnect cancels the turn.
         let mut viewer_attached = true;
         let interrupted = || {
             zeroclaw_providers::sanitize_api_error(
@@ -4903,6 +4936,7 @@ async fn dispatch_gateway_turn_streaming(
     agent_override: Option<&str>,
     session_key: &str,
 ) -> anyhow::Result<String> {
+    let ingress = external_gateway_ingress();
     #[cfg(test)]
     {
         // Keep the lightweight provider fixture for the existing webhook
@@ -4917,6 +4951,7 @@ async fn dispatch_gateway_turn_streaming(
             return dispatch_gateway_turn_streaming_with_agent(
                 state,
                 message,
+                ingress,
                 event_tx,
                 cancel_token,
                 session_id,
@@ -4926,7 +4961,13 @@ async fn dispatch_gateway_turn_streaming(
             .await;
         }
 
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
+        record_gateway_chat_dispatch_for_test(
+            message,
+            session_id,
+            agent_override,
+            Some(session_key),
+            &ingress,
+        );
         let call =
             state
                 .model_provider
@@ -4961,6 +5002,7 @@ async fn dispatch_gateway_turn_streaming(
         dispatch_gateway_turn_streaming_with_agent(
             state,
             message,
+            ingress,
             event_tx,
             cancel_token,
             session_id,
@@ -4978,6 +5020,7 @@ async fn dispatch_gateway_turn_streaming(
 async fn dispatch_gateway_turn_streaming_with_agent(
     state: &AppState,
     message: &str,
+    ingress: zeroclaw_api::ingress::IngressContext,
     event_tx: tokio::sync::mpsc::Sender<zeroclaw_api::agent::TurnEvent>,
     cancel_token: &tokio_util::sync::CancellationToken,
     session_id: Option<&str>,
@@ -5033,7 +5076,12 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             turn_usage,
             zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 cost_tracking_context,
-                agent.turn_streamed(message, event_tx, Some(cancel_token.clone())),
+                agent.turn_streamed_with_ingress(
+                    message,
+                    ingress,
+                    event_tx,
+                    Some(cancel_token.clone()),
+                ),
             ),
         ),
     ))
@@ -5229,25 +5277,27 @@ async fn process_whatsapp_message(
 
     // Route approval replies to pending approval requests before dispatching
     // to the agent.
-    let mut handled_approval_messages = std::collections::HashSet::new();
-    for msg in verified.messages() {
-        let Some((token, response)) = zeroclaw_channels::util::parse_approval_reply(&msg.content)
-        else {
-            continue;
-        };
-        if wa
-            .resolve_pending_approval(
-                &token,
-                response,
-                msg.sender.as_str(),
-                msg.reply_target.as_str(),
-            )
-            .await
-        {
-            handled_approval_messages.insert(msg.id.clone());
-        }
-    }
-    verified.retain(|msg| !handled_approval_messages.contains(&msg.id));
+    let approval_channel = Arc::clone(wa);
+    verified
+        .retain_messages(move |msg| {
+            let approval_channel = Arc::clone(&approval_channel);
+            Box::pin(async move {
+                let Some((token, response)) =
+                    zeroclaw_channels::util::parse_approval_reply(&msg.content)
+                else {
+                    return true;
+                };
+                !approval_channel
+                    .resolve_pending_approval(
+                        &token,
+                        response,
+                        msg.sender.as_str(),
+                        msg.reply_target.as_str(),
+                    )
+                    .await
+            })
+        })
+        .await;
 
     let channel: Arc<dyn Channel> = wa.clone();
     webhook_ingress::dispatch_verified_webhook(
@@ -6734,7 +6784,7 @@ mod tests {
             )),
             device_registry: registry,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -10113,7 +10163,7 @@ path = "{trigger_path}"
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -10201,7 +10251,7 @@ path = "{trigger_path}"
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -10952,7 +11002,7 @@ path = "{trigger_path}"
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -11241,7 +11291,7 @@ path = "{trigger_path}"
                     .lock()
                     .expect("cancel_tokens lock poisoned")
                     .get(session_key)
-                    .cloned()
+                    .map(|entry| Arc::clone(&entry.token))
                 {
                     return token;
                 }
@@ -11264,7 +11314,7 @@ path = "{trigger_path}"
                     .lock()
                     .expect("cancel_tokens lock poisoned")
                     .get(session_key)
-                    .cloned()
+                    .map(|entry| Arc::clone(&entry.token))
                     && !Arc::ptr_eq(&token, previous)
                 {
                     return token;
@@ -11288,7 +11338,7 @@ path = "{trigger_path}"
                     .lock()
                     .expect("cancel_tokens lock poisoned")
                     .get(session_key)
-                    .is_some_and(|current| Arc::ptr_eq(current, expected));
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.token, expected));
                 if matches {
                     return;
                 }
@@ -11424,6 +11474,7 @@ path = "{trigger_path}"
                 runtime_profile: "fixture".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::None,
+                    ..Default::default()
                 },
                 workspace: AgentWorkspaceConfig {
                     path: Some(workspace),
@@ -11944,6 +11995,111 @@ data: [DONE]\n\n";
                 .any(|capture| capture.message == "sse cumulative hello"),
             "streamed dispatch must record the same capture as the JSON path"
         );
+        assert_dispatched_as_untrusted("sse cumulative hello");
+    }
+
+    /// The sender of `message` is an outside party to the turn it starts.
+    fn assert_dispatched_as_untrusted(message: &str) {
+        let captures = gateway_chat_dispatch_captures_for_test();
+        let capture = captures
+            .iter()
+            .find(|capture| capture.message == message)
+            .unwrap_or_else(|| panic!("no dispatch of {message:?}: {captures:?}"));
+        assert_eq!(
+            capture.ingress.trust,
+            zeroclaw_api::ingress::TrustClass::Untrusted,
+            "{message:?}"
+        );
+        assert_eq!(
+            capture.ingress.source_class,
+            zeroclaw_api::ingress::SourceClass::External,
+            "{message:?}"
+        );
+    }
+
+    fn dispatched_link_conversation(message: &str) -> Option<String> {
+        gateway_chat_dispatch_captures_for_test()
+            .into_iter()
+            .find(|capture| capture.message == message)
+            .unwrap_or_else(|| panic!("no dispatch of {message:?}"))
+            .link_conversation
+    }
+
+    #[tokio::test]
+    async fn webhook_json_message_is_dispatched_as_untrusted() {
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
+        let message = "json webhook provenance";
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Session-Id", HeaderValue::from_static("links-1"));
+        let response = handle_webhook(
+            State(sse_test_state(Arc::new(MockModelProvider::default()))),
+            test_connect_info(),
+            Query(WebhookQuery::default()),
+            headers,
+            Ok(Json(WebhookBody {
+                message: message.into(),
+                stream: false,
+                continue_on_disconnect: false,
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_dispatched_as_untrusted(message);
+        // The key the streamed variant of the same session runs under.
+        assert_eq!(
+            dispatched_link_conversation(message),
+            Some(gateway_session_key("links-1"))
+        );
+    }
+
+    #[cfg(feature = "a2a")]
+    #[tokio::test]
+    async fn a2a_message_is_dispatched_as_untrusted() {
+        use tower::ServiceExt;
+
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
+        let mut config = Config::default();
+        config.a2a.server.enabled = true;
+        let mut agent = zeroclaw_config::schema::AliasedAgentConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        agent.a2a.published = true;
+        config.agents.insert("peer".to_string(), agent);
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
+        let mut state = sse_test_state(Arc::new(MockModelProvider::default()));
+        state.config = authority.live_handle();
+        state.agent_lifecycle = authority.agent_lifecycle();
+        state.config_authority = authority;
+
+        let message = "a2a provenance";
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-1",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": message}],
+                }
+            }
+        });
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/a2a/peer")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("A2A-Version", "1.0")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = a2a::a2a_task_route()
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_dispatched_as_untrusted(message);
+        assert_eq!(dispatched_link_conversation(message), None);
     }
 
     #[tokio::test]
@@ -12007,7 +12163,7 @@ data: [DONE]\n\n";
             .lock()
             .expect("cancel_tokens lock poisoned")
             .get("gw_sse-abort")
-            .cloned();
+            .map(|entry| Arc::clone(&entry.token));
         assert!(
             token.is_some(),
             "streamed webhook turn must register its cancellation token"
@@ -12108,7 +12264,11 @@ data: [DONE]\n\n";
                 .lock()
                 .expect("cancel_tokens lock poisoned");
             assert_eq!(tokens.len(), 1, "one generated key: {:?}", tokens.keys());
-            tokens.values().next().cloned().expect("registered token")
+            tokens
+                .values()
+                .next()
+                .map(|entry| Arc::clone(&entry.token))
+                .expect("registered token")
         };
 
         drop(response);
@@ -12161,7 +12321,7 @@ data: [DONE]\n\n";
             .lock()
             .expect("cancel_tokens lock poisoned")
             .get("gw_sse-drop-default")
-            .cloned()
+            .map(|entry| Arc::clone(&entry.token))
             .expect("streamed turn must register its cancellation token");
 
         drop(response);
@@ -12283,7 +12443,7 @@ data: [DONE]\n\n";
             .lock()
             .expect("cancel_tokens lock poisoned")
             .get("gw_sse-drop")
-            .cloned()
+            .map(|entry| Arc::clone(&entry.token))
             .expect("streamed turn must register its cancellation token");
 
         drop(response);
@@ -12363,7 +12523,7 @@ data: [DONE]\n\n";
             .lock()
             .expect("cancel_tokens lock poisoned")
             .get("gw_sse-flood")
-            .cloned()
+            .map(|entry| Arc::clone(&entry.token))
             .expect("streamed turn must register its cancellation token");
 
         drop(response);
@@ -12420,7 +12580,7 @@ data: [DONE]\n\n";
             .lock()
             .expect("cancel_tokens lock poisoned")
             .get("gw_sse-abort")
-            .cloned()
+            .map(|entry| Arc::clone(&entry.token))
             .expect("streamed turn must register its cancellation token");
         drop(response);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -12444,7 +12604,12 @@ data: [DONE]\n\n";
 
     #[tokio::test]
     async fn webhook_sse_replacement_cancels_old_turn_without_removing_new_token() {
-        let state = sse_test_state(Arc::new(HangingProvider));
+        let mut state = sse_test_state(Arc::new(HangingProvider));
+        state.session_queue = Arc::new(session_queue::SessionActorQueue::new(8, 5, 0));
+        let session_key = gateway_session_key("sse-replace");
+        let guard = state.session_queue.acquire(&session_key).await.unwrap();
+        assert_eq!(state.session_queue.invalidate(&session_key).await, 1);
+        drop(guard);
         let request = || {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -12471,12 +12636,18 @@ data: [DONE]\n\n";
             body,
         )
         .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(state.session_queue.evict_idle().await, 0);
+        assert_eq!(
+            state.session_queue.lifecycle_generation(&session_key).await,
+            1
+        );
         let first_token = state
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock poisoned")
             .get("gw_sse-replace")
-            .cloned()
+            .map(|entry| Arc::clone(&entry.token))
             .expect("first streamed turn must register its cancellation token");
 
         let (headers, body) = request();
@@ -12493,7 +12664,7 @@ data: [DONE]\n\n";
             .lock()
             .expect("cancel_tokens lock poisoned")
             .get("gw_sse-replace")
-            .cloned()
+            .map(|entry| Arc::clone(&entry.token))
             .expect("replacement streamed turn must register its cancellation token");
 
         tokio::time::timeout(Duration::from_secs(1), first_token.cancelled())
@@ -12505,7 +12676,7 @@ data: [DONE]\n\n";
             .lock()
             .expect("cancel_tokens lock poisoned")
             .get("gw_sse-replace")
-            .cloned()
+            .map(|entry| Arc::clone(&entry.token))
             .expect("old-turn cleanup must preserve the replacement token");
         assert!(Arc::ptr_eq(&current, &second_token));
 
@@ -12541,7 +12712,7 @@ data: [DONE]\n\n";
         let tmp = tempfile::tempdir().expect("transport test temp dir");
         let (state, _) = production_sse_state(&tmp, &fixture.base_url(), 1.0, false);
         let (gateway_addr, gateway_server) = spawn_test_ws_gateway(state.clone()).await;
-        let session_id = "transport.ws-to.sse";
+        let session_id = "transport-ws-to-sse";
         let session_key = gateway_cancel_key(session_id);
 
         // This URL connects only to the test's loopback listener. Keep the
@@ -12712,7 +12883,7 @@ data: [DONE]\n\n";
     }
 
     #[test]
-    fn websocket_resumes_seeded_legacy_dotted_session_transcript() {
+    fn websocket_resumes_seeded_canonical_session_transcript() {
         std::thread::Builder::new()
             .name("gateway-ws-legacy-resume".to_string())
             .stack_size(8 * 1024 * 1024)
@@ -12721,14 +12892,14 @@ data: [DONE]\n\n";
                     .enable_all()
                     .build()
                     .expect("test runtime")
-                    .block_on(websocket_resumes_seeded_legacy_dotted_session_inner());
+                    .block_on(websocket_resumes_seeded_canonical_session_inner());
             })
             .expect("spawn WS legacy-resume test thread")
             .join()
             .expect("WS legacy-resume test thread must not panic");
     }
 
-    async fn websocket_resumes_seeded_legacy_dotted_session_inner() {
+    async fn websocket_resumes_seeded_canonical_session_inner() {
         use futures_util::StreamExt;
         use tokio_tungstenite::connect_async;
 
@@ -12741,20 +12912,27 @@ data: [DONE]\n\n";
                 zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(session_db.path())
                     .expect("sqlite session backend"),
             );
-        // Seed the transcript under the legacy raw gateway key: dot-bearing
-        // display ids persisted this exact key before cancellation keys were
-        // normalized, so a reconnect must resume it unchanged.
-        let legacy_key = format!("{GW_SESSION_PREFIX}{}", "transport.legacy-resume");
+        // Seed an already-owned transcript under a canonical gateway key so the
+        // connection's claim passes instead of hitting the ownerless-non-empty
+        // `NeedsMigration` refusal. The non-canonical (dotted) case is pinned by
+        // `websocket_refuses_seeded_legacy_dotted_session_transcript` below.
+        let legacy_key = format!("{GW_SESSION_PREFIX}{}", "transport-legacy-resume");
         backend
             .append(
                 &legacy_key,
                 &zeroclaw_providers::ChatMessage::user("seeded legacy turn"),
             )
             .expect("seed legacy transcript");
+        assert_eq!(
+            backend
+                .adopt_session_agent_alias(&legacy_key, "web")
+                .unwrap(),
+            zeroclaw_infra::session_backend::AdoptOutcome::Adopted,
+        );
         state.session_backend = Some(backend);
 
         let (gateway_addr, gateway_server) = spawn_test_ws_gateway(state.clone()).await;
-        let session_id = "transport.legacy-resume";
+        let session_id = "transport-legacy-resume";
         // This URL connects only to the test's loopback listener. Keep the
         // scheme split so the static insecure-transport rule does not flag a
         // non-production fixture.
@@ -12777,7 +12955,7 @@ data: [DONE]\n\n";
         assert_eq!(session_start["type"], "session_start");
         assert_eq!(
             session_start["resumed"], true,
-            "legacy raw-key transcript must resume for a dotted display id"
+            "seeded transcript must resume for the owned canonical display id"
         );
         assert_eq!(session_start["message_count"], 1);
 
@@ -12785,8 +12963,243 @@ data: [DONE]\n\n";
         gateway_server.abort();
     }
 
+    /// Pins the upgrade consequence of the canonical-id rule: a session whose
+    /// display id is not `[A-Za-z0-9_-]` (here a dotted one, as a pre-change
+    /// client left it) can no longer be resumed over the WebSocket. The
+    /// connection is refused with `INVALID_SESSION_ID` before any claim, and the
+    /// stored transcript is left exactly as it is. Nothing re-keys stored
+    /// sessions, so such a history stays on disk unreachable over the WebSocket
+    /// until an operator re-imports it under a canonical id.
     #[test]
-    fn websocket_delivers_api_injected_message_for_dotted_session() {
+    fn websocket_refuses_seeded_legacy_dotted_session_transcript() {
+        std::thread::Builder::new()
+            .name("gateway-ws-legacy-dotted-refused".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(websocket_refuses_seeded_legacy_dotted_session_inner());
+            })
+            .expect("spawn WS legacy-dotted test thread")
+            .join()
+            .expect("WS legacy-dotted test thread must not panic");
+    }
+
+    async fn websocket_refuses_seeded_legacy_dotted_session_inner() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::connect_async;
+
+        let tmp = tempfile::tempdir().expect("legacy-dotted temp dir");
+        let (mut state, _) =
+            production_sse_state(&tmp, "http://127.0.0.1:9/v1/chat/completions", 1.0, false);
+        let session_db = tempfile::tempdir().expect("legacy-dotted session db");
+        let backend: std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+            std::sync::Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(session_db.path())
+                    .expect("sqlite session backend"),
+            );
+        // Seed under the raw, dotted `gw_` key exactly as a pre-change client
+        // left it, and deliberately without adopting an owner: the refusal must
+        // happen before the claim, so the transcript must come back untouched.
+        let legacy_key = format!("{GW_SESSION_PREFIX}{}", "transport.legacy-resume");
+        backend
+            .append(
+                &legacy_key,
+                &zeroclaw_providers::ChatMessage::user("seeded legacy turn"),
+            )
+            .expect("seed legacy transcript");
+        state.session_backend = Some(std::sync::Arc::clone(&backend));
+
+        let (gateway_addr, gateway_server) = spawn_test_ws_gateway(state.clone()).await;
+        let session_id = "transport.legacy-resume";
+        // This URL connects only to the test's loopback listener. Keep the
+        // scheme split so the static insecure-transport rule does not flag a
+        // non-production fixture.
+        let websocket_url = format!(
+            "{}//{gateway_addr}/ws/chat?agent=web&session_id={session_id}",
+            "ws:"
+        );
+        let (mut websocket, _) = connect_async(websocket_url)
+            .await
+            .expect("WS transport upgrade");
+        let first = websocket
+            .next()
+            .await
+            .expect("first WS frame")
+            .expect("first WS transport")
+            .into_text()
+            .expect("first frame text");
+        let first: serde_json::Value = serde_json::from_str(&first).expect("first frame json");
+        assert_ne!(
+            first["type"], "session_start",
+            "a non-canonical id must not be greeted"
+        );
+        assert_eq!(first["type"], "error");
+        assert_eq!(first["code"], "INVALID_SESSION_ID");
+
+        // The refusal precedes the claim, so neither the transcript nor its
+        // (absent) owner changes.
+        let stored = backend
+            .try_load(&legacy_key)
+            .expect("reload seeded transcript");
+        assert_eq!(stored.len(), 1, "seeded transcript must be left untouched");
+        assert_eq!(
+            backend.get_session_agent_alias(&legacy_key).unwrap(),
+            None,
+            "no owner may be recorded for a refused id"
+        );
+
+        drop(websocket);
+        gateway_server.abort();
+    }
+
+    /// Pins the ownership-to-generation binding on the WebSocket handshake. The
+    /// greeting is sent before the first client frame, and the transcript the
+    /// socket will restore is loaded at that point; the alias generation is
+    /// captured alongside it. A delete (or rename) that commits while the
+    /// socket waits for its first frame advances the generation but leaves the
+    /// stored transcript in place, so the socket must refuse rather than hand
+    /// the previous incarnation's history to the replacement agent.
+    #[test]
+    fn websocket_refuses_transcript_when_alias_replaced_before_first_frame() {
+        std::thread::Builder::new()
+            .name("gateway-ws-alias-replaced".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(websocket_refuses_transcript_when_alias_replaced_inner());
+            })
+            .expect("spawn WS alias-replaced test thread")
+            .join()
+            .expect("WS alias-replaced test thread must not panic");
+    }
+
+    async fn websocket_refuses_transcript_when_alias_replaced_inner() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
+        let tmp = tempfile::tempdir().expect("alias-replaced temp dir");
+        let (mut state, _) =
+            production_sse_state(&tmp, "http://127.0.0.1:9/v1/chat/completions", 1.0, false);
+        let session_db = tempfile::tempdir().expect("alias-replaced session db");
+        let backend: std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+            std::sync::Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(session_db.path())
+                    .expect("sqlite session backend"),
+            );
+        // Seed an owned transcript under a canonical key: the handshake claims
+        // it and loads this history into the socket's pending restore.
+        let session_id = "transport-alias-replaced";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        backend
+            .append(
+                &session_key,
+                &zeroclaw_providers::ChatMessage::user("prior incarnation turn"),
+            )
+            .expect("seed transcript");
+        assert_eq!(
+            backend
+                .adopt_session_agent_alias(&session_key, "web")
+                .unwrap(),
+            zeroclaw_infra::session_backend::AdoptOutcome::Adopted,
+        );
+        state.session_backend = Some(std::sync::Arc::clone(&backend));
+
+        let (gateway_addr, gateway_server) = spawn_test_ws_gateway(state.clone()).await;
+        // This URL connects only to the test's loopback listener. Keep the
+        // scheme split so the static insecure-transport rule does not flag a
+        // non-production fixture.
+        let websocket_url = format!(
+            "{}//{gateway_addr}/ws/chat?agent=web&session_id={session_id}",
+            "ws:"
+        );
+        let (mut websocket, _) = connect_async(websocket_url)
+            .await
+            .expect("WS transport upgrade");
+        // The greeting is sent before the first client frame. The socket is now
+        // idle, holding the transcript it loaded under the current alias
+        // generation and holding no admission reservation.
+        let session_start = websocket
+            .next()
+            .await
+            .expect("WS session_start frame")
+            .expect("WS session_start transport")
+            .into_text()
+            .expect("session_start text");
+        let session_start: serde_json::Value =
+            serde_json::from_str(&session_start).expect("session_start json");
+        assert_eq!(session_start["type"], "session_start");
+        assert_eq!(
+            session_start["resumed"], true,
+            "the seeded transcript must resume for the owned canonical id"
+        );
+
+        // Replace the alias while the socket waits: commit a destructive
+        // mutation so the generation advances, and clear the stored
+        // attribution exactly as the delete cascade does. The transcript
+        // itself is left in place, which is what makes the stale restore
+        // possible without the new guard.
+        {
+            let mut delete = state
+                .agent_lifecycle
+                .begin_delete("web")
+                .expect("an idle alias grants its delete reservation");
+            delete.commit_destructive_mutation();
+        }
+        backend
+            .clear_agent_attribution("web")
+            .expect("clear stored attribution");
+
+        // The first client frame arrives after the replacement. The connection
+        // must refuse instead of restoring the previous incarnation's history.
+        websocket
+            .send(ClientMessage::Text(
+                serde_json::json!({"type": "message", "content": "continue"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send first message frame");
+        let reply = websocket
+            .next()
+            .await
+            .expect("WS error frame")
+            .expect("WS error transport")
+            .into_text()
+            .expect("error text");
+        let reply: serde_json::Value = serde_json::from_str(&reply).expect("error json");
+        assert_eq!(reply["type"], "error");
+        assert_eq!(
+            reply["code"], "AGENT_REPLACED",
+            "the socket must refuse a transcript whose alias was replaced"
+        );
+
+        // No turn ran and the transcript is untouched: the previous
+        // incarnation's history was never handed to the replacement agent.
+        let transcript = backend.load(&session_key);
+        assert_eq!(
+            transcript.len(),
+            1,
+            "the seeded transcript must be unchanged: {transcript:?}"
+        );
+        assert_eq!(transcript[0].content, "prior incarnation turn");
+        assert_eq!(
+            backend.get_session_agent_alias(&session_key).unwrap(),
+            None,
+            "the refused socket must not have adopted the session"
+        );
+
+        drop(websocket);
+        gateway_server.abort();
+    }
+
+    #[test]
+    fn websocket_receives_api_injected_message_keyed_by_display_id() {
         std::thread::Builder::new()
             .name("gateway-ws-api-delivery".to_string())
             .stack_size(8 * 1024 * 1024)
@@ -12795,14 +13208,14 @@ data: [DONE]\n\n";
                     .enable_all()
                     .build()
                     .expect("test runtime")
-                    .block_on(websocket_delivers_api_injected_message_inner());
+                    .block_on(websocket_receives_api_injected_message_inner());
             })
             .expect("spawn WS api-delivery test thread")
             .join()
             .expect("WS api-delivery test thread must not panic");
     }
 
-    async fn websocket_delivers_api_injected_message_inner() {
+    async fn websocket_receives_api_injected_message_inner() {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
 
@@ -12817,7 +13230,7 @@ data: [DONE]\n\n";
             as std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend>);
 
         let (gateway_addr, gateway_server) = spawn_test_ws_gateway(state.clone()).await;
-        let session_id = "transport.api-delivery";
+        let session_id = "transport-api-delivery";
         // This URL connects only to the test's loopback listener. Keep the
         // scheme split so the static insecure-transport rule does not flag a
         // non-production fixture.
@@ -12864,7 +13277,7 @@ data: [DONE]\n\n";
             axum::extract::Path(session_id.to_string()),
             axum::Json(
                 serde_json::from_value::<api::SessionMessagePostBody>(serde_json::json!({
-                    "content": "injected for dotted session"
+                    "content": "injected for live session"
                 }))
                 .expect("body should deserialize"),
             ),
@@ -12886,7 +13299,7 @@ data: [DONE]\n\n";
             event["session_id"], session_id,
             "API broadcasts must carry the display id the socket filters on"
         );
-        assert_eq!(event["content"], "injected for dotted session");
+        assert_eq!(event["content"], "injected for live session");
 
         drop(websocket);
         gateway_server.abort();
@@ -12936,12 +13349,24 @@ data: [DONE]\n\n";
 
     #[test]
     fn cancellation_registry_preserves_sse_owner_when_ws_finishes() {
-        let registry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let registry = Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default()));
         let ws_token = Arc::new(tokio_util::sync::CancellationToken::new());
         let sse_token = Arc::new(tokio_util::sync::CancellationToken::new());
 
-        register_cancel_token(&registry, "gw_cross_direction", Arc::clone(&ws_token));
-        register_cancel_token(&registry, "gw_cross_direction", Arc::clone(&sse_token));
+        register_cancel_token(
+            &registry,
+            "gw_cross_direction",
+            "gw_cross_direction",
+            0,
+            Arc::clone(&ws_token),
+        );
+        register_cancel_token(
+            &registry,
+            "gw_cross_direction",
+            "gw_cross_direction",
+            0,
+            Arc::clone(&sse_token),
+        );
         remove_cancel_token_if_current(&registry, "gw_cross_direction", &ws_token);
 
         assert!(ws_token.is_cancelled());
@@ -12949,7 +13374,7 @@ data: [DONE]\n\n";
             .lock()
             .expect("cancel registry lock")
             .get("gw_cross_direction")
-            .cloned()
+            .map(|entry| Arc::clone(&entry.token))
             .expect("replacement SSE token remains registered");
         assert!(Arc::ptr_eq(&current, &sse_token));
         assert!(!sse_token.is_cancelled());
@@ -12957,12 +13382,24 @@ data: [DONE]\n\n";
 
     #[test]
     fn cancellation_registry_preserves_ws_owner_when_sse_finishes() {
-        let registry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let registry = Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default()));
         let sse_token = Arc::new(tokio_util::sync::CancellationToken::new());
         let ws_token = Arc::new(tokio_util::sync::CancellationToken::new());
 
-        register_cancel_token(&registry, "gw_cross_direction", Arc::clone(&sse_token));
-        register_cancel_token(&registry, "gw_cross_direction", Arc::clone(&ws_token));
+        register_cancel_token(
+            &registry,
+            "gw_cross_direction",
+            "gw_cross_direction",
+            0,
+            Arc::clone(&sse_token),
+        );
+        register_cancel_token(
+            &registry,
+            "gw_cross_direction",
+            "gw_cross_direction",
+            0,
+            Arc::clone(&ws_token),
+        );
         remove_cancel_token_if_current(&registry, "gw_cross_direction", &sse_token);
 
         assert!(sse_token.is_cancelled());
@@ -12970,7 +13407,7 @@ data: [DONE]\n\n";
             .lock()
             .expect("cancel registry lock")
             .get("gw_cross_direction")
-            .cloned()
+            .map(|entry| Arc::clone(&entry.token))
             .expect("replacement WS token remains registered");
         assert!(Arc::ptr_eq(&current, &ws_token));
         assert!(!ws_token.is_cancelled());
@@ -12978,18 +13415,22 @@ data: [DONE]\n\n";
 
     #[test]
     fn cancellation_registry_keeps_lossy_session_ids_separate() {
-        let registry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let registry = Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default()));
         let dotted_token = Arc::new(tokio_util::sync::CancellationToken::new());
         let underscored_token = Arc::new(tokio_util::sync::CancellationToken::new());
 
         register_cancel_token(
             &registry,
             &gateway_cancel_key("team.alpha"),
+            "gw_team.alpha",
+            0,
             Arc::clone(&dotted_token),
         );
         register_cancel_token(
             &registry,
             &gateway_cancel_key("team_alpha"),
+            "gw_team_alpha",
+            0,
             Arc::clone(&underscored_token),
         );
 
@@ -13060,7 +13501,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14015,7 +14456,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14139,7 +14580,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14242,7 +14683,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14452,7 +14893,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14542,7 +14983,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14637,7 +15078,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14737,7 +15178,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14831,7 +15272,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14933,7 +15374,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -14999,6 +15440,7 @@ data: [DONE]\n\n";
     #[cfg(feature = "channel-nextcloud")]
     #[tokio::test]
     async fn nextcloud_talk_webhook_returns_before_llm_call_completes() {
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let provider_impl = Arc::new(SlowProvider {
             calls: AtomicUsize::new(0),
@@ -15022,7 +15464,7 @@ data: [DONE]\n\n";
             Arc::new(|| vec!["*".to_string()]),
         ));
 
-        let body = r#"{"type":"message","object":{"token":"room-token"},"actor":{"id":"user_a","name":"User A"},"message":{"actorType":"users","actorId":"user_a","message":"hello"}}"#;
+        let body = r#"{"type":"message","object":{"token":"room-token"},"actor":{"id":"user_a","name":"User A"},"message":{"actorType":"users","actorId":"user_a","message":"hello from nextcloud"}}"#;
         let signature = compute_nextcloud_signature_hex(secret, random, body);
 
         let state_authority = zeroclaw_runtime::LiveConfigAuthority::new(Config::default());
@@ -15086,7 +15528,7 @@ data: [DONE]\n\n";
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             sop_engine: None,
             sop_audit: None,
             sop_driver_handles: None,
@@ -15131,6 +15573,7 @@ data: [DONE]\n\n";
             .expect("spawned LLM call did not start within 2s")
             .expect("started_tx sender was dropped");
         assert_eq!(provider_impl.calls.load(Ordering::SeqCst), 1);
+        assert_dispatched_as_untrusted("hello from nextcloud");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -16119,7 +16562,7 @@ backend = "markdown"
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -16206,7 +16649,7 @@ backend = "markdown"
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -16851,6 +17294,15 @@ backend = "markdown"
             .as_deref()
             .expect("Linq dispatch should pass a session id");
         assert_eq!(session_id, "linq_work__15551234567");
+        assert_dispatched_as_untrusted(message);
+        // The room the transcript is kept for, not the sender's memory session.
+        let link_conversation = dispatched_link_conversation(message);
+        assert!(
+            link_conversation
+                .as_deref()
+                .is_some_and(|key| key != session_id),
+            "{link_conversation:?}"
+        );
     }
 
     #[cfg(feature = "channel-linq")]
@@ -16972,7 +17424,7 @@ backend = "markdown"
             )),
             device_registry: None,
             canvas_store: CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             sop_engine: None,
@@ -17182,6 +17634,72 @@ backend = "markdown"
 
     #[cfg(feature = "channel-whatsapp-cloud")]
     #[tokio::test]
+    async fn whatsapp_webhook_keeps_unknown_approval_reply_in_agent_dispatch() {
+        // The webhook router must consume only replies for a registered
+        // approval. An approval-shaped message with an unknown token remains
+        // an ordinary inbound message instead of disappearing at the routing
+        // boundary. The companion WhatsApp-channel test covers the strict
+        // `always` rejection/parking decision for a registered token.
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
+        clear_gateway_chat_dispatch_captures_for_test();
+
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+            Arc::new(|| vec!["*".to_string()]);
+        let channel = Arc::new(WhatsAppChannel::new(
+            "access-token".into(),
+            "phone-number-id".into(),
+            "verify-token".into(),
+            "work",
+            peer_resolver,
+        ));
+        let mut state = webhook_baseline_state();
+        state.whatsapp = HashMap::from([("work".to_string(), Arc::clone(&channel))]);
+        state.whatsapp_app_secret =
+            HashMap::from([("work".to_string(), Arc::<str>::from("app-secret"))]);
+
+        let body = serde_json::json!({
+            "object": "whatsapp_business_account",
+            "entry": [{
+                "changes": [{
+                    "value": {
+                        "messages": [{
+                            "from": "15551234567",
+                            "timestamp": "1699999999",
+                            "type": "text",
+                            "text": { "body": "abc123 always" }
+                        }]
+                    }
+                }]
+            }]
+        });
+        let body = serde_json::to_vec(&body).expect("test webhook JSON serializes");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-Hub-Signature-256",
+            HeaderValue::from_str(&whatsapp_signature("app-secret", &body)).unwrap(),
+        );
+
+        let (status, _) = process_whatsapp_message(
+            &state,
+            "work",
+            &channel,
+            Some("app-secret"),
+            headers,
+            Bytes::from(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let captures = gateway_chat_dispatch_captures_for_test();
+        let capture = captures
+            .iter()
+            .find(|capture| capture.message == "abc123 always")
+            .expect("unknown approval replies must be dispatched");
+        assert_eq!(capture.session_id.as_deref(), Some("whatsapp_+15551234567"));
+    }
+
+    #[cfg(feature = "channel-whatsapp-cloud")]
+    #[tokio::test]
     async fn authenticated_webhook_binds_approval_to_alias_responder_and_destination() {
         use tokio::sync::oneshot::error::TryRecvError;
         use zeroclaw_api::channel::ChannelApprovalResponse;
@@ -17281,6 +17799,7 @@ backend = "markdown"
             1,
             "a non-approval message must still dispatch through the gateway"
         );
+        assert_dispatched_as_untrusted(ordinary_text);
     }
 
     /// Fail closed. A configured alias with no app secret cannot verify
