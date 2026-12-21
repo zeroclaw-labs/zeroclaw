@@ -188,7 +188,9 @@ fn first_unclosed_opener(text: &str) -> Option<usize> {
             continue;
         }
         match ch {
-            '"' => in_string = true,
+            // An inch mark or unmatched quote in prose must not hide the
+            // first object. Only quotes inside an object start JSON strings.
+            '"' if !stack.is_empty() => in_string = true,
             '{' => {
                 let rest = &bytes[offset + 1..];
                 let opens_object = rest
@@ -1639,6 +1641,22 @@ mod embedded_protocol_stream_tests {
         let mut guard = shell_guard();
         let first = guard.push("Set {\"greeting\":\"hi {name}\"} in the config and restart.");
         assert!(first.is_some_and(|text| text.contains("greeting")));
+    }
+
+    #[test]
+    fn an_inch_mark_in_prose_does_not_release_a_stub_with_an_inner_brace() {
+        let prose = "Use a 5\" pipe. Running now: ";
+        let stub = r#"{"content":"Status {placeholder} ready","tool_code":"print(shell())","tool_name":"shell"}"#;
+        let text = format!("{prose}{stub}");
+        assert_eq!(drive(&mut shell_guard(), &[&text]), prose);
+        for split in 1..text.len() {
+            let (first, second) = text.split_at(split);
+            let mut guard = shell_guard();
+            let forwarded = drive(&mut guard, &[first, second]);
+            // A space arriving with the opening brace can be withheld too.
+            assert_eq!(forwarded.trim_end(), prose.trim_end(), "split at {split}");
+            assert!(guard.suppressed_protocol, "split at {split}");
+        }
     }
 
     #[test]
