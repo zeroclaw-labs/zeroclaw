@@ -695,6 +695,8 @@ cli-memory-none-to-clear = No entries to clear.
 cli-memory-found-in-scope = Found {$count} entries in '{$scope}'.
 cli-memory-aborted = Aborted.
 cli-memory-deleted-key = Deleted key: {$key}
+cli-memory-key-ambiguous = Key '{$key}' exists for {$n} agents; refusing to delete it without an agent selector. Nothing was deleted.
+cli-memory-entry-unattributed = Cannot clear memory entry '{$key}': it has no agent attribution.
 
 # ── cron (zeroclaw cron) ──
 cli-cron-none = No scheduled tasks yet.
