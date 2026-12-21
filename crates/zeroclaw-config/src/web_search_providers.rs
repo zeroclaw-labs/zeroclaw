@@ -22,12 +22,15 @@ pub enum WebSearchProvider {
     SpecStream,
     Autom,
     Sofya,
+    SearchApi,
     Perplexity,
+    DeepSeek,
+    ContextDev,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -42,7 +45,10 @@ impl WebSearchProvider {
         Self::SpecStream,
         Self::Autom,
         Self::Sofya,
+        Self::SearchApi,
         Self::Perplexity,
+        Self::DeepSeek,
+        Self::ContextDev,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -65,7 +71,10 @@ impl WebSearchProvider {
             Self::SpecStream => "specstream",
             Self::Autom => "autom",
             Self::Sofya => "sofya",
+            Self::SearchApi => "searchapi",
             Self::Perplexity => "perplexity",
+            Self::DeepSeek => "deepseek",
+            Self::ContextDev => "contextdev",
         }
     }
 
@@ -95,7 +104,10 @@ impl WebSearchProvider {
             "specstream" | "specstream-search" | "specstream_search" => Self::SpecStream,
             "autom" | "autom-dev" | "autom_dev" => Self::Autom,
             "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
+            "searchapi" | "searchapi-io" | "searchapi_io" => Self::SearchApi,
             "perplexity" | "perplexity-search" | "perplexity_search" => Self::Perplexity,
+            "deepseek" => Self::DeepSeek,
+            "contextdev" | "context.dev" | "context-dev" | "context_dev" => Self::ContextDev,
             _ => return None,
         };
         Some(provider)

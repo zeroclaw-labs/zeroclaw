@@ -355,6 +355,12 @@ pub trait GoalTaskRegistry: Send + Sync {
     /// Atomically create a session-bound Goal or replace its fully settled
     /// terminal predecessor. New Goals always begin at execution epoch one.
     ///
+    /// A predecessor may be replaced only when its durable `principal_id`
+    /// exactly matches the new task's `principal_id`, including whether it is
+    /// absent. Return [`GoalTransitionResult::Stale`] without replacing the
+    /// predecessor if it is nonterminal, belongs to a different principal,
+    /// or has an unsettled operation.
+    ///
     /// The caller must supply a globally unique task ID that has never been
     /// used before, including when replacing a terminal predecessor. This
     /// registry rejects IDs still present in storage, but cannot detect reuse

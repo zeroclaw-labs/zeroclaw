@@ -475,6 +475,8 @@ def select_required_jobs(
         "windows_voice_wake": "zeroclaw-channels" in selection.packages,
         "windows_recovery": manifests_affect_runtime or any(
             path in {
+                "crates/zeroclaw-config/src/platform/job_object.rs",
+                "crates/zeroclaw-config/src/platform/pipe_server.rs",
                 "crates/zeroclaw-kernel/src/lib.rs",
                 "crates/zeroclaw-runtime/src/lib.rs",
             }

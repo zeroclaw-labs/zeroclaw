@@ -39,41 +39,9 @@ pub use types::{
     deserialize_maybe_stringified,
 };
 
-/// Channel names exposed by the cron tool schemas. Actual runtime delivery is
-/// provided by the registered channel delivery handler, not this static enum.
-pub(crate) const CRON_DELIVERY_SCHEMA_CHANNELS: &[&str] = &[
-    "telegram",
-    "discord",
-    "slack",
-    "mattermost",
-    "matrix",
-    "qq",
-    "whatsapp",
-    "webhook",
-    "lark",
-    "feishu",
-    "dingtalk",
-    "wechat",
-    "signal",
-    "email",
-];
-
-/// JSON Schema `pattern` for a cron delivery channel.
-///
-/// Accepts either a bare channel type (`telegram`) or a configured instance's
-/// composite key (`telegram.work`). The tool descriptions recommend the
-/// composite form, and a bare-type enum would reject exactly what they
-/// recommend — `cron_update` in particular has no other unambiguous way to
-/// select one instance in a multi-instance setup.
-///
-/// Built from `CRON_DELIVERY_SCHEMA_CHANNELS` so the supported types stay
-/// declared once.
-pub(crate) fn cron_delivery_channel_pattern() -> String {
-    format!(
-        "^({})(\\.[A-Za-z0-9_-]+)?$",
-        CRON_DELIVERY_SCHEMA_CHANNELS.join("|")
-    )
-}
+#[cfg(test)]
+pub(crate) use zeroclaw_config::cron_delivery::CRON_DELIVERY_SCHEMA_CHANNELS;
+pub(crate) use zeroclaw_config::cron_delivery::cron_delivery_channel_pattern;
 
 /// Validate a shell command against an agent's security policy
 /// (allowlist + risk gate). `agent_alias` names the agent under whose
@@ -771,6 +739,8 @@ mod validate_delivery_tests {
             to: Some("user-42".into()),
             thread_id: Some("conv-99".into()),
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         validate_delivery_config(Some(&delivery)).expect("webhook with thread_id must validate");
     }
@@ -783,6 +753,8 @@ mod validate_delivery_tests {
             to: Some("user-42".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         validate_delivery_config(Some(&delivery)).expect("webhook without thread_id must validate");
     }
