@@ -2209,7 +2209,7 @@
             ]
           },
           "session_id": {
-            "description": "Session filter. Normalized with `sanitize_session_key` before it\nreaches the memory backend (`project.1` -> `project_1`), matching the\nstored form; ids differing only in characters outside `[A-Za-z0-9_-]`\nfold to the same filter value.",
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -2262,7 +2262,7 @@
             "type": "string"
           },
           "session_id": {
-            "description": "Session filter. Normalized with `sanitize_session_key` before the\nsearch (`project.1` -> `project_1`), matching what the memory backend\nstores; ids differing only in characters outside `[A-Za-z0-9_-]`\nfold to the same filter value.",
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -2333,7 +2333,7 @@
             ]
           },
           "session_id": {
-            "description": "Session id stored with the entry. Normalized with\n`sanitize_session_key` before storage (`project.1` -> `project_1`);\nids differing only in characters outside `[A-Za-z0-9_-]` fold to\nthe same session scope.",
+            "description": "Session ID stored with the entry. `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same session scope.",
             "type": [
               "string",
               "null"
@@ -5871,7 +5871,7 @@
           "name": "session_id",
           "required": false,
           "schema": {
-            "description": "Session filter. Normalized with `sanitize_session_key` before it\nreaches the memory backend (`project.1` -> `project_1`), matching the\nstored form; ids differing only in characters outside `[A-Za-z0-9_-]`\nfold to the same filter value.",
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -5942,7 +5942,7 @@
           "name": "session_id",
           "required": false,
           "schema": {
-            "description": "Session filter. Normalized with `sanitize_session_key` before the\nsearch (`project.1` -> `project_1`), matching what the memory backend\nstores; ids differing only in characters outside `[A-Za-z0-9_-]`\nfold to the same filter value.",
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -6090,7 +6090,7 @@
           "name": "session_id",
           "required": false,
           "schema": {
-            "description": "Session id stored with the entry. Normalized with\n`sanitize_session_key` before storage (`project.1` -> `project_1`);\nids differing only in characters outside `[A-Za-z0-9_-]` fold to\nthe same session scope.",
+            "description": "Session ID stored with the entry. `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same session scope.",
             "type": [
               "string",
               "null"

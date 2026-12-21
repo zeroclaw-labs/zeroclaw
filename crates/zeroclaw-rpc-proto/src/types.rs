@@ -571,10 +571,10 @@ rpc_type! {
     pub struct MemoryListParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub category: Option<String>,
-        /// Session filter. Normalized with `sanitize_session_key` before it
-        /// reaches the memory backend (`project.1` -> `project_1`), matching the
-        /// stored form; ids differing only in characters outside `[A-Za-z0-9_-]`
-        /// fold to the same filter value.
+        /// Session filter. As in `memory/store`, `sanitize_session_key` preserves
+        /// Unicode alphanumeric characters, `_`, and `-`. It replaces all other
+        /// characters with `_`. For example, `project.1` and `project_1` share
+        /// the same filter value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -601,10 +601,10 @@ rpc_type! {
         pub query: String,
         #[serde(default = "default_search_limit")]
         pub limit: usize,
-        /// Session filter. Normalized with `sanitize_session_key` before the
-        /// search (`project.1` -> `project_1`), matching what the memory backend
-        /// stores; ids differing only in characters outside `[A-Za-z0-9_-]`
-        /// fold to the same filter value.
+        /// Session filter. As in `memory/store`, `sanitize_session_key` preserves
+        /// Unicode alphanumeric characters, `_`, and `-`. It replaces all other
+        /// characters with `_`. For example, `project.1` and `project_1` share
+        /// the same filter value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -660,9 +660,9 @@ rpc_type! {
         pub content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub category: Option<String>,
-        /// Session id stored with the entry. Normalized with
-        /// `sanitize_session_key` before storage (`project.1` -> `project_1`);
-        /// ids differing only in characters outside `[A-Za-z0-9_-]` fold to
+        /// Session ID stored with the entry. `sanitize_session_key` preserves
+        /// Unicode alphanumeric characters, `_`, and `-`. It replaces all other
+        /// characters with `_`. For example, `project.1` and `project_1` share
         /// the same session scope.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_id: Option<String>,
