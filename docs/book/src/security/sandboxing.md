@@ -30,11 +30,15 @@ for how a risk profile slots into the rest of the config.
 
 | Platform | Order tried |
 |---|---|
-| Linux | Landlock (only when compiled with `sandbox-landlock`) → Firejail |
-| macOS | Bubblewrap (only when compiled with `sandbox-bubblewrap`) → Seatbelt (`sandbox-exec`) |
+| Linux | Landlock (only when compiled with `sandbox-landlock`) → Firejail → Bubblewrap (only when compiled with `sandbox-bubblewrap`) |
+| macOS | Seatbelt (`sandbox-exec`) |
 | Windows | No OS-level backend |
 
-Bubblewrap is not in the Linux auto-detection chain; it is only reachable by naming it explicitly. Landlock and Bubblewrap are compile-time features, and a build that does not enable one skips that backend entirely. Neither feature is in the `default` feature set or in the `dist` set the release build uses, so a stock build starts the Linux list at Firejail and the macOS list at Seatbelt.
+Bubblewrap is the Linux last resort, behind Firejail. It is tried there because several distributions ship Firejail without its setuid bit, where a non-root daemon cannot use it at all while `bwrap` still runs unprivileged. It stays behind Firejail because it cannot run coding CLI tools: the namespace unshares the network, which those tools need to reach their model endpoint.
+
+On macOS, auto-detection selects Seatbelt; Bubblewrap is reachable there only by naming it explicitly.
+
+Landlock and Bubblewrap are compile-time features, and a build that does not enable one skips that backend entirely. Neither feature is in the `default` feature set or in the `dist` set the release build uses, so a stock build starts the Linux list at Firejail and the macOS list at Seatbelt.
 
 `auto` never selects the Docker sandbox backend. With `[runtime] kind = "native"` (the default), Docker is not part of the automatic fallback even when the daemon is reachable; set `sandbox_backend = "docker"` to use it. With `kind = "docker"`, the runtime container is already the boundary.
 
@@ -137,6 +141,17 @@ Limitations:
 ### Bubblewrap (`bwrap`)
 
 User-namespace-based sandbox from Flatpak. Confines filesystem and runs without network access. Requires `bubblewrap` installed.
+
+The namespace starts with system roots only: `/usr`, `/bin`, `/sbin`, `/lib*` read-only, `/dev` and `/proc`, the host's `/tmp` bound writable, and the named files a local command needs to resolve its account and interpreter (`/etc/ld.so.cache`, `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/alternatives`, `/etc/localtime`). `/etc` as a whole is never bound — it carries other services' credentials, including the private keys the Landlock backend refuses to cover. Each of these is bound only if it exists, since availability is decided by building this same set.
+
+The agent workspace and the `allowed_roots` and `allowed_roots_read_only` tiers are bound on top of that, ordered parent-first so the most specific rule survives: a read-only `/srv` does not swallow a writable `/srv/agent/ws`. A path named by both tiers stays writable. An entry that does not exist is skipped, so one stale path in a shared policy does not disable the backend.
+
+A command that already carries a working directory has it selected inside the namespace; one that does not keeps whatever it inherits, which `bwrap` preserves when that path exists inside and otherwise replaces with `/`. Binding the workspace is therefore what puts a command in the right place — a directory outside the bound roots is the case that ends up at `/`.
+
+Two configurations make Bubblewrap refuse. Under `auto` it reports itself unavailable and selection moves on; when it is named explicitly it is still selected and blocks every command with the reason, since a refusal must not turn into running with no sandbox at all:
+
+- `allowed_roots_write_only` is not empty. Every Bubblewrap bind grants read access and there is no write-only bind, so binding such a root would hand out read access the policy withheld.
+- The host forbids unprivileged user namespaces. `bwrap --version` still answers there, so availability is decided by creating a real sandbox: the backend wraps a trivial command exactly as execution would and checks that it runs.
 
 <div class="os-tabs-src">
 

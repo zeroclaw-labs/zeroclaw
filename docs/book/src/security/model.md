@@ -78,8 +78,8 @@ When a sandbox backend is available, tool invocations run inside it. `sandbox_ba
 
 | Platform | Auto-detected order |
 |---|---|
-| Linux | Landlock (only when compiled with `sandbox-landlock`) → Firejail |
-| macOS | Bubblewrap (only when compiled with `sandbox-bubblewrap`) → Seatbelt (`sandbox-exec`) |
+| Linux | Landlock (only when compiled with `sandbox-landlock`) → Firejail → Bubblewrap (only when compiled with `sandbox-bubblewrap`) |
+| macOS | Seatbelt (`sandbox-exec`) |
 | Windows | No OS-level backend |
 
 Docker comes after the platform list and only when the runtime kind is neither `native` nor `docker`, so the native runtime never falls back to it. When no backend is available, the native runtime uses application-layer security only (`none`), while the Docker runtime keeps its container boundary (`docker-runtime`).
