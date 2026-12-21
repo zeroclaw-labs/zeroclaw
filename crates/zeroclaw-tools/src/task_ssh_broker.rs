@@ -1309,7 +1309,7 @@ mod tests {
     async fn full_broker_refuses_promptly_and_recovers_after_a_lease_ends() {
         let dir = tempfile::tempdir().unwrap();
         let pool = Pool::default();
-        let options = ["-F", "/dev/null"].map(String::from);
+        let options = ["-p", "2222"].map(String::from);
         let effective = super::output(
             Command::new(super::SSH)
                 .env("PATH", super::openssh_path().unwrap())
@@ -1339,7 +1339,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             let request = super::Request {
-                argv: ["-F", "/dev/null", "capacity-fixture", "true"]
+                argv: ["-p", "2222", "capacity-fixture", "true"]
                     .map(String::from)
                     .to_vec(),
             };
@@ -1356,7 +1356,7 @@ mod tests {
             // Capacity is task-wide, including a request for a different host.
             let mut extra = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let other = super::Request {
-                argv: ["-F", "/dev/null", "other-host", "true"]
+                argv: ["-p", "2222", "other-host", "true"]
                     .map(String::from)
                     .to_vec(),
             };
