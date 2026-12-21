@@ -1459,6 +1459,12 @@ channel-approval-opt-allow-always = Toujours autoriser
 channel-approval-opt-reject = Rejeter
 channel-approval-opt-reject-with-edit = Rejeter avec modification
 tool-git-operations-error-docker-runtime-write-unsupported = Les commandes d’écriture Git ne sont pas disponibles avec l’environnement d’exécution Docker, car elles ne peuvent pas être confinées à son conteneur.
+tool-spawn-subagent-model-hint-description = Facultatif. Exécute le sous-agent avec le modèle d’une route définie par l’opérateur. Pour des tâches répétitives à grande échelle, choisissez par exemple un modèle plus léger ou qui consacre moins d’effort au raisonnement. Omettez ce paramètre pour utiliser le modèle de cet agent.
+tool-spawn-subagent-error-model-hint-invalid = spawn_subagent : model_hint doit être une chaîne non vide désignant une route configurée ; omettez-le pour utiliser le modèle propre à cet agent.
+tool-spawn-subagent-error-model-hint-unknown = spawn_subagent : model_hint inconnu « { $hint } » ; indications configurées : { $hints }
+tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent : model_hint inconnu « { $hint } » ; aucune [[model_routes]] n’est configurée, les sous-agents utilisent donc le modèle propre à cet agent.
+tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent : model_hint choisit le modèle du sous-agent, et le profil de risque de cet agent ne l’autorise pas à changer de modèle (model_switch) ; omettez-le pour utiliser le modèle propre à cet agent.
+tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent : model_hint choisit le modèle du sous-agent, et changer de modèle exige une approbation pour cet agent (model_switch), que le lancement d’un sous-agent ne peut pas accorder ; omettez-le pour utiliser le modèle propre à cet agent.
 
 session-prompt-approval-description = Approuvez cette modification des instructions persistantes de session une seule fois. Cette approbation ne peut pas être mémorisée.
 session-prompt-approval-domain = instructions de session de discussion dans SQLite
