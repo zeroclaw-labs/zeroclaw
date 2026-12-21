@@ -365,6 +365,19 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
             .filter(|p| p["type"] == "video_url")
             .collect()
     }
+    fn contains_message_text(body: &serde_json::Value, expected: &str) -> bool {
+        body["messages"].as_array().unwrap().iter().any(|message| {
+            let content = &message["content"];
+            content.as_str().is_some_and(|text| text.contains(expected))
+                || content.as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        part["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(expected))
+                    })
+                })
+        })
+    }
     let unscoped = format!("[VIDEO:{}]", good.display());
     all_entries(provider.as_ref(), &unscoped, "qwen3.8-flash").await;
     assert_eq!(requests.lock().unwrap().len(), 8);
@@ -385,7 +398,7 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
         assert_eq!(captured.len(), 9);
         for body in captured.iter() {
             assert!(videos(body).is_empty());
-            assert!(body.to_string().contains(&unscoped));
+            assert!(contains_message_text(body, &unscoped));
         }
     }
     crate::with_video_read_policy(Some(Arc::new(policy)), async {
@@ -458,7 +471,7 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
                     "An unavailable reference became a video part"
                 );
                 assert!(
-                    body.to_string().contains(&source),
+                    contains_message_text(body, &source),
                     "Video text was discarded"
                 );
             }
