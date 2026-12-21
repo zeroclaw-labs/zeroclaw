@@ -20,6 +20,21 @@ pub const BOOTSTRAP_MAX_CHARS: usize = 20_000;
 /// [`BOOTSTRAP_MAX_CHARS`] is the cap when it is off. Shared by the turn paths
 /// and `doctor` so they report the same budget.
 pub const COMPACT_BOOTSTRAP_MAX_CHARS: usize = 6000;
+/// Hardware datasheet chunks retrieved per turn, by `compact_context`.
+pub const HARDWARE_RAG_CHUNKS: usize = 5;
+/// [`HARDWARE_RAG_CHUNKS`] while `compact_context` is on.
+pub const COMPACT_HARDWARE_RAG_CHUNKS: usize = 2;
+
+/// Hardware datasheet chunks to retrieve for a turn.
+#[must_use]
+pub const fn hardware_rag_chunk_limit(compact_context: bool) -> usize {
+    if compact_context {
+        COMPACT_HARDWARE_RAG_CHUNKS
+    } else {
+        HARDWARE_RAG_CHUNKS
+    }
+}
+
 /// Workspace files injected into every system prompt, unconditionally.
 pub const BOOTSTRAP_FILES: &[&str] =
     &["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md"];
@@ -1445,6 +1460,52 @@ mod tests {
                 prompt.chars().count()
             );
         }
+    }
+
+    #[test]
+    fn prompt_budget_cap_bootstrap_prompt_stays_within_cap() {
+        // Incident regression (issue 11908): a non-compact
+        // profile with an oversized workspace must still hand the model a
+        // prompt inside max_system_prompt_chars — 563K system chars against a
+        // 40K-token budget is exactly the failure this gate closes.
+        let workspace = tempfile::TempDir::new().expect("tempdir");
+        let oversized = "A".repeat(200_000);
+        for file in ["AGENTS.md", "SOUL.md", "IDENTITY.md", "USER.md", "TOOLS.md"] {
+            std::fs::write(workspace.path().join(file), &oversized).expect("write workspace file");
+        }
+        let cap = 50_000;
+        let prompt = build_system_prompt_with_mode_and_autonomy(
+            workspace.path(),
+            "test-model",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            false,
+            SkillsPromptInjectionMode::Full,
+            false,
+            cap,
+            true,
+            false,
+            None,
+        );
+        assert!(
+            prompt.chars().count() <= cap,
+            "assembled prompt ({} chars) must fit the {}-char cap",
+            prompt.chars().count(),
+            cap
+        );
+    }
+
+    #[test]
+    fn prompt_budget_cap_default_preserves_the_full_prompt() {
+        // An omitted character limit must preserve required session context
+        // even when the XML tool descriptions alone exceed 50,000 characters.
+        let runtime = zeroclaw_config::schema::ResolvedRuntime::default();
+        let prompt = format!("{}\n\nRequired session prompt", "x".repeat(62_574));
+        let finalized = finalize_system_prompt(prompt, runtime.max_system_prompt_chars);
+        assert!(finalized.ends_with("Required session prompt"));
     }
 
     #[test]

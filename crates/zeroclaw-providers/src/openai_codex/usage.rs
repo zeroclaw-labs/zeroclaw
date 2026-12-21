@@ -1,5 +1,5 @@
 //! Local, opt-in ChatGPT/Codex subscription usage lookup for a ZeroClaw-native
-//! Codex OAuth account (`zeroclaw auth usage`).
+//! Codex OAuth account (`zeroclaw auth usage` or an operator's dashboard check).
 //!
 //! The endpoint is undocumented. It is the same `wham/usage` resource the
 //! open-source Codex client reads, so the wire shape may change without notice;
@@ -18,7 +18,7 @@
 
 use super::OpenAiCodexModelProvider;
 use crate::auth::openai_oauth::extract_chatgpt_account_id_from_jwt;
-use crate::auth::profiles::{AccessTokenResolution, OAuthAccessSnapshot};
+use crate::auth::profiles::{AccessSecretPolicy, OAuthAccessSnapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -284,6 +284,18 @@ pub fn codex_usage_provider_for_route(
     Ok(provider)
 }
 
+/// Dashboard lookup: validate the native route, then use only plaintext or
+/// locally encrypted access credentials. Unlike the CLI, a chat socket must
+/// not cause an external secret resolver to run.
+pub async fn fetch_dashboard_codex_usage(
+    config: &Config,
+    route: &str,
+) -> Result<CodexUsage, CodexUsageError> {
+    codex_usage_provider_for_route(config, route)?
+        .fetch_usage_with_policy(USAGE_URL, AccessSecretPolicy::LocalOnly)
+        .await
+}
+
 // ── Provider method ──
 
 pub(super) struct SubscriptionCredentials {
@@ -301,14 +313,21 @@ impl OpenAiCodexModelProvider {
     /// `url` is a parameter only so tests can target a local mock; the sole
     /// production caller passes [`USAGE_URL`].
     async fn fetch_usage_from(&self, url: &str) -> Result<CodexUsage, CodexUsageError> {
+        self.fetch_usage_with_policy(url, AccessSecretPolicy::AllowExternal)
+            .await
+    }
+
+    async fn fetch_usage_with_policy(
+        &self,
+        url: &str,
+        policy: AccessSecretPolicy,
+    ) -> Result<CodexUsage, CodexUsageError> {
         if self.custom_endpoint {
             return Err(CodexUsageError::UnsupportedRoute(
                 "custom endpoints are not supported",
             ));
         }
-        let snapshot = self
-            .read_subscription_profile(AccessTokenResolution::AllowExternal)
-            .await?;
+        let snapshot = self.read_subscription_profile(policy).await?;
         let credentials = SubscriptionCredentials::from_snapshot(snapshot)?;
         let client = subscription_client(USAGE_TIMEOUT, USAGE_PROXY_SERVICE_KEY)?;
 
@@ -350,14 +369,14 @@ impl OpenAiCodexModelProvider {
     /// writes, or falls back to another profile/credential.
     pub(super) async fn read_subscription_profile(
         &self,
-        resolution: AccessTokenResolution,
+        policy: AccessSecretPolicy,
     ) -> Result<OAuthAccessSnapshot, CodexUsageError> {
         let explicit_override = self.auth_profile_override.is_some();
         self.auth
             .get_oauth_profile_access_only(
                 CODEX_AUTH_PROVIDER,
                 self.auth_profile_override.as_deref(),
-                resolution,
+                policy,
             )
             .await
             .map_err(|_| CodexUsageError::AuthStoreUnreadable)?
@@ -1220,10 +1239,26 @@ mod tests {
                 .encode(json!({"exp":1,"chatgpt_account_id":FAKE_OTHER_ACCOUNT}).to_string());
             p["access_token"] = json!(format!("fake.{claims}.fake"));
         });
-        store_profile(&dir, "external", FAKE_OTHER_ACCOUNT, false).await;
+        let secrets = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        let external_profiles = [
+            ("external", "op://synthetic/item/field".to_owned()),
+            ("external-padded", " op://synthetic/item/field ".to_owned()),
+            (
+                "external-encrypted",
+                secrets.encrypt("op://synthetic/item/field").unwrap(),
+            ),
+            (
+                "external-encrypted-padded",
+                secrets.encrypt(" op://synthetic/item/field ").unwrap(),
+            ),
+        ];
+        for (name, _) in &external_profiles {
+            store_profile(&dir, name, FAKE_OTHER_ACCOUNT, false).await;
+        }
         edit_store(&dir, |doc| {
-            doc["profiles"]["openai-codex:external"]["access_token"] =
-                json!("op://synthetic/item/field");
+            for (name, stored) in external_profiles {
+                doc["profiles"][format!("openai-codex:{name}")]["access_token"] = json!(stored);
+            }
         });
         let store = dir.path().join("auth-profiles.json");
         let before = std::fs::read(&store).unwrap();
@@ -1244,8 +1279,23 @@ mod tests {
             ("research", "selected token is expired"),
             ("openai-codex:jwt-expired", "requires reauthentication"),
             ("external", "cannot use an external access token"),
+            ("external-padded", "cannot use an external access token"),
+            ("external-encrypted", "cannot use an external access token"),
+            (
+                "external-encrypted-padded",
+                "cannot use an external access token",
+            ),
         ] {
-            let err = provider_in(&dir, Some(name))
+            let provider = provider_in(&dir, Some(name));
+            if name.starts_with("external") {
+                assert_eq!(
+                    provider
+                        .fetch_usage_with_policy(&url, AccessSecretPolicy::LocalOnly)
+                        .await,
+                    Err(CodexUsageError::AuthStoreUnreadable),
+                );
+            }
+            let err = provider
                 .search_web_at(
                     &url,
                     "test-model",

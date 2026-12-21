@@ -146,9 +146,9 @@ impl OpenAiCodexModelProvider {
             !normalize_model_id(model).trim().is_empty(),
             SearchError::Model
         );
-        use crate::auth::profiles::{AccessTokenResolution, OAuthAccessSnapshot};
+        use crate::auth::profiles::{AccessSecretPolicy, OAuthAccessSnapshot};
         let profile = self
-            .read_subscription_profile(AccessTokenResolution::LocalOnly)
+            .read_subscription_profile(AccessSecretPolicy::LocalOnly)
             .await
             .map_err(SearchError::Credentials)?;
         if matches!(profile, OAuthAccessSnapshot::ExternalReference) {
