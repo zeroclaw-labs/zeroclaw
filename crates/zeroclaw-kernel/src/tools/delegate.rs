@@ -1952,7 +1952,7 @@ impl DelegateTool {
         } else {
             crate::composition::RegistryConstruction::SuppliedOnly
         };
-        let built = match selected_recipe {
+        let mut built = match selected_recipe {
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &target_policy.workspace_dir,
@@ -1967,6 +1967,14 @@ impl DelegateTool {
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
+        // Delegates use a fixed route. Remove the switch before pipelines and
+        // elevated skill tools can capture it from the factory's indirect view.
+        built
+            .tools
+            .retain(|tool| tool.name() != super::ModelSwitchTool::NAME);
+        built
+            .unfiltered_tool_arcs
+            .retain(|tool| tool.name() != super::ModelSwitchTool::NAME);
         let crate::composition::PreparedRegistry {
             built: all_tools_result,
             construction,
@@ -5588,7 +5596,9 @@ impl DelegateTool {
                 };
                 let inherited = snapshot
                     .into_iter()
-                    .filter(|(tool, _)| tool.name() != Self::NAME)
+                    .filter(|(tool, _)| {
+                        !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME)
+                    })
                     .filter(|(tool, _)| {
                         !withhold_unrestricted || !tool.requires_unrestricted_principal()
                     })
@@ -11743,11 +11753,19 @@ mod tests {
     #[tokio::test]
     async fn execute_agentic_runs_tool_call_loop_with_filtered_tools() {
         let config = agentic_agent_config();
+        let model_switch = super::super::ModelSwitchTool::NAME;
         let tool = DelegateTool::new(HashMap::new(), None, test_security())
             .with_runtime_profiles(agentic_runtime_profiles(10))
-            .with_risk_profiles(agentic_risk_profiles(vec!["echo_tool".to_string()]))
+            .with_risk_profiles(agentic_risk_profiles(vec![
+                "echo_tool".to_string(),
+                model_switch.to_string(),
+            ]))
             .with_parent_tools(Arc::new(RwLock::new(vec![
                 Arc::new(EchoTool),
+                Arc::new(super::super::ModelSwitchTool::new(
+                    test_security(),
+                    Arc::new(Config::default()),
+                )),
                 Arc::new(DelegateTool::new(HashMap::new(), None, test_security())),
             ])));
 
@@ -20548,7 +20566,10 @@ mod tests {
         config.risk_profiles.insert(
             "target".to_string(),
             RiskProfileConfig {
-                allowed_tools: vec!["shell".to_string()],
+                allowed_tools: vec![
+                    "shell".to_string(),
+                    super::super::ModelSwitchTool::NAME.to_string(),
+                ],
                 ..RiskProfileConfig::default()
             },
         );
@@ -20606,6 +20627,10 @@ mod tests {
         assert!(
             !tool_names.contains(&"delegate"),
             "independent agentic delegates must still strip delegate recursion"
+        );
+        assert!(
+            !tool_names.contains(&super::super::ModelSwitchTool::NAME),
+            "independent agentic delegates cannot apply a runtime model switch"
         );
         assert!(
             !tool_names.contains(&"echo_tool"),
