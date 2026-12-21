@@ -39,10 +39,12 @@ pub fn head_info(start: &Path) -> Option<HeadInfo> {
             branch: Some(name.to_string()),
             hash,
         })
-    } else if head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit()) {
+    } else if head.chars().all(|c| c.is_ascii_hexdigit())
+        && let Some(short) = head.get(..7)
+    {
         Some(HeadInfo {
             branch: None,
-            hash: Some(head[..7].to_string()),
+            hash: Some(short.to_string()),
         })
     } else {
         None
@@ -83,8 +85,8 @@ fn common_dir(git_dir: &Path) -> PathBuf {
 }
 
 fn short_hash(sha: &str) -> Option<String> {
-    if sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(sha[..7].to_string())
+    if sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        sha.get(..7).map(str::to_string)
     } else {
         None
     }
