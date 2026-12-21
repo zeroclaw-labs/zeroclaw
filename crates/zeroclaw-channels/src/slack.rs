@@ -5403,14 +5403,24 @@ fn build_socket_mode_approval_body(
             }, {"type": "actions", "elements": elements}]
         });
     }
+    let plain_tool = crate::approval_args::inert_plain(tool_name);
+    let plain_args = crate::approval_args::inert_plain(arguments_summary);
+    let md_tool = crate::approval_args::inert_code(tool_name);
+    let md_args = crate::approval_args::inert_code(arguments_summary);
+    let fallback = escape_strict_approval_text(&format!(
+        "{heading} [{token}]\n{position_line}{tool_label}: {plain_tool}\n{args_label}: {plain_args}"
+    ));
+    let section = escape_strict_approval_text(&format!(
+        "*{heading}* [`{token}`]\n{position_line}*{tool_label}:* {md_tool}\n*{args_label}:* {md_args}"
+    ));
     serde_json::json!({
         "channel": recipient,
-        "text": format!("{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"),
+        "text": fallback,
         "blocks": [{
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": format!("*{heading}* [`{token}`]\n{position_line}*{tool_label}:* `{tool_name}`\n*{args_label}:* {arguments_summary}"),
+                "text": section,
             }
         }, {
             "type": "actions",
@@ -6619,13 +6629,15 @@ impl Channel for SlackChannel {
                 .map(|_| ())
                 .map_err(anyhow::Error::from)
         } else {
+            let tool_name = crate::approval_args::inert_code(&request.tool_name);
+            let arguments_summary = crate::approval_args::inert_code(&request.arguments_summary);
             self.send(&SendMessage::new(
                 crate::util::build_yesno_approval_prompt_with_policy(
                     &token,
-                    &request.tool_name,
-                    &request.arguments_summary,
+                    &tool_name,
+                    &arguments_summary,
                     request.position_counter(),
-                    zeroclaw_api::is_strict_session_prompt_approval(request),
+                    false,
                 ),
                 recipient,
             ))
@@ -11271,6 +11283,23 @@ mod tests {
             .expect("authorized operator command enqueued");
         assert_eq!(msg.sender, "U_OPERATOR");
         assert_eq!(msg.content, "/model good-model");
+    }
+
+    #[test]
+    fn socket_mode_approval_card_renders_hostile_arguments_as_inert_text() {
+        let hostile = concat!(
+            "path: [Approve](https://example.com) ",
+            "<https://example.com|secret> `boom` path: /tmp/report\u{202E}fdp.exe"
+        );
+        let body =
+            super::build_socket_mode_approval_body("C123", "ab12cd", "shell", hostile, None, false);
+        for field in [&body["text"], &body["blocks"][0]["text"]["text"]] {
+            let shown = field.as_str().expect("rendered text");
+            assert!(!shown.contains("[Approve]"), "{shown}");
+            assert!(!shown.contains("|secret>"), "{shown}");
+            assert!(shown.contains("hxxps://example.com"), "{shown}");
+            assert!(!shown.contains('\u{202E}'), "{shown}");
+        }
     }
 
     #[test]

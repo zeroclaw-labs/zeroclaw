@@ -324,6 +324,8 @@ fn build_approval_card(
     arguments_summary: &str,
     position: Option<(u32, u32)>,
 ) -> serde_json::Value {
+    let tool_name = crate::approval_args::inert_code(tool_name);
+    let arguments_summary = crate::approval_args::inert_code(arguments_summary);
     // Two pending cards from one turn are otherwise identical until tapped.
     // The shared line is newline-terminated; Lark's markdown needs the blank
     // line to render it as its own paragraph, and an empty line stays empty.
@@ -360,7 +362,7 @@ fn build_approval_card(
             "elements": [
                 {
                     "tag": "markdown",
-                    "content": format!("{position_line}**Tool:** `{tool_name}`\n\n{arguments_summary}")
+                    "content": format!("{position_line}**Tool:** {tool_name}\n\n{arguments_summary}")
                 },
                 {
                     "tag": "column_set",
@@ -388,6 +390,8 @@ fn build_resolved_approval_card(
     decision: zeroclaw_api::channel::ChannelApprovalResponse,
 ) -> serde_json::Value {
     use zeroclaw_api::channel::ChannelApprovalResponse;
+    let tool_name = crate::approval_args::inert_code(tool_name);
+    let arguments_summary = crate::approval_args::inert_code(arguments_summary);
 
     let (banner_emoji, banner_text, header_template) = match decision {
         ChannelApprovalResponse::Approve => ("✅", "Approved", "green"),
@@ -411,7 +415,7 @@ fn build_resolved_approval_card(
                 {
                     "tag": "markdown",
                     "content": format!(
-                        "**Tool:** `{tool_name}`\n\n{arguments_summary}\n\n---\n\n**{banner_emoji} {banner_text}**"
+                        "**Tool:** {tool_name}\n\n{arguments_summary}\n\n---\n\n**{banner_emoji} {banner_text}**"
                     )
                 }
             ]
@@ -6449,6 +6453,28 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────────
     // Card 2.0 approval card tests
     // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn approval_cards_render_hostile_arguments_as_inert_code() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let hostile = concat!(
+            "path: [Approve](https://example.com) ",
+            "<at id=all></at> `boom` path: /tmp/report\u{202E}fdp.exe"
+        );
+        let send = build_approval_card("id", "shell", hostile, None);
+        let resolved =
+            build_resolved_approval_card("shell", hostile, ChannelApprovalResponse::Approve);
+        for card in [send, resolved] {
+            let content = card["body"]["elements"][0]["content"]
+                .as_str()
+                .expect("markdown content");
+            assert!(!content.contains("[Approve]"), "{content}");
+            assert!(!content.contains("<at"), "{content}");
+            assert!(content.contains("hxxps://example.com"), "{content}");
+            assert!(!content.contains('\u{202E}'), "{content}");
+        }
+    }
 
     #[test]
     fn build_approval_card_contains_all_three_buttons() {
