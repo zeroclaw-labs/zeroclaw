@@ -827,8 +827,8 @@ fn salvage_revision(raw: &str) -> u64 {
     }
     const KEY: &str = "\"revision\"";
     let mut rest = raw;
-    while let Some(at) = rest.find(KEY) {
-        rest = &rest[at + KEY.len()..];
+    while let Some((_, after_key)) = rest.split_once(KEY) {
+        rest = after_key;
         let after = rest.trim_start();
         if let Some(number) = after.strip_prefix(':') {
             let digits: String = number
