@@ -1514,7 +1514,10 @@ fn record_run_in_conversation(
         RunConversation::Unreachable => return "failed",
         RunConversation::Bound { binding, .. } => binding,
     };
-    if !execution_ok || is_no_reply_sentinel(output) || output == EMPTY_AGENT_REPLY_PLACEHOLDER {
+    if !execution_ok
+        || !cron_announce_decision(&job.job_type, output).should_deliver()
+        || output == EMPTY_AGENT_REPLY_PLACEHOLDER
+    {
         return "skipped";
     }
     let exchange = [
@@ -1598,6 +1601,22 @@ pub fn run_agent_job_with_capabilities<'a>(
         None,
         None,
     )
+}
+
+/// A manual trigger can run inline in a channel turn. Only a job admitted
+/// to that conversation may let its tools see the caller's private output.
+/// A bound conversation with no messages still counts as admitted.
+async fn in_job_conversation<F: std::future::Future>(
+    bound_history: Option<&[ChatMessage]>,
+    turn: F,
+) -> F::Output {
+    if bound_history.is_some() {
+        turn.await
+    } else {
+        zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+            .scope(None, turn)
+            .await
+    }
 }
 
 async fn run_agent_job_inner(
@@ -1686,7 +1705,7 @@ async fn run_agent_job_inner(
     let run_result = match job.session_target {
         SessionTarget::Main | SessionTarget::Isolated => match capabilities {
             Some(capabilities) => {
-                Box::pin(
+                let turn = Box::pin(
                     crate::agent::run_with_capabilities(
                         config.clone(),
                         capabilities.clone(),
@@ -1704,11 +1723,11 @@ async fn run_agent_job_inner(
                         run_overrides,
                     )
                     .instrument(subagent_span),
-                )
-                .await
+                );
+                in_job_conversation(bound_history, turn).await
             }
             None => {
-                Box::pin(
+                let turn = Box::pin(
                     crate::agent::run(
                         config.clone(),
                         agent_alias,
@@ -1724,8 +1743,8 @@ async fn run_agent_job_inner(
                         run_overrides,
                     )
                     .instrument(subagent_span),
-                )
-                .await
+                );
+                in_job_conversation(bound_history, turn).await
             }
         },
     };
@@ -5194,17 +5213,26 @@ mod tests {
             scheduled_run_outcome(&config, &job, alias, false, "agent job failed").await,
             "skipped"
         );
-        // The turn completed and deliberately said nothing.
-        assert_eq!(
-            scheduled_run_outcome(&config, &job, alias, true, "NO_REPLY").await,
-            "skipped"
-        );
+        // The same quiet replies are suppressed for delivery and history.
+        for quiet in ["NO_REPLY", "HEARTBEAT_OK", "  HEARTBEAT_OK\n"] {
+            assert_eq!(
+                scheduled_run_outcome(&config, &job, alias, true, quiet).await,
+                "skipped"
+            );
+        }
         // The model returned no text.
         assert_eq!(
             scheduled_run_outcome(&config, &job, alias, true, EMPTY_AGENT_REPLY_PLACEHOLDER).await,
             "skipped"
         );
         assert!(owner.snapshot().is_empty());
+
+        let alert = "HEARTBEAT_OK\ndisk full";
+        assert_eq!(
+            scheduled_run_outcome(&config, &job, alias, true, alert).await,
+            "persisted"
+        );
+        assert_eq!(owner.snapshot()[1].1, alert);
     }
 
     /// The scheduler and the surfaces start independently. Inside the
@@ -5352,6 +5380,49 @@ mod tests {
         // Triggered from the job's own conversation.
         let from_within = resolve_from(serving(alias, BOUND_KEY)).await;
         assert_eq!(from_within.history().map(<[ChatMessage]>::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn isolated_manual_turn_cannot_list_the_callers_bound_output() {
+        use zeroclaw_api::tool::Tool;
+
+        let alias = "binding-isolated-manual-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = Arc::new(bound_test_config(&tmp, alias).await);
+        let private = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        cron::record_last_run(&config, &private.id, Utc::now(), true, "private reply").unwrap();
+        let list = cron::tools::CronListTool::new(Arc::clone(&config), alias);
+        let mut isolated = test_job("");
+        isolated.agent_alias = alias.into();
+        isolated.job_type = JobType::Agent;
+        isolated.session_target = SessionTarget::Isolated;
+
+        zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+            .scope(serving(alias, BOUND_KEY), async {
+                let run =
+                    resolve_run_conversation(&config, &isolated, alias, RunTrigger::Manual).await;
+                let listed =
+                    in_job_conversation(run.history(), list.execute(serde_json::json!({})))
+                        .await
+                        .unwrap();
+                assert!(listed.success, "{:?}", listed.error);
+                let view: serde_json::Value = serde_json::from_str(&listed.output).unwrap();
+                assert_eq!(view[0]["last_output_withheld"], true);
+                assert!(view[0]["last_output"].is_null());
+
+                // The caller's scope is restored. An admitted job retains it
+                // even if the conversation has no earlier messages.
+                assert_eq!(
+                    ConversationBinding::of_current_turn(alias),
+                    Some(channel_binding(BOUND_KEY))
+                );
+                let caller = in_job_conversation(Some(&[]), list.execute(serde_json::json!({})))
+                    .await
+                    .unwrap();
+                let view: serde_json::Value = serde_json::from_str(&caller.output).unwrap();
+                assert_eq!(view[0]["last_output"], "private reply");
+            })
+            .await;
     }
 
     /// The reported sequence end to end on the cron side: a job bound to a
