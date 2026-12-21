@@ -1589,7 +1589,7 @@ mod tests {
     /// accepted.
     async fn spawn_auth_relay(stored: Vec<Event>) -> (String, Arc<std::sync::Mutex<Vec<Event>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let url = format!("ws://{}", listener.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
         let stored = Arc::new(stored);
         let published = Arc::new(std::sync::Mutex::new(Vec::new()));
         let accepted = Arc::clone(&published);
