@@ -27823,7 +27823,7 @@ impl Config {
             }
             if !(1..=MAX_APPROVAL_PREVIEW_CHARS).contains(&profile.approval_preview_chars) {
                 validation_bail!(
-                    InvalidFormat,
+                    InvalidNumericRange,
                     format!("risk_profiles.{profile_alias}.approval_preview_chars"),
                     "risk_profiles.{profile_alias}.approval_preview_chars must be between 1 and {MAX_APPROVAL_PREVIEW_CHARS}, got {}",
                     profile.approval_preview_chars
