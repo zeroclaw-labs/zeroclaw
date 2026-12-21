@@ -27,12 +27,20 @@ pub fn clear_observer_bridge() {
     *slot().write() = None;
 }
 
+pub(crate) fn current() -> Option<Arc<dyn Observer>> {
+    slot().read().clone()
+}
+
 /// Project a [`LogEvent`] onto an [`ObserverEvent`] variant when the
 /// action is one the typed surface understands, and forward to the
 /// bound observer. No-op when no observer is bound or the action does
 /// not map.
 pub(crate) fn forward(event: &LogEvent) {
-    let Some(observer) = slot().read().clone() else {
+    forward_to(event, current());
+}
+
+pub(crate) fn forward_to(event: &LogEvent, observer: Option<Arc<dyn Observer>>) {
+    let Some(observer) = observer else {
         return;
     };
     if let Some(obs_event) = project(event) {
