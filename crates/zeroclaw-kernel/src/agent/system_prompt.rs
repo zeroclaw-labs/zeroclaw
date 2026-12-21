@@ -20,6 +20,21 @@ pub const BOOTSTRAP_MAX_CHARS: usize = 20_000;
 /// [`BOOTSTRAP_MAX_CHARS`] is the cap when it is off. Shared by the turn paths
 /// and `doctor` so they report the same budget.
 pub const COMPACT_BOOTSTRAP_MAX_CHARS: usize = 6000;
+/// Hardware datasheet chunks retrieved per turn, by `compact_context`.
+pub const HARDWARE_RAG_CHUNKS: usize = 5;
+/// [`HARDWARE_RAG_CHUNKS`] while `compact_context` is on.
+pub const COMPACT_HARDWARE_RAG_CHUNKS: usize = 2;
+
+/// Hardware datasheet chunks to retrieve for a turn.
+#[must_use]
+pub const fn hardware_rag_chunk_limit(compact_context: bool) -> usize {
+    if compact_context {
+        COMPACT_HARDWARE_RAG_CHUNKS
+    } else {
+        HARDWARE_RAG_CHUNKS
+    }
+}
+
 /// Workspace files injected into every system prompt, unconditionally.
 pub const BOOTSTRAP_FILES: &[&str] =
     &["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md"];
@@ -33,7 +48,9 @@ const BOOTSTRAP_FILES_HEADER: &str = "The following workspace files define your 
 /// truncation marker rather than forbidding the read that recovers the rest.
 const TRUNCATED_BOOTSTRAP_FILES_HEADER: &str = "The following workspace files define your identity, behavior, and context. They are ALREADY injected below—do NOT re-read them with file_read, except a file marked as truncated: its remainder is not loaded, so read that file with file_read before relying on it.\n\n";
 pub const NO_TOOLS_TASK_FRAMING: &str = "No tools are available for this turn";
-pub const NATIVE_TOOLS_TASK_FRAMING: &str = "Use tools when the request requires action";
+// Keep this byte-identical in length to `NO_TOOLS_TASK_FRAMING`: the turn
+// loop may swap the framing after the final system-prompt budget is enforced.
+pub const NATIVE_TOOLS_TASK_FRAMING: &str = "Use tools when this request needs it";
 
 /// Model-facing `always_ask` exception under Full autonomy.
 fn full_autonomy_always_ask_prompt_lines(always_ask: &[String]) -> String {
@@ -931,6 +948,7 @@ fn inject_workspace_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::prompt::TIMESTAMP_ORIENTATION;
     use zeroclaw_config::schema::SkillsPromptInjectionMode;
 
     fn prompt_with_compact_context(compact_context: bool) -> String {
