@@ -10257,6 +10257,8 @@ enum AckCompletion {
     Done,
     /// The turn failed.
     Error,
+    /// A classifier intent supplies its own reaction.
+    NoReply(NoReplyKind),
 }
 
 /// Resolve the effective acknowledgement emoji set for a channel message.
@@ -10326,31 +10328,43 @@ async fn add_outcome_ack(channel: &dyn Channel, target: &str, message_id: &str, 
     let _ = channel.add_reaction(target, message_id, emoji).await;
 }
 
-/// Wait for an in-progress acknowledgement add to finish before its
-/// withdrawal. The wait is bounded by the turn's cancellation token so a
-/// stalled reaction endpoint cannot pin the turn: `/stop` releases the wait
-/// instead of leaving the execution slot occupied.
-async fn await_ack_add(
-    task: Option<tokio::task::JoinHandle<()>>,
-    cancellation_token: &CancellationToken,
+async fn finish_ack(
+    channel: &dyn Channel,
+    target: &str,
+    message_id: &str,
+    emojis: &ChannelAckEmojis,
+    completion: AckCompletion,
 ) {
-    let Some(task) = task else {
-        return;
+    withdraw_ack(channel, target, message_id, &emojis.in_progress).await;
+    let outcome = match completion {
+        AckCompletion::Done => &emojis.done,
+        AckCompletion::Error => &emojis.error,
+        AckCompletion::NoReply(kind) => {
+            let emoji = kind.emoji();
+            if let Err(e) = channel.add_reaction(target, message_id, emoji).await {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    &format!(
+                        "Failed to add {emoji} no-reply reaction on {}: {e}",
+                        channel.name()
+                    )
+                );
+            }
+            return;
+        }
     };
-    tokio::select! {
-        _ = task => {}
-        _ = cancellation_token.cancelled() => {}
-    }
+    add_outcome_ack(channel, target, message_id, outcome).await;
 }
 
-async fn reconcile_early_ack(
+async fn reconcile_ack(
     ctx: &ChannelRuntimeContext,
     msg: &ChannelMessage,
     target_channel: Option<&Arc<dyn Channel>>,
     early_ack_task: Option<tokio::task::JoinHandle<()>>,
     inbound_ack_completion: Option<tokio::task::JoinHandle<()>>,
     emojis: &ChannelAckEmojis,
-    completion: Option<AckCompletion>,
+    completion: AckCompletion,
     cancellation_token: &CancellationToken,
 ) {
     if !resolve_channel_ack_reactions(ctx, msg) {
@@ -10359,19 +10373,34 @@ async fn reconcile_early_ack(
     let Some(channel) = target_channel else {
         return;
     };
-    // Wait for the spawned in-progress adds to land first; otherwise a fast
-    // early-return path could remove before the add runs and strand the ack.
-    await_ack_add(early_ack_task, cancellation_token).await;
-    await_ack_add(inbound_ack_completion, cancellation_token).await;
-    withdraw_ack(&**channel, &msg.reply_target, &msg.id, &emojis.in_progress).await;
-    let outcome = match completion {
-        Some(AckCompletion::Done) => Some(emojis.done.as_str()),
-        Some(AckCompletion::Error) => Some(emojis.error.as_str()),
-        None => None,
-    };
-    if let Some(emoji) = outcome {
-        add_outcome_ack(&**channel, &msg.reply_target, &msg.id, emoji).await;
+    let mut adds = [early_ack_task, inbound_ack_completion]
+        .into_iter()
+        .flatten();
+    while let Some(mut add) = adds.next() {
+        tokio::select! {
+            // Keep cleanup inline when the add has already finished, even
+            // if the turn was cancelled at the same time.
+            biased;
+            _ = &mut add => {}
+            () = cancellation_token.cancelled() => {
+                // Dropping the handle would detach the add. Lark cannot
+                // withdraw it until the add has recorded the reaction ID.
+                // Hand off only the outstanding work, leaving the turn free.
+                let channel = Arc::clone(channel);
+                let target = msg.reply_target.clone();
+                let message_id = msg.id.clone();
+                let emojis = emojis.clone();
+                zeroclaw_spawn::spawn!(async move {
+                    for pending in std::iter::once(add).chain(adds) {
+                        let _ = pending.await;
+                    }
+                    finish_ack(&*channel, &target, &message_id, &emojis, completion).await;
+                });
+                return;
+            }
+        }
     }
+    finish_ack(&**channel, &msg.reply_target, &msg.id, emojis, completion).await;
 }
 
 /// Stamp routing metadata (channel, room, sender) onto the session record.
@@ -10795,14 +10824,14 @@ async fn process_channel_message_body(
         // miss) never looks applied. No-op for ordinary messages.
         #[cfg(feature = "channel-telegram")]
         crate::model_picker_delivery::confirm(&delivery_message_id);
-        reconcile_early_ack(
+        reconcile_ack(
             ctx.as_ref(),
             &msg,
             target_channel.as_ref(),
             early_ack_task,
             inbound_ack_completion,
             &ack_emojis,
-            Some(AckCompletion::Done),
+            AckCompletion::Done,
             &cancellation_token,
         )
         .await;
@@ -10848,14 +10877,14 @@ async fn process_channel_message_body(
                         )
                         .await;
                 }
-                reconcile_early_ack(
+                reconcile_ack(
                     ctx.as_ref(),
                     &msg,
                     target_channel.as_ref(),
                     early_ack_task,
                     inbound_ack_completion,
                     &ack_emojis,
-                    Some(AckCompletion::Error),
+                    AckCompletion::Error,
                     &cancellation_token,
                 )
                 .await;
@@ -10920,14 +10949,14 @@ async fn process_channel_message_body(
                     .send(&SendMessage::reply_to(&msg, message).suppress_voice())
                     .await;
             }
-            reconcile_early_ack(
+            reconcile_ack(
                 ctx.as_ref(),
                 &msg,
                 target_channel.as_ref(),
                 early_ack_task,
                 inbound_ack_completion,
                 &ack_emojis,
-                Some(AckCompletion::Error),
+                AckCompletion::Error,
                 &cancellation_token,
             )
             .await;
@@ -11397,35 +11426,17 @@ async fn process_channel_message_body(
         if let Some(scope) = matrix_single_message_typing_scope.take() {
             stop_matrix_single_message_typing_scope(scope).await;
         }
-        reconcile_early_ack(
+        reconcile_ack(
             ctx.as_ref(),
             &msg,
             target_channel.as_ref(),
             early_ack_task,
             inbound_ack_completion,
             &ack_emojis,
-            None,
+            AckCompletion::NoReply(kind),
             &cancellation_token,
         )
         .await;
-        if resolve_channel_ack_reactions(&ctx, &msg)
-            && let Some(channel) = target_channel.as_ref()
-        {
-            let emoji = kind.emoji();
-            if let Err(e) = channel
-                .add_reaction(&msg.reply_target, &msg.id, emoji)
-                .await
-            {
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    &format!(
-                        "Failed to add {emoji} no-reply reaction on {}: {e}",
-                        channel.name()
-                    )
-                );
-            }
-        }
         // A refusal or failure deserves a short explanation, not just a
         // reaction. The sender otherwise has no idea why nothing happened.
         // Informational no-replies stay silent (reaction only, above), and
@@ -13127,28 +13138,22 @@ async fn process_channel_message_body(
         }
     }
 
-    // Swap the in-progress acknowledgement for the configured outcome emoji
-    // (withdraw-only when that emoji is empty). Await the spawned ack adds
-    // first so the remove can never race ahead of them.
-    if resolve_channel_ack_reactions(&ctx, &msg)
-        && let Some(channel) = target_channel.as_ref()
-    {
-        await_ack_add(early_ack_task, &cancellation_token).await;
-        await_ack_add(inbound_ack_completion, &cancellation_token).await;
-        withdraw_ack(
-            &**channel,
-            &msg.reply_target,
-            &msg.id,
-            &ack_emojis.in_progress,
-        )
-        .await;
-        let outcome = if reaction_succeeded {
-            &ack_emojis.done
-        } else {
-            &ack_emojis.error
-        };
-        add_outcome_ack(&**channel, &msg.reply_target, &msg.id, outcome).await;
-    }
+    let completion = if reaction_succeeded {
+        AckCompletion::Done
+    } else {
+        AckCompletion::Error
+    };
+    reconcile_ack(
+        ctx.as_ref(),
+        &msg,
+        target_channel.as_ref(),
+        early_ack_task,
+        inbound_ack_completion,
+        &ack_emojis,
+        completion,
+        &cancellation_token,
+    )
+    .await;
 }
 
 /// Claim the sender's interruption slot for a message that is about to be
@@ -43599,6 +43604,57 @@ api_key = "other-key"
 
         let _ = release_tx.send(());
         turn.await.expect("turn task");
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_withdraws_ack_only_after_both_adds_finish() {
+        let recorded = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = recorded.clone();
+        let ctx = ack_reaction_test_context(channel.clone(), Default::default());
+        let msg = ChannelMessage::new("pending", "alice", "room", "hello", "test-channel", 1);
+        let emojis = ChannelAckEmojis {
+            in_progress: "👀".into(),
+            done: "✅".into(),
+            error: String::new(),
+        };
+        let cancellation = CancellationToken::new();
+        let (release, pending) = tokio::sync::oneshot::channel::<()>();
+        let incoming = recorded.clone();
+        let inbound = zeroclaw_spawn::spawn!(async move {
+            pending.await.expect("release inbound add");
+            incoming
+                .add_reaction("room", "pending", "👀")
+                .await
+                .unwrap();
+        });
+        cancellation.cancel();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            reconcile_ack(
+                &ctx,
+                &msg,
+                Some(&channel),
+                Some(zeroclaw_spawn::spawn!(async {})),
+                Some(inbound),
+                &emojis,
+                AckCompletion::Error,
+                &cancellation,
+            ),
+        )
+        .await
+        .expect("cancellation must release the turn before the inbound add finishes");
+        assert!(recorded.reactions_removed.lock().await.is_empty());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while recorded.reactions_removed.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the late add must still be withdrawn");
+        let expected = vec![("room".to_string(), "pending".to_string(), "👀".to_string())];
+        assert_eq!(*recorded.reactions_added.lock().await, expected);
+        assert_eq!(*recorded.reactions_removed.lock().await, expected);
     }
 
     #[tokio::test]
