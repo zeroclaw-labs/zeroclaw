@@ -752,20 +752,6 @@ fn make_platform_message(platform: &str) -> ChannelMessage {
             subject: None,
             ..Default::default()
         },
-        "irc" => ChannelMessage {
-            id: "irc_1".into(),
-            sender: "coolnick".into(),
-            reply_target: "#zeroclaw".into(),
-            content: "hi".into(),
-            channel: "irc".into(),
-            channel_alias: None,
-            timestamp: 1700000000,
-            thread_ts: None,
-            interruption_scope_id: None,
-            attachments: vec![],
-            subject: None,
-            ..Default::default()
-        },
         "email" => ChannelMessage {
             id: "email_1".into(),
             sender: "alice@example.com".into(),
@@ -915,7 +901,6 @@ const ALL_PLATFORMS: &[&str] = &[
     "discord",
     "slack",
     "imessage",
-    "irc",
     "email",
     "signal",
     "mattermost",
@@ -969,7 +954,6 @@ fn channel_platforms_have_distinct_sender_and_reply_target() {
     let channel_based = [
         "discord",
         "slack",
-        "irc",
         "mattermost",
         "dingtalk",
         "qq",
@@ -1247,41 +1231,49 @@ fn send_message_empty_subject() {
 // 12. MULTI-CHANNEL SIMULATION (CROSS-CHANNEL ROUTING)
 // ═════════════════════════════════════════════════════════════════════════════
 
+#[cfg(feature = "channel-telegram")]
 #[tokio::test]
 async fn messages_routed_to_correct_channel() {
-    let telegram = MatrixTestChannel::new("telegram");
-    let discord = MatrixTestChannel::new("discord");
-    let slack = MatrixTestChannel::new("slack");
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use zeroclaw::config::{Config, schema::TelegramConfig};
 
-    telegram
-        .send(&SendMessage::new("hello tg", "chat_123"))
-        .await
-        .unwrap();
-    discord
-        .send(&SendMessage::new("hello dc", "channel_456"))
-        .await
-        .unwrap();
-    slack
-        .send(&SendMessage::new("hello slack", "C_GENERAL"))
-        .await
-        .unwrap();
-
-    assert_eq!(telegram.event_count(), 1);
-    assert_eq!(discord.event_count(), 1);
-    assert_eq!(slack.event_count(), 1);
-
-    match &telegram.events()[0] {
-        ChannelEvent::Send { recipient, .. } => assert_eq!(recipient, "chat_123"),
-        _ => panic!("wrong event type"),
+    let server = MockServer::start().await;
+    let mut config = Config::default();
+    for (alias, token, chat, text) in [
+        ("first", "101:fixture", "1001", "first message"),
+        ("second", "202:fixture", "2002", "second message"),
+    ] {
+        config.channels.telegram.insert(
+            alias.into(),
+            TelegramConfig {
+                enabled: true,
+                bot_token: token.into(),
+                api_base_url: server.uri(),
+                ..Default::default()
+            },
+        );
+        Mock::given(method("POST"))
+            .and(path(format!("/bot{token}/sendMessage")))
+            .and(body_partial_json(json!({"chat_id": chat, "text": text})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"ok":true,"result":{"message_id":1}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
     }
-    match &discord.events()[0] {
-        ChannelEvent::Send { recipient, .. } => assert_eq!(recipient, "channel_456"),
-        _ => panic!("wrong event type"),
+    for (channel, chat, text) in [
+        ("telegram.second", "2002", "second message"),
+        ("telegram.first", "1001", "first message"),
+    ] {
+        zeroclaw::channels::send_channel_message(&config, channel, chat, text)
+            .await
+            .unwrap();
     }
-    match &slack.events()[0] {
-        ChannelEvent::Send { recipient, .. } => assert_eq!(recipient, "C_GENERAL"),
-        _ => panic!("wrong event type"),
-    }
+    server.verify().await;
 }
 
 #[tokio::test]
@@ -1290,7 +1282,6 @@ async fn multi_channel_listen_produces_channel_tagged_messages() {
         MatrixTestChannel::new("telegram"),
         MatrixTestChannel::new("discord"),
         MatrixTestChannel::new("slack"),
-        MatrixTestChannel::new("irc"),
         MatrixTestChannel::new("email"),
     ];
 
@@ -1324,7 +1315,6 @@ async fn capability_matrix_spec() {
         "signal",
         "email",
         "imessage",
-        "irc",
         "whatsapp",
         "mattermost",
         "cli",

@@ -2,7 +2,10 @@
 //! Ed25519 `Hello`/`Challenge`/`Register` handshake over the outer TLS + WS, the
 //! open/allowlist policy (keyed on pubkey fingerprint, deny wins), and the
 //! node-id<->pubkey binding that stops a different key hijacking a live node-id.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the harness runs relay and client tasks with no daemon attribution span to carry"
+)]
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,42 +23,6 @@ use zerorelay::{Admission, AdmissionPolicy, PublicOpenGuard, RelayConfig, RelayS
 
 type RelayWs =
     tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>;
-
-#[derive(Debug)]
-struct NoVerify;
-impl rustls::client::danger::ServerCertVerifier for NoVerify {
-    fn verify_server_cert(
-        &self,
-        _e: &rustls::pki_types::CertificateDer<'_>,
-        _i: &[rustls::pki_types::CertificateDer<'_>],
-        _n: &rustls::pki_types::ServerName<'_>,
-        _o: &[u8],
-        _t: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(
-        &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
 
 fn gen_key() -> Vec<u8> {
     let rng = ring::rand::SystemRandom::new();
@@ -109,7 +76,7 @@ fn insecure_client_config() -> Arc<rustls::ClientConfig> {
         .with_safe_default_protocol_versions()
         .unwrap()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert))
         .with_no_client_auth(),
     )
 }
@@ -154,6 +121,7 @@ async fn handshake(
             daemon_pubkey: B64.encode(&pubkey),
             node_id: node_id.to_string(),
             relay_token: token.map(|s| s.to_string()),
+            dashboard: false,
         }
         .to_json(),
     ))
@@ -199,6 +167,7 @@ async fn hello_only(relay_addr: std::net::SocketAddr, node_id: &str, pkcs8: &[u8
             daemon_pubkey: B64.encode(kp.public_key().as_ref()),
             node_id: node_id.to_string(),
             relay_token: None,
+            dashboard: false,
         }
         .to_json(),
     ))
@@ -218,6 +187,7 @@ async fn register_then_vanish(relay_addr: std::net::SocketAddr, node_id: &str, p
             daemon_pubkey: B64.encode(kp.public_key().as_ref()),
             node_id: node_id.to_string(),
             relay_token: None,
+            dashboard: false,
         }
         .to_json(),
     ))
@@ -364,7 +334,9 @@ async fn enrollment_client_opens_daemon_with_enroll_hint() {
         .unwrap();
 
     let conn_id = match next_wire(&mut daemon).await {
-        Some(Wire::Ctrl(Control::Open { conn_id, peer_hint })) => {
+        Some(Wire::Ctrl(Control::Open {
+            conn_id, peer_hint, ..
+        })) => {
             assert_eq!(peer_hint.as_deref(), Some(PEER_HINT_ENROLL));
             conn_id
         }
@@ -584,6 +556,7 @@ async fn replayed_register_over_a_stale_nonce_is_rejected() {
             daemon_pubkey: B64.encode(&pubkey),
             node_id: "node-replay".into(),
             relay_token: None,
+            dashboard: false,
         }
         .to_json(),
     ))

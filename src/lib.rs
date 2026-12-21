@@ -1,4 +1,5 @@
 #![warn(clippy::all, clippy::pedantic)]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 #![allow(
     clippy::assigning_clones,
     clippy::bool_to_int_with_if,
@@ -40,55 +41,32 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "agent-runtime")]
 pub mod agent;
 #[cfg(feature = "agent-runtime")]
-pub(crate) mod approval;
-#[cfg(feature = "agent-runtime")]
-pub mod auth;
-#[cfg(feature = "agent-runtime")]
 pub mod channels;
-pub mod commands;
+#[cfg(feature = "agent-runtime")]
+pub mod cli_input;
+#[cfg(feature = "agent-runtime")]
+pub mod composition;
 pub mod config;
 #[cfg(feature = "agent-runtime")]
-pub(crate) mod cost;
-#[cfg(feature = "agent-runtime")]
 pub mod cron;
-#[cfg(feature = "agent-runtime")]
-pub(crate) mod daemon;
-#[cfg(feature = "agent-runtime")]
-pub(crate) mod doctor;
 #[cfg(feature = "gateway")]
 pub mod gateway;
-#[cfg(feature = "agent-runtime")]
-pub(crate) mod health;
-#[cfg(feature = "agent-runtime")]
-pub(crate) mod heartbeat;
 #[cfg(feature = "agent-runtime")]
 pub mod hooks;
 pub mod memory;
 #[cfg(feature = "agent-runtime")]
-pub(crate) mod multimodal;
-#[cfg(feature = "agent-runtime")]
 pub mod observability;
-#[cfg(feature = "agent-runtime")]
-pub mod peripherals;
-#[cfg(feature = "agent-runtime")]
-pub mod platform;
 pub mod providers;
 #[cfg(feature = "agent-runtime")]
 pub mod rag;
 #[cfg(feature = "agent-runtime")]
 pub mod routines;
 #[cfg(feature = "agent-runtime")]
-pub(crate) mod security;
-#[cfg(feature = "agent-runtime")]
-pub mod sop;
-#[cfg(feature = "agent-runtime")]
 pub mod tools;
 #[cfg(feature = "agent-runtime")]
-pub(crate) mod trust;
+pub mod trust;
 #[cfg(feature = "agent-runtime")]
 pub(crate) mod tunnel;
-#[cfg(feature = "agent-runtime")]
-pub mod verifiable_intent;
 
 #[cfg(feature = "plugins-wasm")]
 pub mod plugins;
@@ -260,6 +238,16 @@ pub enum ServiceCommands {
 /// Channel management subcommands
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ChannelCommands {
+    /// Inspect native OMEMO ingress or recover a reviewed peer session while offline.
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+    // i18n-exempt: clap derive help requires a compile-time literal.
+    #[command(
+        long_about = "Offline native OMEMO inbox administration. Stop the owning daemon first. Arguments: OP VAULT_ROOT STATE_DIR ALIAS ACCOUNT PEER ID [REVIEW_TOKEN EVIDENCE]. OP is inspect, inspect-release, release-returned, inspect-session, reset-session, inspect-outbox, or retire-outbox. For session operations ID is the peer device ID; for outbox operations it is the stanza ID. Retirement requires a fresh review token and evidence and leaves delivery unknown. A reset requires a fresh review token and evidence; settle pending/uncertain peer ingress and all outbox reservations first."
+    )]
+    XmppInbox {
+        #[arg(required = true, num_args = 1..)]
+        args: Vec<String>,
+    },
     /// List all configured channels
     List,
     /// Start all configured channels (handled in main.rs for async)
@@ -622,6 +610,11 @@ pub enum MigrateCommands {
         #[arg(long)]
         source: Option<std::path::PathBuf>,
 
+        /// Agent whose memory receives the imported entries (defaults to the
+        /// only configured agent)
+        #[arg(long)]
+        agent: Option<String>,
+
         /// Validate and preview migration without writing any data
         #[arg(long)]
         dry_run: bool,
@@ -878,16 +871,18 @@ Examples:
 Update one or more fields of an existing scheduled task.
 
 Only the fields you specify are changed; others remain unchanged.
+`--agent` sets the job's owning agent (and gates shell-command risk checks).
 
 Examples:
-  zeroclaw cron update TASK_ID --expression '0 8 * * *'
-  zeroclaw cron update TASK_ID --tz Europe/London --name 'Morning check'
-  zeroclaw cron update TASK_ID --command 'Updated message'")]
+  zeroclaw cron update TASK_ID --agent sentinel --expression '0 8 * * *'
+  zeroclaw cron update TASK_ID --agent sentinel --tz Europe/London --name 'Morning check'
+  zeroclaw cron update TASK_ID --agent secretary --command 'Updated message'
+  zeroclaw cron update TASK_ID --agent secretary")]
     Update {
         /// Task ID
         id: String,
-        /// Configured agent alias. Required. The alias risk profile
-        /// gates shell commands for shell jobs.
+        /// Configured agent alias the job should run as. Required.
+        /// Reassigns the stored owner and gates shell-command risk checks.
         #[arg(short = 'a', long = "agent")]
         agent_alias: String,
         /// New cron expression

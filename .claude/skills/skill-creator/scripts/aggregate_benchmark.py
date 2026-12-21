@@ -35,6 +35,7 @@ The script supports two directory layouts:
 """
 
 import argparse
+from collections import Counter
 import json
 import math
 import sys
@@ -64,12 +65,11 @@ def calculate_stats(values: list[float]) -> dict:
     }
 
 
-def load_run_results(benchmark_dir: Path) -> dict:
+def load_run_results(benchmark_dir: Path) -> tuple[dict, dict]:
     """
     Load all run results from a benchmark directory.
 
-    Returns dict keyed by config name (e.g. "with_skill"/"without_skill",
-    or "new_skill"/"old_skill"), each containing a list of run results.
+    Return graded results and attempted (eval, run number) pairs by configuration.
     """
     # Support both layouts: eval dirs directly under benchmark_dir, or under runs/
     runs_dir = benchmark_dir / "runs"
@@ -79,9 +79,10 @@ def load_run_results(benchmark_dir: Path) -> dict:
         search_dir = benchmark_dir
     else:
         print(f"No eval directories found in {benchmark_dir} or {benchmark_dir / 'runs'}")
-        return {}
+        return {}, {}
 
     results: dict[str, list] = {}
+    attempted = {}
 
     for eval_idx, eval_dir in enumerate(sorted(search_dir.glob("eval-*"))):
         metadata_path = eval_dir / "eval_metadata.json"
@@ -101,15 +102,24 @@ def load_run_results(benchmark_dir: Path) -> dict:
         for config_dir in sorted(eval_dir.iterdir()):
             if not config_dir.is_dir():
                 continue
-            # Skip non-config directories (inputs, outputs, etc.)
-            if not list(config_dir.glob("run-*")):
-                continue
             config = config_dir.name
-            if config not in results:
-                results[config] = []
+            runs = sorted(d for d in config_dir.glob("run-*") if d.is_dir())
+            if not runs:
+                # The skill workflow also writes a single grade directly in each arm.
+                if not (config_dir / "grading.json").exists() and config not in {
+                    "with_skill", "without_skill", "new_skill", "old_skill"
+                }:
+                    continue
+                runs = [config_dir]
+            results.setdefault(config, [])
+            attempts = attempted.setdefault(config, set())
 
-            for run_dir in sorted(config_dir.glob("run-*")):
-                run_number = int(run_dir.name.split("-")[1])
+            for run_dir in runs:
+                run_number = 1 if run_dir == config_dir else int(run_dir.name.removeprefix("run-"))
+                pair = (eval_id, run_number)
+                if pair in attempts:
+                    raise ValueError(f"duplicate eval/run pair {pair} in {config}")
+                attempts.add(pair)
                 grading_file = run_dir / "grading.json"
 
                 if not grading_file.exists():
@@ -123,11 +133,17 @@ def load_run_results(benchmark_dir: Path) -> dict:
                     print(f"Warning: Invalid JSON in {grading_file}: {e}")
                     continue
 
+                summary = grading.get("summary") if isinstance(grading, dict) else None
+                rate = summary.get("pass_rate") if isinstance(summary, dict) else None
+                if type(rate) not in (float, int) or not 0 <= rate <= 1:
+                    print(f"Warning: missing or invalid pass_rate in {grading_file}", file=sys.stderr)
+                    continue
+
                 # Extract metrics
                 result = {
                     "eval_id": eval_id,
                     "run_number": run_number,
-                    "pass_rate": grading.get("summary", {}).get("pass_rate", 0.0),
+                    "pass_rate": rate,
                     "passed": grading.get("summary", {}).get("passed", 0),
                     "failed": grading.get("summary", {}).get("failed", 0),
                     "total": grading.get("summary", {}).get("total", 0),
@@ -170,10 +186,10 @@ def load_run_results(benchmark_dir: Path) -> dict:
 
                 results[config].append(result)
 
-    return results
+    return results, attempted
 
 
-def aggregate_results(results: dict) -> dict:
+def aggregate_results(results: dict, paired: bool) -> dict:
     """
     Aggregate run results into summary statistics.
 
@@ -186,11 +202,7 @@ def aggregate_results(results: dict) -> dict:
         runs = results.get(config, [])
 
         if not runs:
-            run_summary[config] = {
-                "pass_rate": {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0},
-                "time_seconds": {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0},
-                "tokens": {"mean": 0, "stddev": 0, "min": 0, "max": 0}
-            }
+            run_summary[config] = {}
             continue
 
         pass_rates = [r["pass_rate"] for r in runs]
@@ -203,14 +215,10 @@ def aggregate_results(results: dict) -> dict:
             "tokens": calculate_stats(tokens)
         }
 
-    # Calculate delta between the first two configs (if two exist)
-    if len(configs) >= 2:
-        primary = run_summary.get(configs[0], {})
-        baseline = run_summary.get(configs[1], {})
-    else:
-        primary = run_summary.get(configs[0], {}) if configs else {}
-        baseline = {}
+    if not paired:
+        return run_summary
 
+    primary, baseline = (run_summary[config] for config in configs)
     delta_pass_rate = primary.get("pass_rate", {}).get("mean", 0) - baseline.get("pass_rate", {}).get("mean", 0)
     delta_time = primary.get("time_seconds", {}).get("mean", 0) - baseline.get("time_seconds", {}).get("mean", 0)
     delta_tokens = primary.get("tokens", {}).get("mean", 0) - baseline.get("tokens", {}).get("mean", 0)
@@ -228,8 +236,14 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
     """
     Generate complete benchmark.json from run results.
     """
-    results = load_run_results(benchmark_dir)
-    run_summary = aggregate_results(results)
+    results, attempted = load_run_results(benchmark_dir)
+    pairs = set().union(*attempted.values())
+    counts = {
+        arm: {"attempted": len(attempted[arm]), "graded": len(rows), "missing": len(pairs) - len(rows)}
+        for arm, rows in results.items()
+    }
+    complete = bool(pairs) and all(count["missing"] == 0 for count in counts.values())
+    run_summary = aggregate_results(results, paired=complete and len(results) == 2)
 
     # Build runs array for benchmark.json
     runs = []
@@ -253,12 +267,8 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
                 "notes": result["notes"]
             })
 
-    # Determine eval IDs from results
-    eval_ids = sorted(set(
-        r["eval_id"]
-        for config in results.values()
-        for r in config
-    ))
+    per_eval = Counter(eval_id for eval_id, _ in pairs)
+    replications = set(per_eval.values())
 
     benchmark = {
         "metadata": {
@@ -267,8 +277,10 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
             "executor_model": "<model-name>",
             "analyzer_model": "<model-name>",
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "evals_run": eval_ids,
-            "runs_per_configuration": 3
+            "evals_run": sorted(per_eval),
+            "run_counts": counts,
+            "complete": complete,
+            "runs_per_configuration": replications.pop() if complete and len(replications) == 1 else None
         },
         "runs": runs,
         "run_summary": run_summary,
@@ -295,32 +307,37 @@ def generate_markdown(benchmark: dict) -> str:
         "",
         f"**Model**: {metadata['executor_model']}",
         f"**Date**: {metadata['timestamp']}",
-        f"**Evals**: {', '.join(map(str, metadata['evals_run']))} ({metadata['runs_per_configuration']} runs each per configuration)",
+        f"**Evals**: {', '.join(map(str, metadata['evals_run']))}",
         "",
-        "## Summary",
-        "",
+    ]
+    for arm, count in metadata["run_counts"].items():
+        lines.append(f"- {arm}: {count['attempted']} attempted, {count['graded']} graded, {count['missing']} missing")
+    if not metadata["complete"]:
+        lines.extend(["", "Incomplete grades. Paired differences are unavailable."])
+    lines.extend([
+        "", "## Summary", "",
         f"| Metric | {label_a} | {label_b} | Delta |",
         "|--------|------------|---------------|-------|",
-    ]
+    ])
 
     a_summary = run_summary.get(config_a, {})
     b_summary = run_summary.get(config_b, {})
     delta = run_summary.get("delta", {})
 
-    # Format pass rate
-    a_pr = a_summary.get("pass_rate", {})
-    b_pr = b_summary.get("pass_rate", {})
-    lines.append(f"| Pass Rate | {a_pr.get('mean', 0)*100:.0f}% ± {a_pr.get('stddev', 0)*100:.0f}% | {b_pr.get('mean', 0)*100:.0f}% ± {b_pr.get('stddev', 0)*100:.0f}% | {delta.get('pass_rate', '—')} |")
-
-    # Format time
-    a_time = a_summary.get("time_seconds", {})
-    b_time = b_summary.get("time_seconds", {})
-    lines.append(f"| Time | {a_time.get('mean', 0):.1f}s ± {a_time.get('stddev', 0):.1f}s | {b_time.get('mean', 0):.1f}s ± {b_time.get('stddev', 0):.1f}s | {delta.get('time_seconds', '—')}s |")
-
-    # Format tokens
-    a_tokens = a_summary.get("tokens", {})
-    b_tokens = b_summary.get("tokens", {})
-    lines.append(f"| Tokens | {a_tokens.get('mean', 0):.0f} ± {a_tokens.get('stddev', 0):.0f} | {b_tokens.get('mean', 0):.0f} ± {b_tokens.get('stddev', 0):.0f} | {delta.get('tokens', '—')} |")
+    for metric, label, scale, precision, unit in [
+        ("pass_rate", "Pass Rate", 100, 0, "%"),
+        ("time_seconds", "Time", 1, 1, "s"),
+        ("tokens", "Tokens", 1, 0, ""),
+    ]:
+        cells = []
+        for arm_summary in (a_summary, b_summary):
+            if metric not in arm_summary:
+                cells.append("—")
+                continue
+            stat = arm_summary[metric]
+            cells.append(f"{stat['mean'] * scale:.{precision}f}{unit} ± {stat['stddev'] * scale:.{precision}f}{unit}")
+        cells.append(delta.get(metric, "—"))
+        lines.append(f"| {label} | " + " | ".join(cells) + " |")
 
     # Notes section
     if benchmark.get("notes"):
@@ -391,10 +408,12 @@ def main():
 
     print(f"\nSummary:")
     for config in configs:
-        pr = run_summary[config]["pass_rate"]["mean"]
-        label = config.replace("_", " ").title()
-        print(f"  {label}: {pr*100:.1f}% pass rate")
-    print(f"  Delta:         {delta.get('pass_rate', '—')}")
+        count = benchmark["metadata"]["run_counts"][config]
+        print(f"  {config}: {count['attempted']} attempted, {count['graded']} graded, {count['missing']} missing")
+    print(f"  Delta: {delta.get('pass_rate', '—')}")
+    if not benchmark["metadata"]["complete"]:
+        sys.exit(2)
+
 
 
 if __name__ == "__main__":

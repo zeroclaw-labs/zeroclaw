@@ -106,8 +106,10 @@ pub fn redact(content: &str, categories: &[RedactCategory]) -> (String, Vec<Reda
     {
         let mut next = String::with_capacity(redacted.len());
         let mut last = 0usize;
+        // Regex match offsets are char boundaries of the haystack, so `get`
+        // never misses; were it to, the text would be dropped, not kept.
         for hit in pattern.regex.find_iter(&redacted) {
-            next.push_str(&redacted[last..hit.start()]);
+            next.push_str(redacted.get(last..hit.start()).unwrap_or_default());
             next.push_str(&format!("[REDACTED:{}]", pattern.category));
             hits.push(RedactionHit {
                 category: pattern.category,
@@ -118,7 +120,7 @@ pub fn redact(content: &str, categories: &[RedactCategory]) -> (String, Vec<Reda
         if last == 0 {
             continue;
         }
-        next.push_str(&redacted[last..]);
+        next.push_str(redacted.get(last..).unwrap_or_default());
         redacted = next;
     }
 
