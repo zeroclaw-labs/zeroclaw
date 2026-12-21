@@ -15,19 +15,21 @@ use super::schema::{
     FeatherlessModelProviderConfig, FireworksModelProviderConfig, FriendliModelProviderConfig,
     GeminiCliModelProviderConfig, GeminiModelProviderConfig, GithubModelsModelProviderConfig,
     GlmModelProviderConfig, GrokCliModelProviderConfig, GroqModelProviderConfig,
-    HailoOllamaModelProviderConfig, HuggingfaceModelProviderConfig, HunyuanModelProviderConfig,
-    HyperbolicModelProviderConfig, InceptionModelProviderConfig, KiloCliModelProviderConfig,
-    KiloModelProviderConfig, LambdaAiModelProviderConfig, LeptonModelProviderConfig,
-    LitellmModelProviderConfig, LlamacppModelProviderConfig, LmstudioModelProviderConfig,
-    ManifestModelProviderConfig, MinimaxModelProviderConfig, MistralModelProviderConfig,
-    ModelProviderConfig, MoonshotModelProviderConfig, MorphModelProviderConfig,
-    NearaiModelProviderConfig, NebiusModelProviderConfig, NovitaModelProviderConfig,
-    NscaleModelProviderConfig, NvidiaModelProviderConfig, ObscurifyModelProviderConfig,
-    OllamaModelProviderConfig, OpenAIModelProviderConfig, OpenRouterModelProviderConfig,
-    OpencodeModelProviderConfig, OsaurusModelProviderConfig, OvhModelProviderConfig,
-    PerplexityModelProviderConfig, QianfanModelProviderConfig, QwenModelProviderConfig,
-    RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
-    SiliconflowModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
+    HailoOllamaModelProviderConfig, HopscotchModelProviderConfig, HuggingfaceModelProviderConfig,
+    HunyuanModelProviderConfig, HyperbolicModelProviderConfig, InceptionModelProviderConfig,
+    InferenceNetModelProviderConfig, KiloCliModelProviderConfig, KiloModelProviderConfig,
+    LambdaAiModelProviderConfig, LeptonModelProviderConfig, LitellmModelProviderConfig,
+    LlamacppModelProviderConfig, LlmtrModelProviderConfig, LmstudioModelProviderConfig,
+    LowRefusalModelProviderConfig, ManifestModelProviderConfig, MartllmModelProviderConfig,
+    MinimaxModelProviderConfig, MistralModelProviderConfig, ModelProviderConfig,
+    MoonshotModelProviderConfig, MorphModelProviderConfig, NearaiModelProviderConfig,
+    NebiusModelProviderConfig, NovitaModelProviderConfig, NscaleModelProviderConfig,
+    NvidiaModelProviderConfig, ObscurifyModelProviderConfig, OllamaModelProviderConfig,
+    OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
+    OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
+    QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
+    SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
+    StandardComputeModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
     TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
     VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
     XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
@@ -203,9 +205,14 @@ macro_rules! for_each_model_provider_slot {
             (vercel, "vercel", VercelModelProviderConfig),
             (cloudflare, "cloudflare", CloudflareModelProviderConfig),
             (atlascloud, "atlascloud", AtlasCloudModelProviderConfig),
+            (standardcompute, "standardcompute", StandardComputeModelProviderConfig),
             (cheaperinference, "cheaperinference", CheaperInferenceModelProviderConfig),
             (bf16, "bf16", Bf16ModelProviderConfig),
+            (lowrefusal, "lowrefusal", LowRefusalModelProviderConfig),
+            (hopscotch, "hopscotch", HopscotchModelProviderConfig),
             (obscurify, "obscurify", ObscurifyModelProviderConfig),
+            (inference_net, "inference_net", InferenceNetModelProviderConfig),
+            (martllm, "martllm", MartllmModelProviderConfig),
             (ovh, "ovh", OvhModelProviderConfig),
             (copilot, "copilot", CopilotModelProviderConfig),
             (lmstudio, "lmstudio", LmstudioModelProviderConfig),
@@ -228,6 +235,7 @@ macro_rules! for_each_model_provider_slot {
             (kilocli, "kilocli", KiloCliModelProviderConfig),
             (kilo, "kilo", KiloModelProviderConfig),
             (zerorouter, "zerorouter", ZerorouterModelProviderConfig),
+            (llmtr, "llmtr", LlmtrModelProviderConfig),
             (custom, "custom", CustomModelProviderConfig),
         }
     };
@@ -598,6 +606,9 @@ pub struct TranscriptionProviders {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub local_whisper: HashMap<String, LocalWhisperTranscriptionProviderConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub custom: HashMap<String, LocalWhisperTranscriptionProviderConfig>,
 }
 
 pub enum TranscriptionProviderEntry<'a> {
@@ -607,6 +618,7 @@ pub enum TranscriptionProviderEntry<'a> {
     AssemblyAi(&'a AssemblyAiTranscriptionProviderConfig),
     Google(&'a GoogleTranscriptionProviderConfig),
     LocalWhisper(&'a LocalWhisperTranscriptionProviderConfig),
+    Custom(&'a LocalWhisperTranscriptionProviderConfig),
 }
 
 impl TranscriptionProviders {
@@ -618,9 +630,10 @@ impl TranscriptionProviders {
             && self.assemblyai.is_empty()
             && self.google.is_empty()
             && self.local_whisper.is_empty()
+            && self.custom.is_empty()
     }
 
-    /// Iterate every configured (family, alias) pair across all six slots.
+    /// Iterate every configured (family, alias) pair across all slots.
     pub fn iter_aliases(&self) -> impl Iterator<Item = (&'static str, &str)> {
         let mut out: Vec<(&'static str, &str)> = Vec::new();
         for k in self.groq.keys() {
@@ -641,7 +654,34 @@ impl TranscriptionProviders {
         for k in self.local_whisper.keys() {
             out.push(("local_whisper", k.as_str()));
         }
+        out.extend(self.custom.keys().map(|alias| ("custom", alias.as_str())));
         out.into_iter()
+    }
+
+    /// Resolve the typed HTTP provider that can also carry live settings.
+    pub fn compatible_endpoint(
+        &self,
+        reference: &str,
+    ) -> Option<&LocalWhisperTranscriptionProviderConfig> {
+        let (family, alias) = reference.split_once('.')?;
+        match family {
+            "local_whisper" => self.local_whisper.get(alias),
+            "custom" => self.custom.get(alias),
+            _ => None,
+        }
+    }
+
+    pub fn compatible_endpoints(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &str, &LocalWhisperTranscriptionProviderConfig)> {
+        self.local_whisper
+            .iter()
+            .map(|(alias, config)| ("local_whisper", alias.as_str(), config))
+            .chain(
+                self.custom
+                    .iter()
+                    .map(|(alias, config)| ("custom", alias.as_str(), config)),
+            )
     }
 
     pub fn iter_entries(
@@ -689,6 +729,13 @@ impl TranscriptionProviders {
                         "local_whisper",
                         alias.as_str(),
                         TranscriptionProviderEntry::LocalWhisper(config),
+                    )
+                }))
+                .chain(self.custom.iter().map(|(alias, config)| {
+                    (
+                        "custom",
+                        alias.as_str(),
+                        TranscriptionProviderEntry::Custom(config),
                     )
                 })),
         )
@@ -809,6 +856,8 @@ mod tests {
             LocalWhisperTranscriptionProviderConfig::default(),
         );
 
+        providers.custom.insert("cloud".into(), Default::default());
+
         let entries: Vec<(&str, String, &str)> = providers
             .iter_entries()
             .map(|(family, alias, entry)| {
@@ -819,6 +868,7 @@ mod tests {
                     TranscriptionProviderEntry::AssemblyAi(_) => "assemblyai",
                     TranscriptionProviderEntry::Google(_) => "google",
                     TranscriptionProviderEntry::LocalWhisper(_) => "local_whisper",
+                    TranscriptionProviderEntry::Custom(_) => "custom",
                 };
                 (family, alias.to_string(), variant)
             })
@@ -833,6 +883,7 @@ mod tests {
                 ("assemblyai", "default".into(), "assemblyai"),
                 ("google", "speech".into(), "google"),
                 ("local_whisper", "lan".into(), "local_whisper"),
+                ("custom", "cloud".into(), "custom"),
             ]
         );
     }
@@ -947,6 +998,7 @@ macro_rules! for_each_transcription_provider_slot {
             (assemblyai, "assemblyai"),
             (google, "google"),
             (local_whisper, "local_whisper"),
+            (custom, "custom"),
         }
     };
 }

@@ -29,10 +29,12 @@ Real-time messaging where the agent can hold a conversation, get notified of new
 | Channel | Feature flag | Dedicated guide |
 |---|---|---|
 | Matrix | `channel-matrix` | [Matrix](./matrix.md) |
+| XMPP / Prosody | `channel-xmpp` | [XMPP](./xmpp.md) |
 | Telegram | `channel-telegram` | [Telegram](./telegram.md) |
 | Discord | `channel-discord` | [Discord](./discord.md) |
 | Slack | `channel-slack` | [Slack](./slack.md) |
 | Mattermost | `channel-mattermost` | [Mattermost](./mattermost.md) |
+| Zulip | `channel-zulip` | [Zulip](./zulip.md) |
 | LINE | `channel-line` | [LINE](./line.md) |
 | Nextcloud Talk | `channel-nextcloud` | [Nextcloud Talk](./nextcloud-talk.md) |
 | Signal | `channel-signal` | [Signal](./signal.md) |
@@ -152,7 +154,7 @@ Modern channel instances are configured under `[channels.<type>.<alias>]`, with 
 
 {{#config-where channels}}
 
-Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through the gateway, zerocode, or `zeroclaw config set` (masked), never in plaintext. The `channels` entry on an agent binds a channel alias to that agent. Field names differ per channel; `zeroclaw config schema` is the authoritative list. Fields that recur across many channels:
+Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through the gateway, zerocode, or `zeroclaw config set` (masked), never in plaintext. A secret field reserves the prefixes `enc2:` and `enc:` for stored ciphertext: a value that begins with either is decrypted at load, so a literal credential that happens to begin that way is not used as written and normally stops the config from loading, with or without encryption at rest. Store such a credential in 1Password and set the field to its `op://vault/item/field` reference instead; the reference resolves to the exact literal. The `channels` entry on an agent binds a channel alias to that agent. Field names differ per channel; `zeroclaw config schema` is the authoritative list. Fields that recur across many channels:
 
 | Key | What it does |
 |---|---|
@@ -163,7 +165,7 @@ Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through
 | `draft_update_interval_ms` | Streaming edit cadence (default 500 ms) |
 | `approval_timeout_secs` | Seconds to wait for operator approval on `always_ask` tools before auto-denying |
 
-Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups`, which admits every member of a listed group without replacing the sender allowlist.
+Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups` and `trusted_dm_users`, which admit members of listed groups or topics, or listed direct-message senders, without replacing the sender allowlist or granting approval authority. When a group has only topic entries, those topics become the group's complete allowlist and all other messages in that group are ignored; the exact `"*"` group wildcard admits every group and topic.
 
 ### Model fallback notices
 
@@ -205,6 +207,21 @@ zeroclaw config set channels.provider_fallback_footer separate
 With `separate`, the notice is sent only after the reply was delivered, is never voiced, and is not stored in the conversation history. If sending it fails, the failure is logged and the turn is unaffected. The model-naming line the channel footer adds beside a server-side safeguard notice follows the same setting.
 
 This setting affects channel delivery only: agent turns (gateway web chat, ZeroCode, RPC sessions, scheduled jobs) are unchanged, as are `channels.model_fallback_notice` (same-family fallback, above) and the safeguard notices. Like `model_fallback_notice`, it is global, has no per-channel override, and is read from the live config when the reply is delivered.
+
+## Recovery when session persistence fails
+
+The shared orchestrator checkpoints completed tool exchanges before publishing
+a final answer. If that write fails, it sends the incomplete-operation notice
+instead of the model's final answer and suppresses the terminal recovery marker.
+The in-memory history is reconciled with the accepted persisted rows, so a
+restart does not imply that an unrecorded tool result was saved.
+
+A superseded or cancelled turn also sends this notice if its checkpoint fails.
+A timed-out turn whose checkpoint fails sends the incomplete-operation notice
+instead of the timeout message. Ordinary cancellation without a checkpoint
+failure keeps its existing behavior.
+Operators should verify completed external effects before retrying an incomplete
+operation. The notice does not mean those effects were rolled back.
 
 ## Streaming capability
 
