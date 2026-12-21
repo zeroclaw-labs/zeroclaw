@@ -4109,10 +4109,9 @@ fn authorize_webhook_request(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let token = auth.strip_prefix("Bearer ").unwrap_or("");
-        let authenticated = match state
-            .auth_limiter
-            .check_paired_bearer(&rate_key, || state.pairing.token_is_paired(token))
-        {
+        let authenticated = match state.auth_limiter.check_paired_bearer(&rate_key, || {
+            state.pairing.subject_for_token(token) == Some(PairedTokenSubject::SharedOperator)
+        }) {
             Ok(authenticated) => authenticated,
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -14918,6 +14917,20 @@ data: [DONE]\n\n";
         // Rejected outright — a matching SOP with no configured credential
         // must never silently fall back to the chat/model path.
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn webhook_requires_shared_operator_when_pairing_is_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let bound = pair_bound_device(&state, "reader-device").await;
+        let operator = pair_device(&state, "operator-device").await;
+        let peer = test_connect_info().0;
+
+        let denied = authorize_webhook_request(&state, peer, &bearer(&bound)).unwrap_err();
+        assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
+        let accepted = authorize_webhook_request(&state, peer, &bearer(&operator)).unwrap();
+        assert!(accepted.pairing_verified);
     }
 
     #[tokio::test]
