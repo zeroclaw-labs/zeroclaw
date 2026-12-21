@@ -3,7 +3,7 @@
 use crate::ask_user::{ChannelMapHandle, answer_through_request};
 use async_trait::async_trait;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
@@ -167,17 +167,8 @@ impl Tool for EscalateToHumanTool {
     }
 
     fn description(&self) -> &str {
-        "Escalate a situation to a human operator with urgency routing. \
-         Sends a structured message to the active channel. High/critical urgency \
-         also notifies any channels listed in `[escalation] alert_channels`, which \
-         additionally serve as a fallback when the active channel cannot deliver. \
-         The active channel is never alerted twice. A result that does not wait \
-         reports `alerted_to` so you can see which alert channels actually accepted \
-         it — an empty list means only the active channel was reached. Optionally \
-         blocks to wait for a human response; a successful wait returns only the \
-         human's reply. If only alert channels took the escalation, no reply can \
-         be collected on this turn: the result lists who received it, and the \
-         escalation must not be sent again."
+        static DESCRIPTION: OnceLock<String> = OnceLock::new();
+        DESCRIPTION.get_or_init(|| crate::i18n::get_required_tool_string("tool-escalate-to-human"))
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
