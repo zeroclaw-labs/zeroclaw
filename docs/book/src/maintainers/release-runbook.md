@@ -521,7 +521,9 @@ Click **Run workflow**. Fill in:
 
 Click **Run workflow**.
 
-The first job (`validate`) checks that the version matches `Cargo.toml` and
+Stable reads the tracked `CHANGELOG-next.md` from the release commit. It requires the version title, a nonempty `## In brief` section and measured standard distribution sizes. Only a digest crosses the job boundary. A missing output or digest mismatch blocks the release. Resolve any warnings during review before proceeding.
+
+The `validate` job checks that the version matches `Cargo.toml` and
 that no tag `vX.Y.Z` already exists. If it fails, fix the mismatch and
 re-trigger. Do not try to work around it.
 
@@ -638,6 +640,8 @@ Once `publish` completes, confirm:
 [ ] Prebuilt Docker and generated Docker matrix jobs are green
 [ ] Release notes contain the binary size table from step 1
 ```
+
+The automatic X and Discord announcements wait for the published body to match the reviewed notes and generated provenance appendix. If **Verify published release notes** fails, inspect the public release and compare it to the tagged source and the expected verification instructions. Obtain approval before correcting the body, then rerun only the verification job and its dependents. Check existing announcement receipts before retrying. Never recreate a published tag to fix the body.
 
 `CHANGELOG-next.md` is intentionally left on `master` after the release: the
 publish job only reads it as the release body, it does not delete it. The next

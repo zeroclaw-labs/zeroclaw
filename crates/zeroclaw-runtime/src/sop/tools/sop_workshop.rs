@@ -134,11 +134,11 @@ impl Tool for SopWorkshopTool {
                 },
                 "description": {
                     "type": "string",
-                    "description": "SOP description for propose when manifest_toml is omitted"
+                    "description": crate::i18n::get_required_cli_string("cli-sop-workshop-description")
                 },
                 "manifest_toml": {
                     "type": "string",
-                    "description": "Proposed SOP.toml content; if omitted, a manual-trigger manifest is generated"
+                    "description": crate::i18n::get_required_cli_string("cli-sop-workshop-manifest")
                 },
                 "procedure_markdown": {
                     "type": "string",
@@ -200,12 +200,17 @@ impl SopWorkshopTool {
 
     fn propose(&self, args: &serde_json::Value) -> anyhow::Result<String> {
         let sop_name = required_str(args, "sop_name")?;
-        let description = required_str(args, "description")?;
-        let procedure_markdown = required_str(args, "procedure_markdown")?;
         let manifest_toml = args
             .get("manifest_toml")
             .and_then(|v| v.as_str())
+            .filter(|value| !value.trim().is_empty())
             .map(str::to_string);
+        let description = if manifest_toml.is_none() {
+            required_str(args, "description")?
+        } else {
+            ""
+        };
+        let procedure_markdown = required_str(args, "procedure_markdown")?;
         let source_run_id = args
             .get("source_run_id")
             .and_then(|v| v.as_str())
@@ -335,6 +340,36 @@ mod tests {
         let tool = SopWorkshopTool::new(engine, tmp.path().to_path_buf());
 
         assert_eq!(tool.tool_provenance(), ToolProvenance::Native);
+    }
+
+    #[tokio::test]
+    async fn proposal_manifest_allows_omitting_the_outer_description() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let engine = Arc::new(Mutex::new(SopEngine::new(SopConfig::default())));
+        let tool = SopWorkshopTool::new(engine, tmp.path().to_owned());
+        let mut args = json!({
+            "action": "propose",
+            "sop_name": "daily",
+            "procedure_markdown": "## Steps\n\n1. **Check** - Read."
+        });
+        let mut blank = args.clone();
+        blank["manifest_toml"] = json!("   ");
+        for request in [args.clone(), blank] {
+            let missing = tool.execute(request).await?;
+            assert!(!missing.success);
+            assert_eq!(
+                missing.error.as_deref(),
+                Some("Missing 'description' parameter")
+            );
+        }
+
+        let manifest = "[sop]\nname = \"daily\"\ndescription = \"Daily check\"\n\n[[triggers]]\ntype = \"manual\"\n";
+        args["manifest_toml"] = json!(manifest);
+        let proposed = tool.execute(args).await?;
+        assert!(proposed.success, "{:?}", proposed.error);
+        let stored: serde_json::Value = serde_json::from_str(&proposed.output)?;
+        assert_eq!(stored["manifest_toml"], manifest);
+        Ok(())
     }
 
     #[tokio::test]

@@ -1033,7 +1033,7 @@ export function AgentChatInner({
       <div
         ref={messagesContainerRef}
         onScroll={handleMessagesScroll}
-        className={`flex-1 overflow-y-auto p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
+        className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center animate-fade-in text-pc-text-muted">
@@ -1105,7 +1105,7 @@ export function AgentChatInner({
         <ApprovalBanner pending={pendingApproval} onRespond={respondToApproval} />
       )}
 
-      <div className="border-t border-pc-border bg-pc-surface p-4">
+      <div className="shrink-0 border-t border-pc-border bg-pc-surface p-4">
         {/* Slash-command autocomplete popover */}
         {showCommandHint && matchedCommands.length > 0 && (
           <div className="relative max-w-4xl mx-auto">

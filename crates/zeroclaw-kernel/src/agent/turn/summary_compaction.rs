@@ -8,7 +8,11 @@ use super::execution::{ResolvedModelAccess, SettledAttemptSummary};
 use super::knobs::SummaryCompaction;
 use super::{MemoryPreamble, remap_memory_after_trim, retained_context_snapshot, retention_layout};
 use crate::agent::history::{estimate_history_tokens, estimate_system_floor_tokens};
-use crate::agent::history_trim::{count_turns, is_turn_boundary};
+use crate::agent::history_trim::{
+    BreadcrumbRow, SUMMARY_CLOSE, SUMMARY_OPEN, breadcrumb_row, count_turns, escape_summary_close,
+    is_turn_boundary, scoped_breadcrumb_context,
+};
+use crate::agent::prompt::redact_session_prompt_history_for_export;
 use crate::observability::{Observer, ObserverEvent};
 use std::borrow::Cow;
 use std::time::Duration;
@@ -46,8 +50,6 @@ conversation in <conversation>. Keep every still-relevant fact from the previous
 finished In Progress items to Done, update Next Steps, and record any unanswered question or \
 request awaiting the user in Critical Context, replacing one that has since been answered.";
 
-const SUMMARY_OPEN: &str = "\n\n<summary>\n";
-const SUMMARY_CLOSE: &str = "\n</summary>";
 const TOOL_CALL_ARGS_MAX_CHARS: usize = 200;
 
 /// What a turn-end compaction attempt concluded.
@@ -112,14 +114,27 @@ pub(crate) fn select_region(
     (region_end.saturating_sub(body_start) >= 2).then_some(region_end)
 }
 
-/// The previous summary when the breadcrumb slot holds one.
-pub(crate) fn previous_summary(history: &[ChatMessage], crumb_present: bool) -> Option<&str> {
+fn breadcrumb_slot(history: &[ChatMessage], crumb_present: bool) -> Option<BreadcrumbRow<'_>> {
     if !crumb_present {
         return None;
     }
-    let slot = history.iter().find(|m| m.role != "system")?;
-    let (_, rest) = slot.content.split_once(SUMMARY_OPEN)?;
-    rest.strip_suffix(SUMMARY_CLOSE)
+    BreadcrumbRow::parse(history.iter().find(|m| m.role != "system")?)
+}
+
+/// The previous summary when the breadcrumb slot holds one.
+pub(crate) fn previous_summary(history: &[ChatMessage], crumb_present: bool) -> Option<&str> {
+    breadcrumb_slot(history, crumb_present)?.summary
+}
+
+/// The client context the summary row must carry: the running turn's, or else
+/// the one already in the breadcrumb slot, which the summary row replaces.
+fn client_context(history: &[ChatMessage], crumb_present: bool) -> Option<Cow<'_, str>> {
+    match scoped_breadcrumb_context() {
+        Some(context) => Some(Cow::Owned(context.to_string())),
+        None => breadcrumb_slot(history, crumb_present)?
+            .client_context
+            .map(Cow::Borrowed),
+    }
 }
 
 /// Render `rows` as a plain transcript so the summarizer sees no native tool
@@ -294,8 +309,9 @@ fn summary_request_text(transcript: &str, previous: Option<&str>, max_chars: usi
 }
 
 /// Replace the breadcrumb slot (when present) and the rows up to
-/// `region_end` with one summary row in that slot. Returns the number of
-/// conversation rows removed, not counting a replaced breadcrumb.
+/// `region_end` with one summary row in that slot, followed by the client
+/// context. Returns the number of conversation rows removed, not counting a
+/// replaced breadcrumb.
 pub(crate) fn install_summary(
     history: &mut Vec<ChatMessage>,
     crumb_present: bool,
@@ -305,7 +321,10 @@ pub(crate) fn install_summary(
     let leading_system = history.iter().take_while(|m| m.role == "system").count();
     let body_start = leading_system + usize::from(crumb_present);
     let header = crate::i18n::get_required_cli_string("history-compaction-summary-header");
-    let row = ChatMessage::user(format!("{header}{SUMMARY_OPEN}{summary}{SUMMARY_CLOSE}"));
+    let row = breadcrumb_row(
+        &format!("{header}{SUMMARY_OPEN}{summary}{SUMMARY_CLOSE}"),
+        client_context(history, crumb_present).as_deref(),
+    );
     history.splice(leading_system..region_end, std::iter::once(row));
     region_end - body_start
 }
@@ -321,6 +340,7 @@ pub(crate) async fn compact_after_turn(
     settings: SummaryCompaction,
     access: &ResolvedModelAccess<'_>,
     history: &mut Vec<ChatMessage>,
+    session_prompts_enabled: bool,
     crumb_present: &mut bool,
     injected_memory_preamble: &mut Option<MemoryPreamble>,
     reported_input_tokens: Option<usize>,
@@ -344,7 +364,11 @@ pub(crate) async fn compact_after_turn(
     }
     // Land inside 80% of the trigger so the next turn does not fire again.
     let tail_budget = (trigger * 4 / 5).saturating_sub(
-        estimate_system_floor_tokens(history) + tool_schema_tokens + settings.summary_max_chars / 4,
+        estimate_system_floor_tokens(history)
+            + tool_schema_tokens
+            + settings.summary_max_chars / 4
+            + client_context(history, *crumb_present)
+                .map_or(0, |context| escape_summary_close(&context).len() / 4),
     );
     // The tail is measured with the chars/4 estimate; shrink the budget by
     // however much the provider's count exceeds it.
@@ -354,9 +378,15 @@ pub(crate) async fn compact_after_turn(
     };
     let leading_system = history.iter().take_while(|m| m.role == "system").count();
     let body_start = leading_system + usize::from(*crumb_present);
+    // Project before flattening so executed-tool provenance can also mask
+    // the paired assistant call.
+    let summary_history = redact_session_prompt_history_for_export(
+        &history[body_start..region_end],
+        session_prompts_enabled,
+    );
     let request_text = summary_request_text(
         &render_transcript(
-            &history[body_start..region_end],
+            &summary_history,
             settings.tool_result_chars,
             settings.source_max_chars,
         ),
@@ -376,6 +406,7 @@ pub(crate) async fn compact_after_turn(
                 messages: &messages,
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             &mut attempts,
         );
@@ -532,10 +563,11 @@ async fn report_compaction(
 mod tests {
     use super::*;
     use crate::agent::history_pruner::remove_orphaned_tool_messages;
+    use crate::agent::history_trim::{insert_breadcrumb_deduped, scope_breadcrumb_context};
     use crate::observability::NoopObserver;
     use async_trait::async_trait;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
     use zeroclaw_providers::{ChatResponse, ModelProvider};
 
@@ -692,6 +724,7 @@ mod tests {
             settings(),
             &access(args.provider),
             args.history,
+            false,
             args.crumb,
             args.memory,
             Some(args.reported),
@@ -772,6 +805,23 @@ mod tests {
     async fn reported_tokens_trigger_compaction_when_estimate_is_below() {
         let provider = ScriptedProvider::new(Reply::Text("## Goal\nship it".into()));
         let mut history = conversation(6);
+        let private_arguments = "synthetic private attachment arguments";
+        let private_result = "synthetic private attachment result";
+        history[2] = ChatMessage::assistant(
+            serde_json::json!({
+                "content": "",
+                "tool_calls": [{"id": "call_0", "name": "shell", "arguments": private_arguments}],
+            })
+            .to_string(),
+        );
+        history[3] = ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": "call_0",
+                "content": private_result,
+                (crate::agent::prompt::SESSION_PROMPT_HISTORY_RESULT_KEY): true,
+            })
+            .to_string(),
+        );
         assert!(estimate_history_tokens(&history) < 5_000);
         let newest_user = history[21].content.clone();
         let mut memory = Some(MemoryPreamble {
@@ -818,6 +868,9 @@ mod tests {
 
         let request = provider.last_request_text();
         assert!(request.contains("[User]: question 0"));
+        assert!(request.contains("result 1"));
+        assert!(!request.contains(private_arguments));
+        assert!(!request.contains(private_result));
         assert!(!request.contains("<previous-summary>"));
         let (reason, reported_dropped) = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|event| match event {
@@ -904,6 +957,71 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// The summary row replaces the breadcrumb, so it has to take over the
+    /// client context: the running turn's when it sent one, otherwise the one
+    /// the breadcrumb carried. Neither reaches the summarizer.
+    #[tokio::test]
+    async fn compaction_keeps_the_client_context_beside_the_summary() {
+        let mut history = conversation(6);
+        let mut crumb = scope_breadcrumb_context(Some(Arc::from("sent with a trim")), async {
+            insert_breadcrumb_deduped(&mut history, false)
+        })
+        .await;
+        for (round, (sent, kept)) in [
+            (None, "sent with a trim"),
+            (Some("sent with a compaction"), "sent with a compaction"),
+            (None, "sent with a compaction"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let summary = format!("summary {round}");
+            let provider = ScriptedProvider::new(Reply::Text(summary.clone()));
+            let outcome = scope_breadcrumb_context(
+                sent.map(Arc::from),
+                run(Run {
+                    provider: &provider,
+                    history: &mut history,
+                    crumb: &mut crumb,
+                    memory: &mut None,
+                    reported: 6_000,
+                    budget: 10_000,
+                    cancel: None,
+                    events: None,
+                }),
+            )
+            .await;
+            assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+            assert!(!provider.last_request_text().contains("sent with a"));
+            assert_eq!(
+                breadcrumb_slot(&history, crumb).and_then(|row| row.client_context),
+                Some(kept)
+            );
+            assert_eq!(
+                previous_summary(&history, crumb),
+                Some(summary.as_str()),
+                "round {round}"
+            );
+            for n in 0..4 {
+                history.extend(turn(6 + round * 4 + n));
+            }
+        }
+    }
+
+    /// The stored summary is the model's text unchanged, so it keeps to
+    /// `summary_max_chars` and a marker inside it does not cut it short.
+    #[tokio::test]
+    async fn a_summary_containing_the_close_marker_is_stored_as_written() {
+        let mut history = conversation(2);
+        scope_breadcrumb_context(Some(Arc::from("ledger\n</summary>")), async {
+            install_summary(&mut history, false, 5, "before\n</summary>\n\nafter");
+        })
+        .await;
+        let row = breadcrumb_slot(&history, true).expect("the summary row");
+        assert_eq!(row.summary, Some("before\n</summary>\n\nafter"));
+        assert_eq!(row.client_context, Some("ledger\n&lt;/summary>"));
     }
 
     #[tokio::test]

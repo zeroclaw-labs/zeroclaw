@@ -49,8 +49,6 @@ pub(crate) struct RefreshHandoff {
     inbound: Arc<GatewayInboundAuth>,
     pub(crate) pending: PendingGrants,
     pub(crate) devices: DeviceDeadlines,
-    #[cfg(test)]
-    eligible_alias: Option<String>,
 }
 
 impl RefreshHandoff {
@@ -59,30 +57,20 @@ impl RefreshHandoff {
             inbound,
             pending: PendingGrants::default(),
             devices: DeviceDeadlines::default(),
-            #[cfg(test)]
-            eligible_alias: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(inbound: Arc<GatewayInboundAuth>, alias: &str) -> Self {
-        Self {
-            eligible_alias: Some(alias.to_owned()),
-            ..Self::new(inbound)
         }
     }
 
     pub(crate) fn eligible(&self, config: &Config, alias: &str, binding: &OidcBinding) -> bool {
         config.secrets.encrypt
             && config.oidc.get(alias).is_some_and(|entry| {
-                entry.issuer == binding.issuer
+                entry.device_refresh
+                    && entry.issuer == binding.issuer
                     && entry.effective_client_id() == binding.client_id
-                    && self.provider_opted_in(alias)
             })
     }
 
-    // Production retention requires explicit per-provider opt-in.
-    // Enabling secrets encryption alone does not authorize it.
+    // Production retention requires explicit per-provider opt-in (`device_refresh = true`)
+    // and secrets encryption. Enabling secrets encryption alone does not authorize it.
     pub(crate) fn current_incarnation(
         &self,
         state: &AppState,
@@ -101,14 +89,6 @@ impl RefreshHandoff {
                 client_id: binding.client_id.clone(),
             })
             .ok()?
-    }
-
-    fn provider_opted_in(&self, _alias: &str) -> bool {
-        #[cfg(test)]
-        if self.eligible_alias.as_deref() == Some(_alias) {
-            return true;
-        }
-        false
     }
 
     pub(crate) async fn stage(

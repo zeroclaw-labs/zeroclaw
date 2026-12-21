@@ -223,7 +223,10 @@ impl TodoTracker {
                 };
                 lines.push(Line::from(vec![
                     Span::styled(marker, style),
-                    Span::styled(label[visual.start..visual.end].to_string(), style),
+                    Span::styled(
+                        label.get(visual.start..visual.end).unwrap_or_default(),
+                        style,
+                    ),
                 ]));
             }
         }

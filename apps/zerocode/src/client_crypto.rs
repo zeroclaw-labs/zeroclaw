@@ -28,9 +28,13 @@ pub fn enrollment_sas(pairing_code: &str, ca_fingerprint_hex: &str) -> String {
     hasher.update(pairing_code.trim().as_bytes());
     hasher.update([0u8]);
     hasher.update(ca_fingerprint_hex.trim().to_lowercase().as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    let s = digest[..8].to_uppercase();
-    format!("{}-{}", &s[..4], &s[4..8])
+    let digest = hasher.finalize();
+    // The first four digest bytes as two groups of upper-case hex.
+    format!(
+        "{}-{}",
+        hex::encode_upper(&digest[..2]),
+        hex::encode_upper(&digest[2..4])
+    )
 }
 
 pub fn generate_client_csr(subject_hint: &str) -> Result<(String, Zeroizing<String>)> {
@@ -219,6 +223,11 @@ mod tests {
         assert_eq!(a, enrollment_sas("270391", "AA11BB22"));
         assert_ne!(a, enrollment_sas("270391", "cc33dd44"));
         assert_ne!(a, enrollment_sas("999999", "aa11bb22"));
+    }
+
+    #[test]
+    fn sas_is_the_first_four_digest_bytes_as_grouped_upper_hex() {
+        assert_eq!(enrollment_sas("270391", "aa11bb22"), "6791-21FA");
     }
 
     #[test]

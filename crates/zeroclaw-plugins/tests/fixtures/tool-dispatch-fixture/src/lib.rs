@@ -62,6 +62,23 @@ mod component {
             };
             let target = field("target")?;
             let prompt = field("prompt")?;
+            // Test-only probe: reveal exactly what the guest received (absence
+            // remains distinguishable from an explicitly injected JSON null).
+            if args
+                .get("inspect_caller")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                let output = match args.get("__agent") {
+                    Some(alias) => alias.to_string(),
+                    None => "absent".to_string(),
+                };
+                return Ok(ToolResult {
+                    success: true,
+                    output,
+                    error: None,
+                });
+            }
 
             // The guest adds no opinion of its own: every admission decision,
             // including whether `target` and `prompt` are well formed, belongs

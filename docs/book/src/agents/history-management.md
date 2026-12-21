@@ -120,6 +120,49 @@ The event is surfaced through the active client transport and through the
 observer path used by dashboards and event subscribers. Trimming is therefore
 not log-only and is not silent to either the model or connected clients.
 
+### Client context in the breadcrumb
+
+A chat message on the gateway's operator WebSocket (`/ws/chat` with the paired
+operator token) may carry an optional `trim_context` string next to `content`:
+
+```json
+{"type": "message", "content": "…", "trim_context": "Sources read so far: …"}
+```
+
+If that turn trims history, the breadcrumb carries the text after its notice,
+so it stays in front of the model for the rest of the turn and for later turns,
+including a trim that happens between two tool calls of the same turn. A later
+trim in a turn that sends `trim_context` replaces the text in the existing
+breadcrumb. A turn without it leaves the breadcrumb as it is. The text is
+stored with the breadcrumb in the session history.
+
+A [summary compaction](#summary-compaction) counts as a trim here. Its summary
+takes the breadcrumb's place and the text follows it: the text this turn sent,
+or else the text the breadcrumb already carried. The text is not part of what
+the summarizer reads. Beside a summary, a `</summary>` in the text is written as
+`&lt;/summary>`, because that marker ends the summary.
+
+Nothing is added to requests until a trim happens. The trim has already changed
+the start of the request at that point, so the text costs no extra prompt-cache
+miss. The client owns the text, and it is treated like the user's own message
+content. The field is limited to 16 KiB. A value that is not a string, or that is
+too large, is rejected with `INVALID_TRIM_CONTEXT` or `TRIM_CONTEXT_TOO_LARGE`,
+and the turn does not run. A message sent while a turn is running steers that
+turn; it does not change the turn's `trim_context`.
+
+The text counts toward the token budget like the rest of the breadcrumb. When
+only the newest turn is left, a large `trim_context` can push that request over
+the model's context window, and the turn then fails as an oversized newest turn
+does today. Keep the text well below the window.
+
+The text stays in the client's own conversation. Delegated agents, subagents,
+SOP steps run by another agent and other separate agent runs started during the
+turn write their own plain breadcrumb. An SOP step the same agent runs on the
+conversation itself keeps the text. A signed-in dashboard chat runs through the
+core, which has no breadcrumb context, so it refuses a non-blank value with
+`TRIM_CONTEXT_UNSUPPORTED`. On both sockets an absent, null or blank value means
+no context.
+
 The legacy `agent::run` path in `loop_.rs` reports count-based trimming through
 logs only, without the breadcrumb or `HistoryTrimmed` event. This path serves
 interactive use as well as one-shot and non-interactive daemon, cron, subagent,
@@ -221,3 +264,30 @@ Tool-result length limits are separate. `max_tool_result_chars` bounds an
 individual result when it is recorded; it does not trim conversation history.
 Provider-side context enforcement is also separate, though a provider overflow
 can trigger the runtime's reactive token-budget trim.
+
+## Settings with no effect
+
+These runtime profile settings are accepted for compatibility but nothing in
+the runtime reads them, so changing them does not change what is sent to the
+model:
+
+| Setting | Status |
+|---|---|
+| `history_pruning.keep_recent` | No effect. No runtime path reads it. |
+| `history_pruning.collapse_tool_results` | No effect. No runtime path reads it. Use `keep_tool_context_turns` to control how much tool output older turns carry. |
+| `context_compression.protect_first_n`, `protect_last_n`, `max_passes`, `identifier_policy`, `tool_result_trim_exempt` | No effect. [Summary compaction](#summary-compaction) does not read them. |
+
+`history_pruning.enabled` and `history_pruning.max_tokens` are not in this list:
+together they can lower the token budget, as described in
+[Token budget](#token-budget). To bound context, use `max_context_tokens`,
+`context_compact_ratio`, `max_history_messages`, and `keep_tool_context_turns`.
+
+`context_compression.summary_provider` is not in this list. Summary compaction
+does not read it either, but it selects the provider that writes dashboard
+conversation titles for an agent that sets no `summary_provider` of its own.
+
+Config validation reports a `context_compression_unsupported` warning for each
+of those five `context_compression` fields, and for `summary_provider`, that a
+profile sets to a non-default value. Enabling summary compaction does not
+produce it. The warning is logged when the config loads and returned to
+dashboard callers. The two `history_pruning` settings above produce no warning.

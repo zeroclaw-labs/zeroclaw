@@ -43,6 +43,9 @@ pub struct SqliteMemory {
     search_mode: SearchMode,
     /// Prepended to a recall query, never to stored content, before embedding.
     query_prefix: Option<String>,
+    /// Whether session-scoped recall on the keyword-only path also returns
+    /// durable global rows, as the vector path always does.
+    keyword_global_reach: bool,
 }
 
 impl SqliteMemory {
@@ -74,6 +77,7 @@ impl SqliteMemory {
             cache_max: 10_000,
             search_mode: SearchMode::default(),
             query_prefix: None,
+            keyword_global_reach: false,
         })
     }
 
@@ -99,6 +103,7 @@ impl SqliteMemory {
             cache_max,
             search_mode,
             query_prefix: None,
+            keyword_global_reach: false,
         })
     }
 
@@ -108,6 +113,17 @@ impl SqliteMemory {
     #[must_use]
     pub fn with_query_prefix(mut self, prefix: Option<String>) -> Self {
         self.query_prefix = prefix.filter(|prefix| !prefix.is_empty());
+        self
+    }
+
+    /// Let session-scoped recall without a live vector stage return durable
+    /// global rows (`core` and `daily` rows saved without a session) alongside
+    /// the session's own rows. Off by default: keyword matching alone admits
+    /// loosely related global rows, so callers that turn this on should pair
+    /// it with a relevance gate on what they inject.
+    #[must_use]
+    pub fn with_keyword_global_reach(mut self, enabled: bool) -> Self {
+        self.keyword_global_reach = enabled;
         self
     }
 
@@ -508,10 +524,9 @@ impl SqliteMemory {
             let id = Uuid::new_v4().to_string();
 
             // Shared-plane writes never touch a private row: the reserved
-            // physical-key prefix is refused outright, and the upsert only
-            // updates a row that has no owner, so a zero-row outcome means the
-            // key is held by the private plane and is refused rather than
-            // reported as stored.
+            // physical-key prefix is refused outright. Keep superseded rows
+            // intact too: an update would rewrite history but remain hidden
+            // from recall. Check both conditions in the upsert itself.
             if key.starts_with(Self::PRIVATE_KEY_PREFIX) {
                 anyhow::bail!(
                     "memory keys beginning with {:?} are reserved for private principal memory",
@@ -543,7 +558,7 @@ impl SqliteMemory {
                     kind = excluded.kind,
                     pinned = excluded.pinned,
                     tenant_id = excluded.tenant_id
-                 WHERE memories.principal_id IS NULL",
+                 WHERE memories.principal_id IS NULL AND memories.superseded_by IS NULL",
                 params![
                     id,
                     key,
@@ -562,10 +577,7 @@ impl SqliteMemory {
                 ],
             )?;
             if changed == 0 {
-                anyhow::bail!(
-                    "memory key {key:?} is held by a private-plane row; the shared plane \
-                     cannot overwrite it"
-                );
+                anyhow::bail!("cannot overwrite a private or superseded memory; use a new key");
             }
             if let (Some(tx), Some(policy)) = (tx, policy) {
                 Self::commit_store(tx, &policy, &key, &ns, &cat)?;
@@ -573,6 +585,15 @@ impl SqliteMemory {
             Ok(())
         })
         .await?
+    }
+
+    /// `created_at` keeps the offset of the host that wrote it, so recall
+    /// bounds are compared as instants rather than as text. Values SQLite
+    /// cannot parse keep the text comparison.
+    fn created_at_bound_sql(op: &str, idx: usize) -> String {
+        format!(
+            " AND COALESCE(julianday(m.created_at) {op} julianday(?{idx}), m.created_at {op} ?{idx})"
+        )
     }
 
     fn category_to_str(cat: &MemoryCategory) -> String {
@@ -1085,12 +1106,12 @@ impl SqliteMemory {
                 idx += 1;
             }
             if let Some(s) = since_ref {
-                let _ = write!(sql, " AND m.created_at >= ?{idx}");
+                sql.push_str(&Self::created_at_bound_sql(">=", idx));
                 param_values.push(Box::new(s.to_string()));
                 idx += 1;
             }
             if let Some(u) = until_ref {
-                let _ = write!(sql, " AND m.created_at <= ?{idx}");
+                sql.push_str(&Self::created_at_bound_sql("<=", idx));
                 param_values.push(Box::new(u.to_string()));
                 idx += 1;
             }
@@ -1201,6 +1222,7 @@ impl SqliteMemory {
         let vector_weight = self.vector_weight;
         let keyword_weight = self.keyword_weight;
         let search_mode = self.search_mode.clone();
+        let keyword_global_reach = self.keyword_global_reach;
         let allowed = allowed_agent_ids;
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
@@ -1214,10 +1236,13 @@ impl SqliteMemory {
                 Some(allowed.as_slice())
             };
             // The vector stage is live only when an embedder produced a query
-            // vector; it selects the scoped FTS variant. The BM25-only path
-            // (stock `embedding_provider = "none"` => Noop embedder, and
-            // explicit `search_mode = "bm25"`) keeps its strict session filter.
+            // vector. Durable global rows reach a session-scoped recall when
+            // it is live, or on the BM25-only path (stock
+            // `embedding_provider = "none"` => Noop embedder, and explicit
+            // `search_mode = "bm25"`) when keyword reach is enabled; otherwise
+            // the BM25-only path keeps its strict session filter.
             let vector_live = query_embedding.is_some();
+            let global_reach = vector_live || keyword_global_reach;
             // Runtime profiles use usize::MAX for unlimited recall.
             let candidate_limit = limit.saturating_mul(2);
 
@@ -1225,7 +1250,7 @@ impl SqliteMemory {
             let keyword_results = if search_mode == SearchMode::Embedding {
                 Vec::new()
             } else if let Some(agent_filter) = agent_filter {
-                if vector_live {
+                if global_reach {
                     Self::fts5_search_for_session_and_agents(
                         &conn,
                         &query,
@@ -1238,7 +1263,7 @@ impl SqliteMemory {
                     Self::fts5_search_scoped(&conn, &query, candidate_limit, None, Some(agent_filter))
                         .unwrap_or_default()
                 }
-            } else if vector_live {
+            } else if global_reach {
                 Self::fts5_search_for_session(&conn, &query, candidate_limit, session_ref)
                     .unwrap_or_default()
             } else {
@@ -1372,14 +1397,9 @@ impl SqliteMemory {
                         tenant,
                     )) = entry_map.remove(&scored.id)
                     {
-                        if let Some(s) = since_ref
-                            && ts.as_str() < s {
-                                continue;
-                            }
-                        if let Some(u) = until_ref
-                            && ts.as_str() > u {
-                                continue;
-                            }
+                        if !crate::timestamp_in_range(&ts, since_ref, until_ref) {
+                            continue;
+                        }
                         let entry = MemoryEntry {
                             principal_id: None,
                             id: scored.id.clone(),
@@ -1399,13 +1419,13 @@ impl SqliteMemory {
                             agent_id: aid,
                         };
                         // Session filter for the hybrid stage. With a live
-                        // vector stage, durable global rows are exempt so
-                        // they reach recall from any session, whichever
-                        // stage (vector or keyword) surfaced them; the
+                        // vector stage or keyword reach, durable global rows
+                        // are exempt so they reach recall from any session,
+                        // whichever stage surfaced them; otherwise the
                         // BM25-only path keeps the strict legacy filter.
                         if let Some(filter_sid) = session_ref
                             && entry.session_id.as_deref() != Some(filter_sid)
-                            && !(vector_live
+                            && !(global_reach
                                 && Self::is_durable_global_row(
                                     &entry.category,
                                     entry.session_id.as_deref(),
@@ -1454,11 +1474,11 @@ impl SqliteMemory {
                     let mut param_idx = patterns.len() * 2 + 1;
                     let mut time_conditions = String::new();
                     if since_ref.is_some() {
-                        let _ = write!(time_conditions, " AND m.created_at >= ?{param_idx}");
+                        time_conditions.push_str(&Self::created_at_bound_sql(">=", param_idx));
                         param_idx += 1;
                     }
                     if until_ref.is_some() {
-                        let _ = write!(time_conditions, " AND m.created_at <= ?{param_idx}");
+                        time_conditions.push_str(&Self::created_at_bound_sql("<=", param_idx));
                         param_idx += 1;
                     }
                     let mut agent_conditions = String::new();
@@ -2077,12 +2097,12 @@ impl Memory for SqliteMemory {
                 idx += 1;
             }
             if let Some(since) = since_owned.as_deref() {
-                let _ = write!(sql, " AND m.created_at >= ?{idx}");
+                sql.push_str(&Self::created_at_bound_sql(">=", idx));
                 param_values.push(Box::new(since.to_string()));
                 idx += 1;
             }
             if let Some(until) = until_owned.as_deref() {
-                let _ = write!(sql, " AND m.created_at <= ?{idx}");
+                sql.push_str(&Self::created_at_bound_sql("<=", idx));
                 param_values.push(Box::new(until.to_string()));
                 idx += 1;
             }
@@ -2267,12 +2287,12 @@ impl Memory for SqliteMemory {
                 idx += 1;
             }
             if let Some(ref since) = filter.since {
-                let _ = write!(sql, " AND m.created_at >= ?{idx}");
+                sql.push_str(&Self::created_at_bound_sql(">=", idx));
                 param_values.push(Box::new(since.clone()));
                 idx += 1;
             }
             if let Some(ref until) = filter.until {
-                let _ = write!(sql, " AND m.created_at <= ?{idx}");
+                sql.push_str(&Self::created_at_bound_sql("<=", idx));
                 param_values.push(Box::new(until.clone()));
             }
             sql.push_str(" ORDER BY m.created_at ASC");
@@ -2586,12 +2606,12 @@ impl Memory for SqliteMemory {
                 idx += 1;
             }
             if let Some(ref since) = filter.since {
-                let _ = write!(sql, " AND m.created_at >= ?{idx}");
+                sql.push_str(&Self::created_at_bound_sql(">=", idx));
                 param_values.push(Box::new(since.clone()));
                 idx += 1;
             }
             if let Some(ref until) = filter.until {
-                let _ = write!(sql, " AND m.created_at <= ?{idx}");
+                sql.push_str(&Self::created_at_bound_sql("<=", idx));
                 param_values.push(Box::new(until.clone()));
                 let _ = idx;
             }
@@ -4743,6 +4763,71 @@ mod tests {
         }
     }
 
+    /// With keyword reach on, a session-scoped recall on the BM25-only path
+    /// also returns durable global rows (session-less `core`/`daily`), while
+    /// another session's rows and session-less rows of other categories stay
+    /// out.
+    #[tokio::test]
+    async fn keyword_global_reach_admits_durable_global_rows_without_embeddings() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::new("test", tmp.path())
+            .unwrap()
+            .with_keyword_global_reach(true);
+        for (key, content, category, session) in [
+            (
+                "vault_fact",
+                "the orbital vault passphrase is quokka-vellum",
+                MemoryCategory::Core,
+                None,
+            ),
+            (
+                "vault_day",
+                "orbital vault inspection booked for Tuesday",
+                MemoryCategory::Daily,
+                None,
+            ),
+            (
+                "vault_chat_global",
+                "orbital vault chatter with no session",
+                MemoryCategory::Conversation,
+                None,
+            ),
+            (
+                "this_chat",
+                "current chat about the orbital vault",
+                MemoryCategory::Conversation,
+                Some("sess-1"),
+            ),
+            (
+                "other_chat",
+                "another chat about the orbital vault",
+                MemoryCategory::Conversation,
+                Some("sess-2"),
+            ),
+            (
+                "other_core",
+                "orbital vault fact bound to another session",
+                MemoryCategory::Core,
+                Some("sess-2"),
+            ),
+        ] {
+            mem.store(key, content, category, session).await.unwrap();
+        }
+
+        let hits = mem
+            .recall("orbital vault", 10, Some("sess-1"), None, None)
+            .await
+            .unwrap();
+        let mut keys: Vec<&str> = hits.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["this_chat", "vault_day", "vault_fact"]);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.score.is_some_and(|score| (0.0..=1.0).contains(&score))),
+            "keyword scores stay on the normalized [0, 1] scale"
+        );
+    }
+
     /// Threshold-scale seam: when the vector stage is live but returns
     /// nothing (query vector orthogonal to every stored row), FTS-only
     /// survivors must be scored on the [0, 1] axis the downstream
@@ -6284,6 +6369,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retired_keys_reject_writes_without_losing_history() -> anyhow::Result<()> {
+        use MemoryCategory::Core;
+        let (tmp, mem) = temp_sqlite();
+        mem.store("old", "amber gate", Core, None).await?;
+        mem.store("new", "cobalt gate", Core, None).await?;
+        let old = mem.get("old").await?.unwrap();
+        let new = mem.get("new").await?.unwrap();
+        mem.supersede(std::slice::from_ref(&old.id), &new.id)
+            .await?;
+        let err = mem
+            .store("old", "violet gate", Core, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("superseded"));
+        assert_eq!(mem.get("old").await?.unwrap().content, old.content);
+        drop(mem);
+
+        let reopened = SqliteMemory::new("test", tmp.path())?;
+        let history = reopened.get("old").await?.unwrap();
+        assert_eq!(history.id, old.id);
+        assert_eq!(history.content, old.content);
+        assert_eq!(history.superseded_by.as_deref(), Some(new.id.as_str()));
+        let hits = reopened.recall("gate", 10, None, None, None).await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, new.id);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn supersede_soft_hides_losers_but_keeps_them_reversible() {
         let (_tmp, mem) = temp_sqlite();
 
@@ -7079,6 +7193,87 @@ mod tests {
                 again_keys, snapshot,
                 "list() must yield a deterministic order across reads"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn time_bounded_recall_compares_rfc3339_instants() {
+        let (_tmp, mem) = temp_sqlite();
+        let scope = PrincipalScope::new("user:alice");
+        // `store` writes `Local::now().to_rfc3339()`, so the stored offset
+        // follows the host time zone while callers usually pass UTC bounds.
+        let rows = [
+            ("a", "2026-09-26T12:00:00+08:00"), // 04:00Z, the since bound
+            ("b", "2026-09-26T04:30:00.123456789+00:00"), // inside
+            ("c", "2026-09-26T01:00:00-04:00"), // 05:00Z, the until bound
+            ("d", "2026-09-26T04:30:00+08:00"), // the previous day in UTC
+            ("e", "2026-09-26T05:00:00.001Z"),  // 1ms after the window
+        ];
+        for (key, _) in rows {
+            let content = format!("meeting {key}");
+            mem.store(key, &content, MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            mem.store_for_principal(&scope, key, &content, MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        }
+        {
+            let conn = mem.connection().lock();
+            for (key, created_at) in rows {
+                conn.execute(
+                    "UPDATE memories SET created_at = ?1 WHERE content = ?2",
+                    params![created_at, format!("meeting {key}")],
+                )
+                .unwrap();
+            }
+        }
+
+        let since = "2026-09-26T04:00:00Z";
+        let until = "2026-09-26T05:00:00Z";
+        let keys = |entries: Vec<MemoryEntry>| {
+            let mut keys: Vec<_> = entries.into_iter().map(|e| e.key).collect();
+            keys.sort();
+            keys
+        };
+        let filter = ExportFilter {
+            since: Some(since.into()),
+            until: Some(until.into()),
+            ..Default::default()
+        };
+        let results = [
+            (
+                "recent",
+                keys(
+                    mem.recall("*", 10, None, Some(since), Some(until))
+                        .await
+                        .unwrap(),
+                ),
+            ),
+            (
+                "keyword",
+                keys(
+                    mem.recall("meeting", 10, None, Some(since), Some(until))
+                        .await
+                        .unwrap(),
+                ),
+            ),
+            ("export", keys(mem.export(&filter).await.unwrap())),
+            (
+                "principal recall",
+                keys(
+                    mem.recall_for_principal(&scope, "meeting", 10, None, Some(since), Some(until))
+                        .await
+                        .unwrap(),
+                ),
+            ),
+            (
+                "principal export",
+                keys(mem.export_for_principal(&scope, &filter).await.unwrap()),
+            ),
+        ];
+        for (path, keys) in results {
+            assert_eq!(keys, ["a", "b", "c"], "{path} path");
         }
     }
 }

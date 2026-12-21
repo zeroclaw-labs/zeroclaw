@@ -1,4 +1,7 @@
 use super::ModelProvider;
+use super::dispatch::accounting::{
+    CapRouteOwner, CapRouteStep, cap_forward, cap_route_stream, with_cap_recovery,
+};
 use super::dispatch::{
     ProviderDispatch, mark_current_dispatch_composite, stream_with_exact_dispatch_route,
     with_exact_dispatch_route,
@@ -154,6 +157,7 @@ fn synthesize_stream_events(
 pub struct RouterModelProvider {
     /// `[providers.models.<family>.<alias>]` config-key alias.
     alias: String,
+    cap_route_owner: CapRouteOwner,
     route_resolver: Arc<ModelRouteResolver>,
     provider_indices: HashMap<String, usize>,
     model_providers: Vec<(String, Arc<dyn ModelProvider>)>,
@@ -210,6 +214,7 @@ impl RouterModelProvider {
 
         Self {
             alias: alias.to_string(),
+            cap_route_owner: CapRouteOwner::default(),
             route_resolver,
             provider_indices,
             model_providers,
@@ -440,14 +445,18 @@ impl ModelProvider for RouterModelProvider {
         mark_current_dispatch_composite();
         let (provider_idx, resolved_model) = self.resolve(model);
         let (provider_name, model_provider) = &self.model_providers[provider_idx];
-        with_exact_dispatch_route(
-            provider_name.clone(),
-            resolved_model.clone(),
-            ProviderDispatch::from_ref(&**model_provider).chat_with_tool_round_policy(
-                request,
-                &resolved_model,
-                temperature,
-                policy,
+        let recovery = cap_forward(&self.cap_route_owner, model, &resolved_model, provider_idx)?;
+        with_cap_recovery(
+            recovery,
+            with_exact_dispatch_route(
+                provider_name.clone(),
+                resolved_model.clone(),
+                ProviderDispatch::from_ref(&**model_provider).chat_with_tool_round_policy(
+                    request,
+                    &resolved_model,
+                    temperature,
+                    policy,
+                ),
             ),
         )
         .await
@@ -588,10 +597,12 @@ impl ModelProvider for RouterModelProvider {
             let tools: Option<Vec<zeroclaw_api::tool::ToolSpec>> =
                 request.tools.map(<[zeroclaw_api::tool::ToolSpec]>::to_vec);
             let thinking = request.thinking;
+            let thinking_level = request.thinking_level;
             return stream::once(async move {
                 let request = ChatRequest {
                     messages: &messages,
                     tools: tools.as_deref(),
+                    thinking_level,
                     thinking,
                 };
                 // The synthesized call is still a routed dispatch: the
@@ -627,15 +638,23 @@ impl ModelProvider for RouterModelProvider {
             .flat_map(stream::iter)
             .boxed();
         }
-        stream_with_exact_dispatch_route(
-            provider_name.clone(),
-            resolved_model.clone(),
-            ProviderDispatch::from_ref(&**model_provider).stream_chat_with_tool_round_policy(
-                request,
-                &resolved_model,
-                temperature,
-                options,
-                policy,
+        cap_route_stream(
+            CapRouteStep::Forward {
+                owner: self.cap_route_owner.clone(),
+                requested: model.to_owned(),
+                served: resolved_model.clone(),
+                entry_index: provider_idx,
+            },
+            stream_with_exact_dispatch_route(
+                provider_name.clone(),
+                resolved_model.clone(),
+                ProviderDispatch::from_ref(&**model_provider).stream_chat_with_tool_round_policy(
+                    request,
+                    &resolved_model,
+                    temperature,
+                    options,
+                    policy,
+                ),
             ),
         )
     }
@@ -867,6 +886,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "hint:fast",
@@ -1212,6 +1232,7 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         assert!(router.supports_exact_request_replay(request, "hint:safe"));
@@ -1863,6 +1884,7 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "hint:route",
@@ -1943,6 +1965,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let events: Vec<_> = router
@@ -2074,6 +2097,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let events: Vec<_> = router
@@ -2122,6 +2146,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -2200,6 +2225,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -2275,6 +2301,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let events: Vec<_> = router
@@ -2440,6 +2467,7 @@ mod tests {
             ChatRequest {
                 messages: &messages,
                 tools: Some(&tools),
+                thinking_level: None,
                 thinking: None,
             },
             "hint:reasoning",

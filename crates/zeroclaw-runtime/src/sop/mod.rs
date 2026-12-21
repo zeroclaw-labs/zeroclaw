@@ -27,8 +27,11 @@ pub mod wire;
 
 #[cfg(test)]
 mod agent_integration_tests;
+
 #[cfg(test)]
 mod loop_integration_tests;
+#[cfg(test)]
+mod session_prompt_turn_tests;
 #[cfg(test)]
 mod turn_reassembly_tests;
 

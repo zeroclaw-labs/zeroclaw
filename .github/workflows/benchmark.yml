@@ -1,0 +1,100 @@
+name: Core benchmarks
+run-name: Benchmark ${{ inputs.suite }} ${{ inputs.baseline }} ${{ inputs.candidate }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Benchmark suite
+        type: choice
+        required: true
+        options: [models, resources, listeners, endurance, size, permissions]
+      baseline:
+        description: Baseline commit (40 lowercase hex characters)
+        type: string
+        required: true
+      candidate:
+        description: Candidate commit (40 lowercase hex characters)
+        type: string
+        required: true
+      runner:
+        description: Use macOS for resources, listeners and endurance
+        type: choice
+        required: true
+        default: macos-15
+        options: [macos-15, ubuntu-24.04]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  BENCH_BASELINE: ${{ inputs.baseline }}
+  BENCH_CANDIDATE: ${{ inputs.candidate }}
+  BENCH_SUITE: ${{ inputs.suite }}
+  BENCH_RUNNER: ${{ inputs.runner }}
+  BENCH_HARNESS: 'dc1d56da4b6ac54cda8a0ffe09d8c45e1a3280bc'
+
+jobs:
+  authorize:
+    if: github.repository == 'zeroclaw-labs/zeroclaw' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/github
+      - name: Check the requester, policy, runner and both revisions
+        run: python3 -I scripts/github/benchmark.py authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  measure:
+    needs: authorize
+    environment: core-benchmarks
+    concurrency:
+      group: core-benchmarks
+      cancel-in-progress: false
+    runs-on: ${{ inputs.runner == 'macos-15' && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: 240
+    steps:
+      - *checkout
+      - name: Verify approval and recheck source ownership
+        run: python3 -I scripts/github/benchmark.py approved
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Check out the reviewed benchmark harness
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: zeroclaw-labs/zeroclaw-ab
+          ref: ${{ env.BENCH_HARNESS }}
+          path: harness
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
+        with:
+          toolchain: 1.98.0
+      - name: Build matching releases and measure on this runner
+        run: |
+          test "$(git -C harness rev-parse HEAD)" = "$BENCH_HARNESS"
+          python3 --version
+          rustc +1.98.0 -Vv
+          # A 64-agent daemon and its sibling listeners can hold hundreds of files.
+          soft=$(ulimit -Sn)
+          if [[ "$soft" != unlimited && "$soft" -lt 4096 ]]; then
+            ulimit -Sn 4096
+          fi
+          python3 -I scripts/github/benchmark.py measure
+      - name: Validate results and publish the summary
+        run: python3 -B harness/ci/report.py --input out --output bundle
+      - name: Preserve raw evidence and checksums
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 90

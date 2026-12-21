@@ -19,19 +19,21 @@ encoding_rs = "0.8"
 parking_lot = "0.12"
 portable-atomic = "1"
 regex = "1.10"
-rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 schemars = { version = "1.2", optional = true }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 tempfile = "3.26"
 sha2 = "0.10"
 tokio = { version = "1.50", default-features = false, features = ["sync", "time"] }
+tokio-util = { version = "0.7", default-features = false }
 url = "2.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+same-file = "1.0"
 windows = { version = "0.61", features = ["Win32_System_Console", "Win32_Globalization"] }
 
 [features]
@@ -46,6 +48,9 @@ criterion = "0.8"
 [[bench]]
 name = "session_sqlite"
 harness = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 
 [lints.clippy]
 allow_attributes = "deny"

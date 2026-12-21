@@ -174,10 +174,12 @@ impl Harness {
     /// The channel runtime context for [`AGENT`]. Turns that share one
     /// context share its conversation history.
     fn context(&self) -> Arc<ChannelRuntimeContext> {
-        let agent_cfg = self
+        let mut agent_cfg = self
             .config
             .resolved_agent_config(AGENT)
             .expect("the agent resolves");
+        // The shared script counts agent requests and has no classifier step.
+        agent_cfg.precheck.enabled = false;
         let base = super::tests::test_runtime_ctx_with_observer_and_tools(
             Arc::clone(&self.channel) as Arc<dyn Channel>,
             Arc::new(ScriptedProvider {

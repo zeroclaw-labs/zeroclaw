@@ -7,12 +7,14 @@ use zeroclaw_config::schema::Config;
 /// Delivery function type — takes owned values so the returned future is 'static.
 /// The fourth `Option<String>` is the optional thread/conversation id propagated
 /// to channels whose outbound `thread_id` is distinct from the recipient (webhook).
+/// The fifth is the message's link-preview choice, which only Slack reads.
 pub type DeliveryFn = Box<
     dyn Fn(
             Config,
             String,
             String,
             Option<String>,
+            zeroclaw_api::channel::LinkUnfurl,
             String,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
         + Send
@@ -34,6 +36,7 @@ pub async fn deliver_announcement(
     channel: &str,
     target: &str,
     thread_id: Option<&str>,
+    unfurl: zeroclaw_api::channel::LinkUnfurl,
     output: &str,
 ) -> Result<()> {
     if let Some(f) = DELIVERY_FN.get() {
@@ -42,6 +45,7 @@ pub async fn deliver_announcement(
             channel.to_string(),
             target.to_string(),
             thread_id.map(str::to_string),
+            unfurl,
             output.to_string(),
         )
         .await

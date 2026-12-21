@@ -14,6 +14,7 @@ zeroclaw-api.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-infra.workspace = true
 zeroclaw-config = { workspace = true, default-features = false }
+zeroclaw-tool-call-parser.workspace = true
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"

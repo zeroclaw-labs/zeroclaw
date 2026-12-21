@@ -57,6 +57,15 @@ pub(crate) fn model_switch_provider_allowed(provider_ref: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// The provider profiles the current tool loop may attempt, for a child run
+/// started from one of its tools to inherit. `None` outside a restricted loop.
+pub(crate) fn current_provider_allowlist() -> Option<Arc<HashSet<String>>> {
+    MODEL_SWITCH_PROVIDER_ALLOWLIST
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+}
+
 pub(crate) async fn scope_model_switch_provider_allowlist<F>(
     allowed: Option<Arc<HashSet<String>>>,
     future: F,
@@ -174,6 +183,23 @@ pub(crate) struct StreamInterruptedAfterOutput {
     pub(crate) message: String,
     pub(crate) usage: Option<zeroclaw_providers::traits::TokenUsage>,
     pub(crate) cause: zeroclaw_providers::ReliableProviderTerminalFailure,
+}
+
+/// Already guarded text that was never emitted, separate from both the
+/// diagnostic and the committed stream history.
+pub(crate) struct NativeIncompletePreview(pub(crate) String);
+
+impl std::fmt::Display for NativeIncompletePreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("incomplete native provider response")
+    }
+}
+
+impl std::fmt::Debug for NativeIncompletePreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeIncompletePreview")
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Display for StreamInterruptedAfterOutput {
@@ -339,6 +365,16 @@ fn terminal_completion_error_message_with_renderer(
     agent_name: Option<&str>,
     render: CliStringRenderer,
 ) -> Option<String> {
+    if let Some(incomplete) = zeroclaw_providers::anthropic_incomplete_from_error(err) {
+        use zeroclaw_api::model_provider::AnthropicIncompleteReason;
+        let key = match incomplete.reason {
+            AnthropicIncompleteReason::OutputLimit => "cli-agent-error-provider-output-limit",
+            AnthropicIncompleteReason::InvalidTerminal => {
+                "cli-agent-error-provider-invalid-terminal"
+            }
+        };
+        return Some(render(key, &[]));
+    }
     if context_window_exceeded_from_error(err).is_some() {
         return Some(render("turn-context-window-exceeded-error", &[]));
     }

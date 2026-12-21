@@ -394,6 +394,10 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   en: {
+    'xmpp.allowed_users': 'Allowed users',
+    'xmpp.create_policy': 'Create authorization policy for this channel',
+    'xmpp.allowed_users_help': 'Authorization uses peer groups for this channel. Add bare account JIDs to external_peers; ignore rules override grants. An empty list denies everyone. Bind the channel to an enabled agent separately.',
+    'xmpp.manage_peer_groups': 'Create or manage peer groups',
     'plugin_tls.title': "Plugin TLS credentials",
     'plugin_tls.operator': "Plugin TLS credentials are available to authenticated operators.",
     'plugin_tls.saved': "Credential saved.",
@@ -1799,6 +1803,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.conversation_ended': 'This conversation has ended. Its messages stay here; send a message to start a new conversation.',
     'agent.conversation_ends_with_page': 'This conversation ends when you leave or reload this page, or sign out.',
     'agent.turn_result_lost': 'The turn finished, but its result could not be displayed. You can continue this conversation.',
+    'agent.approval_action_unavailable': 'The approval action could not be accepted. If the approval remains visible, choose another action; otherwise, retry the turn if needed.',
     'agent.ready_status': 'Ready',
     'agent.conversation_started_over': 'This conversation started over. The agent no longer has the earlier messages.',
     'pairing.title': 'Device Pairing',
@@ -1890,6 +1895,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'dashboard.no_sessions_match': 'No sessions match the current search and filters',
     'dashboard.view_messages': 'View messages',
     'dashboard.delete_session': 'Delete session',
+    'dashboard.delete_unavailable': 'Delete this session through its owning interface',
     'dashboard.confirm_delete_session_prefix': 'Delete session',
     'dashboard.confirm_delete_suffix': '? This cannot be undone.',
     'dashboard.flip_transcript': 'Flip transcript order',
@@ -8145,6 +8151,10 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   pt: {
+    'xmpp.allowed_users': 'Usuários autorizados',
+    'xmpp.create_policy': 'Criar política de autorização para este canal',
+    'xmpp.allowed_users_help': 'A autorização usa os peer groups deste canal. Adicione JIDs de contas, sem recurso, em external_peers; regras ignore prevalecem. Uma lista vazia nega todos. Vincule o canal separadamente a um agente habilitado.',
+    'xmpp.manage_peer_groups': 'Criar ou gerenciar peer groups',
     'plugin_tls.title': "Credenciais TLS de plugins",
     'plugin_tls.operator': "As credenciais TLS de plugins estão disponíveis para operadores autenticados.",
     'plugin_tls.saved': "Credencial salva.",

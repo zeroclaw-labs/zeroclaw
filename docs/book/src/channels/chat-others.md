@@ -22,7 +22,21 @@ The direct adapter is **macOS-only**. It sends through AppleScript automation an
 
 ## WeChat personal iLink Bot (微信个人号 iLink)
 
-WeChat personal iLink Bot uses QR-code login against the iLink Bot API for personal WeChat conversations.
+WeChat personal iLink Bot uses QR-code login against the iLink Bot API for personal WeChat conversations. If you configure several WeChat aliases before the first CLI login and leave `state_dir` unset, each alias gets its own directory. You can scan the QR codes in any order.
+
+A single configured WeChat account can keep using an older login in `~/.zeroclaw/wechat/`. With multiple accounts, ZeroClaw uses the saved alias or a unique alias-specific grant to identify the owner. Scanning for one account leaves an unclaimed login untouched. If ownership is unclear, set `state_dir = "~/.zeroclaw/wechat"` on the original alias. Give each account a separate directory before clearing a shared login.
+
+Configure it under an alias and bind that alias to an agent:
+
+```toml
+[channels.wechat.default]
+enabled = true
+# `plain` is the default and strips Markdown syntax before sending.
+# Use `native` to send Markdown source unchanged.
+text_format = "native"
+```
+
+`text_format` accepts `plain` or `native` and defaults to `plain` for backward compatibility. The `native` mode is an explicit raw-pass-through option, not a Tencent-compatible Markdown policy: it sends the original Markdown source in the iLink text payload, so Markdown images, H5/H6 headings, and some CJK emphasis may be displayed literally by receiving clients that do not support them. Whether formatting is rendered is determined by the WeChat client/API.
 
 ## WeCom (企业微信 / WeChat Work)
 
@@ -88,6 +102,8 @@ Alibaba's enterprise messenger.
 ## Lark / Feishu
 
 Build with `channel-lark` for either Lark or Feishu. The root `channel-feishu` feature is an alias for `channel-lark`; runtime selection still happens through `use_feishu = true`.
+
+Quickstart asks for the app's `app_id` and `app_secret` before it stages the alias, and offers `use_feishu` so a Feishu (China) app is pointed at `open.feishu.cn` instead of the international `open.larksuite.com` endpoint.
 
 ## QQ
 

@@ -178,7 +178,7 @@ mod tests {
 
     fn live_bytes(conn: &Connection, category: &str) -> u64 {
         conn.query_row(
-            "SELECT COALESCE(SUM(LENGTH(content)), 0) \
+            "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) \
              FROM memories WHERE category = ?1 AND superseded_by IS NULL",
             params![category],
             |r| r.get(0),
@@ -225,8 +225,8 @@ mod tests {
                     ("new", "z", 0.5, false),
                 ],
             );
-            let writers = [Connection::open(&path)?, Connection::open(&path)?];
-            for writer in &writers {
+            let mut writers = [Connection::open(&path)?, Connection::open(&path)?];
+            for writer in &mut writers {
                 writer.busy_handler(Some(wait_for_write))?;
             }
 
@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn byte_cap_terminates_when_only_pinned_rows_remain() {
         let conn = Connection::open_in_memory().unwrap();
-        let body = "x".repeat(100);
+        let body = "🦀".repeat(25); // 100 UTF-8 bytes, 25 characters
         seed(
             &conn,
             &[

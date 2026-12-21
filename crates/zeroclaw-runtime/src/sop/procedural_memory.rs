@@ -32,7 +32,6 @@ pub struct ApplyOutcome {
 pub fn create_proposal(engine: &SopEngine, draft: ProposalDraft) -> Result<ProposalRecord> {
     let sop_name = require_nonempty("sop_name", &draft.sop_name)?;
     let procedure_markdown = require_nonempty("procedure_markdown", &draft.procedure_markdown)?;
-    let description = require_nonempty("description", &draft.description)?;
     let existing = engine.get_sop(sop_name);
     let kind = if existing.is_some() {
         ProposalKind::Update
@@ -41,7 +40,10 @@ pub fn create_proposal(engine: &SopEngine, draft: ProposalDraft) -> Result<Propo
     };
     let manifest_toml = match draft.manifest_toml {
         Some(toml) if !toml.trim().is_empty() => toml,
-        _ => default_manifest_toml(sop_name, description),
+        _ => default_manifest_toml(
+            sop_name,
+            require_nonempty("description", &draft.description)?,
+        ),
     };
     if let Some(reason) = scan_candidate(&manifest_toml, procedure_markdown) {
         bail!("proposal rejected: {reason}");
@@ -574,6 +576,34 @@ mod tests {
             agent: None,
             decision: None,
         }
+    }
+
+    #[test]
+    fn proposal_manifest_uses_its_own_description() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let engine = engine_with_workspace(tmp.path());
+        let manifest = default_manifest_toml("daily", "Daily check");
+        let mut draft = ProposalDraft {
+            sop_name: "daily".into(),
+            description: String::new(),
+            manifest_toml: Some(manifest.clone()),
+            procedure_markdown: "## Steps\n\n1. **Check** - Read.".into(),
+            source_run_id: None,
+            requested_by: None,
+        };
+        let proposal = create_proposal(&engine, draft.clone())?;
+        assert_eq!(proposal.manifest_toml, manifest);
+
+        draft.manifest_toml = Some("  ".into());
+        assert!(create_proposal(&engine, draft.clone()).is_err());
+        draft.description = "Daily check".into();
+        assert_eq!(
+            create_proposal(&engine, draft.clone())?.manifest_toml,
+            manifest
+        );
+        draft.manifest_toml = Some("[invalid".into());
+        assert!(create_proposal(&engine, draft).is_err());
+        Ok(())
     }
 
     #[test]

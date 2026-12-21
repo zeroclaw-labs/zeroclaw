@@ -289,7 +289,7 @@ pub struct PluginState {
     fuel_per_call: u64,
     call_timeout: Duration,
     /// The host-owned alias of the agent whose turn owns this store, if any.
-    /// Forwarded to the wake backend as the dispatch's caller identity.
+    /// Used by wake dispatch and, with a separate grant, by guest execute.
     caller_alias: Option<String>,
 }
 
@@ -374,6 +374,13 @@ impl PluginState {
     #[must_use]
     pub(crate) fn scope(&self) -> &PluginInstanceScope {
         &self.scope
+    }
+
+    /// The current store's host-supplied caller, never taken from guest args.
+    pub(crate) fn caller_alias(&self) -> Option<&str> {
+        self.caller_alias
+            .as_deref()
+            .filter(|alias| !alias.trim().is_empty())
     }
 
     /// The egress authority transport imports authorize through, or `None`
@@ -682,7 +689,7 @@ impl PluginState {
             return Err(AgentWakeError::InvalidRequest);
         }
         let scope = self.scope.clone();
-        let caller = self.caller_alias.as_deref();
+        let caller = self.caller_alias();
         self.services
             .wake()
             .wake(&scope, caller, &target_agent, &prompt)

@@ -74,6 +74,7 @@ impl<M: Memory> AuditedMemory<M> {
                  metadata TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON memory_audit(timestamp);
+             CREATE INDEX IF NOT EXISTS idx_audit_timestamp_instant ON memory_audit(julianday(timestamp));
              CREATE INDEX IF NOT EXISTS idx_audit_operation ON memory_audit(operation);",
         )?;
         check_sqlite_storage(&db_path)?;
@@ -150,8 +151,10 @@ impl<M: Memory> AuditedMemory<M> {
         let conn = self.audit_conn.lock();
         let cutoff =
             (Local::now() - chrono::Duration::days(i64::from(retention_days))).to_rfc3339();
+        // Timestamps carry the local offset at write time; compare instants,
+        // not RFC 3339 text, so offset changes do not reorder rows.
         let affected = conn.execute(
-            "DELETE FROM memory_audit WHERE timestamp < ?1",
+            "DELETE FROM memory_audit WHERE julianday(timestamp) < julianday(?1)",
             params![cutoff],
         )?;
         Ok(u64::try_from(affected).unwrap_or(0))
@@ -720,6 +723,67 @@ mod tests {
         let pruned = audited.prune_older_than(30).unwrap();
         assert_eq!(pruned, 1);
         assert_eq!(audited.audit_count().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn audited_memory_prune_compares_instants_across_utc_offsets() {
+        let tmp = TempDir::new().unwrap();
+        let audited = AuditedMemory::new(NoneMemory::new("none"), tmp.path()).unwrap();
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+        let minus_two = chrono::FixedOffset::west_opt(2 * 3600).unwrap();
+        let plus_two = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        // One hour inside the retention window, written at UTC-02:00: its
+        // local clock text sorts before the cutoff.
+        let recent = (cutoff + chrono::Duration::hours(1))
+            .with_timezone(&minus_two)
+            .to_rfc3339();
+        // One hour past the retention window, written at UTC+02:00: its
+        // local clock text sorts after the cutoff.
+        let expired = (cutoff - chrono::Duration::hours(1))
+            .with_timezone(&plus_two)
+            .to_rfc3339();
+        {
+            let conn = Connection::open(tmp.path().join("memory").join("audit.db")).unwrap();
+            for (op, ts) in [("recent", &recent), ("expired", &expired)] {
+                conn.execute(
+                    "INSERT INTO memory_audit (operation, timestamp) VALUES (?1, ?2)",
+                    params![op, ts],
+                )
+                .unwrap();
+            }
+        }
+
+        assert_eq!(audited.prune_older_than(30).unwrap(), 1);
+        let conn = Connection::open(tmp.path().join("memory").join("audit.db")).unwrap();
+        let left: Vec<String> = conn
+            .prepare("SELECT operation FROM memory_audit ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, vec!["recent".to_string()]);
+    }
+
+    #[test]
+    fn audit_prune_by_instant_uses_an_index() {
+        let tmp = TempDir::new().unwrap();
+        let _audited = AuditedMemory::new(NoneMemory::new("none"), tmp.path()).unwrap();
+        let conn = Connection::open(tmp.path().join("memory").join("audit.db")).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN DELETE FROM memory_audit WHERE julianday(timestamp) < julianday(?1)",
+            )
+            .unwrap()
+            .query_map(params!["2026-01-01T00:00:00+00:00"], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_audit_timestamp_instant")),
+            "audit pruning should not scan the whole table: {plan:?}"
+        );
     }
 
     #[cfg(unix)]

@@ -469,7 +469,9 @@ pub(crate) fn row_breaks_for_line(line: &Line<'static>, width: u16) -> Vec<TextR
             let Some(previous) = index.checked_sub(1).and_then(|i| visual_lines.get(i)) else {
                 return TextRowBreak::Hard;
             };
-            let gap = &text[previous.end..current.start];
+            let Some(gap) = text.get(previous.end..current.start) else {
+                return TextRowBreak::Hard;
+            };
             if !gap.is_empty() && !gap.chars().all(|ch| ch == '\u{200b}') {
                 TextRowBreak::SoftSpace
             } else {

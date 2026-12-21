@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, RwLock, oneshot};
 use tokio::time::{Duration, timeout};
 use tokio_stream::StreamExt;
 
+#[cfg(not(target_os = "windows"))]
+use crate::coding_cli::SAFE_ENV_VARS as STDIO_ENV_VARS;
 use crate::mcp_protocol::{JsonRpcRequest, JsonRpcResponse};
 use zeroclaw_config::schema::{McpServerConfig, McpTransport};
 
@@ -164,7 +166,8 @@ fn load_tls_ca_pem(config: &McpServerConfig, path: &str) -> Result<Vec<u8>> {
     Ok(pem)
 }
 
-/// Build the shared HTTP client for remote MCP transports.
+/// Build a remote MCP client. Only SSE GET requests can follow redirects, and
+/// only within the configured server origin.
 ///
 /// The optional server-specific CA is additive: system/default roots remain
 /// enabled, and normal chain and hostname verification stay in force.
@@ -173,28 +176,24 @@ fn build_remote_http_client(
     mut builder: reqwest::ClientBuilder,
     sse_origin: Option<reqwest::Url>,
 ) -> Result<reqwest::Client> {
-    // SSE endpoint discovery and redirects must not widen the destination to
-    // which the operator entrusted this server's headers and request bodies.
-    if sse_origin.is_some() || config.tls_ca_cert_path.is_some() {
+    if let Some(origin) = sse_origin {
         let server_name = config.name.clone();
         builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
                 attempt.error(std::io::Error::other(format!(
                     "MCP server `{server_name}`: too many redirects"
                 )))
-            } else if let Some(origin) = &sse_origin {
-                match require_sse_origin(origin, attempt.url()) {
+            } else {
+                match require_sse_origin(&origin, attempt.url()) {
                     Ok(()) => attempt.follow(),
                     Err(error) => attempt.error(std::io::Error::other(error.to_string())),
                 }
-            } else if attempt.url().scheme() == "https" {
-                attempt.follow()
-            } else {
-                attempt.error(std::io::Error::other(format!(
-                    "MCP server `{server_name}`: tls_ca_cert_path forbids redirecting to plaintext"
-                )))
             }
         }));
+    } else {
+        // A redirect response can arrive after the server executed the POST.
+        // Never resend the request body to the redirect target.
+        builder = builder.redirect(reqwest::redirect::Policy::none());
     }
 
     if let Some(path) = config.tls_ca_cert_path.as_deref() {
@@ -326,6 +325,12 @@ impl McpRequestLifecycle {
     pub(crate) fn mark_outcome_unknown(&self, epoch: u64) {
         self.epoch.store(epoch, Ordering::Release);
         self.phase.store(REQUEST_OUTCOME_UNKNOWN, Ordering::Release);
+    }
+
+    /// A connect-stage error proves the server did not receive the request.
+    /// Restore the pre-write classification so the client can safely retry.
+    fn mark_connect_failed(&self) {
+        self.phase.store(REQUEST_PRE_WRITE, Ordering::Release);
     }
 
     fn mark_completed(&self) {
@@ -483,6 +488,32 @@ pub(crate) trait SharedMcpTransportConn: Send + Sync {
 }
 
 // ── Stdio Transport ──────────────────────────────────────────────────────
+
+// Mirror the runtime shell tool's SAFE_SHELL_ENV_VARS on Windows. Coding CLIs
+// have a different allowlist for discovery of their own configuration.
+#[cfg(target_os = "windows")]
+const STDIO_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    // Per-user config/cred/cache roots used by gh, npm, and most Win32 tools.
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PSModulePath",
+    "PSModuleAnalysisCachePath",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "LANG",
+    "USERNAME",
+];
 
 type PendingMap = Arc<ParkingMutex<HashMap<(u64, u64), oneshot::Sender<JsonRpcResponse>>>>;
 
@@ -642,6 +673,12 @@ impl StdioTransport {
         child_exited: Arc<AtomicBool>,
     ) -> Result<StdioConn> {
         let mut cmd = Command::new(&config.command);
+        cmd.env_clear();
+        for &key in STDIO_ENV_VARS {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
         cmd.args(&config.args).envs(&config.env);
         if let Some(dir) = config
             .working_dir
@@ -1294,10 +1331,17 @@ impl SharedMcpTransportConn for HttpTransport {
         let epoch_guard = lifecycle.begin_write().await;
         req = self.apply_session_header(req);
         lifecycle.mark_outcome_unknown(epoch_guard.epoch());
-        let resp = req
-            .send()
-            .await
-            .context("HTTP request to MCP server failed")?;
+        let resp = req.send().await.map_err(|error| {
+            let connect_failed = error.is_connect();
+            let error = anyhow::Error::new(error);
+            let error = if connect_failed {
+                lifecycle.mark_connect_failed();
+                error.context(McpTransportError::TransportClosed)
+            } else {
+                error
+            };
+            error.context("HTTP request to MCP server failed")
+        })?;
         drop(epoch_guard);
 
         if !resp.status().is_success() {
@@ -1399,7 +1443,8 @@ pub struct SseTransport {
     tool_timeout_secs: Option<u64>,
     /// Per-server response-body byte cap, enforced at read time before parsing.
     max_response_bytes: u64,
-    client: reqwest::Client,
+    sse_get_client: reqwest::Client,
+    post_client: reqwest::Client,
     headers: std::collections::HashMap<String, String>,
     require_https: bool,
     conn: Mutex<SseConnState>,
@@ -1440,14 +1485,17 @@ impl SseTransport {
         }
         let origin = reqwest::Url::parse(&sse_url).context("invalid configured MCP SSE URL")?;
         require_sse_origin(&origin, &origin)?;
-        let client = build_remote_http_client(config, reqwest::Client::builder(), Some(origin))?;
+        let sse_get_client =
+            build_remote_http_client(config, reqwest::Client::builder(), Some(origin))?;
+        let post_client = build_remote_http_client(config, reqwest::Client::builder(), None)?;
 
         Ok(Self {
             sse_url,
             server_name: config.name.clone(),
             tool_timeout_secs: config.tool_timeout_secs,
             max_response_bytes: resolve_max_response_bytes(config),
-            client,
+            sse_get_client,
+            post_client,
             headers: config.headers.clone(),
             require_https,
             conn: Mutex::new(SseConnState {
@@ -1479,7 +1527,7 @@ impl SseTransport {
             .any(|k| k.eq_ignore_ascii_case("Accept"));
 
         let mut req = self
-            .client
+            .sse_get_client
             .get(&self.sse_url)
             .header("Cache-Control", "no-cache");
         for (key, value) in &self.headers {
@@ -2123,7 +2171,7 @@ impl SharedMcpTransportConn for SseTransport {
             .keys()
             .any(|k| k.eq_ignore_ascii_case("Content-Type"));
         let mut req = apply_request_timeout(
-            self.client.post(&message_url).body(body),
+            self.post_client.post(&message_url).body(body),
             http_request_timeout_secs(request, self.tool_timeout_secs),
         );
         if !has_content_type {
@@ -2137,11 +2185,17 @@ impl SharedMcpTransportConn for SseTransport {
         }
 
         lifecycle.mark_outcome_unknown(epoch_guard.epoch());
-        let resp = req
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .context("SSE POST to MCP server failed")?;
+        let resp = req.send().await.map_err(|error| {
+            let connect_failed = error.is_connect();
+            let error = anyhow::Error::new(error.without_url());
+            let error = if connect_failed {
+                lifecycle.mark_connect_failed();
+                error.context(McpTransportError::TransportClosed)
+            } else {
+                error
+            };
+            error.context("SSE POST to MCP server failed")
+        })?;
         let status = resp.status();
         let mut got_direct = None;
 
@@ -2200,6 +2254,9 @@ impl SharedMcpTransportConn for SseTransport {
         }
 
         if !status.is_success() {
+            if status.is_redirection() {
+                lifecycle.mark_completed();
+            }
             if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
                 return Err(McpTransportError::StaleSession {
                     status: status.as_u16(),
@@ -2614,6 +2671,60 @@ mod tests {
         SharedMcpTransportConn::close(transport.as_ref())
             .await
             .expect("close transport");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_inherits_only_baseline_and_configured_env() -> Result<()> {
+        const DAEMON_KEY: &str = "ZEROCLAW_TEST_MCP_STDIO_API_KEY";
+        const TEST_PATH: &str = "/mcp-test/bin";
+
+        // Give the spawner a known environment without mutating the parallel test runner.
+        if std::env::var(DAEMON_KEY).as_deref() != Ok("test-only") {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "mcp_transport::tests::stdio_inherits_only_baseline_and_configured_env",
+                ])
+                .env_clear()
+                .env(DAEMON_KEY, "test-only")
+                .env("PATH", TEST_PATH)
+                .env("HOME", "/daemon-home")
+                .output()
+                .await?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let report = tempfile::NamedTempFile::new()?;
+        let mut transport = create_transport(&McpServerConfig {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"printf '%s\n' "${ZEROCLAW_TEST_MCP_STDIO_API_KEY+present}" \
+                    "$PATH" "$MCP_TEST_OPTION" "$HOME" > "$1""#
+                    .into(),
+                "sh".into(),
+                report.path().to_string_lossy().into_owned(),
+            ],
+            env: HashMap::from([
+                ("MCP_TEST_OPTION".into(), "from-config".into()),
+                ("HOME".into(), "/server-home".into()),
+            ]),
+            ..Default::default()
+        })?;
+        transport.close().await?;
+        let observed = std::fs::read_to_string(report.path())?;
+        assert_eq!(
+            observed.lines().collect::<Vec<_>>(),
+            ["", TEST_PATH, "from-config", "/server-home"]
+        );
+        Ok(())
     }
 
     /// `close()` must deliver stdin EOF and let a well-behaved server exit on
@@ -3056,6 +3167,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_post_redirect_is_not_followed_or_replayed() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("Location", "http://127.0.0.1:1/replay"),
+            )
+            .mount(&server)
+            .await;
+
+        let config = McpServerConfig {
+            name: "no-replay".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).unwrap();
+        let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        let error = SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle)
+            .await
+            .expect_err("redirected tool POST must not be automatically resent");
+
+        assert!(error.to_string().contains("HTTP 307"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(lifecycle.outcome_unknown_epoch().is_none());
+        assert!(lifecycle.pre_write_epoch().is_none());
+    }
+
+    #[tokio::test]
     async fn private_ca_http_fails_unset_and_succeeds_with_matching_ca() {
         let request = JsonRpcRequest::new(1, "initialize", serde_json::json!({}));
 
@@ -3172,9 +3315,8 @@ mod tests {
             .await
             .expect_err("HTTPS-to-HTTP redirect must be rejected");
         assert!(
-            error
-                .to_string()
-                .contains("HTTP request to MCP server failed")
+            error.to_string().contains("HTTP 302"),
+            "the original redirect must be rejected without resending: {error}"
         );
         server.task.await.unwrap();
         assert!(
@@ -3658,12 +3800,13 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
+                let lifecycle = McpRequestLifecycle::uncoordinated(0);
                 let error = timeout(
                     Duration::from_secs(5),
                     SharedMcpTransportConn::send_and_recv(
                         &transport,
                         &JsonRpcRequest::new(1, "initialize", serde_json::json!({})),
-                        &McpRequestLifecycle::uncoordinated(0),
+                        &lifecycle,
                     ),
                 )
                 .await
@@ -3675,7 +3818,13 @@ mod tests {
                     "foreign redirect received {} requests",
                     received.len()
                 );
-                assert!(format!("{error:#}").contains("configured server origin"));
+                if redirect_method == "GET" {
+                    assert!(format!("{error:#}").contains("configured server origin"));
+                } else {
+                    assert!(error.to_string().contains(&format!("HTTP {status}")));
+                    assert!(lifecycle.outcome_unknown_epoch().is_none());
+                    assert!(lifecycle.pre_write_epoch().is_none());
+                }
                 assert!(!format!("{error:#}").contains("synthetic"));
                 transport.close().await.unwrap();
             }
@@ -3683,29 +3832,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sse_redirect_same_origin_preserves_requests() {
+    async fn sse_get_redirect_same_origin_preserves_headers() {
         use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        for (verb, from, to) in [("GET", "/sse", "/events"), ("POST", "/messages", "/rpc")] {
-            Mock::given(method(verb))
-                .and(path(from))
-                .respond_with(ResponseTemplate::new(307).insert_header("Location", to))
-                .expect(1)
-                .mount(&server)
-                .await;
-        }
+        Mock::given(method("GET"))
+            .and(path("/sse"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", "/events"))
+            .expect(1)
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/events"))
+            .and(header("X-Api-Key", "synthetic-test-key"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_raw("event: endpoint\ndata: /messages\n\n", "text/event-stream"),
             )
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/rpc"))
+            .and(path("/messages"))
             .and(header("X-Api-Key", "synthetic-test-key"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(
@@ -3736,6 +3885,53 @@ mod tests {
         .unwrap();
         assert_eq!(response.result, Some(serde_json::json!({"ok":true})));
         transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_post_redirect_same_origin_is_not_followed_or_replayed() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [307, 308] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/sse"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw("event: endpoint\ndata: /messages\n\n", "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/messages"))
+                .respond_with(ResponseTemplate::new(status).insert_header("Location", "/rpc"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let transport = SseTransport::new(&McpServerConfig {
+                name: "no-replay".into(),
+                transport: McpTransport::Sse,
+                url: Some(format!("{}/sse", server.uri())),
+                ..Default::default()
+            })
+            .unwrap();
+            let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+            let lifecycle = McpRequestLifecycle::uncoordinated(0);
+            let error = timeout(
+                Duration::from_secs(5),
+                SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle),
+            )
+            .await
+            .unwrap()
+            .expect_err("redirected SSE POST must not be resent");
+            assert!(error.to_string().contains(&format!("HTTP {status}")));
+            assert!(lifecycle.outcome_unknown_epoch().is_none());
+            assert!(lifecycle.pre_write_epoch().is_none());
+            let received = server.received_requests().await.unwrap();
+            assert_eq!(received.iter().filter(|r| r.method == "POST").count(), 1);
+            assert!(received.iter().all(|r| r.url.path() != "/rpc"));
+            transport.close().await.unwrap();
+        }
     }
 
     #[test]
@@ -4637,6 +4833,109 @@ data: /messages\n\n",
                 .and_then(serde_json::Value::as_str),
             Some("next-event")
         );
+        server.await.unwrap();
+        transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_failure_is_pre_write_and_retains_its_cause() {
+        // A bound, non-listening socket reserves a unique port and refuses connects.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let config = McpServerConfig {
+            name: "refused".into(),
+            transport: McpTransport::Http,
+            url: Some(format!("http://{}/mcp", socket.local_addr().unwrap())),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).unwrap();
+        let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(3);
+
+        let error = SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle)
+            .await
+            .expect_err("a refused connection must fail");
+
+        assert!(
+            matches!(
+                error.downcast_ref::<McpTransportError>(),
+                Some(McpTransportError::TransportClosed)
+            ),
+            "{error:#}"
+        );
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect)),
+            "{error:#}"
+        );
+        assert_eq!(lifecycle.pre_write_epoch(), Some(3));
+        assert!(lifecycle.outcome_unknown_epoch().is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_post_connect_failure_is_pre_write_and_retains_its_cause() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let (mut sse_socket, _) = listener.accept().await.unwrap();
+            // Close the listener so the POST's new connection is refused.
+            drop(listener);
+            let mut request = [0_u8; 4096];
+            let bytes_read = sse_socket.read(&mut request).await.unwrap();
+            assert!(request[..bytes_read].starts_with(b"GET /sse "));
+            sse_socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+Content-Type: text/event-stream\r\n\
+Connection: keep-alive\r\n\r\n\
+event: endpoint\n\
+data: /messages\n\n",
+                )
+                .await
+                .unwrap();
+            sse_socket.flush().await.unwrap();
+            let _ = released.await;
+        });
+
+        let transport = SseTransport::new(&McpServerConfig {
+            name: "refused-post".into(),
+            transport: McpTransport::Sse,
+            url: Some(format!("http://{addr}/sse")),
+            ..Default::default()
+        })
+        .unwrap();
+        let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(3);
+        let error = timeout(
+            Duration::from_secs(5),
+            SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle),
+        )
+        .await
+        .unwrap()
+        .expect_err("a refused POST connection must fail");
+
+        assert!(
+            matches!(
+                error.downcast_ref::<McpTransportError>(),
+                Some(McpTransportError::TransportClosed)
+            ),
+            "{error:#}"
+        );
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|cause| cause.is_connect() && cause.url().is_none())),
+            "{error:#}"
+        );
+        assert!(!format!("{error:#}").contains("/messages"), "{error:#}");
+        assert_eq!(lifecycle.pre_write_epoch(), Some(3));
+        assert!(lifecycle.outcome_unknown_epoch().is_none());
+        let _ = release.send(());
         server.await.unwrap();
         transport.close().await.unwrap();
     }

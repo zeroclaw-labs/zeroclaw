@@ -208,9 +208,13 @@ test('captured thinking takes precedence over pending thinking', () => {
   );
 });
 
-test('only CAPABILITY_MISSING and INVALID_JSON leave the running turn going', () => {
+test('request-refusing codes leave the running turn going', () => {
   assert.equal(errorEndsTurn('CAPABILITY_MISSING'), false);
   assert.equal(errorEndsTurn('INVALID_JSON'), false);
+  assert.equal(errorEndsTurn('APPROVAL_ACTION_UNAVAILABLE'), false);
+  // A steering message refused mid-turn never ends the turn that refused it.
+  assert.equal(errorEndsTurn('STEERING_QUEUE_FULL'), false);
+  assert.equal(errorEndsTurn('STEERING_CLOSED'), false);
   for (const code of [
     'AGENT_ERROR', 'CORE_UNAVAILABLE', 'TURN_RESULT_LOST', 'NOT_PERMITTED',
     'SESSION_NOT_FOUND', 'CORE_REFUSED', 'PROVIDER_ERROR', undefined,
@@ -219,3 +223,19 @@ test('only CAPABILITY_MISSING and INVALID_JSON leave the running turn going', ()
   }
 });
 
+test('a refused steering message mid-turn keeps the streamed reasoning', () => {
+  // The handler folds an `error` boundary only when the code ends the turn.
+  // A refused mid-turn steering message must therefore leave the turn state
+  // intact so the reasoning still commits on the done frame.
+  let state = initialTurnStreamState();
+  state = reduceTurnFrame(state, { type: 'thinking', content: 'The pipeline is still running' }).state;
+  state = errorEndsTurn('STEERING_QUEUE_FULL')
+    ? reduceTurnFrame(state, { type: 'error' }).state
+    : state;
+  const { completion } = reduceTurnFrame(state, { type: 'done', full_response: '' });
+  assert.deepEqual(completion, {
+    kind: 'commit',
+    content: '',
+    thinking: 'The pipeline is still running',
+  });
+});

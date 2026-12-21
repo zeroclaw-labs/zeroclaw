@@ -532,6 +532,39 @@ impl CertLedger {
         Self::open_existing_for_refresh_inner(data_dir, true)
     }
 
+    /// Open or create the ledger for daemon refresh reconciliation and fencing
+    /// without running issuance/CRL reconciliation or overwriting any
+    /// materialized revocation file.
+    ///
+    /// Legacy ledgers (`version < SCHEMA_VERSION`) undergo schema-only
+    /// migration that preserves certificates and discards unproven legacy
+    /// refresh grants; newer schemas (`version > SCHEMA_VERSION`) fail closed.
+    pub fn open_or_create_for_refresh(data_dir: &Path) -> Result<Self> {
+        let tls_dir = data_dir.join("tls");
+        std::fs::create_dir_all(&tls_dir)
+            .with_context(|| format!("create tls dir {}", tls_dir.display()))?;
+        let db_path = tls_dir.join("ledger.db");
+        let mut conn = Connection::open(&db_path)
+            .with_context(|| format!("open cert ledger DB: {}", db_path.display()))?;
+        Self::configure_connection(&conn)?;
+        Self::migrate_schema(&mut conn)?;
+        // Resolve aliases before deriving the lock path: every opener for the
+        // same DB must share the same refresh-owner lock.
+        let canonical_db = db_path
+            .canonicalize()
+            .with_context(|| format!("resolve cert ledger DB: {}", db_path.display()))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            audit: None,
+            revoked_path: Some(revoked_list_path(data_dir)),
+            refresh_ownership: RefreshOwnership::File(
+                canonical_db.with_extension("db.refresh.lock"),
+            ),
+            #[cfg(test)]
+            hooks: LedgerTestHooks::default(),
+        })
+    }
+
     fn open_existing_for_refresh_inner(
         data_dir: &Path,
         migrate_legacy: bool,
@@ -3375,6 +3408,33 @@ mod tests {
 
         assert!(CertLedger::open_existing_for_refresh(dir.path()).is_err());
         assert!(CertLedger::open_existing_for_refresh_reconciliation(dir.path()).is_err());
+        assert!(CertLedger::open_or_create_for_refresh(dir.path()).is_err());
+    }
+
+    #[test]
+    fn open_or_create_for_refresh_bootstraps_fresh_ledger_without_touching_crl() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = CertLedger::open_or_create_for_refresh(dir.path()).unwrap();
+        assert!(dir.path().join("tls").join("ledger.db").exists());
+        assert!(
+            !revoked_list_path(dir.path()).exists(),
+            "refresh bootstrap must not materialize or overwrite a revocation file"
+        );
+        let binding = RefreshProviderBinding {
+            alias: "corp".into(),
+            issuer: "https://idp.example".into(),
+            client_id: "zeroclaw".into(),
+        };
+        ledger
+            .reconcile_refresh_provider_bindings(std::slice::from_ref(&binding))
+            .unwrap();
+        assert!(
+            ledger
+                .lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_some(),
+            "bootstrapped ledger must immediately serve refresh provider incarnations"
+        );
     }
 
     #[test]

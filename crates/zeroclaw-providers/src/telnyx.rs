@@ -609,6 +609,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &[ChatMessage::user("hello")],
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 model,

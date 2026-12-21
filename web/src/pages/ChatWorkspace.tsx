@@ -382,13 +382,14 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
       {/* Content area. Every open chat is mounted here at all times; only CSS
           visibility changes between tab/layout switches, so background sockets
           stay alive. In split layout the two visible panes share the width. */}
-      <div className={effectiveLayout === 'split' ? 'flex flex-col md:flex-row flex-1 min-h-0' : 'flex-1 min-h-0'}>
+      <div className={effectiveLayout === 'split' ? 'flex flex-col md:flex-row flex-1 min-h-0 min-w-0' : 'flex-1 min-h-0 min-w-0'}>
         {paneTabs.map((tab) => {
           const visible = visibleKeys.has(tab.key);
           // In split, each visible pane takes an equal share of the row.
+          // Allow short panes to scroll when the controls alone exceed their height.
           const paneClass = visible
             ? effectiveLayout === 'split'
-              ? `flex flex-col flex-1 min-w-0 min-h-0${tab.key === splitKeys[1] ? ' border-t md:border-t-0 md:border-l border-pc-border' : ''}`
+              ? `flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto${tab.key === splitKeys[1] ? ' border-t md:border-t-0 md:border-l border-pc-border' : ''}`
               : 'flex flex-col h-full'
             : 'hidden';
           return (

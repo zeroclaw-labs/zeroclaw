@@ -3,6 +3,9 @@ use crate::openai_codex::{
     ResponsesStreamApiError, ResponsesStreamState, ResponsesToolSpec, append_utf8_stream_chunk,
     build_responses_input, convert_tools, first_nonempty, parse_responses_usage, process_sse_chunk,
 };
+use crate::openai_reasoning::{
+    NativeEffort, ReasoningApi, ReasoningCall, ReasoningContext, profile_temperature,
+};
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
@@ -32,7 +35,11 @@ pub struct OpenAiModelProvider {
     single_tool_rounds_supported: bool,
     credential: Option<String>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     timeout_secs: u64,
+    reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
 }
 
 #[derive(Debug, Serialize)]
@@ -42,7 +49,15 @@ struct ChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,6 +107,12 @@ struct NativeChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<NativeToolSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<String>,
@@ -99,6 +120,8 @@ struct NativeChatRequest {
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -244,10 +267,22 @@ pub struct OpenAiBuilder {
     canonical_base_url: Option<&'static str>,
     single_tool_rounds_supported: bool,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     timeout_secs: Option<u64>,
+    reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
 }
 
 impl OpenAiBuilder {
+    pub(crate) fn reasoning_surface(
+        mut self,
+        surface: super::openai_reasoning::ReasoningSurface,
+    ) -> Self {
+        self.reasoning_surface = Some(surface);
+        self
+    }
+
     pub(crate) fn single_tool_rounds_supported(mut self, supported: bool) -> Self {
         self.single_tool_rounds_supported = supported;
         self
@@ -280,6 +315,24 @@ impl OpenAiBuilder {
         self
     }
 
+    /// Set the nucleus sampling `top_p` threshold for API requests.
+    pub fn top_p(mut self, top_p: Option<f64>) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    /// Set the top-K sampling `top_k` token limit for API requests.
+    pub fn top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    /// Set the minimum probability `min_p` threshold for API requests.
+    pub fn min_p(mut self, min_p: Option<f64>) -> Self {
+        self.min_p = min_p;
+        self
+    }
+
     /// Override the HTTP request timeout for LLM API calls. Values of 0
     /// are ignored (the default 120 s is kept) so a stray `Some(0)` from
     /// config cannot silently disable the safety timeout.
@@ -296,14 +349,37 @@ impl OpenAiBuilder {
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             canonical_base_url: self.canonical_base_url.unwrap_or(BASE_URL),
             single_tool_rounds_supported: self.single_tool_rounds_supported,
+            reasoning_surface: self.reasoning_surface,
             credential: self.credential,
             max_tokens: self.max_tokens,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             timeout_secs: self.timeout_secs.unwrap_or(120),
         }
     }
 }
 
 impl OpenAiModelProvider {
+    fn profile_effort(
+        &self,
+        model: &str,
+        level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
+        has_tools: bool,
+        call: ReasoningCall,
+    ) -> Option<NativeEffort> {
+        ReasoningContext {
+            surface: self.reasoning_surface,
+            api: ReasoningApi::ChatCompletions,
+            alias: &self.alias,
+            model,
+            has_tools,
+            custom_endpoint: self.base_url != BASE_URL,
+            call,
+        }
+        .resolve_level(level, None, None)
+    }
+
     /// Entry point. Only `alias` is required; every other field is set
     /// via a labelled chain method on the returned [`OpenAiBuilder`].
     pub fn builder(alias: &str) -> OpenAiBuilder {
@@ -313,7 +389,11 @@ impl OpenAiModelProvider {
             base_url: None,
             canonical_base_url: None,
             single_tool_rounds_supported: false,
+            reasoning_surface: None,
             max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             timeout_secs: None,
         }
     }
@@ -503,8 +583,16 @@ impl ModelProvider for OpenAiModelProvider {
             anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
         })?;
 
-        let adjusted_temperature =
-            temperature.map(|t| Self::adjust_temperature_for_model(model, t));
+        let effort = self.profile_effort(
+            model,
+            zeroclaw_api::current_one_shot_native_thinking_level(),
+            false,
+            ReasoningCall::OneShot,
+        );
+        let adjusted_temperature = profile_temperature(
+            temperature.map(|t| Self::adjust_temperature_for_model(model, t)),
+            effort,
+        );
 
         let mut messages = Vec::new();
 
@@ -524,7 +612,11 @@ impl ModelProvider for OpenAiModelProvider {
             model: model.to_string(),
             messages,
             temperature: adjusted_temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             max_tokens: self.max_tokens,
+            reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
         };
 
         let response = self
@@ -591,15 +683,25 @@ impl ModelProvider for OpenAiModelProvider {
             anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
         })?;
 
-        let adjusted_temperature =
-            temperature.map(|t| Self::adjust_temperature_for_model(model, t));
-
         let tools = Self::convert_tools(request.tools);
         let tools_count = tools.as_ref().map_or(0, Vec::len);
+        let effort = self.profile_effort(
+            model,
+            request.thinking_level,
+            tools_count > 0,
+            ReasoningCall::Turn,
+        );
+        let adjusted_temperature = profile_temperature(
+            temperature.map(|t| Self::adjust_temperature_for_model(model, t)),
+            effort,
+        );
         let native_request = NativeChatRequest {
             model: model.to_string(),
             messages: Self::convert_messages(request.messages),
             temperature: adjusted_temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             tool_choice: tools
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
@@ -609,6 +711,7 @@ impl ModelProvider for OpenAiModelProvider {
             .then_some(false),
             tools,
             max_tokens: self.max_tokens,
+            reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
         };
         if ::zeroclaw_log::debug_enabled() {
             ::zeroclaw_log::record!(
@@ -706,6 +809,9 @@ impl ModelProvider for OpenAiModelProvider {
             model: model.to_string(),
             messages: Self::convert_messages(messages),
             temperature: adjusted_temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             // See above: omit tool_choice when the tool list is empty.
             tool_choice: native_tools
                 .as_ref()
@@ -713,6 +819,7 @@ impl ModelProvider for OpenAiModelProvider {
             tools: native_tools,
             parallel_tool_calls: None,
             max_tokens: self.max_tokens,
+            reasoning_effort: None,
         };
 
         let response = self
@@ -801,6 +908,12 @@ struct ResponsesApiRequest {
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1033,7 +1146,11 @@ pub struct OpenAiResponsesModelProvider {
     single_tool_rounds_supported: bool,
     credential: Option<String>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     reasoning_effort: Option<String>,
+    reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
     /// HTTP request timeout in seconds for non-streaming LLM API calls.
     /// Streaming SSE calls use `streaming_client`, which sets no overall
     /// timeout (long-running responses aren't killed mid-stream) and derives
@@ -1061,12 +1178,24 @@ pub struct OpenAiResponsesBuilder {
     single_tool_rounds_supported: bool,
     credential: Option<String>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     reasoning_effort: Option<String>,
+    reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
     timeout_secs: Option<u64>,
     extra_headers: std::collections::HashMap<String, String>,
 }
 
 impl OpenAiResponsesBuilder {
+    pub(crate) fn reasoning_surface(
+        mut self,
+        surface: Option<super::openai_reasoning::ReasoningSurface>,
+    ) -> Self {
+        self.reasoning_surface = surface;
+        self
+    }
+
     pub(crate) fn single_tool_rounds_supported(mut self, supported: bool) -> Self {
         self.single_tool_rounds_supported = supported;
         self
@@ -1091,6 +1220,21 @@ impl OpenAiResponsesBuilder {
 
     pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
         self.max_tokens = max_tokens;
+        self
+    }
+
+    pub fn top_p(mut self, top_p: Option<f64>) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    pub fn top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    pub fn min_p(mut self, min_p: Option<f64>) -> Self {
+        self.min_p = min_p;
         self
     }
 
@@ -1139,7 +1283,11 @@ impl OpenAiResponsesBuilder {
             single_tool_rounds_supported: self.single_tool_rounds_supported,
             credential: self.credential,
             max_tokens: self.max_tokens,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             reasoning_effort: self.reasoning_effort,
+            reasoning_surface: self.reasoning_surface,
             timeout_secs: self.timeout_secs.unwrap_or(120),
             extra_headers: self.extra_headers,
         }
@@ -1147,6 +1295,48 @@ impl OpenAiResponsesBuilder {
 }
 
 impl OpenAiResponsesModelProvider {
+    fn profile_effort(
+        &self,
+        model: &str,
+        level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
+        has_tools: bool,
+        call: ReasoningCall,
+    ) -> Option<NativeEffort> {
+        ReasoningContext {
+            surface: self.reasoning_surface,
+            api: ReasoningApi::Responses,
+            alias: &self.alias,
+            model,
+            has_tools,
+            custom_endpoint: self.responses_url.trim_end_matches('/') != RESPONSES_URL,
+            call,
+        }
+        .resolve_level(
+            level,
+            self.reasoning_effort.as_deref(),
+            self.reasoning_effort.as_deref(),
+        )
+    }
+
+    fn apply_profile_effort(
+        &self,
+        request: &mut ResponsesApiRequest,
+        level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
+        call: ReasoningCall,
+    ) {
+        if let Some(effort) = self.profile_effort(
+            &request.model,
+            level,
+            has_responses_tools(request.tools.as_deref()),
+            call,
+        ) {
+            request.reasoning = Some(ResponsesApiReasoning {
+                effort: effort.as_str().to_owned(),
+            });
+            request.temperature = profile_temperature(request.temperature, Some(effort));
+        }
+    }
+
     /// Entry point. Only `alias` is required; every other field is set
     /// via a labelled chain method on the returned [`OpenAiResponsesBuilder`].
     pub fn builder(alias: &str) -> OpenAiResponsesBuilder {
@@ -1156,7 +1346,11 @@ impl OpenAiResponsesModelProvider {
             single_tool_rounds_supported: false,
             credential: None,
             max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             reasoning_effort: None,
+            reasoning_surface: None,
             timeout_secs: None,
             extra_headers: std::collections::HashMap::new(),
         }
@@ -1187,6 +1381,9 @@ impl OpenAiResponsesModelProvider {
             tool_choice: has_tools.then(|| "auto".to_string()),
             parallel_tool_calls: has_tools.then_some(true),
             temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             max_output_tokens: self.max_tokens,
             reasoning,
         }
@@ -1407,7 +1604,12 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         messages.push(ChatMessage::user(message));
         let (instructions, input) = build_responses_input(&messages, model);
         let instructions = instructions.filter(|text| !text.is_empty());
-        let req = self.build_request(instructions, input, None, model, temperature, false);
+        let mut req = self.build_request(instructions, input, None, model, temperature, false);
+        self.apply_profile_effort(
+            &mut req,
+            zeroclaw_api::current_one_shot_native_thinking_level(),
+            ReasoningCall::OneShot,
+        );
         let response = self
             .apply_opencode_session_header(
                 self.http_client()
@@ -1455,6 +1657,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let tools = convert_tools(request.tools);
         let tools_count = tools.as_ref().map_or(0, Vec::len);
         let mut req = self.build_request(instructions, input, tools, model, temperature, false);
+        self.apply_profile_effort(&mut req, request.thinking_level, ReasoningCall::Turn);
         if tools_count > 0
             && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
             && self.supports_single_tool_rounds(model)
@@ -1545,8 +1748,20 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         // not task-locals, so the conversation scope is unreadable inside.
         let opencode_session = self.opencode_session_value();
         let count_tokens = options.count_tokens;
-        let reasoning_effort = self.reasoning_effort.clone();
+        let effort = self.profile_effort(
+            &model,
+            request.thinking_level,
+            request.tools.is_some_and(|tools| !tools.is_empty()),
+            ReasoningCall::Turn,
+        );
+        let reasoning_effort = effort
+            .map(|effort| effort.as_str().to_owned())
+            .or_else(|| self.reasoning_effort.clone());
+        let temperature = profile_temperature(temperature, effort);
         let max_tokens = self.max_tokens;
+        let top_p = self.top_p;
+        let top_k = self.top_k;
+        let min_p = self.min_p;
         let client = self.streaming_client();
         let idle_timeout = super::stream_idle_timeout(self.timeout_secs);
         let alias = ::zeroclaw_log::debug_enabled().then(|| self.alias.clone());
@@ -1572,6 +1787,9 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                 tool_choice: has_tools.then(|| "auto".to_string()),
                 parallel_tool_calls: has_tools.then_some(!single_tool_rounds),
                 temperature,
+                top_p,
+                top_k,
+                min_p,
                 max_output_tokens: max_tokens,
                 reasoning,
             };
@@ -1735,6 +1953,7 @@ mod tool_round_policy_tests {
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         for (streaming, retries) in [(false, 0), (false, 1), (true, 0)] {
@@ -1946,6 +2165,7 @@ mod tool_round_policy_tests {
         let request = ProviderChatRequest {
             messages: &messages,
             tools: (tool_shape != 0).then_some(tools.as_slice()),
+            thinking_level: None,
             thinking: None,
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2363,6 +2583,7 @@ mod tests {
                 let request = ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 };
                 if stream {
@@ -2417,6 +2638,7 @@ mod tests {
                     ProviderChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     model,
@@ -2450,6 +2672,7 @@ mod tests {
                     ProviderChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     model,
@@ -2514,6 +2737,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-4o-mini",
@@ -3167,7 +3391,11 @@ mod tests {
                 },
             ],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
+            reasoning_effort: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"role\":\"system\""));
@@ -3184,7 +3412,11 @@ mod tests {
                 content: "hello".to_string(),
             }],
             temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
+            reasoning_effort: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("system"));
@@ -3718,6 +3950,45 @@ mod tests {
     }
 
     #[test]
+    fn responses_request_propagates_and_omits_sampling_params() {
+        let provider = OpenAiResponsesModelProvider::builder("custom")
+            .credential(None)
+            .top_p(Some(0.9))
+            .top_k(Some(50))
+            .min_p(Some(0.05))
+            .build();
+        let req = provider.build_request(
+            None,
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+            None,
+            "gpt-5",
+            None,
+            false,
+        );
+        let json = serde_json::to_value(&req).expect("ResponsesApiRequest must serialize");
+        assert_eq!(json["top_p"], serde_json::json!(0.9));
+        assert_eq!(json["top_k"], serde_json::json!(50));
+        assert_eq!(json["min_p"], serde_json::json!(0.05));
+
+        let unset_provider = OpenAiResponsesModelProvider::builder("custom")
+            .credential(None)
+            .build();
+        let unset_req = unset_provider.build_request(
+            None,
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+            None,
+            "gpt-5",
+            None,
+            false,
+        );
+        let unset_json =
+            serde_json::to_value(&unset_req).expect("ResponsesApiRequest must serialize");
+        assert!(unset_json.get("top_p").is_none());
+        assert!(unset_json.get("top_k").is_none());
+        assert!(unset_json.get("min_p").is_none());
+    }
+
+    #[test]
     fn responses_request_propagates_reasoning_effort_when_set() {
         let provider = OpenAiResponsesModelProvider::builder("openai")
             .credential(None)
@@ -4080,6 +4351,7 @@ mod tests {
             messages: std::slice::from_ref(&user_msg),
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let _ = responses_provider.chat(req, "gpt-4o", None).await.unwrap();
 
