@@ -223,8 +223,8 @@ fn check_memory_schema(
     }
 
     if let Some(extra) = unique_indexes.iter().find(|index| {
-        let primary = index.name == "primary" && columns_are(index, &["id"]);
-        let required = columns_are(index, &required);
+        let primary = index.name == "primary" && index.full_columns && columns_are(index, &["id"]);
+        let required = index.full_columns && columns_are(index, &required);
         !(primary || required)
     }) {
         if columns_are(extra, &["key"]) {
@@ -277,8 +277,8 @@ fn check_agents_schema(unique_indexes: &[UniqueIndex], qualified_agents: &str) -
     }
 
     if let Some(extra) = unique_indexes.iter().find(|index| {
-        let primary = index.name == "primary" && columns_are(index, &["id"]);
-        let alias = columns_are(index, &["alias"]);
+        let primary = index.name == "primary" && index.full_columns && columns_are(index, &["id"]);
+        let alias = index.full_columns && columns_are(index, &["alias"]);
         !(primary || alias)
     }) {
         return Err(incompatible_schema_error(
@@ -1519,6 +1519,24 @@ mod tests {
     }
 
     #[test]
+    fn extra_prefix_composite_index_is_rejected() {
+        let mut indexes = fresh_unique_indexes();
+        indexes.push(unique_index(
+            "uq_memories_agent_key_prefix",
+            &["agent_id", "key"],
+            false,
+        ));
+        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
+            .expect_err("an extra prefix unique index must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected unique index `uq_memories_agent_key_prefix`"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn missing_composite_index_is_rejected() {
         let indexes = vec![unique_index("primary", &["id"], true)];
         let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
@@ -1549,6 +1567,15 @@ mod tests {
         let error = check_agents_schema(&prefix_alias, "`db`.`agents`")
             .expect_err("prefix alias index must be rejected");
         assert!(error.to_string().contains("full columns"), "{error}");
+
+        let mut extra_prefix_alias = fresh.clone();
+        extra_prefix_alias.push(unique_index("uq_agents_alias_prefix", &["alias"], false));
+        let error = check_agents_schema(&extra_prefix_alias, "`db`.`agents`")
+            .expect_err("extra prefix alias index must be rejected");
+        assert!(
+            error.to_string().contains("unexpected unique index"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2219,6 +2246,24 @@ mod tests {
         ))
         .expect("restore full composite index");
         conn.query_drop(format!(
+            "ALTER TABLE {table} ADD UNIQUE KEY uq_agent_key_prefix (agent_id, `key`(100))"
+        ))
+        .expect("add prefix unique index alongside the full index");
+        let error = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+            .err()
+            .expect("extra prefix unique index must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected unique index `uq_agent_key_prefix`"),
+            "{error}"
+        );
+        conn.query_drop(format!(
+            "ALTER TABLE {table} DROP INDEX uq_agent_key_prefix"
+        ))
+        .expect("drop prefix unique index");
+
+        conn.query_drop(format!(
             "ALTER TABLE {table} ADD UNIQUE KEY uq_namespace_key (namespace, `key`)"
         ))
         .expect("add conflicting unique index");
@@ -2231,6 +2276,24 @@ mod tests {
         );
         conn.query_drop(format!("ALTER TABLE {table} DROP INDEX uq_namespace_key"))
             .expect("drop conflicting unique index");
+
+        conn.query_drop(format!(
+            "ALTER TABLE {agents} ADD UNIQUE KEY uq_agents_alias_prefix (alias(10))"
+        ))
+        .expect("add prefix alias index alongside the full index");
+        let error = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+            .err()
+            .expect("extra prefix alias index must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected unique index `uq_agents_alias_prefix`"),
+            "{error}"
+        );
+        conn.query_drop(format!(
+            "ALTER TABLE {agents} DROP INDEX uq_agents_alias_prefix"
+        ))
+        .expect("drop prefix alias index");
 
         conn.query_drop(format!("ALTER TABLE {agents} DROP INDEX uq_agents_alias"))
             .expect("drop unique alias index");
