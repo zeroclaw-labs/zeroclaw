@@ -160,6 +160,50 @@ rpc_type! {
 }
 
 // ══════════════════════════════════════════════════════════════════════
+// ── Auth ─────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════
+
+rpc_type! {
+    /// Request parameters for device-bound OIDC refresh and sign-out calls.
+    ///
+    /// Device identity is derived strictly from the transport's mTLS peer
+    /// certificate, never from request parameters, so unknown fields are
+    /// rejected on the wire.
+    #[serde(deny_unknown_fields)]
+    pub struct OidcDeviceAuthParams {
+        /// Configured OIDC auth provider selection key (for example `oidc.corp`).
+        pub auth_provider: String,
+    }
+}
+
+/// Response payload for a device-bound OIDC access token refresh.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct OidcRefreshResult {
+    /// Fresh OIDC access token issued for the mTLS-bound device.
+    pub access_token: String,
+    /// Access token lifetime in seconds, when supplied by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
+}
+
+impl std::fmt::Debug for OidcRefreshResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcRefreshResult")
+            .field("access_token", &"<redacted>")
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
+rpc_type! {
+    /// Empty acknowledgment object returned when a device-bound OIDC sign-out
+    /// completes.
+    pub struct OidcSignOutResult {}
+}
+
+// ══════════════════════════════════════════════════════════════════════
 // ── TUI ──────────────────────────────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════════
 
@@ -190,9 +234,22 @@ rpc_type! {
 rpc_type! {
     /// Shared param for methods that only need a session ID:
     /// `session/close`, `session/cancel`, `session/messages`,
-    /// `session/state`, `session/delete`.
+    /// `session/state`.
     pub struct SessionIdParams {
         pub session_id: String,
+    }
+}
+
+rpc_type! {
+    /// Parameters for deleting a session from a selected storage domain.
+    pub struct SessionDeleteParams {
+        pub session_id: String,
+        /// Optional storage domain for `session/delete`. A live session
+        /// supplies its canonical domain. If omitted for a reaped session,
+        /// a uniquely resolved Chat or ACP domain is used; ambiguous or
+        /// missing sessions are refused according to ownership policy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub chat_mode: Option<ChatMode>,
     }
 }
 
@@ -368,6 +425,22 @@ rpc_type! {
 }
 
 rpc_type! {
+    /// `session/reload_context` result. A live session keeps the personality
+    /// files (`AGENTS.md`, `SOUL.md`, ...) it read on its first turn, so edits
+    /// don't invalidate the provider prompt cache mid-conversation. This call
+    /// re-reads them for one session.
+    pub struct SessionReloadContextResult {
+        pub session_id: String,
+        /// False when the session has no live agent; its next turn rebuilds
+        /// from the files on disk anyway.
+        pub live: bool,
+        /// True when the re-read text differs from the live agent's snapshot.
+        /// The next request may reuse less of the provider's cache.
+        pub changed: bool,
+    }
+}
+
+rpc_type! {
     pub struct SessionGitBranchResult {
         pub session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -473,6 +546,10 @@ rpc_type! {
         pub tool_input: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tool_output: Option<String>,
+        /// RFC 3339 store time, absent when the backend cannot supply it.
+        /// ACP prompts use the turn start; subsequent rows use finalization.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub created_at: Option<String>,
     }
 }
 
@@ -507,6 +584,10 @@ rpc_type! {
     pub struct MemoryListParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub category: Option<String>,
+        /// Session filter. As in `memory/store`, `sanitize_session_key` preserves
+        /// Unicode alphanumeric characters, `_`, and `-`. It replaces all other
+        /// characters with `_`. For example, `project.1` and `project_1` share
+        /// the same filter value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,6 +614,10 @@ rpc_type! {
         pub query: String,
         #[serde(default = "default_search_limit")]
         pub limit: usize,
+        /// Session filter. As in `memory/store`, `sanitize_session_key` preserves
+        /// Unicode alphanumeric characters, `_`, and `-`. It replaces all other
+        /// characters with `_`. For example, `project.1` and `project_1` share
+        /// the same filter value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -588,6 +673,10 @@ rpc_type! {
         pub content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub category: Option<String>,
+        /// Session ID stored with the entry. `sanitize_session_key` preserves
+        /// Unicode alphanumeric characters, `_`, and `-`. It replaces all other
+        /// characters with `_`. For example, `project.1` and `project_1` share
+        /// the same session scope.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1528,6 +1617,10 @@ rpc_type! {
         pub session_id: String,
         pub request_id: String,
         pub acknowledged: bool,
+        /// The bound request rejected this action and was still pending when
+        /// the response was produced. Missing means retryability is unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retryable: Option<bool>,
     }
 }
 
@@ -1734,6 +1827,10 @@ pub enum SessionUpdateEvent {
         tool_name: String,
         arguments_summary: String,
         timeout_secs: u64,
+        /// Whether the viewer may offer persistent approval. Absent on older
+        /// servers, which used the ordinary approval affordance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_always: Option<bool>,
     },
     /// Per-LLM-call token usage. `input_tokens` is the cumulative context size
     /// for this turn. `max_context_tokens` is the preemptive-trim budget (the
@@ -1765,6 +1862,13 @@ pub enum SessionUpdateEvent {
     Plan {
         session_id: String,
         entries: Vec<zeroclaw_api::plan::PlanEntry>,
+    },
+    /// A foreground delegate's tool call starting or finishing, attributed
+    /// to the parent's `delegate` call. Live only: not in session history.
+    DelegateActivity {
+        session_id: String,
+        #[serde(flatten)]
+        activity: zeroclaw_api::agent::DelegateActivity,
     },
     /// Terminal event for a turn. Replaces the response of `session/prompt`.
     /// `outcome` distinguishes a clean finish from a user-initiated cancel.
@@ -2140,6 +2244,67 @@ mod tests {
     }
 
     #[test]
+    fn approval_result_retry_status_is_optional_on_the_wire() {
+        let old = serde_json::json!({"session_id":"s", "request_id":"r", "acknowledged":false});
+        let parsed: SessionApproveResult = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(parsed.retryable, None);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), old);
+        let retry = serde_json::json!({"session_id":"s", "request_id":"r", "acknowledged":false, "retryable":true});
+        let parsed: SessionApproveResult = serde_json::from_value(retry.clone()).unwrap();
+        assert_eq!(parsed.retryable, Some(true));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), retry);
+    }
+
+    #[test]
+    fn session_id_params_keep_optional_deletion_domain_wire_compatibility() {
+        let old: SessionDeleteParams =
+            serde_json::from_value(json!({ "session_id": "s" })).unwrap();
+        assert_eq!(old.chat_mode, None);
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("chat_mode")
+                .is_none()
+        );
+        let scoped: SessionDeleteParams =
+            serde_json::from_value(json!({ "session_id": "s", "chat_mode": "acp" })).unwrap();
+        assert_eq!(scoped.chat_mode, Some(ChatMode::Acp));
+        assert_eq!(serde_json::to_value(scoped).unwrap()["chat_mode"], "acp");
+        let unrelated: SessionIdParams =
+            serde_json::from_value(json!({ "session_id": "s", "chat_mode": "future-mode" }))
+                .unwrap();
+        assert_eq!(unrelated.session_id, "s");
+    }
+
+    #[test]
+    fn approval_request_preserves_optional_always_policy() {
+        for (field, expected) in [
+            (None, None),
+            (Some(false), Some(false)),
+            (Some(true), Some(true)),
+        ] {
+            let mut wire = json!({
+                "type": "approval_request", "session_id": "s",
+                "request_id": "r", "tool_name": "session_prompt_set",
+                "arguments_summary": "a task", "timeout_secs": 30,
+            });
+            if let Some(value) = field {
+                wire["allow_always"] = json!(value);
+            }
+            let event: SessionUpdateEvent = serde_json::from_value(wire).unwrap();
+            let SessionUpdateEvent::ApprovalRequest { allow_always, .. } = &event else {
+                panic!("expected approval request");
+            };
+            assert_eq!(*allow_always, expected);
+            let encoded = serde_json::to_value(event).unwrap();
+            assert_eq!(
+                encoded.get("allow_always"),
+                expected.map(serde_json::Value::Bool).as_ref()
+            );
+        }
+    }
+
+    #[test]
     fn session_update_event_uses_snake_case_variants() {
         // Variants stay PascalCase → wire is snake_case, including the
         // multi-word ones that historically drifted when serde flattened
@@ -2160,6 +2325,7 @@ mod tests {
             tool_name: "shell".into(),
             arguments_summary: "ls".into(),
             timeout_secs: 30,
+            allow_always: None,
         };
         let v = serde_json::to_value(evt).unwrap();
         assert_eq!(v["type"], json!("approval_request"));
@@ -2391,7 +2557,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "the fixture sets the deprecated next_cursor field"
+    )]
     fn logs_query_result_exposes_active_log_path_when_present() {
         let result = LogsQueryResult {
             events: Vec::new(),
@@ -2420,5 +2589,69 @@ mod tests {
         };
         let wire = serde_json::to_value(params).unwrap();
         assert!(wire.get("cursor").is_none());
+    }
+
+    #[test]
+    fn oidc_refresh_payload_is_closed_and_redacted() {
+        let params: OidcDeviceAuthParams =
+            serde_json::from_value(json!({ "auth_provider": "oidc.corp" })).unwrap();
+        assert_eq!(params.auth_provider, "oidc.corp");
+
+        let extra_device_id = serde_json::from_value::<OidcDeviceAuthParams>(json!({
+            "auth_provider": "oidc.corp",
+            "device_id": "device-spoof"
+        }));
+        assert!(
+            extra_device_id.is_err(),
+            "unexpected device_id field must be rejected"
+        );
+
+        let extra_credentials = serde_json::from_value::<OidcDeviceAuthParams>(json!({
+            "auth_provider": "oidc.corp",
+            "credentials": "client-secret"
+        }));
+        assert!(
+            extra_credentials.is_err(),
+            "unexpected credentials field must be rejected"
+        );
+
+        let token = "synthetic-oidc-access-token-do-not-log";
+        let with_expiry = OidcRefreshResult {
+            access_token: token.into(),
+            expires_in: Some(3600),
+        };
+        let debug_repr = format!("{with_expiry:?}");
+        assert!(
+            !debug_repr.contains(token),
+            "access_token leaked into Debug output: {debug_repr}"
+        );
+
+        let wire_with_expiry = serde_json::to_value(&with_expiry).unwrap();
+        assert_eq!(
+            wire_with_expiry,
+            json!({
+                "access_token": token,
+                "expires_in": 3600
+            })
+        );
+
+        let without_expiry = OidcRefreshResult {
+            access_token: token.into(),
+            expires_in: None,
+        };
+        let wire_without_expiry = serde_json::to_value(&without_expiry).unwrap();
+        assert_eq!(
+            wire_without_expiry,
+            json!({
+                "access_token": token
+            })
+        );
+        assert!(
+            wire_without_expiry.get("expires_in").is_none(),
+            "expires_in must be omitted when None: {wire_without_expiry}"
+        );
+
+        let sign_out = OidcSignOutResult {};
+        assert_eq!(serde_json::to_value(&sign_out).unwrap(), json!({}));
     }
 }

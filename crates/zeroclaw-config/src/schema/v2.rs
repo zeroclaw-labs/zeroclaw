@@ -71,6 +71,7 @@ pub const V3_CHANNEL_TYPES: &[&str] = &[
     "discord",
     "slack",
     "mattermost",
+    "zulip",
     "webhook",
     "imessage",
     "matrix",
@@ -80,8 +81,7 @@ pub const V3_CHANNEL_TYPES: &[&str] = &[
     "nextcloud_talk",
     "email",
     "gmail_push",
-    "irc",
-    "twitch",
+    "xmpp",
     "lark",
     "line",
     "dingtalk",
@@ -98,7 +98,6 @@ pub const V3_CHANNEL_TYPES: &[&str] = &[
     "git",
     "voice_call",
     "voice_wake",
-    "voice_duplex",
     "mqtt",
     "amqp",
     "filesystem",
@@ -386,7 +385,9 @@ impl V2Config {
         // all collapse into V3 [storage.<backend>.<alias>].
         fold_v2_storage_subsystems(&mut passthrough);
 
-        if let Some(channels_value) = channels {
+        // If both spellings are present, keep `channels_config` in
+        // passthrough so the existing duplicate-spelling checks can reject it.
+        if let Some(channels_value) = channels.or_else(|| passthrough.remove("channels_config")) {
             let mut peer_groups_for_fold = match passthrough.remove("peer_groups") {
                 Some(toml::Value::Table(t)) => t,
                 _ => toml::Table::new(),
@@ -1723,6 +1724,9 @@ fn alias_wrap_channels(channels_value: toml::Value, peer_groups: &mut toml::Tabl
         };
         apply_v2_to_v3_channel_folds(ct, &mut instance);
         fold_channel_peer_auth_into_peer_groups(ct, &mut instance, peer_groups);
+        if instance.is_empty() {
+            continue;
+        }
         // V3 keeps the `enabled` field on every channel config — V2's
         // boolean ports through verbatim and the orchestrator gates on
         // it at registration time. Missing `enabled` deserializes to
@@ -1956,9 +1960,10 @@ fn fold_channel_peer_auth_into_peer_groups(
     peer_groups: &mut toml::Table,
 ) {
     let Some(field_name) = (match channel_type {
-        "telegram" | "discord" | "slack" | "mattermost" | "matrix" | "nextcloud_talk" | "irc"
-        | "lark" | "line" | "feishu" | "dingtalk" | "wecom" | "wechat" | "qq" | "twitter"
-        | "mochat" => Some("allowed_users"),
+        "telegram" | "discord" | "slack" | "mattermost" | "matrix" | "nextcloud_talk" | "lark"
+        | "line" | "feishu" | "dingtalk" | "wecom" | "wechat" | "qq" | "twitter" | "mochat" => {
+            Some("allowed_users")
+        }
         "imessage" => Some("allowed_contacts"),
         "signal" => Some("allowed_from"),
         "whatsapp" => Some("allowed_numbers"),

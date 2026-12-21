@@ -2,12 +2,14 @@
 //! This module keeps speech-to-text and text-to-speech wiring behind one
 //! small API without changing the existing managers or channel call sites.
 
+pub mod live;
+
 use anyhow::{Context as _, Result};
 
 use zeroclaw_config::schema::Config;
 
-use crate::transcription::TranscriptionManager;
-use crate::tts::TtsManager;
+use zeroclaw_providers::transcription::TranscriptionManager;
+use zeroclaw_providers::tts::TtsManager;
 
 pub struct VoicePipeline {
     stt: Option<TranscriptionManager>,

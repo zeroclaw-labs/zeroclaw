@@ -18,7 +18,7 @@ Last verified against the `v0.8.2` release cycle.
 2. [Open and merge a version bump PR](#step-2-bump-and-merge-the-version-pr)
 3. [Dry-run the release workflows locally with `act`](#step-3-dry-run-the-release-workflows-locally-with-act)
 4. [Trigger the `Release Stable` workflow via manual dispatch](#step-4-trigger-the-release)
-5. [Approve the two environment gates when prompted](#step-5-approve-the-environment-gates)
+5. [Approve the three environment gates when prompted](#step-5-approve-the-environment-gates)
 6. [Verify the release exists and assets are downloadable](#step-6-verify-the-release)
 7. [Versioned documentation deployment](#step-7-versioned-documentation-deployment)
 
@@ -56,9 +56,13 @@ Preview the announcement text for any published tag without posting:
 ```bash
 gh workflow run tweet-release.yml -f release_tag=vX.Y.Z -f dry_run=true
 gh workflow run discord-release.yml -f release_tag=vX.Y.Z -f dry_run=true
+gh workflow run reddit-release.yml --ref master -f community=zeroclaw -f release_tag=vX.Y.Z -f dry_run=true
+gh workflow run reddit-release.yml --ref master -f community=zeroclawlabs -f release_tag=vX.Y.Z -f dry_run=true
 ```
 
 The composed text appears in the run's job summary.
+
+The [optional Reddit workflow](ci-and-actions.md#reddit-release-reddit-releaseyml) previews a link post without contacting Reddit. After publication, confirm the post receipt when the workflow is enabled. For an uncertain outcome, check the community before manually submitting the current Latest release with `dry_run=false`.
 
 ### Record the binary size change
 
@@ -206,8 +210,22 @@ separately, inspect coverage and validate them before cutting the tag:
 
 ```sh
 cargo mdbook stats
-cargo mdbook check
+cargo mdbook check --release-examples
 ```
+
+The release check requires a catalogue for each translated locale and protects
+copyable examples in addition to the ordinary `cargo mdbook check` audits.
+For example, a translated shell comment must keep its `#` marker, an explicit
+`""` argument before a comment must survive, and a YAML duration such as
+`10s` must keep its unit. FreeBSD service directives, quoted relative
+timestamps, split YAML values and indented keys, and Markdown dashboard link
+targets also have checks. Localize explanatory text around these tokens.
+
+The check reports the catalogue, translation line and source reference.
+Inspect flagged entries, correct them in the translation worktree, and repeat
+the check. Review changed passages and the rendered pages as well. Empty
+translations still fall back to English. The checks cover common extracted
+fragments and cannot validate every shell command or the meaning of prose.
 
 Then run the release wrapper:
 
@@ -231,7 +249,10 @@ release version. The configured provider alias is required explicitly so the
 release does not depend on a hardcoded backend; pass `--config-dir` when needed.
 The alias selected by `--model-provider` resolves from
 `providers.models.<kind>.<alias>`. Use `--no-translate` when the catalogues are
-already current, or pass an explicit version before `--model-provider` to
+already current. Both paths check examples before any commit, tag or push.
+On failure, retain the prepared edits for correction and retry with
+`--no-translate`. Leave existing release tags intact. Pass an explicit
+version before `--model-provider` to
 override the `Cargo.toml` default, for example:
 
 ```sh
@@ -500,7 +521,9 @@ Click **Run workflow**. Fill in:
 
 Click **Run workflow**.
 
-The first job (`validate`) checks that the version matches `Cargo.toml` and
+Stable reads the tracked `CHANGELOG-next.md` from the release commit. It requires the version title, a nonempty `## In brief` section and measured standard distribution sizes. Only a digest crosses the job boundary. A missing output or digest mismatch blocks the release. Resolve any warnings during review before proceeding.
+
+The `validate` job checks that the version matches `Cargo.toml` and
 that no tag `vX.Y.Z` already exists. If it fails, fix the mismatch and
 re-trigger. Do not try to work around it.
 
@@ -511,7 +534,12 @@ re-trigger. Do not try to work around it.
 Three jobs are gated by GitHub environment protection rules. When each becomes
 pending you will see a **"Waiting for review"** banner in the workflow run.
 
-Approve all three when they appear. The `github-releases` gate appears only
+Before dispatch, agree on the approver for each environment, a coverage window
+and two private ways to reach the approver. Reserve coverage for the later
+crates gate. Check the environment reviewer lists against that agreement.
+An escalation contact has no approval authority by default.
+
+Review the evidence before approving each gate. The `github-releases` gate appears only
 after the tokenless crates.io preflight, `Preflight crates.io Workspace`, has
 packaged and compiled every crate, and after every `Plugin Smoke <target>` leg
 has installed and executed a plugin from the archive built for that target.
@@ -524,10 +552,75 @@ later `crates-io` job uploads what that preflight verified without repeating it:
 |---|---|---|
 | `github-releases` | `publish` | Creates the GitHub Release and uploads assets |
 | `docker` | `docker` | Pushes images to GHCR |
-| `crates-io` | `crates / Publish to crates.io` | Publishes the verified 23-crate workspace in dependency order |
+| `crates-io` | `crates / Publish to crates.io` | Publishes the verified workspace crates in dependency order |
 
-If you miss the approval window and a job times out, re-run only the failed
-job from the workflow run page; you do not need to restart from scratch.
+### Watch the approval handoff
+
+Use this watcher for a manual Stable dispatch on `master`. It refuses tag
+pushes. Use Python 3.11+ and a GitHub CLI session with permission to read the run,
+deployments, approvals and artifacts. From the reviewed checkout, keep the
+receipts in a private directory outside the repository. Substitute the run
+ID, full release commit and authorized login.
+
+```bash
+python3 scripts/github/release_handoff.py --run "$RUN_ID" --sha "$RELEASE_SHA" \
+  --reviewer "$APPROVER" --state-dir "$PRIVATE_RECEIPTS" --watch
+```
+
+Repeat `--reviewer LOGIN` for alternate approvers. To replace that list for
+one environment, add `--gate-reviewer docker=LOGIN`, repeating the option
+for each authorized login on that gate. These are local expectations only.
+If `team_membership_unverified` is set, confirm membership independently.
+
+Omit `--watch` for one snapshot. The watcher checks every five minutes.
+It discards a sample if the run status, attempt or pending gates change
+during collection. Three consecutive failed or inconsistent reads trigger
+a hold, as does a gate still waiting thirty minutes after first observation.
+An outage does not extend an observed deadline. A hold exits with code 2.
+It records each snapshot under the run and attempt so a subsequent retry
+cannot erase the earlier approval record. Check `reviewer_mismatch`,
+`unexpected_actor`, any expired inputs and the actual gate evidence. An empty
+approval response never proves approval. Inspect the run to confirm publication.
+Exit code 0 means observation finished, even if the run itself failed.
+
+The default is local output only. If an approved private notification
+adapter is available, use its absolute path. Verify receipt of all three
+test messages with the intended contacts before enabling it on a watch.
+
+```bash
+python3 scripts/github/release_handoff.py --notifier "$ADAPTER" --probe
+```
+
+The adapter takes one JSON object on standard input and prints exactly
+`delivered` on success. It owns routing and any credentials. The object
+contains `kind` (`probe` or `gate`) and `route` (`primary`, `fallback` or
+`escalate`). Live notices include the gate, effect, SHA, attempt, run URL,
+reviewer comparison and earliest artifact expiry. Add `--notifier "$ADAPTER"`
+to the watch command only after verifying those private routes.
+
+The primary alert fires on first observation. Without acknowledgement,
+the fallback is due at five minutes and escalation at fifteen. After a human
+acknowledges receipt, create the empty file named by the local `ack_file`
+field to mute reminders. A `.delivered` marker records only the adapter's
+confirmation. Neither marker approves a deployment.
+
+An ambiguous send leaves `<run>/<gate>.unconfirmed` with the attempt and
+route. This blocks all further routes for that gate across retries. The
+watcher processes the other pending gates in the same snapshot before
+stopping. Confirm the outcome with the recipient and preserve the marker
+under a new name before restarting. If they acknowledged receipt, create
+the corresponding `ack_file` first. The tool makes no GitHub writes.
+
+At thirty minutes, hold and arrange a new review time. Check for a changed
+source, concurrent retry, expiring artifacts or partial publication before
+resuming. If a job times out, confirm what already shipped before requesting
+a targeted retry. Preserve the original receipts.
+
+For a new review window on the same pending gate, stop the watcher and
+archive that gate's `.waiting`, `.ack` and `.delivered` files together under
+a fresh directory outside the attempt folder before restarting. Keep the
+JSON snapshots. Never clear an unresolved `.unconfirmed` delivery to restart
+the timer.
 
 ---
 
@@ -547,6 +640,8 @@ Once `publish` completes, confirm:
 [ ] Prebuilt Docker and generated Docker matrix jobs are green
 [ ] Release notes contain the binary size table from step 1
 ```
+
+The automatic X and Discord announcements wait for the published body to match the reviewed notes and generated provenance appendix. If **Verify published release notes** fails, inspect the public release and compare it to the tagged source and the expected verification instructions. Obtain approval before correcting the body, then rerun only the verification job and its dependents. Check existing announcement receipts before retrying. Never recreate a published tag to fix the body.
 
 `CHANGELOG-next.md` is intentionally left on `master` after the release: the
 publish job only reads it as the release body, it does not delete it. The next

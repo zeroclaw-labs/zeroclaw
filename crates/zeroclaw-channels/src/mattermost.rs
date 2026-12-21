@@ -330,7 +330,7 @@ pub struct MattermostChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// When true (default), replies thread on the original post's root_id.
     /// When false, replies go to the channel root.
@@ -342,7 +342,7 @@ pub struct MattermostChannel {
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// How this channel receives inbound messages. Defaults to `Polling`.
     listen_mode: MattermostListenMode,
     /// In-flight approval prompts, the post bindings that resolve one-tap
@@ -668,7 +668,7 @@ impl MattermostChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -678,7 +678,7 @@ impl MattermostChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -1276,6 +1276,10 @@ impl Channel for MattermostChannel {
         recipient: &str,
         request: &zeroclaw_api::channel::ChannelApprovalRequest,
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        // Post rendering does not guarantee an inert exact-content preview.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         // Allocation and registration are one critical section, and the token is
         // drawn so it collides with neither a live prompt nor one still inside
@@ -1367,7 +1371,6 @@ impl Channel for MattermostChannel {
 }
 
 /// Wall-clock milliseconds since the Unix epoch, the unit of Mattermost's `since`.
-#[allow(clippy::cast_possible_truncation)]
 fn unix_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1761,7 +1764,6 @@ impl MattermostChannel {
 }
 
 impl MattermostChannel {
-    #[allow(clippy::too_many_arguments)]
     async fn process_inbound_post(
         &self,
         post: &serde_json::Value,
@@ -2186,7 +2188,6 @@ impl MattermostChannel {
         outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn poll_channel(
         &self,
         target: &TargetChannel,
@@ -2368,7 +2369,6 @@ impl MattermostChannel {
             content,
             channel: "mattermost".to_string(),
             channel_alias: Some(self.alias.clone()),
-            #[allow(clippy::cast_sign_loss)]
             timestamp: (create_at / 1000) as u64,
             thread_ts: None,
             interruption_scope_id: None,
@@ -2456,10 +2456,14 @@ fn find_bot_mention_spans(text: &str, bot_username: &str) -> Vec<(usize, usize)>
 
         if is_match {
             let end = index + mention_len;
-            let at_boundary = text[end..]
-                .chars()
-                .next()
-                .is_none_or(|next| !is_mattermost_username_char(next));
+            // The matched bytes equal the mention's up to ASCII case, so `end`
+            // is a character boundary; a miss counts as no boundary.
+            let at_boundary = text.get(end..).is_some_and(|after| {
+                after
+                    .chars()
+                    .next()
+                    .is_none_or(|next| !is_mattermost_username_char(next))
+            });
             if at_boundary {
                 spans.push((index, end));
                 index = end;
@@ -2467,7 +2471,10 @@ fn find_bot_mention_spans(text: &str, bot_username: &str) -> Vec<(usize, usize)>
             }
         }
 
-        let step = text[index..].chars().next().map_or(1, char::len_utf8);
+        let step = text
+            .get(index..)
+            .and_then(|rest| rest.chars().next())
+            .map_or(1, char::len_utf8);
         index += step;
     }
 
@@ -2503,6 +2510,50 @@ fn normalize_mattermost_content(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let server = wiremock::MockServer::start().await;
+        let channel = MattermostChannel::new(
+            server.uri(),
+            Some("test-token".into()),
+            None,
+            None,
+            vec![],
+            "strict-test",
+            Arc::new(Vec::new),
+            false,
+            false,
+        );
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("chat", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        {
+            let state = channel.approvals.lock();
+            assert!(state.pending.is_empty());
+            assert!(state.posts.is_empty());
+            assert!(state.retired.is_empty());
+            assert_eq!(state.next_generation, 0);
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("HTTP requests")
+                .is_empty()
+        );
+    }
 
     #[test]
     fn mattermost_url_trimming() {
@@ -3630,6 +3681,7 @@ mod tests {
                 assemblyai: None,
                 google: None,
                 local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                    model: None,
                     url: whisper_url,
                     bearer_token: Some("test_token".to_string()),
                     max_audio_bytes: 25_000_000,
@@ -3697,6 +3749,7 @@ mod tests {
                 assemblyai: None,
                 google: None,
                 local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                    model: None,
                     url: format!("{}/v1/audio/transcriptions", mock_server.uri()),
                     bearer_token: Some("test_token".to_string()),
                     max_audio_bytes: 25_000_000,
@@ -3756,6 +3809,7 @@ mod tests {
                 assemblyai: None,
                 google: None,
                 local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                    model: None,
                     url: mock_server.uri(),
                     bearer_token: Some("test_token".to_string()),
                     max_audio_bytes: 25_000_000,
@@ -4939,6 +4993,7 @@ mod approval_tests {
 
     fn approval_request() -> zeroclaw_api::channel::ChannelApprovalRequest {
         zeroclaw_api::channel::ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".into(),
             arguments_summary: "rm -rf /".into(),
             raw_arguments: None,
@@ -5143,6 +5198,7 @@ mod approval_tests {
     async fn failed_prompt_post_is_an_error_not_an_operator_decision() {
         let ch = channel_with_peers(vec![ALLOWED_USER.to_string()]).with_approval_timeout_secs(0);
         let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".into(),
             arguments_summary: "rm -rf /".into(),
             raw_arguments: None,

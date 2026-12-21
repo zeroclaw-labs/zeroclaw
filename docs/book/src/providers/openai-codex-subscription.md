@@ -81,6 +81,22 @@ API-key verification and Codex-subscription verification are independent.
 The alias half (`coding`, `review`) is operator-chosen; pick whatever fits.
 Reference it from an agent with `model_provider = "openai.coding"`.
 
+## Check subscription usage
+
+Use the configured native Codex route to check quota before starting a turn:
+
+```bash
+zeroclaw auth usage --model-provider openai.coding
+zeroclaw auth usage --model-provider openai.coding --json
+```
+
+The command uses ZeroClaw's stored Codex OAuth profile and reports the five-hour
+and weekly usage percentages and UTC reset times when available. In JSON, a
+missing window or field is `null`, not zero. The lookup sends one read-only
+request to an undocumented ChatGPT usage endpoint. It does not start inference,
+refresh credentials, or accept a custom endpoint. If the access token has
+expired, run `zeroclaw auth refresh --model-provider openai-codex` separately.
+
 ## Models
 
 The `responses` wire API hits the Codex backend directly, so the `model` value
@@ -214,6 +230,30 @@ exhausted (`429`), token refresh in backoff (see below), or an unavailable
 model string. The fallback is per-token, so it should be the exception. Which
 providers sit in that fallback set is environment-specific; configure it in
 your own routing, not here.
+
+### Prompt cache affinity
+
+An agent turn re-sends the same system prompt and history on every tool
+iteration. In the measured Codex-backend comparison, identifying the conversation
+improved cache reuse. That measurement covers cached input tokens; its effect on
+a ChatGPT plan's included allowance has not been measured.
+On the ChatGPT Codex backend ZeroClaw therefore sends a per-conversation key
+with every request made inside a conversation, as the `prompt_cache_key` body
+field and the `session-id` header. A custom `uri` endpoint receives neither.
+
+The key is derived from the session key with the install's secret key
+(`.secret_key`), so the channel and user identifiers a session key contains are
+not sent, and the backend cannot confirm a guessed session key against it. It is
+the same after a daemon restart and different on every install. An install with
+no secret key sends no key, and so do requests made outside a conversation, such
+as a cron job.
+
+To check it, look at `cached_input_tokens` beside `input_tokens` in the cost
+log (see [Cost tracking](../ops/cost-tracking.md)); the field is omitted when a
+call had no cache hit. Within one conversation, calls after the first normally
+show most of their input as cached. An idle gap, a prompt below the provider's
+minimum cacheable size, or a history trim that rewrites the prefix is a
+legitimate miss.
 
 ## Subscription tiers and limits
 

@@ -236,7 +236,7 @@ pub(crate) async fn open_route_on(
         connect_bucket,
     } = link;
 
-    // Per-node connect cap (A6). The frontdoor is an unauthenticated HTTP
+    // Per-node connect cap. The frontdoor is an unauthenticated HTTP
     // surface, so without this a browser could drive enrollment attempts at a
     // daemon faster than a relay client ever could.
     if !connect_bucket.lock().await.try_take() {
@@ -345,7 +345,6 @@ pub(crate) async fn open_route_on(
 /// send window per DATA frame, and acknowledges what it has drained. A client
 /// that ignored this would be torn down by the daemon bridge after one window
 /// (the browser frontdoor's predecessor did exactly that).
-#[allow(clippy::too_many_arguments)]
 async fn pump_route(
     conn_id: u64,
     mut relay_io: DuplexStream,

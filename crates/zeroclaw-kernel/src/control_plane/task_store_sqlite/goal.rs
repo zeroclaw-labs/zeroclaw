@@ -1,0 +1,1833 @@
+//! SQLite-backed [`GoalTaskRegistry`] implementation.
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::control_plane::authority::is_authoritative;
+use crate::control_plane::goal_task::{
+    GoalAccountingState, GoalBlocker, GoalPauseReason, GoalPauseState, GoalTaskRecord,
+    GoalTaskRegistry, GoalTransitionResult, TaskContinuationContext,
+};
+use crate::control_plane::task_registry::{TaskKind, TaskRecord, TaskStatus};
+
+use super::{
+    SqliteTaskStore, add_column_if_missing, collect_skipping_bad_rows, insert_task_record,
+    log_unreadable_task_row, row_to_record, status_to_db,
+};
+
+fn transition_failure(conn: &Connection, task_id: &str) -> Result<GoalTransitionResult> {
+    let row = conn
+        .query_row(
+            "SELECT 1 FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .context("classify guarded goal transition failure")?;
+    Ok(match row {
+        None => GoalTransitionResult::Missing,
+        Some(_) => GoalTransitionResult::Stale,
+    })
+}
+
+fn reject_session_goal_legacy_mutation(conn: &Connection, task_id: &str) -> Result<()> {
+    let session_bound = conn
+        .query_row(
+            "SELECT kind = 'goal' AND session_id IS NOT NULL
+               AND length(trim(session_id)) > 0 FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .context("classify legacy goal mutation")?
+        .unwrap_or(false);
+    if session_bound {
+        anyhow::bail!("session-bound goals require guarded goal transition APIs");
+    }
+    Ok(())
+}
+
+pub(super) fn converge_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS goal_tasks (
+             task_id        TEXT PRIMARY KEY
+                            REFERENCES tasks(id) ON DELETE CASCADE,
+             objective      TEXT NOT NULL
+         );",
+    )
+    .context("ensure Goal control table")?;
+    add_column_if_missing(
+        conn,
+        "goal_tasks",
+        "effective_token_limit",
+        "ALTER TABLE goal_tasks ADD COLUMN effective_token_limit INTEGER",
+    )?;
+    add_column_if_missing(
+        conn,
+        "goal_tasks",
+        "effective_cost_limit_usd",
+        "ALTER TABLE goal_tasks ADD COLUMN effective_cost_limit_usd REAL",
+    )?;
+    add_column_if_missing(
+        conn,
+        "goal_tasks",
+        "pause_reason",
+        "ALTER TABLE goal_tasks ADD COLUMN pause_reason TEXT",
+    )?;
+    add_column_if_missing(
+        conn,
+        "goal_tasks",
+        "pause_description",
+        "ALTER TABLE goal_tasks ADD COLUMN pause_description TEXT",
+    )?;
+    add_column_if_missing(
+        conn,
+        "goal_tasks",
+        "blockers_json",
+        "ALTER TABLE goal_tasks ADD COLUMN blockers_json TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_continuation_contexts (
+             task_id      TEXT PRIMARY KEY
+                          REFERENCES tasks(id) ON DELETE CASCADE,
+             context_json TEXT NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_require_goal_kind
+             BEFORE INSERT ON goal_tasks
+             FOR EACH ROW
+             WHEN COALESCE((SELECT kind FROM tasks WHERE id = NEW.task_id), '') != 'goal'
+             BEGIN
+                 SELECT RAISE(ABORT, 'goal_tasks.task_id must reference TaskKind::Goal');
+             END;",
+    )
+    .context("ensure Goal control tables and ownership guard")?;
+    conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_effective_limits_insert
+                BEFORE INSERT ON goal_tasks
+                FOR EACH ROW
+                WHEN (NEW.effective_token_limit IS NOT NULL AND NEW.effective_token_limit < 0)
+                  OR (NEW.effective_cost_limit_usd IS NOT NULL
+                      AND NOT (NEW.effective_cost_limit_usd >= 0.0
+                               AND NEW.effective_cost_limit_usd <= 1.7976931348623157e308))
+                BEGIN
+                    SELECT RAISE(ABORT, 'goal effective limits must be non-negative finite values');
+                END;
+             CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_effective_limits_update
+                BEFORE UPDATE OF effective_token_limit, effective_cost_limit_usd ON goal_tasks
+                FOR EACH ROW
+                WHEN (NEW.effective_token_limit IS NOT NULL AND NEW.effective_token_limit < 0)
+                  OR (NEW.effective_cost_limit_usd IS NOT NULL
+                      AND NOT (NEW.effective_cost_limit_usd >= 0.0
+                               AND NEW.effective_cost_limit_usd <= 1.7976931348623157e308))
+                BEGIN
+                    SELECT RAISE(ABORT, 'goal effective limits must be non-negative finite values');
+                END;
+             CREATE TRIGGER IF NOT EXISTS trg_task_continuation_contexts_require_goal_insert
+                BEFORE INSERT ON task_continuation_contexts
+                FOR EACH ROW
+                WHEN NOT EXISTS (
+                    SELECT 1
+                      FROM tasks
+                      JOIN goal_tasks ON goal_tasks.task_id = tasks.id
+                     WHERE tasks.id = NEW.task_id
+                       AND tasks.kind = 'goal'
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'task_continuation_contexts.task_id must reference a goal task');
+                END;
+             CREATE TRIGGER IF NOT EXISTS trg_task_continuation_contexts_require_goal_update
+                BEFORE UPDATE OF task_id ON task_continuation_contexts
+                FOR EACH ROW
+                WHEN NOT EXISTS (
+                    SELECT 1
+                      FROM tasks
+                      JOIN goal_tasks ON goal_tasks.task_id = tasks.id
+                     WHERE tasks.id = NEW.task_id
+                       AND tasks.kind = 'goal'
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'task_continuation_contexts.task_id must reference a goal task');
+                END;",
+        )
+        .context("ensure Goal limit and continuation guards")?;
+    for (column, sql) in [
+        (
+            "pending_call_id",
+            "ALTER TABLE goal_tasks ADD COLUMN pending_call_id TEXT",
+        ),
+        (
+            "pending_call_epoch",
+            "ALTER TABLE goal_tasks ADD COLUMN pending_call_epoch INTEGER",
+        ),
+        (
+            "accounting_state",
+            "ALTER TABLE goal_tasks ADD COLUMN accounting_state TEXT NOT NULL DEFAULT 'complete'",
+        ),
+    ] {
+        add_column_if_missing(conn, "goal_tasks", column, sql)?;
+    }
+    // Replace the v11 epoch guards before normalizing legacy rows. Otherwise,
+    // SQLite's storage-class ordering makes an old guard treat TEXT -> INTEGER
+    // repair as a rewind.
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS trg_goal_tasks_require_epoch_insert;
+         DROP TRIGGER IF EXISTS trg_goal_tasks_require_epoch_update;
+         DROP TRIGGER IF EXISTS trg_goal_tasks_epoch_monotonic;
+         CREATE TRIGGER trg_goal_tasks_require_epoch_insert
+             BEFORE INSERT ON tasks FOR EACH ROW
+             WHEN NEW.kind = 'goal'
+                  AND (typeof(NEW.execution_epoch) != 'integer' OR NEW.execution_epoch < 1)
+             BEGIN SELECT RAISE(ABORT, 'goal tasks require integer execution_epoch >= 1'); END;
+         CREATE TRIGGER trg_goal_tasks_require_epoch_update
+             BEFORE UPDATE OF execution_epoch ON tasks FOR EACH ROW
+             WHEN NEW.kind = 'goal'
+                  AND (typeof(NEW.execution_epoch) != 'integer' OR NEW.execution_epoch < 1)
+             BEGIN SELECT RAISE(ABORT, 'goal tasks require integer execution_epoch >= 1'); END;",
+    )
+    .context("replace Goal epoch guards before legacy normalization")?;
+    // Blank legacy bindings cannot become current session identities. Clear
+    // them before installing the immutable binding guard below.
+    conn.execute(
+        "UPDATE tasks SET session_id = NULL
+             WHERE kind = 'goal' AND session_id IS NOT NULL AND length(trim(session_id)) = 0",
+        [],
+    )
+    .context("normalize blank legacy goal session bindings")?;
+    conn.execute(
+        "UPDATE tasks
+            SET execution_epoch = 1,
+                status = CASE
+                    WHEN status IN ('running', 'paused') THEN 'failed'
+                    ELSE status
+                END,
+                error = CASE
+                    WHEN status IN ('running', 'paused')
+                    THEN COALESCE(error, 'goal_invalid_execution_epoch')
+                    ELSE error
+                END,
+                finished_at = CASE
+                    WHEN status IN ('running', 'paused')
+                    THEN COALESCE(finished_at, ?1)
+                    ELSE finished_at
+                END
+          WHERE kind = 'goal' AND typeof(execution_epoch) != 'integer'",
+        params![chrono::Utc::now().to_rfc3339()],
+    )
+    .context("fail Goal rows with malformed legacy execution epochs")?;
+    conn.execute(
+        "UPDATE tasks SET status = 'failed',
+                    error = COALESCE(error, CASE
+                        WHEN session_id IS NULL THEN 'legacy_goal_missing_session'
+                        ELSE 'legacy_goal_missing_objective'
+                    END),
+                    finished_at = COALESCE(finished_at, ?1)
+             WHERE kind = 'goal' AND status IN ('running', 'paused')
+               AND (session_id IS NULL OR NOT EXISTS (
+                   SELECT 1 FROM goal_tasks
+                    WHERE goal_tasks.task_id = tasks.id
+                      AND length(trim(goal_tasks.objective)) > 0
+               ))",
+        params![chrono::Utc::now().to_rfc3339()],
+    )
+    .context("reconcile legacy goals without V1 identity or objective")?;
+    conn.execute(
+        "UPDATE tasks SET execution_epoch = 1
+             WHERE kind = 'goal' AND session_id IS NOT NULL
+               AND length(trim(session_id)) > 0 AND execution_epoch < 1",
+        [],
+    )
+    .context("normalize legacy session-bound goal execution epochs")?;
+    conn.execute_batch(
+        "CREATE TRIGGER trg_goal_tasks_epoch_monotonic
+             BEFORE UPDATE OF execution_epoch ON tasks FOR EACH ROW
+             WHEN OLD.kind = 'goal' AND NEW.execution_epoch < OLD.execution_epoch
+             BEGIN SELECT RAISE(ABORT, 'goal task execution_epoch is monotonic'); END;",
+    )
+    .context("install Goal epoch monotonicity guard after legacy normalization")?;
+    conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_tasks_active_goal_context;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_tasks_current_session
+                 ON tasks(session_id) WHERE kind = 'goal' AND session_id IS NOT NULL;
+             CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_require_session_insert
+                 BEFORE INSERT ON tasks FOR EACH ROW
+                 WHEN NEW.kind = 'goal'
+                      AND (NEW.session_id IS NULL OR length(trim(NEW.session_id)) = 0)
+                 BEGIN SELECT RAISE(ABORT, 'goal tasks require a nonblank session_id'); END;
+             CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_require_session_update
+                 BEFORE UPDATE OF kind, session_id ON tasks FOR EACH ROW
+                 WHEN NEW.kind = 'goal'
+                      AND (NEW.session_id IS NULL OR length(trim(NEW.session_id)) = 0)
+                 BEGIN SELECT RAISE(ABORT, 'goal tasks require a nonblank session_id'); END;
+             CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_session_immutable
+                 BEFORE UPDATE OF kind, session_id ON tasks FOR EACH ROW
+                 WHEN OLD.kind = 'goal'
+                      AND (NEW.kind != 'goal' OR NEW.session_id IS NOT OLD.session_id)
+                 BEGIN SELECT RAISE(ABORT, 'goal task session_id is immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_reject_promotion
+                 BEFORE UPDATE OF kind ON tasks FOR EACH ROW
+                 WHEN OLD.kind != 'goal' AND NEW.kind = 'goal'
+                 BEGIN SELECT RAISE(ABORT, 'goal tasks require guarded admission'); END;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_tasks_pending_call
+                 ON goal_tasks(pending_call_id) WHERE pending_call_id IS NOT NULL;
+             CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_pending_pair_insert
+                 BEFORE INSERT ON goal_tasks FOR EACH ROW
+                 WHEN (NEW.pending_call_id IS NULL) != (NEW.pending_call_epoch IS NULL)
+                      OR (NEW.pending_call_id IS NOT NULL
+                          AND (length(trim(NEW.pending_call_id)) = 0
+                               OR typeof(NEW.pending_call_epoch) != 'integer'
+                               OR NEW.pending_call_epoch < 1))
+                 BEGIN SELECT RAISE(ABORT, 'goal pending call id and epoch must be paired and valid'); END;
+             CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_pending_pair_update
+                 BEFORE UPDATE OF pending_call_id, pending_call_epoch ON goal_tasks FOR EACH ROW
+                 WHEN (NEW.pending_call_id IS NULL) != (NEW.pending_call_epoch IS NULL)
+                      OR (NEW.pending_call_id IS NOT NULL
+                          AND (length(trim(NEW.pending_call_id)) = 0
+                               OR typeof(NEW.pending_call_epoch) != 'integer'
+                               OR NEW.pending_call_epoch < 1))
+                 BEGIN SELECT RAISE(ABORT, 'goal pending call id and epoch must be paired and valid'); END;
+             CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_state_values_insert
+                 BEFORE INSERT ON goal_tasks FOR EACH ROW
+                 WHEN NEW.accounting_state NOT IN ('complete', 'missing', 'invalid', 'outcome_unknown')
+                 BEGIN SELECT RAISE(ABORT, 'goal accounting state is invalid'); END;
+             CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_state_values_update
+                 BEFORE UPDATE OF accounting_state ON goal_tasks FOR EACH ROW
+                 WHEN NEW.accounting_state NOT IN ('complete', 'missing', 'invalid', 'outcome_unknown')
+                 BEGIN SELECT RAISE(ABORT, 'goal accounting state is invalid'); END;",
+    )
+    .context("ensure session-bound Goal control guards")?;
+    // New and provisional v8 databases both need the immutable-objective
+    // guard. Existing provisional `success_criteria` columns remain ignored.
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_objective_immutable
+             BEFORE UPDATE OF objective ON goal_tasks
+             FOR EACH ROW
+             WHEN NEW.objective IS NOT OLD.objective
+             BEGIN SELECT RAISE(ABORT, 'goal objective is immutable'); END;",
+    )
+    .context("ensure immutable Goal objective guard")?;
+    Ok(())
+}
+
+impl SqliteTaskStore {
+    /// Fence a Goal interrupted by a previous daemon without reconstructing its
+    /// process-local transcript. A pending operation is fail-closed; a settled
+    /// operation becomes resumable after restart.
+    pub fn reconcile_goal_boot_state(&self, boot_id: &str) -> Result<u64> {
+        let mut conn = self.conn.lock();
+        let recoverable_goals = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT * FROM tasks
+                      WHERE kind = 'goal' AND session_id IS NOT NULL
+                        AND owner_boot_id != ?1
+                        AND (
+                            status IN ('running', 'paused')
+                            OR (
+                                status IN ('completed', 'failed', 'cancelled', 'lost', 'timed_out')
+                                AND EXISTS (
+                                    SELECT 1 FROM goal_tasks
+                                     WHERE task_id = tasks.id
+                                       AND (pending_call_id IS NOT NULL
+                                            OR pending_call_epoch IS NOT NULL)
+                                )
+                            )
+                        )",
+                )
+                .context("prepare interrupted goal ownership query")?;
+            let mut rows = statement
+                .query(params![boot_id])
+                .context("query interrupted goal ownership")?;
+            collect_skipping_bad_rows(&mut rows).context("decode interrupted goal ownership")?
+        };
+        conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS goal_recovery_candidates (
+                 task_id TEXT PRIMARY KEY,
+                 owner_pid INTEGER NOT NULL,
+                 owner_boot_id TEXT NOT NULL
+             );
+             DELETE FROM goal_recovery_candidates;",
+        )
+        .context("reset in-memory goal recovery candidates")?;
+        {
+            let mut insert = conn
+                .prepare(
+                    "INSERT INTO goal_recovery_candidates (task_id, owner_pid, owner_boot_id)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .context("prepare goal recovery candidate insert")?;
+            for goal in recoverable_goals
+                .iter()
+                .filter(|goal| is_authoritative(goal))
+            {
+                insert
+                    .execute(params![
+                        &goal.id,
+                        goal.owner_pid as i64,
+                        &goal.owner_boot_id
+                    ])
+                    .context("record authoritative goal recovery candidate")?;
+            }
+        }
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("start goal boot reconciliation")?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let daemon_restart = pause_reason_to_db(GoalPauseReason::DaemonRestart)?;
+
+        let missing_extension = tx
+            .execute(
+                "UPDATE tasks
+                    SET status = 'failed', error = 'goal_control_state_missing',
+                        finished_at = COALESCE(finished_at, ?2),
+                        execution_epoch = CASE
+                            WHEN execution_epoch < 9223372036854775807
+                            THEN execution_epoch + 1
+                            ELSE execution_epoch
+                        END
+                  WHERE kind = 'goal' AND session_id IS NOT NULL
+                    AND owner_boot_id != ?1
+                    AND EXISTS (SELECT 1 FROM goal_recovery_candidates
+                                WHERE task_id = tasks.id AND owner_pid = tasks.owner_pid
+                                  AND owner_boot_id = tasks.owner_boot_id)
+                    AND status IN ('running', 'paused')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM goal_tasks WHERE task_id = tasks.id
+                    )",
+                params![boot_id, &now],
+            )
+            .context("fail interrupted Goal without control extension")?;
+
+        tx.execute(
+            "UPDATE goal_tasks SET accounting_state = 'outcome_unknown'
+              WHERE task_id IN (
+                    SELECT id FROM tasks
+                     WHERE kind = 'goal' AND session_id IS NOT NULL
+                       AND owner_boot_id != ?1
+                       AND EXISTS (SELECT 1 FROM goal_recovery_candidates
+                                   WHERE task_id = tasks.id AND owner_pid = tasks.owner_pid
+                                     AND owner_boot_id = tasks.owner_boot_id)
+              ) AND (pending_call_id IS NOT NULL OR pending_call_epoch IS NOT NULL)",
+            params![boot_id],
+        )
+        .context("classify interrupted goal accounting")?;
+
+        let cleared_terminal_pending = tx
+            .execute(
+                "UPDATE goal_tasks
+                    SET pending_call_id = NULL, pending_call_epoch = NULL
+                  WHERE task_id IN (
+                        SELECT id FROM tasks
+                         WHERE kind = 'goal' AND session_id IS NOT NULL
+                           AND status IN ('completed', 'failed', 'cancelled', 'lost', 'timed_out')
+                           AND owner_boot_id != ?1
+                           AND EXISTS (SELECT 1 FROM goal_recovery_candidates
+                                       WHERE task_id = tasks.id AND owner_pid = tasks.owner_pid
+                                         AND owner_boot_id = tasks.owner_boot_id)
+                  ) AND accounting_state = 'outcome_unknown'
+                    AND (pending_call_id IS NOT NULL OR pending_call_epoch IS NOT NULL)",
+                params![boot_id],
+            )
+            .context("clear classified interrupted terminal goal operation")?;
+
+        tx.execute(
+            "UPDATE goal_tasks
+                SET pending_call_id = NULL, pending_call_epoch = NULL
+              WHERE task_id IN (
+                    SELECT id FROM tasks
+                     WHERE kind = 'goal' AND session_id IS NOT NULL
+                       AND owner_boot_id != ?1
+                       AND EXISTS (SELECT 1 FROM goal_recovery_candidates
+                                   WHERE task_id = tasks.id AND owner_pid = tasks.owner_pid
+                                     AND owner_boot_id = tasks.owner_boot_id)
+                       AND status IN ('running', 'paused')
+              ) AND accounting_state = 'outcome_unknown'
+                AND (pending_call_id IS NOT NULL OR pending_call_epoch IS NOT NULL)",
+            params![boot_id],
+        )
+        .context("clear classified interrupted goal operation")?;
+
+        let failed_accounting = tx
+            .execute(
+                "UPDATE tasks
+                    SET status = 'failed', error = CASE (
+                            SELECT accounting_state FROM goal_tasks
+                             WHERE task_id = tasks.id
+                        )
+                        WHEN 'missing' THEN 'accounting_missing_or_invalid'
+                        WHEN 'invalid' THEN 'accounting_missing_or_invalid'
+                        ELSE 'accounting_outcome_unknown'
+                    END,
+                        finished_at = COALESCE(finished_at, ?2),
+                        execution_epoch = CASE
+                            WHEN status IN ('running', 'paused')
+                                 AND execution_epoch < 9223372036854775807
+                            THEN execution_epoch + 1
+                            ELSE execution_epoch
+                        END
+                  WHERE kind = 'goal' AND session_id IS NOT NULL
+                    AND owner_boot_id != ?1
+                    AND EXISTS (SELECT 1 FROM goal_recovery_candidates
+                                WHERE task_id = tasks.id AND owner_pid = tasks.owner_pid
+                                  AND owner_boot_id = tasks.owner_boot_id)
+                    AND status IN ('running', 'paused')
+                    AND EXISTS (
+                        SELECT 1 FROM goal_tasks
+                         WHERE task_id = tasks.id
+                           AND (pending_call_id IS NOT NULL OR pending_call_epoch IS NOT NULL
+                                OR accounting_state != 'complete')
+                    )",
+                params![boot_id, &now],
+            )
+            .context("fail interrupted goal accounting")?;
+
+        tx.execute(
+            "UPDATE goal_tasks
+                SET pause_reason = ?2, pause_description = 'daemon restart', blockers_json = '[]'
+              WHERE task_id IN (
+                    SELECT id FROM tasks
+                     WHERE kind = 'goal' AND session_id IS NOT NULL
+                       AND status = 'running' AND owner_boot_id != ?1
+                       AND EXISTS (SELECT 1 FROM goal_recovery_candidates
+                                   WHERE task_id = tasks.id AND owner_pid = tasks.owner_pid
+                                     AND owner_boot_id = tasks.owner_boot_id)
+                       AND execution_epoch < 9223372036854775807
+                ) AND pending_call_id IS NULL AND pending_call_epoch IS NULL
+                    AND accounting_state = 'complete'",
+            params![boot_id, daemon_restart],
+        )
+        .context("mark interrupted goal pause")?;
+
+        let paused = tx
+            .execute(
+                "UPDATE tasks
+                    SET status = 'paused', execution_epoch = execution_epoch + 1
+                  WHERE kind = 'goal' AND session_id IS NOT NULL AND status = 'running'
+                    AND owner_boot_id != ?1 AND execution_epoch < 9223372036854775807
+                    AND EXISTS (SELECT 1 FROM goal_recovery_candidates
+                                WHERE task_id = tasks.id AND owner_pid = tasks.owner_pid
+                                  AND owner_boot_id = tasks.owner_boot_id)
+                    AND EXISTS (
+                        SELECT 1 FROM goal_tasks
+                         WHERE task_id = tasks.id
+                           AND pending_call_id IS NULL AND pending_call_epoch IS NULL
+                           AND accounting_state = 'complete'
+                    )",
+                params![boot_id],
+            )
+            .context("pause interrupted goal")?;
+
+        let exhausted = tx
+            .execute(
+                "UPDATE tasks
+                    SET status = 'failed', error = 'goal_epoch_exhausted',
+                        finished_at = COALESCE(finished_at, ?2)
+                  WHERE kind = 'goal' AND session_id IS NOT NULL AND status = 'running'
+                    AND owner_boot_id != ?1 AND execution_epoch = 9223372036854775807
+                    AND EXISTS (SELECT 1 FROM goal_recovery_candidates
+                                WHERE task_id = tasks.id AND owner_pid = tasks.owner_pid
+                                  AND owner_boot_id = tasks.owner_boot_id)
+                    AND EXISTS (
+                        SELECT 1 FROM goal_tasks
+                         WHERE task_id = tasks.id
+                           AND pending_call_id IS NULL AND pending_call_epoch IS NULL
+                           AND accounting_state = 'complete'
+                    )",
+                params![boot_id, &now],
+            )
+            .context("fail exhausted goal epoch")?;
+        tx.commit().context("commit goal boot reconciliation")?;
+        Ok(
+            (missing_extension + failed_accounting + cleared_terminal_pending + paused + exhausted)
+                as u64,
+        )
+    }
+}
+
+fn ensure_goal_task_identity(task: &TaskRecord, goal: &GoalTaskRecord) -> Result<()> {
+    if task.kind != TaskKind::Goal {
+        anyhow::bail!("goal task {} must use TaskKind::Goal", task.id);
+    }
+    if task.id != goal.task_id {
+        anyhow::bail!(
+            "goal task id mismatch: TaskRecord id {} does not match GoalTaskRecord task_id {}",
+            task.id,
+            goal.task_id
+        );
+    }
+    Ok(())
+}
+
+fn pause_reason_to_db(reason: GoalPauseReason) -> Result<String> {
+    let value = serde_json::to_value(reason).context("serialize goal pause reason")?;
+    value
+        .as_str()
+        .map(str::to_owned)
+        .context("serialized goal pause reason is not a string")
+}
+
+fn pause_reason_from_db(value: Option<String>) -> Result<Option<GoalPauseReason>> {
+    value
+        .map(|value| {
+            serde_json::from_value(serde_json::Value::String(value.clone()))
+                .with_context(|| format!("unknown goal pause reason {value:?}"))
+        })
+        .transpose()
+}
+
+fn blockers_to_db(blockers: &[GoalBlocker]) -> Result<String> {
+    serde_json::to_string(blockers).context("serialize goal blockers")
+}
+
+fn blockers_from_db(value: String) -> rusqlite::Result<Vec<GoalBlocker>> {
+    serde_json::from_str(&value).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
+    })
+}
+
+fn continuation_context_to_db(context: &TaskContinuationContext) -> Result<String> {
+    serde_json::to_string(context).context("serialize task continuation context")
+}
+
+fn continuation_context_from_db(value: String) -> rusqlite::Result<TaskContinuationContext> {
+    serde_json::from_str(&value).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
+    })
+}
+
+fn token_limit_to_db(value: u64) -> Result<i64> {
+    i64::try_from(value)
+        .with_context(|| format!("effective token limit {value} exceeds SQLite INTEGER domain"))
+}
+
+fn token_limit_from_db(value: Option<i64>) -> rusqlite::Result<Option<u64>> {
+    value
+        .map(|value| {
+            u64::try_from(value).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Integer,
+                    e.into(),
+                )
+            })
+        })
+        .transpose()
+}
+
+fn cost_limit_to_db(value: f64) -> Result<f64> {
+    if !value.is_finite() || value < 0.0 {
+        anyhow::bail!("effective cost limit must be a non-negative finite value");
+    }
+    Ok(value)
+}
+
+fn cost_limit_from_db(value: Option<f64>) -> rusqlite::Result<Option<f64>> {
+    match value {
+        Some(value) if !value.is_finite() || value < 0.0 => {
+            Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Real,
+                format!("invalid effective cost limit {value}").into(),
+            ))
+        }
+        other => Ok(other),
+    }
+}
+
+fn goal_limits_to_db(
+    token_limit: Option<u64>,
+    cost_limit_usd: Option<f64>,
+) -> Result<(Option<i64>, Option<f64>)> {
+    Ok((
+        token_limit.map(token_limit_to_db).transpose()?,
+        cost_limit_usd.map(cost_limit_to_db).transpose()?,
+    ))
+}
+
+fn row_to_goal_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalTaskRecord> {
+    let pause_reason = pause_reason_from_db(row.get("pause_reason")?).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
+    })?;
+    Ok(GoalTaskRecord {
+        task_id: row.get("task_id")?,
+        objective: row.get("objective")?,
+        effective_token_limit: token_limit_from_db(row.get("effective_token_limit")?)?,
+        effective_cost_limit_usd: cost_limit_from_db(row.get("effective_cost_limit_usd")?)?,
+        pause_reason,
+        pause_description: row.get("pause_description")?,
+        blockers: blockers_from_db(row.get("blockers_json")?)?,
+        pending_call_id: row.get("pending_call_id")?,
+        pending_call_epoch: row.get("pending_call_epoch")?,
+        accounting_state: match row.get::<_, String>("accounting_state")?.as_str() {
+            "complete" => GoalAccountingState::Complete,
+            "missing" => GoalAccountingState::Missing,
+            "invalid" => GoalAccountingState::Invalid,
+            "outcome_unknown" => GoalAccountingState::OutcomeUnknown,
+            value => {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    format!("invalid goal accounting state {value}").into(),
+                ));
+            }
+        },
+    })
+}
+
+fn accounting_state_to_db(state: GoalAccountingState) -> &'static str {
+    match state {
+        GoalAccountingState::Complete => "complete",
+        GoalAccountingState::Missing => "missing",
+        GoalAccountingState::Invalid => "invalid",
+        GoalAccountingState::OutcomeUnknown => "outcome_unknown",
+    }
+}
+
+fn insert_goal_task_record(conn: &Connection, rec: GoalTaskRecord) -> Result<()> {
+    let pause_reason = rec.pause_reason.map(pause_reason_to_db).transpose()?;
+    let blockers_json = blockers_to_db(&rec.blockers)?;
+    let (effective_token_limit, effective_cost_limit_usd) =
+        goal_limits_to_db(rec.effective_token_limit, rec.effective_cost_limit_usd)?;
+    conn.execute(
+        "INSERT INTO goal_tasks
+            (task_id, objective, effective_token_limit, effective_cost_limit_usd,
+             pause_reason, pause_description, blockers_json,
+             pending_call_id, pending_call_epoch, accounting_state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ",
+        params![
+            rec.task_id,
+            rec.objective,
+            effective_token_limit,
+            effective_cost_limit_usd,
+            pause_reason,
+            rec.pause_description,
+            blockers_json,
+            rec.pending_call_id,
+            rec.pending_call_epoch,
+            accounting_state_to_db(rec.accounting_state),
+        ],
+    )
+    .context("insert goal task record")?;
+    Ok(())
+}
+
+fn update_goal_pause_record(
+    conn: &Connection,
+    task_id: &str,
+    pause: Option<GoalPauseState>,
+) -> Result<usize> {
+    let (reason, description, blockers_json) = match pause {
+        Some(pause) => (
+            Some(pause_reason_to_db(pause.reason)?),
+            pause.description,
+            blockers_to_db(&pause.blockers)?,
+        ),
+        None => (None, None, blockers_to_db(&[])?),
+    };
+    conn.execute(
+        "UPDATE goal_tasks
+            SET pause_reason = ?1,
+                pause_description = ?2,
+                blockers_json = ?3
+          WHERE task_id = ?4",
+        params![reason, description, blockers_json, task_id],
+    )
+    .context("update goal pause state")
+}
+
+fn ensure_goal_task_row(conn: &Connection, task_id: &str) -> Result<()> {
+    let exists = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1
+                   FROM tasks
+                   JOIN goal_tasks ON goal_tasks.task_id = tasks.id
+                  WHERE tasks.id = ?1
+                    AND tasks.kind = 'goal'
+             )",
+            params![task_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .context("verify goal task row")?
+        != 0;
+    if !exists {
+        anyhow::bail!("goal task {task_id} has no canonical TaskKind::Goal row and goal extension");
+    }
+    Ok(())
+}
+
+fn upsert_continuation_context(
+    conn: &Connection,
+    task_id: &str,
+    context: &TaskContinuationContext,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO task_continuation_contexts (task_id, context_json)
+         VALUES (?1, ?2)
+         ON CONFLICT(task_id) DO UPDATE
+             SET context_json = excluded.context_json",
+        params![task_id, continuation_context_to_db(context)?],
+    )
+    .context("upsert task continuation context")?;
+    Ok(())
+}
+
+#[async_trait::async_trait]
+impl GoalTaskRegistry for SqliteTaskStore {
+    async fn latest_active_goal_for_agent(&self, agent: &str) -> Result<Option<TaskRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT * FROM tasks
+              WHERE agent = ?1
+                AND kind = 'goal'
+                AND status IN ('running','paused')
+              ORDER BY started_at DESC, rowid DESC
+              LIMIT 1",
+            )
+            .context("prepare latest active goal by agent")?;
+        let mut rows = stmt
+            .query(params![agent])
+            .context("query latest active goal by agent")?;
+        while let Some(row) = rows.next().context("iterate latest active goal by agent")? {
+            match row_to_record(row) {
+                Ok(task) => return Ok(Some(task)),
+                Err(error) => log_unreadable_task_row(error),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn latest_active_goal_for_context(
+        &self,
+        agent: &str,
+        originator_route: Option<&str>,
+        principal_id: Option<&str>,
+    ) -> Result<Option<TaskRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT * FROM tasks
+              WHERE agent = ?1
+                AND kind = 'goal'
+                AND status IN ('running','paused')
+                AND (?2 IS NULL OR originator_route = ?2)
+                AND (?3 IS NULL OR principal_id = ?3)
+              ORDER BY started_at DESC, rowid DESC
+              LIMIT 1",
+            )
+            .context("prepare latest active goal by context")?;
+        let mut rows = stmt
+            .query(params![agent, originator_route, principal_id])
+            .context("query latest active goal by context")?;
+        while let Some(row) = rows
+            .next()
+            .context("iterate latest active goal by context")?
+        {
+            match row_to_record(row) {
+                Ok(task) => return Ok(Some(task)),
+                Err(error) => log_unreadable_task_row(error),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn latest_active_goal_id_for_context(
+        &self,
+        agent: &str,
+        originator_route: Option<&str>,
+        principal_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id FROM tasks
+                 WHERE agent = ?1
+                   AND kind = 'goal'
+                   AND status IN ('running','paused')
+                   AND (?2 IS NULL OR originator_route = ?2)
+                   AND (?3 IS NULL OR principal_id = ?3)
+                 ORDER BY started_at DESC, rowid DESC
+                 LIMIT 1",
+            )
+            .context("prepare latest active goal id by context")?;
+        stmt.query_row(params![agent, originator_route, principal_id], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()
+        .context("query latest active goal id by context")
+    }
+
+    async fn get_goal_task(&self, task_id: &str) -> Result<Option<GoalTaskRecord>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT task_id, objective, effective_token_limit, effective_cost_limit_usd,
+                    pause_reason, pause_description, blockers_json,
+                    pending_call_id, pending_call_epoch, accounting_state
+             FROM goal_tasks WHERE task_id = ?1",
+            params![task_id],
+            row_to_goal_task,
+        )
+        .optional()
+        .context("get goal task")
+    }
+
+    async fn update_goal_limits(
+        &self,
+        task_id: &str,
+        token_limit: Option<u64>,
+        cost_limit_usd: Option<f64>,
+    ) -> Result<()> {
+        let (effective_token_limit, effective_cost_limit_usd) =
+            goal_limits_to_db(token_limit, cost_limit_usd)?;
+        let conn = self.conn.lock();
+        reject_session_goal_legacy_mutation(&conn, task_id)?;
+        let updated = conn
+            .execute(
+                "UPDATE goal_tasks
+                SET effective_token_limit = ?1,
+                    effective_cost_limit_usd = ?2
+              WHERE task_id = ?3",
+                params![effective_token_limit, effective_cost_limit_usd, task_id],
+            )
+            .context("update goal effective limits")?;
+        if updated == 0 {
+            anyhow::bail!("goal task {task_id} has no goal extension row");
+        }
+        Ok(())
+    }
+
+    async fn update_goal_pause(&self, task_id: &str, pause: Option<GoalPauseState>) -> Result<()> {
+        let conn = self.conn.lock();
+        reject_session_goal_legacy_mutation(&conn, task_id)?;
+        let updated = update_goal_pause_record(&conn, task_id, pause)?;
+        if updated == 0 {
+            anyhow::bail!("goal task {task_id} has no goal extension row");
+        }
+        Ok(())
+    }
+
+    async fn set_continuation_context(
+        &self,
+        task_id: &str,
+        context: Option<TaskContinuationContext>,
+    ) -> Result<()> {
+        // V1 Goal Mode deliberately keeps this compatibility record readable
+        // but never writes it; only legacy sessionless Goal rows can use this
+        // pre-existing mutation path.
+        let conn = self.conn.lock();
+        reject_session_goal_legacy_mutation(&conn, task_id)?;
+        ensure_goal_task_row(&conn, task_id)?;
+        match context {
+            Some(context) => upsert_continuation_context(&conn, task_id, &context)?,
+            None => {
+                conn.execute(
+                    "DELETE FROM task_continuation_contexts WHERE task_id = ?1",
+                    params![task_id],
+                )
+                .context("delete task continuation context")?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_continuation_context(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<TaskContinuationContext>> {
+        let conn = self.conn.lock();
+        ensure_goal_task_row(&conn, task_id)?;
+        conn.query_row(
+            "SELECT context_json
+             FROM task_continuation_contexts WHERE task_id = ?1",
+            params![task_id],
+            |row| continuation_context_from_db(row.get("context_json")?),
+        )
+        .optional()
+        .context("get task continuation context")
+    }
+
+    async fn current_goal_for_session(&self, session_id: &str) -> Result<Option<TaskRecord>> {
+        if session_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT * FROM tasks WHERE kind = 'goal' AND session_id = ?1",
+            params![session_id],
+            row_to_record,
+        )
+        .optional()
+        .context("get current goal for session")
+    }
+
+    async fn terminal_reason_for_session_goal(
+        &self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT error FROM tasks
+              WHERE id = ?1 AND kind = 'goal' AND session_id = ?2
+                AND status IN ('completed', 'failed', 'cancelled', 'lost', 'timed_out')",
+            params![task_id, session_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .context("get terminal session Goal reason")
+    }
+
+    async fn create_or_replace_session_goal(
+        &self,
+        mut task: TaskRecord,
+        goal: GoalTaskRecord,
+    ) -> Result<GoalTransitionResult> {
+        ensure_goal_task_identity(&task, &goal)?;
+        let session_id = task
+            .session_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .context("new goal requires a nonblank session_id")?;
+        if task.status != TaskStatus::Running || task.finished_at.is_some() {
+            anyhow::bail!("new session goals must start running without terminal metadata");
+        }
+        if goal.objective.trim().is_empty() {
+            anyhow::bail!("new session goals require an objective");
+        }
+        if goal.pending_call_id.is_some()
+            || goal.pending_call_epoch.is_some()
+            || goal.accounting_state != GoalAccountingState::Complete
+        {
+            anyhow::bail!("new session goals must not include pending or incomplete state");
+        }
+        task.execution_epoch = 1;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("start create or replace session goal transaction")?;
+        let requested_id_exists = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1)",
+                params![&task.id],
+                |row| row.get::<_, bool>(0),
+            )
+            .context("check proposed session goal task identity")?;
+        if requested_id_exists {
+            anyhow::bail!("new session goal task id already exists");
+        }
+        let current = tx
+            .query_row(
+                "SELECT * FROM tasks WHERE kind = 'goal' AND session_id = ?1",
+                params![session_id],
+                row_to_record,
+            )
+            .optional()
+            .context("read current session goal")?;
+        if let Some(current) = current {
+            if !current.status.is_terminal() {
+                return Ok(GoalTransitionResult::Stale);
+            }
+            let settled = tx
+                .query_row(
+                    "SELECT pending_call_id IS NULL AND pending_call_epoch IS NULL
+                       FROM goal_tasks WHERE task_id = ?1",
+                    params![&current.id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()
+                .context("check terminal goal settlement")?
+                // A missing extension is corrupt terminal control state, but
+                // it cannot carry an unsettled operation. Allow replacement
+                // to remove the stranded row and recover the session slot.
+                .unwrap_or(true);
+            if !settled {
+                return Ok(GoalTransitionResult::Stale);
+            }
+            tx.execute("DELETE FROM tasks WHERE id = ?1", params![&current.id])
+                .context("delete terminal session goal control state")?;
+        }
+        insert_task_record(&tx, task)?;
+        insert_goal_task_record(&tx, goal)?;
+        tx.commit()
+            .context("commit create or replace session goal transaction")?;
+        Ok(GoalTransitionResult::Applied)
+    }
+
+    async fn pause_session_goal(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        pause: GoalPauseState,
+    ) -> Result<GoalTransitionResult> {
+        let reason = pause_reason_to_db(pause.reason)?;
+        let blockers = blockers_to_db(&pause.blockers)?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().context("start guarded goal pause")?;
+        let updated = tx.execute(
+            "UPDATE tasks
+                SET status = 'paused', error = NULL, finished_at = NULL,
+                    execution_epoch = execution_epoch + 1
+              WHERE id = ?1 AND kind = 'goal' AND session_id = ?2
+                AND status = 'running' AND execution_epoch = ?3
+                AND execution_epoch < 9223372036854775807
+                AND EXISTS (
+                    SELECT 1 FROM goal_tasks WHERE task_id = tasks.id
+                )",
+            params![task_id, session_id, expected_epoch,],
+        )?;
+        if updated == 0 {
+            return transition_failure(&tx, task_id);
+        }
+        tx.execute(
+            "UPDATE goal_tasks
+                SET pause_reason = ?1, pause_description = ?2, blockers_json = ?3
+              WHERE task_id = ?4",
+            params![reason, pause.description, blockers, task_id],
+        )?;
+        tx.commit().context("commit guarded goal pause")?;
+        Ok(GoalTransitionResult::Applied)
+    }
+
+    async fn resume_session_goal(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        owner_pid: u32,
+        owner_boot_id: &str,
+    ) -> Result<GoalTransitionResult> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().context("start guarded goal resume")?;
+        let updated = tx.execute(
+            "UPDATE tasks
+                SET status = 'running', execution_epoch = execution_epoch + 1,
+                    owner_pid = ?4, owner_boot_id = ?5, heartbeat_at = NULL
+              WHERE id = ?1 AND kind = 'goal' AND session_id = ?2
+                AND status = 'paused' AND execution_epoch = ?3
+                AND execution_epoch < 9223372036854775807
+                AND EXISTS (
+                    SELECT 1 FROM goal_tasks
+                     WHERE task_id = tasks.id AND accounting_state = 'complete'
+                       AND pending_call_id IS NULL AND pending_call_epoch IS NULL
+                )",
+            params![
+                task_id,
+                session_id,
+                expected_epoch,
+                owner_pid as i64,
+                owner_boot_id
+            ],
+        )?;
+        if updated == 0 {
+            return transition_failure(&tx, task_id);
+        }
+        tx.execute(
+            "UPDATE goal_tasks
+                SET pause_reason = NULL, pause_description = NULL, blockers_json = '[]'
+              WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        tx.commit().context("commit guarded goal resume")?;
+        Ok(GoalTransitionResult::Applied)
+    }
+
+    async fn finish_session_goal(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        status: TaskStatus,
+        error: Option<String>,
+    ) -> Result<GoalTransitionResult> {
+        if !status.is_terminal() {
+            anyhow::bail!("guarded goal finish requires a terminal task status");
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().context("start guarded goal finish")?;
+        let updated = tx.execute(
+            "UPDATE tasks
+                SET status = ?4, error = ?5, finished_at = COALESCE(finished_at, ?6),
+                    execution_epoch = CASE WHEN execution_epoch < 9223372036854775807
+                        THEN execution_epoch + 1 ELSE execution_epoch END
+              WHERE id = ?1 AND kind = 'goal' AND session_id = ?2
+                AND status IN ('running', 'paused') AND execution_epoch = ?3",
+            params![
+                task_id,
+                session_id,
+                expected_epoch,
+                status_to_db(status),
+                error,
+                chrono::Utc::now().to_rfc3339(),
+            ],
+        )?;
+        if updated == 0 {
+            return transition_failure(&tx, task_id);
+        }
+        tx.commit().context("commit guarded goal finish")?;
+        Ok(GoalTransitionResult::Applied)
+    }
+
+    async fn admit_pending_operation(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        pending_call_id: &str,
+    ) -> Result<GoalTransitionResult> {
+        if pending_call_id.trim().is_empty() {
+            anyhow::bail!("goal pending call id must be nonblank");
+        }
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE goal_tasks
+                SET pending_call_id = ?4, pending_call_epoch = ?3
+              WHERE task_id = ?1 AND pending_call_id IS NULL AND pending_call_epoch IS NULL
+                AND accounting_state = 'complete'
+                AND EXISTS (
+                    SELECT 1 FROM tasks
+                     WHERE id = goal_tasks.task_id AND kind = 'goal' AND session_id = ?2
+                       AND status = 'running' AND execution_epoch = ?3
+                )",
+            params![task_id, session_id, expected_epoch, pending_call_id],
+        )?;
+        if updated == 0 {
+            return transition_failure(&conn, task_id);
+        }
+        Ok(GoalTransitionResult::Applied)
+    }
+
+    async fn settle_pending_operation(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        admitted_epoch: i64,
+        pending_call_id: &str,
+        accounting_state: GoalAccountingState,
+    ) -> Result<GoalTransitionResult> {
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE goal_tasks
+                SET pending_call_id = NULL, pending_call_epoch = NULL, accounting_state = ?5
+              WHERE task_id = ?1 AND pending_call_id = ?4 AND pending_call_epoch = ?3
+                AND EXISTS (
+                    SELECT 1 FROM tasks
+                     WHERE id = goal_tasks.task_id AND kind = 'goal' AND session_id = ?2
+                )",
+            params![
+                task_id,
+                session_id,
+                admitted_epoch,
+                pending_call_id,
+                accounting_state_to_db(accounting_state),
+            ],
+        )?;
+        if updated == 0 {
+            return transition_failure(&conn, task_id);
+        }
+        Ok(GoalTransitionResult::Applied)
+    }
+
+    async fn update_session_goal_limits(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        token_limit: Option<u64>,
+        cost_limit_usd: Option<f64>,
+    ) -> Result<GoalTransitionResult> {
+        let (tokens, cost) = goal_limits_to_db(token_limit, cost_limit_usd)?;
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE goal_tasks
+                SET effective_token_limit = ?4, effective_cost_limit_usd = ?5
+              WHERE task_id = ?1
+                AND EXISTS (
+                    SELECT 1 FROM tasks
+                     WHERE id = goal_tasks.task_id AND kind = 'goal' AND session_id = ?2
+                       AND status IN ('running', 'paused') AND execution_epoch = ?3
+                )",
+            params![task_id, session_id, expected_epoch, tokens, cost],
+        )?;
+        if updated == 0 {
+            return transition_failure(&conn, task_id);
+        }
+        Ok(GoalTransitionResult::Applied)
+    }
+
+    async fn delete_session_goal(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+    ) -> Result<GoalTransitionResult> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().context("start guarded goal deletion")?;
+        let deleted = tx.execute(
+            "DELETE FROM tasks
+              WHERE id = ?1 AND kind = 'goal' AND session_id = ?2
+                AND status IN ('completed', 'failed', 'cancelled', 'lost', 'timed_out')
+                AND execution_epoch = ?3
+                AND NOT EXISTS (
+                    SELECT 1 FROM goal_tasks
+                     WHERE task_id = tasks.id
+                       AND (pending_call_id IS NOT NULL OR pending_call_epoch IS NOT NULL)
+                )",
+            params![task_id, session_id, expected_epoch],
+        )?;
+        if deleted == 0 {
+            return transition_failure(&tx, task_id);
+        }
+        tx.commit().context("commit guarded goal deletion")?;
+        Ok(GoalTransitionResult::Applied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_plane::goal_task::{GoalBlockerKind, GoalTaskRegistry};
+    use crate::control_plane::task_registry::{TaskKind, TaskRegistry, TaskStatus};
+    use rusqlite::params;
+
+    fn rec(id: &str, agent: &str, owner_pid: u32, boot: &str) -> TaskRecord {
+        TaskRecord {
+            id: id.into(),
+            kind: TaskKind::Delegate,
+            agent: agent.into(),
+            status: TaskStatus::Running,
+            owner_pid,
+            owner_boot_id: boot.into(),
+            heartbeat_at: None,
+            depth: 0,
+            parent_id: None,
+            originator_route: None,
+            originator_chain: Vec::new(),
+            delivered: false,
+            idem_key: None,
+            principal_id: None,
+            session_id: None,
+            execution_epoch: 0,
+            started_at: "2026-06-18T00:00:00Z".into(),
+            finished_at: None,
+        }
+    }
+
+    fn goal_record(task_id: &str, objective: &str) -> GoalTaskRecord {
+        GoalTaskRecord {
+            task_id: task_id.into(),
+            objective: objective.into(),
+            effective_token_limit: None,
+            effective_cost_limit_usd: None,
+            pause_reason: None,
+            pause_description: None,
+            blockers: Vec::new(),
+            ..GoalTaskRecord::default()
+        }
+    }
+
+    /// Build a pre-v8 fixture without weakening the production session guard.
+    /// These rows exercise readable legacy data only; new Goal admission uses
+    /// `create_or_replace_session_goal`.
+    fn insert_legacy_goal(store: &SqliteTaskStore, mut task: TaskRecord, goal: GoalTaskRecord) {
+        task.session_id = None;
+        task.execution_epoch = 0;
+        let conn = store.conn.lock();
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_goal_tasks_require_session_insert;
+             DROP TRIGGER IF EXISTS trg_goal_tasks_require_session_update;
+             DROP TRIGGER IF EXISTS trg_goal_tasks_require_epoch_insert;",
+        )
+        .unwrap();
+        insert_task_record(&conn, task).unwrap();
+        insert_goal_task_record(&conn, goal).unwrap();
+    }
+
+    /// Pre-v8 fixture for a corrupt or incomplete canonical Goal row.
+    fn insert_legacy_goal_without_extension(store: &SqliteTaskStore, mut task: TaskRecord) {
+        task.session_id = None;
+        task.execution_epoch = 0;
+        let conn = store.conn.lock();
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_goal_tasks_require_session_insert;
+             DROP TRIGGER IF EXISTS trg_goal_tasks_require_session_update;
+             DROP TRIGGER IF EXISTS trg_goal_tasks_require_epoch_insert;",
+        )
+        .unwrap();
+        insert_task_record(&conn, task).unwrap();
+    }
+
+    fn continuation_context() -> TaskContinuationContext {
+        TaskContinuationContext {
+            channel: "telegram".into(),
+            channel_alias: Some("main".into()),
+            reply_target: "chat-1".into(),
+            sender: "alice".into(),
+            thread_ts: None,
+            interruption_scope_id: Some("scope-1".into()),
+            conversation_scope:
+                crate::control_plane::goal_task::TaskContinuationConversationScope::Sender,
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_active_goal_for_agent_resolves_in_sql() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+
+        let mut old_goal = rec("old-goal", "main", 1, "boot-1");
+        old_goal.kind = TaskKind::Goal;
+        old_goal.originator_route = Some("route-old".into());
+        old_goal.started_at = "2026-06-18T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, old_goal);
+
+        let mut newer_terminal_goal = rec("done-goal", "main", 1, "boot-1");
+        newer_terminal_goal.kind = TaskKind::Goal;
+        newer_terminal_goal.started_at = "2026-06-20T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, newer_terminal_goal);
+        s.update_status("done-goal", TaskStatus::Completed, None, None)
+            .await
+            .unwrap();
+
+        let mut newest_delegate = rec("newest-delegate", "main", 1, "boot-1");
+        newest_delegate.started_at = "2026-06-21T00:00:00Z".into();
+        s.create(newest_delegate).await.unwrap();
+
+        let mut latest_active_goal = rec("latest-goal", "main", 1, "boot-1");
+        latest_active_goal.kind = TaskKind::Goal;
+        latest_active_goal.started_at = "2026-06-19T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, latest_active_goal);
+
+        let got = s
+            .latest_active_goal_for_agent("main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, "latest-goal");
+        assert!(
+            s.latest_active_goal_for_agent("other")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_active_goal_for_context_filters_route_and_principal() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+
+        let mut other_route_goal = rec("other-route", "main", 1, "boot-1");
+        other_route_goal.kind = TaskKind::Goal;
+        other_route_goal.originator_route = Some("route-b".into());
+        other_route_goal.principal_id = Some("principal-a".into());
+        other_route_goal.started_at = "2026-06-20T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, other_route_goal);
+
+        let mut other_principal_goal = rec("other-principal", "main", 1, "boot-1");
+        other_principal_goal.kind = TaskKind::Goal;
+        other_principal_goal.originator_route = Some("route-a".into());
+        other_principal_goal.principal_id = Some("principal-b".into());
+        other_principal_goal.started_at = "2026-06-19T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, other_principal_goal);
+
+        let mut wanted_goal = rec("wanted", "main", 1, "boot-1");
+        wanted_goal.kind = TaskKind::Goal;
+        wanted_goal.originator_route = Some("route-a".into());
+        wanted_goal.principal_id = Some("principal-a".into());
+        wanted_goal.started_at = "2026-06-18T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, wanted_goal);
+
+        let got = s
+            .latest_active_goal_for_context("main", Some("route-a"), Some("principal-a"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, "wanted");
+        let got_id = s
+            .latest_active_goal_id_for_context("main", Some("route-a"), Some("principal-a"))
+            .await
+            .unwrap();
+        assert_eq!(got_id.as_deref(), Some("wanted"));
+    }
+
+    #[tokio::test]
+    async fn latest_active_goal_breaks_started_at_ties_by_insert_order() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+
+        let mut first_goal = rec("first-goal", "main", 1, "boot-1");
+        first_goal.kind = TaskKind::Goal;
+        first_goal.originator_route = Some("route-a".into());
+        first_goal.principal_id = Some("principal-a".into());
+        first_goal.started_at = "2026-06-19T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, first_goal);
+
+        let mut second_goal = rec("second-goal", "main", 1, "boot-1");
+        second_goal.kind = TaskKind::Goal;
+        second_goal.originator_route = Some("route-b".into());
+        second_goal.principal_id = Some("principal-b".into());
+        second_goal.started_at = "2026-06-19T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, second_goal);
+
+        let got = s
+            .latest_active_goal_for_agent("main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, "second-goal");
+
+        let got = s
+            .latest_active_goal_for_context("main", None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, "second-goal");
+
+        let got_id = s
+            .latest_active_goal_id_for_context("main", None, None)
+            .await
+            .unwrap();
+        assert_eq!(got_id.as_deref(), Some("second-goal"));
+    }
+
+    #[tokio::test]
+    async fn latest_active_goal_for_context_ignores_unknown_status_candidate() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+
+        let mut older_valid_goal = rec("older-valid-goal", "main", 1, "boot-1");
+        older_valid_goal.kind = TaskKind::Goal;
+        older_valid_goal.originator_route = Some("route-a".into());
+        older_valid_goal.principal_id = Some("principal-a".into());
+        older_valid_goal.started_at = "2026-06-19T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, older_valid_goal);
+
+        let mut unreadable_newer_goal = rec("unreadable-newer-goal", "main", 1, "boot-1");
+        unreadable_newer_goal.kind = TaskKind::Goal;
+        unreadable_newer_goal.originator_route = Some("route-a".into());
+        unreadable_newer_goal.principal_id = Some("principal-a".into());
+        unreadable_newer_goal.started_at = "2026-06-20T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, unreadable_newer_goal);
+        {
+            let conn = s.conn.lock();
+            conn.execute(
+                "UPDATE tasks SET status = 'future_paused' WHERE id = ?1",
+                params!["unreadable-newer-goal"],
+            )
+            .unwrap();
+        }
+
+        let got = s
+            .latest_active_goal_for_context("main", Some("route-a"), Some("principal-a"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, "older-valid-goal");
+        let got_id = s
+            .latest_active_goal_id_for_context("main", Some("route-a"), Some("principal-a"))
+            .await
+            .unwrap();
+        assert_eq!(got_id.as_deref(), Some("older-valid-goal"));
+    }
+
+    #[tokio::test]
+    async fn latest_active_goal_for_agent_ignores_unknown_status_candidate() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+
+        let mut older_valid_goal = rec("older-valid-goal", "main", 1, "boot-1");
+        older_valid_goal.kind = TaskKind::Goal;
+        older_valid_goal.originator_route = Some("route-valid".into());
+        older_valid_goal.started_at = "2026-06-19T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, older_valid_goal);
+
+        let mut unreadable_newer_goal = rec("unreadable-newer-goal", "main", 1, "boot-1");
+        unreadable_newer_goal.kind = TaskKind::Goal;
+        unreadable_newer_goal.started_at = "2026-06-20T00:00:00Z".into();
+        insert_legacy_goal_without_extension(&s, unreadable_newer_goal);
+        {
+            let conn = s.conn.lock();
+            conn.execute(
+                "UPDATE tasks SET status = 'future_paused' WHERE id = ?1",
+                params!["unreadable-newer-goal"],
+            )
+            .unwrap();
+        }
+
+        let got = s
+            .latest_active_goal_for_agent("main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.id, "older-valid-goal");
+    }
+
+    #[tokio::test]
+    async fn goal_task_extension_roundtrips_without_duplicating_lifecycle() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+        let mut task = rec("goal-1", "main", 1, "boot-1");
+        task.kind = TaskKind::Goal;
+        task.status = TaskStatus::Paused;
+        insert_legacy_goal(
+            &s,
+            task,
+            GoalTaskRecord {
+                task_id: "goal-1".into(),
+                objective: "ship goal mode".into(),
+                effective_token_limit: Some(10_000),
+                effective_cost_limit_usd: Some(1.25),
+                pause_reason: Some(GoalPauseReason::NeedsUserInput),
+                pause_description: Some("waiting for operator".into()),
+                blockers: vec![GoalBlocker {
+                    kind: GoalBlockerKind::NeedsUserInput,
+                    message: "Need operator answer".into(),
+                    payload: Some(serde_json::json!({"question": "continue?"})),
+                }],
+                ..GoalTaskRecord::default()
+            },
+        );
+
+        let task = s.get("goal-1").await.unwrap().unwrap();
+        let goal = s.get_goal_task("goal-1").await.unwrap().unwrap();
+
+        assert_eq!(task.kind, TaskKind::Goal);
+        assert_eq!(task.status, TaskStatus::Paused);
+        assert_eq!(goal.task_id, task.id);
+        assert_eq!(goal.objective, "ship goal mode");
+        assert_eq!(goal.effective_token_limit, Some(10_000));
+        assert_eq!(goal.effective_cost_limit_usd, Some(1.25));
+        assert_eq!(goal.pause_reason, Some(GoalPauseReason::NeedsUserInput));
+        assert_eq!(
+            goal.pause_description.as_deref(),
+            Some("waiting for operator")
+        );
+        assert_eq!(goal.blockers.len(), 1);
+
+        s.update_goal_limits("goal-1", Some(20_000), None)
+            .await
+            .unwrap();
+        let limited = s.get_goal_task("goal-1").await.unwrap().unwrap();
+        assert_eq!(limited.effective_token_limit, Some(20_000));
+        assert_eq!(limited.effective_cost_limit_usd, None);
+        assert_eq!(
+            limited.objective, "ship goal mode",
+            "budget updates must not duplicate or rewrite objective state"
+        );
+
+        s.update_goal_pause("goal-1", None).await.unwrap();
+        let resumed = s.get_goal_task("goal-1").await.unwrap().unwrap();
+        assert!(resumed.pause_reason.is_none());
+        assert!(resumed.pause_description.is_none());
+        assert!(resumed.blockers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn goal_task_requires_canonical_goal_task_record() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+        let err = {
+            let conn = s.conn.lock();
+            insert_goal_task_record(
+                &conn,
+                GoalTaskRecord {
+                    task_id: "missing".into(),
+                    objective: "orphan objective".into(),
+                    effective_token_limit: None,
+                    effective_cost_limit_usd: None,
+                    pause_reason: None,
+                    pause_description: None,
+                    blockers: Vec::new(),
+                    ..GoalTaskRecord::default()
+                },
+            )
+        }
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains("TaskKind::Goal"));
+    }
+
+    #[tokio::test]
+    async fn goal_task_extension_rejects_non_goal_task_record() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+        s.create(rec("delegate-1", "main", 1, "boot-1"))
+            .await
+            .unwrap();
+
+        let err = {
+            let conn = s.conn.lock();
+            insert_goal_task_record(
+                &conn,
+                GoalTaskRecord {
+                    task_id: "delegate-1".into(),
+                    objective: "must not attach to a delegate".into(),
+                    effective_token_limit: None,
+                    effective_cost_limit_usd: None,
+                    pause_reason: None,
+                    pause_description: None,
+                    blockers: Vec::new(),
+                    ..GoalTaskRecord::default()
+                },
+            )
+        }
+        .unwrap_err();
+
+        assert!(format!("{err:#}").contains("TaskKind::Goal"));
+    }
+
+    #[tokio::test]
+    async fn update_goal_limits_rejects_invalid_effective_limits() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+        let mut task = rec("goal-limit-validation", "main", 1, "boot-1");
+        task.kind = TaskKind::Goal;
+        insert_legacy_goal(
+            &s,
+            task,
+            goal_record("goal-limit-validation", "validate limits"),
+        );
+
+        let err = s
+            .update_goal_limits("goal-limit-validation", Some(i64::MAX as u64 + 1), None)
+            .await
+            .expect_err("token limit outside SQLite INTEGER domain must fail");
+        assert!(format!("{err:#}").contains("SQLite INTEGER domain"));
+
+        for invalid in [-1.0, f64::INFINITY, f64::NAN] {
+            let err = s
+                .update_goal_limits("goal-limit-validation", None, Some(invalid))
+                .await
+                .expect_err("invalid cost limit must fail before SQLite bind");
+            assert!(format!("{err:#}").contains("non-negative finite"));
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_rejects_invalid_effective_limit_rows() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+        let mut task = rec("goal-sqlite-limit-validation", "main", 1, "boot-1");
+        task.kind = TaskKind::Goal;
+        insert_legacy_goal(
+            &s,
+            task,
+            goal_record("goal-sqlite-limit-validation", "validate SQLite limits"),
+        );
+
+        let conn = s.conn.lock();
+        let err = conn
+            .execute(
+                "UPDATE goal_tasks
+                    SET effective_token_limit = -1
+                  WHERE task_id = ?1",
+                params!["goal-sqlite-limit-validation"],
+            )
+            .expect_err("SQLite must reject negative token limits");
+        assert!(format!("{err:#}").contains("non-negative finite"));
+
+        let err = conn
+            .execute(
+                "UPDATE goal_tasks
+                    SET effective_cost_limit_usd = -0.01
+                  WHERE task_id = ?1",
+                params!["goal-sqlite-limit-validation"],
+            )
+            .expect_err("SQLite must reject negative cost limits");
+        assert!(format!("{err:#}").contains("non-negative finite"));
+
+        let err = conn
+            .execute(
+                "UPDATE goal_tasks
+                    SET effective_cost_limit_usd = 1e999
+                  WHERE task_id = ?1",
+                params!["goal-sqlite-limit-validation"],
+            )
+            .expect_err("SQLite must reject non-finite cost limits");
+        assert!(format!("{err:#}").contains("non-negative finite"));
+    }
+
+    #[tokio::test]
+    async fn get_goal_task_rejects_legacy_negative_token_limit() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+        let mut task = rec("goal-corrupt-limit", "main", 1, "boot-1");
+        task.kind = TaskKind::Goal;
+        insert_legacy_goal(
+            &s,
+            task,
+            goal_record("goal-corrupt-limit", "reject legacy corrupt limit"),
+        );
+
+        {
+            let conn = s.conn.lock();
+            conn.execute("DROP TRIGGER trg_goal_tasks_effective_limits_update", [])
+                .unwrap();
+            conn.execute(
+                "UPDATE goal_tasks
+                    SET effective_token_limit = -1
+                  WHERE task_id = ?1",
+                params!["goal-corrupt-limit"],
+            )
+            .unwrap();
+        }
+
+        let err = s
+            .get_goal_task("goal-corrupt-limit")
+            .await
+            .expect_err("legacy negative token limits must not inflate to u64");
+        assert!(format!("{err:#}").contains("get goal task"));
+    }
+
+    #[tokio::test]
+    async fn goal_extension_updates_reject_missing_goal_rows() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+        let mut task = rec("goal-without-extension", "main", 1, "boot-1");
+        task.kind = TaskKind::Goal;
+        insert_legacy_goal_without_extension(&s, task);
+
+        let err = s
+            .update_goal_limits("goal-without-extension", Some(100), None)
+            .await
+            .expect_err("limit updates must reject missing goal extension rows");
+        assert!(format!("{err:#}").contains("goal extension"));
+
+        let err = s
+            .update_goal_pause(
+                "goal-without-extension",
+                Some(GoalPauseState {
+                    reason: GoalPauseReason::NeedsUserInput,
+                    description: None,
+                    blockers: Vec::new(),
+                }),
+            )
+            .await
+            .expect_err("pause updates must reject missing goal extension rows");
+        assert!(format!("{err:#}").contains("goal extension"));
+    }
+
+    #[tokio::test]
+    async fn continuation_context_requires_goal_extension_row() {
+        let s = SqliteTaskStore::new_in_memory().unwrap();
+        s.create(rec("delegate-context", "main", 1, "boot-1"))
+            .await
+            .unwrap();
+
+        let err = s
+            .set_continuation_context("delegate-context", Some(continuation_context()))
+            .await
+            .expect_err("continuation context must reject non-goal tasks");
+        assert!(format!("{err:#}").contains("goal extension"));
+
+        let err = s
+            .get_continuation_context("delegate-context")
+            .await
+            .expect_err("continuation context reads must reject non-goal tasks");
+        assert!(format!("{err:#}").contains("goal extension"));
+
+        let conn = s.conn.lock();
+        let err = conn
+            .execute(
+                "INSERT INTO task_continuation_contexts (task_id, context_json)
+                    VALUES (?1, ?2)",
+                params![
+                    "delegate-context",
+                    continuation_context_to_db(&continuation_context()).unwrap()
+                ],
+            )
+            .expect_err("SQLite must reject continuation contexts for non-goal tasks");
+        assert!(format!("{err:#}").contains("goal task"));
+    }
+}
