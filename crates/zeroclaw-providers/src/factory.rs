@@ -1472,6 +1472,7 @@ fn normalize_ollama_compat_base_url(api_url: Option<&str>) -> String {
 }
 
 fn build_ollama_compat_provider(
+    config: &OllamaModelProviderConfig,
     alias: &str,
     key: Option<&str>,
     api_url: Option<&str>,
@@ -1479,6 +1480,11 @@ fn build_ollama_compat_provider(
 ) -> crate::compatible::OpenAiCompatibleBuilder {
     let base_url = normalize_ollama_compat_base_url(api_url);
     let ollama_key = key.map(str::trim).filter(|value| !value.is_empty());
+    let timeout_secs = config
+        .base
+        .timeout_secs
+        .filter(|secs| *secs > 0)
+        .unwrap_or(crate::ollama::TIMEOUT_SECS_DEFAULT);
     let mut b = OpenAiCompatibleModelProvider::builder(alias)
         .display_name("Ollama")
         .base_url(&base_url)
@@ -1486,6 +1492,7 @@ fn build_ollama_compat_provider(
         .credential(ollama_key)
         .auth_style(AuthStyle::Bearer)
         .vision(true)
+        .timeout_secs(timeout_secs)
         .local_model_tool_sanitize()
         .public_model_listing();
     if opts.merge_system_into_user {
@@ -1504,9 +1511,14 @@ impl FamilyProviderFactory for OllamaModelProviderConfig {
         api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
+        // The shared resolver fills an unset timeout with the compat 120 s
+        // fallback, so this family resolves its own timeout from the canonical
+        // config entry and keeps apply_compat_options from replacing it.
+        let mut effective_opts = opts.clone();
+        effective_opts.provider_timeout_secs = None;
         Ok(apply_compat_options(
-            build_ollama_compat_provider(alias, key, api_url, opts),
-            opts,
+            build_ollama_compat_provider(self, alias, key, api_url, &effective_opts),
+            &effective_opts,
         ))
     }
 
@@ -4223,6 +4235,7 @@ mod tests {
     #[test]
     fn ollama_factory_uses_no_credential_when_key_absent() {
         let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
             "default",
             None,
             Some("http://192.168.1.100:11434/v1"),
@@ -4238,6 +4251,7 @@ mod tests {
     #[test]
     fn ollama_factory_normalizes_host_root_to_openai_compat_base() {
         let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
             "default",
             None,
             Some("http://192.168.1.100:11434"),
@@ -4251,6 +4265,7 @@ mod tests {
     #[test]
     fn ollama_factory_normalizes_legacy_api_path_to_openai_compat_base() {
         let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
             "default",
             None,
             Some("https://ollama.com/api"),
@@ -4264,6 +4279,7 @@ mod tests {
     #[test]
     fn ollama_factory_preserves_typed_api_key_for_official_cloud() {
         let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
             "default",
             Some("  ollama-key  "),
             Some("https://ollama.com/v1"),
@@ -4272,6 +4288,108 @@ mod tests {
         .build();
 
         assert_eq!(provider.credential.as_deref(), Some("ollama-key"));
+    }
+
+    #[test]
+    fn ollama_factory_uses_family_default_timeout_when_unset() {
+        let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
+            "default",
+            None,
+            None,
+            &ModelProviderRuntimeOptions::default(),
+        )
+        .build();
+
+        assert_eq!(provider.timeout_secs, crate::ollama::TIMEOUT_SECS_DEFAULT);
+    }
+
+    #[test]
+    fn ollama_factory_preserves_configured_timeout() {
+        let config = OllamaModelProviderConfig {
+            base: zeroclaw_config::schema::ModelProviderConfig {
+                timeout_secs: Some(200),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let provider = build_ollama_compat_provider(
+            &config,
+            "default",
+            None,
+            None,
+            &ModelProviderRuntimeOptions::default(),
+        )
+        .build();
+
+        assert_eq!(provider.timeout_secs, 200);
+    }
+
+    #[test]
+    fn ollama_factory_ignores_zero_timeout() {
+        let config = OllamaModelProviderConfig {
+            base: zeroclaw_config::schema::ModelProviderConfig {
+                timeout_secs: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let provider = build_ollama_compat_provider(
+            &config,
+            "default",
+            None,
+            None,
+            &ModelProviderRuntimeOptions::default(),
+        )
+        .build();
+
+        assert_eq!(provider.timeout_secs, crate::ollama::TIMEOUT_SECS_DEFAULT);
+    }
+
+    #[tokio::test]
+    async fn ollama_factory_uses_config_timeout_over_resolver_fallback() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+
+        let config = OllamaModelProviderConfig {
+            base: zeroclaw_config::schema::ModelProviderConfig {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let opts = ModelProviderRuntimeOptions {
+            // What the shared resolver supplies when config left timeout_secs unset.
+            provider_timeout_secs: Some(120),
+            ..Default::default()
+        };
+        let provider = config
+            .create_provider("local", None, Some(&server.uri()), &opts)
+            .expect("Ollama provider should build");
+        let error = provider
+            .chat_with_system(None, "hello", "test-model", None)
+            .await
+            .expect_err("configured 1s timeout should reject slow Ollama response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
     }
 
     #[test]
