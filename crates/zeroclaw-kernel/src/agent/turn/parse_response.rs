@@ -1376,6 +1376,7 @@ mod cost_usd_regression_tests {
             model: "gpt-5.6",
             temperature: None,
             approval: None,
+            session_prompt_approval_required: true,
             channel_name: "",
             channel_reply_target: None,
             cancellation_token: None,
