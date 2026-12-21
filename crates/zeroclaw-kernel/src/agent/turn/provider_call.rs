@@ -4022,6 +4022,18 @@ mod streaming_fallback_tests {
 
         let cases = [
             (
+                r#"{"input_tokens":6,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":1}"#,
+                r#"{"input_tokens":null,"output_tokens":3}"#,
+                GoalAccountingState::Complete,
+                9,
+            ),
+            (
+                r#"{"input_tokens":null,"output_tokens":1}"#,
+                r#"{"input_tokens":null,"output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                3,
+            ),
+            (
                 r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
                 r#"{"output_tokens":3}"#,
                 GoalAccountingState::Complete,

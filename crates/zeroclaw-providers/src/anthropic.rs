@@ -762,9 +762,9 @@ struct AnthropicUsage {
 impl AnthropicUsage {
     // A delta supplies snapshots, not increments. Missing fields do not
     // erase snapshots from the opening event or an earlier delta.
-    // Return whether a supplied snapshot is malformed. Omitted fields retain
-    // their earlier values, but a present invalid counter must never make those
-    // older values appear to be a trustworthy final snapshot.
+    // Return whether a supplied snapshot is malformed. Omitted fields and
+    // nullable input/cache fields retain earlier values; invalid counters must
+    // never make older values appear to be a trustworthy final snapshot.
     fn observe_sse(&mut self, usage: Option<&serde_json::Value>) -> bool {
         let Some(usage) = usage else { return false };
         let malformed = !usage.is_object()
@@ -776,9 +776,9 @@ impl AnthropicUsage {
             ]
             .iter()
             .any(|name| {
-                usage
-                    .get(name)
-                    .is_some_and(|value| value.as_u64().is_none())
+                usage.get(name).is_some_and(|value| {
+                    value.as_u64().is_none() && (!value.is_null() || *name == "output_tokens")
+                })
             });
         let observed = |name| usage.get(name).and_then(serde_json::Value::as_u64);
         self.input_tokens = observed("input_tokens").or(self.input_tokens);
@@ -12327,10 +12327,30 @@ data: {\"type\":\"message_stop\"}\n\n";
                 Some((false, 12, 3)),
             ),
             (
-                "malformed later delta",
+                "nullable later delta",
                 format!(
                     "{open}{limit}{}{stop}",
                     frame(delta("max_tokens", Some(json!({"input_tokens":null}))))
+                ),
+                false,
+                false,
+                Some((true, 12, 3)),
+            ),
+            (
+                "malformed later delta",
+                format!(
+                    "{open}{limit}{}{stop}",
+                    frame(delta("max_tokens", Some(json!({"input_tokens":"invalid"}))))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "null required output",
+                format!(
+                    "{open}{limit}{}{stop}",
+                    frame(delta("max_tokens", Some(json!({"output_tokens":null}))))
                 ),
                 false,
                 false,
@@ -12531,10 +12551,10 @@ data: {\"type\":\"message_stop\"}\n\n";
     async fn successful_stream_requires_trustworthy_sse_framing_for_accounting() {
         use crate::dispatch::accounting::AttemptLease;
         use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome};
-        const OPEN: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n";
+        const OPEN: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":1,\"cache_read_input_tokens\":null,\"cache_creation_input_tokens\":null}}}\n\n";
         const DUPLICATE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":6,\"output_tokens\":1}}}\n\n";
         const CONTENT: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
-        const DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n";
+        const DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"output_tokens\":5}}\n\n";
         const BAD: &str = "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":50\n\n";
         const STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         for (label, duplicate, bad, data_only, complete) in [
