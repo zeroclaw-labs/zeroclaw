@@ -574,8 +574,15 @@ pub struct EmailConfig {
     pub smtp_host: Option<String>,
     #[serde(default = "default_smtp_port")]
     pub smtp_port: u16,
+    /// Connect to SMTP over implicit TLS (SMTPS, usually port 465). When
+    /// both this and `smtp_starttls` are `false`, SMTP is plain text.
     #[serde(default = "default_true")]
     pub smtp_tls: bool,
+    /// Connect to SMTP in plain text and upgrade with STARTTLS, which must
+    /// succeed before credentials are sent (typically port 587, e.g.
+    /// `smtp.office365.com`). Takes precedence over `smtp_tls`.
+    #[serde(default)]
+    pub smtp_starttls: bool,
     /// Absolute path to a PEM-encoded CA certificate or bundle to trust in
     /// addition to the bundled web PKI roots, for IMAP and for SMTP over TLS
     /// (a mail server signed by a private CA). Shell expansion (e.g. `~`) is
@@ -585,7 +592,7 @@ pub struct EmailConfig {
     /// name a regular file no larger than 1 MiB; a missing, unreadable,
     /// empty, oversized, non-regular, or invalid file fails the connection
     /// rather than falling back to the default roots. Plain-text SMTP
-    /// (`smtp_tls = false`) does not use it.
+    /// (`smtp_tls = false` and `smtp_starttls = false`) does not use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_cert_path: Option<String>,
     #[serde(default)]
@@ -666,6 +673,7 @@ impl Default for EmailConfig {
             smtp_host: None,
             smtp_port: default_smtp_port(),
             smtp_tls: true,
+            smtp_starttls: false,
             tls_ca_cert_path: None,
             smtp_username: None,
             smtp_password: None,
