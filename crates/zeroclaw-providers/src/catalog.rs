@@ -74,6 +74,7 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "nvidia" => (Some("nvidia"), Some("nvidia")),
         "vercel" => (Some("vercel"), None),
         "cloudflare" => (Some("cloudflare-ai-gateway"), None),
+        "opper" => (Some("opper"), None),
         "standardcompute" => (Some("standardcompute"), None),
         // These families publish their own OpenAI-compatible model catalogs.
         "atlascloud" | "lowrefusal" => (None, None),
@@ -627,6 +628,20 @@ mod tests {
     fn llmtr_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("llmtr").expect("llmtr is canonical");
         assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn opper_family_uses_models_dev_catalog_source() {
+        use crate::factory::CompatFamilySpec;
+        use zeroclaw_config::schema::OpperModelProviderConfig;
+
+        let (md, or) = catalog_source_for("opper").expect("opper is canonical");
+        assert_eq!(md, Some("opper"));
+        assert_eq!(
+            md,
+            <OpperModelProviderConfig as CompatFamilySpec>::MODELS_DEV_KEY
+        );
         assert_eq!(or, None);
     }
 

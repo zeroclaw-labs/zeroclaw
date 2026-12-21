@@ -59,10 +59,9 @@ fn fixture(root: &std::path::Path) -> Config {
     std::fs::write(dir.join("SKILL.toml"), "[skill]\nname = \"weekly-report\"").unwrap();
     #[cfg(feature = "plugins-wasm")]
     {
-        let dir = config.data_dir.join("plugin-registry");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("registry.json"),
+        use zeroclaw_plugins::registry::{DEFAULT_REGISTRY_URL, write_cached_registry_index};
+
+        let index = serde_json::from_str(
             r#"{"plugins":[
             {"name":"matrix","version":"1","capabilities":["channel"],
              "url":"https://example.invalid/m"},
@@ -71,6 +70,7 @@ fn fixture(root: &std::path::Path) -> Config {
         ]}"#,
         )
         .unwrap();
+        write_cached_registry_index(&config.data_dir, DEFAULT_REGISTRY_URL, &index).unwrap();
     }
     config
 }
@@ -239,10 +239,15 @@ async fn install_suggestions_only_skip_matching_channel_plugins() {
             .await
             .contains("discord@0.1.0")
     );
-    std::fs::write(
-        config.data_dir.join("plugin-registry/registry.json"),
+    let index = serde_json::from_str(
         r#"{"plugins":[{"name":"matrix","version":"2","capabilities":["tool"],
         "url":"https://example.invalid/tool"}]}"#,
+    )
+    .unwrap();
+    zeroclaw_plugins::registry::write_cached_registry_index(
+        &config.data_dir,
+        zeroclaw_plugins::registry::DEFAULT_REGISTRY_URL,
+        &index,
     )
     .unwrap();
     assert!(
