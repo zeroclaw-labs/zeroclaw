@@ -4012,6 +4012,128 @@ mod streaming_fallback_tests {
         }
     }
 
+    #[tokio::test]
+    async fn goal_successful_anthropic_stream_requires_trustworthy_usage() {
+        use crate::goal_accounting::{
+            ModelProviderGoalUsagePricer, RuntimeGoalOperationAccountingFactory,
+        };
+        use std::collections::HashMap;
+        use zeroclaw_goal::{accounting::GoalOperationAccountingFactory, task::GoalTaskRegistry};
+
+        let cases = [
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"output_tokens":3}"#,
+                GoalAccountingState::Complete,
+                15,
+            ),
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"input_tokens":20,"output_tokens":3}"#,
+                GoalAccountingState::Complete,
+                29,
+            ),
+            (
+                r#"{"input_tokens":"20","cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                9,
+            ),
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":"500","cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                11,
+            ),
+            (
+                r#"{"output_tokens":1}"#,
+                r#"{"output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                3,
+            ),
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"input_tokens":"20","output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                15,
+            ),
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"output_tokens":"3"}"#,
+                GoalAccountingState::OutcomeUnknown,
+                13,
+            ),
+        ];
+        for (initial_usage, final_usage, expected_state, expected_tokens) in cases {
+            let stream = format!(
+                concat!(
+                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{}}}}}\n\n",
+                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"done\"}}}}\n\n",
+                    "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{}}}\n\n",
+                    "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                ),
+                initial_usage, final_usage
+            );
+            let (provider, calls, server) =
+                native_limit_provider_from_sse(stream, LimitFixtureReply::Success).await;
+            let (store, _fixture_factory, tracker, scope, _dir) =
+                crate::goal_accounting::tests::fixture().await;
+            let pricing = Arc::new(HashMap::from([(
+                "primary".to_owned(),
+                ["input", "output", "cached_input", "cache_write"]
+                    .into_iter()
+                    .map(|dimension| (format!("requested-model.{dimension}"), 1.0))
+                    .collect(),
+            )]));
+            let factory = RuntimeGoalOperationAccountingFactory::new(
+                store.clone() as Arc<dyn GoalTaskRegistry>,
+                Arc::clone(&tracker),
+                "main",
+                Arc::new(ModelProviderGoalUsagePricer::new(pricing)),
+            )
+            .unwrap();
+            let accountant = factory.for_scope(scope.clone());
+            accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await
+                .unwrap();
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(accountant.clone()), async {
+                    let observer = NoopObserver;
+                    let pacing = PacingConfig::default();
+                    let ctx = recovery_test_ctx(&observer, &pacing);
+                    let outcome = call_native_limit(&ctx, &provider).await;
+                    assert_eq!(outcome.chat_result.unwrap().text.as_deref(), Some("done"));
+                    crate::agent::cost::settle_provider_attempts(&outcome.attempts, Some(1))
+                        .await
+                        .unwrap();
+                })
+                .await;
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            server.abort();
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, expected_state, "{initial_usage}");
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap()
+                    .0,
+                expected_tokens
+            );
+            let next = accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await;
+            if expected_state == GoalAccountingState::Complete {
+                next.unwrap();
+                accountant.release_unstarted().await.unwrap();
+            } else {
+                assert!(next.unwrap_err().to_string().contains("incomplete"));
+            }
+        }
+    }
+
     async fn check_native_output_limit_cancellation(
         abrupt: bool,
         nested: bool,

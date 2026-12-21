@@ -3318,6 +3318,7 @@ impl AnthropicModelProvider {
         let mut received_opening = false;
         let mut recovery_veto = native_thinking;
         let mut usage_untrusted = false;
+        let mut usage_malformed = false;
         let mut final_output_seen = false;
         let mut final_input_seen = false;
         let mut server_work_seen = false;
@@ -3491,7 +3492,9 @@ impl AnthropicModelProvider {
                         .and_then(|m| m.as_str())
                         .unwrap_or("unknown");
                     let usage = event.get("message").and_then(|m| m.get("usage"));
-                    usage_untrusted |= incomplete_usage.observe_sse(usage);
+                    let malformed = incomplete_usage.observe_sse(usage);
+                    usage_untrusted |= malformed;
+                    usage_malformed |= malformed;
                     let observed_input = usage
                         .and_then(|u| u.get("input_tokens"))
                         .and_then(|t| t.as_u64());
@@ -3677,7 +3680,9 @@ impl AnthropicModelProvider {
                     }
                 }
                 "message_delta" => {
-                    usage_untrusted |= incomplete_usage.observe_sse(event.get("usage"));
+                    let malformed = incomplete_usage.observe_sse(event.get("usage"));
+                    usage_untrusted |= malformed;
+                    usage_malformed |= malformed;
                     let delta_output = event
                         .pointer("/usage/output_tokens")
                         .and_then(serde_json::Value::as_u64)
@@ -3822,27 +3827,19 @@ impl AnthropicModelProvider {
                             "stream: message_stop"
                         );
                     }
-                    if input_tokens.is_some()
-                        || output_tokens.is_some()
-                        || cached_input_tokens.is_some()
-                        || cache_creation_input_tokens.is_some()
-                    {
-                        let uncached = input_tokens.unwrap_or(0);
-                        let cache_read = cached_input_tokens.unwrap_or(0);
-                        let cache_create = cache_creation_input_tokens.unwrap_or(0);
-                        let normalized_input = Some(
-                            uncached
-                                .saturating_add(cache_read)
-                                .saturating_add(cache_create),
-                        );
-                        let _ = tx
-                            .send(Ok(StreamEvent::Usage(TokenUsage {
-                                input_tokens: normalized_input,
-                                output_tokens,
-                                cached_input_tokens,
-                                cache_creation_input_tokens,
-                            })))
-                            .await;
+                    if let Some(mut usage) = Self::incomplete_usage(Some(&incomplete_usage)) {
+                        let lower_bound = usage.clone();
+                        // Only a delta establishes the final output count.
+                        usage.output_tokens = output_tokens;
+                        if (usage_malformed
+                            || incomplete_usage.input_tokens.is_none()
+                            || usage.input_tokens.is_none()
+                            || output_tokens.is_none())
+                            && let Some(observer) = &observation
+                        {
+                            observer.record_untrusted_stream_usage(Some(lower_bound));
+                        }
+                        let _ = tx.send(Ok(StreamEvent::Usage(usage))).await;
                     }
                     let _ = tx.send(Ok(StreamEvent::Final)).await;
                     return;
