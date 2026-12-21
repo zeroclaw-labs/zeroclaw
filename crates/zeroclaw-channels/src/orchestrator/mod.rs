@@ -16700,6 +16700,8 @@ fn collect_configured_channels(
     collect_configured_channels_with_authority(
         config_arc,
         &authority,
+        #[cfg(feature = "channel-mattermost")]
+        None,
         matrix_skip_context,
         tool_specs,
         sop_engine,
@@ -16711,6 +16713,7 @@ fn collect_configured_channels(
 fn collect_configured_channels_with_authority(
     config_arc: &zeroclaw_config::live::LiveConfigHandle,
     authority: &zeroclaw_runtime::LiveConfigAuthority,
+    #[cfg(feature = "channel-mattermost")] dispatch_config: Option<&Config>,
     matrix_skip_context: &str,
     tool_specs: &[(String, String)],
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
@@ -17045,7 +17048,9 @@ fn collect_configured_channels_with_authority(
                         mm.mention_only.unwrap_or(false),
                     )
                     .with_team_ids(mm.team_ids.clone())
-                    .with_attachment_config(config_arc.clone(), &config)
+                    // Supervised dispatch selected its workspace before provider
+                    // warmup. A one-shot collector has only the current guard.
+                    .with_attachment_config(config_arc.clone(), dispatch_config.unwrap_or(&config))
                     .with_discover_dms(mm.discover_dms.unwrap_or(true))
                     .with_proxy_url(mm.proxy_url.clone())
                     .with_transcription_manager(
@@ -19543,6 +19548,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 collect_configured_channels_with_authority(
                     &config_arc,
                     &authority,
+                    #[cfg(feature = "channel-mattermost")]
+                    Some(&config),
                     "runtime startup",
                     &tool_specs,
                     sop_engine.clone(),
