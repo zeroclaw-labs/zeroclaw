@@ -259,10 +259,10 @@ pub fn adapter_runtime_kind(runtime: &dyn RuntimeAdapter) -> zeroclaw_config::sc
 /// rebuilds the adapters that callers hold, and a sandbox chosen for one kind
 /// does not confine a command the other kind starts: a configuration that says
 /// Docker leaves isolation to a container a native adapter never starts, and
-/// the reverse wraps one container launcher in another. Every command is
-/// refused, in both directions, until a reload rebuilds the adapter. Nothing
-/// else is: the sandbox initializes, so the registry is built and its other
-/// tools work.
+/// the reverse wraps one container launcher in another. Every command this
+/// sandbox is asked to wrap is refused, in both directions, until a reload
+/// rebuilds the adapter. Nothing else is: the sandbox initializes, so the
+/// registry is built and its other tools work.
 struct MismatchedRuntimeSandbox {
     built: zeroclaw_config::schema::RuntimeKind,
     configured: zeroclaw_config::schema::RuntimeKind,
@@ -402,6 +402,14 @@ pub struct GuardedShell<'a> {
     /// Environment a connected client forwarded for this session. Overlaid
     /// last, and its `PATH` is the one the shell is resolved on.
     forwarded_env: Option<&'a HashMap<String, String>>,
+    /// Whether `BASH_ENV` and `ENV` reach the child when the profile's
+    /// passthrough or the forwarded environment names them. A shell runs the
+    /// file either one names before its command. The shell tool passes them,
+    /// as it did before this type existed. A skill or scheduled command never
+    /// had them: a skill child got the safe list alone, and the native
+    /// runtime removes both from a job that inherits the daemon's
+    /// environment.
+    startup_file_env: bool,
 }
 
 impl<'a> GuardedShell<'a> {
@@ -416,6 +424,7 @@ impl<'a> GuardedShell<'a> {
             runtime,
             sandbox,
             forwarded_env: None,
+            startup_file_env: false,
         }
     }
 
@@ -504,6 +513,12 @@ impl<'a> GuardedShell<'a> {
             }
         }
 
+        // The runtime removed these from the command it built, and the
+        // rebuild above can name them again through the passthrough.
+        if !self.startup_file_env {
+            cmd.env_remove("BASH_ENV").env_remove("ENV");
+        }
+
         // Android: platform tools (sh, getprop, am, dumpsys, content, pm, ...)
         // live in /system/bin and /system/xbin. The cleared+rebuilt PATH above
         // may omit them, leaving the shell unable to resolve any platform tool.
@@ -576,6 +591,7 @@ impl Tool for ShellTool {
             runtime: self.runtime.as_ref(),
             sandbox: self.sandbox.as_ref(),
             forwarded_env: self.tui_env.as_deref(),
+            startup_file_env: true,
         };
         // The policy reads the command in the grammar of the program this
         // runtime will resolve on that `PATH`. Nothing is built until the
@@ -1744,6 +1760,68 @@ mod tests {
             })
             .await;
         assert_eq!(got.as_deref(), Some("rpc_alpha"));
+    }
+
+    /// `BASH_ENV` and `ENV` name a file a shell runs before its command. The
+    /// native runtime removes both, and the environment rebuild could hand
+    /// them back through the profile's passthrough. A skill or scheduled
+    /// command, which never had them, still does not get them. The shell tool
+    /// passes what the profile names, as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guarded_shell_passes_startup_file_variables_to_the_shell_tool_only() {
+        const NAME: &str = "tools::shell::tests::guarded_shell_passes_startup_file_variables_to_the_shell_tool_only";
+        const STARTUP: &str = "/nonexistent/zeroclaw-startup-file";
+        if guarded_spawn_test_support::run_in_child_with_env(
+            NAME,
+            &[("BASH_ENV", STARTUP), ("ENV", STARTUP)],
+        )
+        .await
+        {
+            return;
+        }
+        assert_eq!(std::env::var("BASH_ENV").as_deref(), Ok(STARTUP));
+        let workspace = tempfile::tempdir().unwrap();
+        let security = SecurityPolicy {
+            workspace_dir: workspace.path().to_path_buf(),
+            shell_env_passthrough: vec!["BASH_ENV".into(), "ENV".into()],
+            ..SecurityPolicy::default()
+        };
+        let runtime = NativeRuntime::new();
+        let sandbox = crate::security::NoopSandbox;
+        let startup_variables = |guarded: &GuardedShell<'_>| -> Vec<String> {
+            let shell = guarded.command_shell();
+            let checked = guarded
+                .check_paths("echo probe", shell)
+                .expect("no path argument to refuse");
+            let command = guarded
+                .build(checked)
+                .unwrap_or_else(|_| panic!("the command should build"));
+            let mut names: Vec<String> = command
+                .as_std()
+                .get_envs()
+                .filter(|(key, value)| value.is_some() && (*key == "BASH_ENV" || *key == "ENV"))
+                .map(|(key, _)| key.to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        assert!(
+            startup_variables(&GuardedShell::new(&security, &runtime, &sandbox)).is_empty(),
+            "a skill or scheduled command must not get a shell startup file"
+        );
+        assert_eq!(
+            startup_variables(&GuardedShell {
+                security: &security,
+                runtime: &runtime,
+                sandbox: &sandbox,
+                forwarded_env: None,
+                startup_file_env: true,
+            }),
+            ["BASH_ENV", "ENV"],
+            "the shell tool passes what the profile names"
+        );
     }
 
     #[test]

@@ -3002,6 +3002,54 @@ mod tests {
         );
     }
 
+    /// `BASH_ENV` and `ENV` name a file a shell runs before its command. A
+    /// scheduled job never had them, because the native runtime removes
+    /// both, and a profile whose passthrough names them does not hand them to
+    /// a job either. Its other passthrough names still reach the job.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn scheduled_shell_job_gets_no_shell_startup_file_through_the_passthrough() {
+        use crate::tools::shell::guarded_spawn_test_support::run_in_child_with_env;
+        const STARTUP: &str = "/nonexistent/zeroclaw-startup-file";
+        const PASSED: (&str, &str) = ("ZC_CRON_PASSED_THROUGH", "passed-through");
+        if run_in_child_with_env(
+            "cron::scheduler::tests::scheduled_shell_job_gets_no_shell_startup_file_through_the_passthrough",
+            &[("BASH_ENV", STARTUP), ("ENV", STARTUP), PASSED],
+        )
+        .await
+        {
+            return;
+        }
+        assert_eq!(std::env::var("BASH_ENV").as_deref(), Ok(STARTUP));
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        // `env` with no arguments is low risk, so it runs unapproved.
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["env".into()];
+        let job = test_job("env");
+        let mut security = test_security(&config);
+        security.shell_env_passthrough = vec!["BASH_ENV".into(), "ENV".into(), PASSED.0.into()];
+
+        let (success, output) = run_job_command(&config, &security, &job).await;
+
+        assert!(success, "job should run: {output}");
+        assert!(
+            output
+                .lines()
+                .any(|line| line == format!("{}={}", PASSED.0, PASSED.1)),
+            "the passthrough must still reach the job: {output}"
+        );
+        assert!(
+            !output
+                .lines()
+                .any(|line| line.starts_with("BASH_ENV=") || line.starts_with("ENV=")),
+            "a shell startup file reached the scheduled job: {output}"
+        );
+    }
+
     /// The same under the default allowlist, where `python3 <file>` is low
     /// risk and runs at fire time without an approval.
     #[tokio::test]

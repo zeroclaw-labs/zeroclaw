@@ -1726,8 +1726,8 @@ impl GitCommandBoundary for RuntimeGitCommandBoundary {
 /// or one that refuses every command when `runtime` is not the kind of
 /// adapter the configuration names: see
 /// [`shell::agent_shell_sandbox_for_runtime`]. The registry is still built
-/// for such a pairing; its shell, coding CLI, Git and skill commands are
-/// refused when they reach the sandbox.
+/// for such a pairing; its shell, coding CLI, Git write and skill commands
+/// are refused when they reach the sandbox.
 fn runtime_shell_assembly(
     security: Arc<SecurityPolicy>,
     runtime: Arc<dyn RuntimeAdapter>,
@@ -4566,12 +4566,13 @@ mod tests {
     /// A published change to `[runtime] kind` reaches the configuration a
     /// registry is built from before a reload rebuilds the adapter it is built
     /// with. A sandbox chosen for one kind does not confine a command the
-    /// other kind starts, so the pairing runs no command, in both directions:
-    /// the shell sandbox refuses each one. Nothing else is refused. The
-    /// sandbox initializes, so the factory builds the registry.
+    /// other kind starts, so every command that would go through that sandbox
+    /// is refused, in both directions. Nothing else is. The sandbox
+    /// initializes, so the factory builds the registry, and a tool that never
+    /// used the runtime or the sandbox works as it does in any configuration.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_runtime_adapter_of_another_kind_than_the_configuration_runs_no_command() {
+    async fn a_mismatched_runtime_adapter_has_its_sandboxed_commands_refused() {
         use zeroclaw_config::schema::{RiskProfileConfig, RuntimeKind};
 
         let tmp = TempDir::new().unwrap();
