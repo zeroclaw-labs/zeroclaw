@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 #![warn(clippy::all, clippy::pedantic)]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 #![allow(
     clippy::assigning_clones,
     clippy::bool_to_int_with_if,
@@ -120,6 +121,89 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "agent-runtime")]
 use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
+
+/// Localized, operator-facing text for one config migration notice about the
+/// config file at `path`. Printed on stderr: the matching WARN record is
+/// hidden without `-v`, and these report config the operator wrote being
+/// dropped, moved, or read under an assumed schema version.
+fn migration_notice_text(notice: &crate::config::migration::MigrationNotice, path: &str) -> String {
+    use crate::config::migration::MigrationNotice;
+    match notice {
+        MigrationNotice::AssumedV1 => ta(
+            "cli-config-migration-assumed-v1",
+            &[("path", path)],
+            format!(
+                "warning: {path} has no `schema_version`, so it was read as schema V1 and migrated from there. The V1 migration reshapes sections written for a newer version: provider entries can end up nested one level too deep, and channel sections are merged into a `default` alias. If this file was written for a newer ZeroClaw, add `schema_version` at the top with the version it was written for (restore the `.backup` copy first if `zeroclaw config migrate` already rewrote it)."
+            ),
+        ),
+        MigrationNotice::InferredV3 => ta(
+            "cli-config-migration-inferred-v3",
+            &[("path", path)],
+            format!(
+                "warning: {path} has no `schema_version`, but its sections are in the V3 format, so it was read as schema V3 and migrated from there. Run `zeroclaw config migrate` to write the current `schema_version` into the file."
+            ),
+        ),
+        MigrationNotice::Removed { path: key, reason } => {
+            let reason = retirement_reason_text(reason);
+            ta(
+                "cli-config-retired-key-removed",
+                &[("key", key), ("path", path), ("reason", &reason)],
+                format!("warning: dropped retired config key `{key}` from {path}: {reason}"),
+            )
+        }
+        MigrationNotice::IgnoredEnvOverride { variable, reason } => {
+            let reason = retirement_reason_text(reason);
+            ta(
+                "cli-config-env-override-retired",
+                &[("variable", variable), ("reason", &reason)],
+                format!("warning: ignored `{variable}`, which sets a retired config key: {reason}"),
+            )
+        }
+        MigrationNotice::Lowered { path: key, reason } => {
+            let reason = match crate::config::migration::capped_reason_id(reason) {
+                Some(id) => t(id, reason),
+                None => reason.to_string(),
+            };
+            ta(
+                "cli-config-capped-key-lowered",
+                &[("key", key), ("path", path), ("reason", &reason)],
+                format!("warning: lowered config key `{key}` in {path} to its maximum: {reason}"),
+            )
+        }
+        MigrationNotice::Replaced {
+            path: key,
+            replacement,
+            reason,
+        } => {
+            let reason = match crate::config::migration::retired_value_reason_id(reason) {
+                Some(id) => t(id, reason),
+                None => reason.to_string(),
+            };
+            ta(
+                "cli-config-retired-value-replaced",
+                &[
+                    ("key", key),
+                    ("path", path),
+                    ("replacement", replacement),
+                    ("reason", &reason),
+                ],
+                format!(
+                    "warning: replaced the retired value of config key `{key}` in {path} with `{replacement}`: {reason}"
+                ),
+            )
+        }
+    }
+}
+
+/// A retirement reason in the operator's locale. Notices carry the English
+/// reason, which logs keep; the CLI catalogue holds each one under the Fluent
+/// id its `RETIRED_KEYS` entry names.
+fn retirement_reason_text(reason: &str) -> String {
+    match crate::config::migration::retirement_reason_id(reason) {
+        Some(id) => t(id, reason),
+        None => reason.to_string(),
+    }
+}
 
 /// Resolve a `cli-*` Fluent key for CLI output. Routes through the runtime
 /// i18n catalogue under `agent-runtime` (default + CI/release); without that
@@ -711,24 +795,6 @@ fn quickstart_step_label(step: zeroclaw_runtime::quickstart::QuickstartStep) -> 
     t(step.label_key(), step.label())
 }
 
-/// Decorate the value at `path` in `config.toml` with a leading `# {comment}`
-/// line, preserving any non-comment whitespace. Mirrors the gateway's
-/// `apply_comments`. Best-effort — silently bails on parse errors so a
-/// successful set isn't downgraded to a failure for a metadata problem.
-#[cfg(feature = "agent-runtime")]
-async fn apply_comment_inline(
-    config_path: &std::path::Path,
-    path: &str,
-    comment: &str,
-) -> Result<()> {
-    zeroclaw_config::comment_writer::apply_comments(
-        config_path,
-        &[(path.to_string(), comment.to_string())],
-    )
-    .await
-    .context("failed to write comment annotation")
-}
-
 #[cfg(feature = "agent-runtime")]
 fn config_patch_prop_kind(config: &Config, path: &str) -> Option<crate::config::PropKind> {
     config
@@ -779,7 +845,8 @@ fn config_patch_map_prop_error(err: anyhow::Error, path: &str, op_index: usize) 
 #[cfg(feature = "agent-runtime")]
 fn config_patch_json_error(err: &ConfigApiError) -> Result<()> {
     eprintln!("{}", serde_json::to_string_pretty(err)?);
-    std::process::exit(1);
+    // The caller reads stderr as one JSON document.
+    exit_after_quiet_log_flush(1);
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -811,6 +878,87 @@ where
         config_patch_json_error(&err)?;
     }
     anyhow::bail!("{}", human.into())
+}
+
+/// Rows across the keyed list sections (`plugins.entries`, `mcp.servers`,
+/// ...). `config patch` creates a missing row; the daemon's property writes
+/// never do.
+#[cfg(feature = "agent-runtime")]
+fn keyed_list_rows(config: &Config) -> usize {
+    Config::map_key_sections()
+        .into_iter()
+        .filter(|section| {
+            section.kind == zeroclaw_config::traits::MapKeyKind::List
+                && section.natural_key.is_some()
+        })
+        .filter_map(|section| config.get_map_keys(section.path))
+        .map(|keys| keys.len())
+        .sum()
+}
+
+/// Whether the daemon's config methods take the write of `value` to `path`
+/// that the CLI staged on `config`. They refuse to overwrite a secret with an
+/// empty or masked value. The field info is
+/// looked up the way the daemon looks it up.
+#[cfg(feature = "agent-runtime")]
+fn daemon_replays_write(config: &Config, path: &str, value: &str) -> bool {
+    let info = config.prop_fields().into_iter().find(|f| f.name == path);
+    zeroclaw_runtime::rpc::dispatch::secret_write_refusal(info.as_ref(), path, value).is_none()
+}
+
+/// Whether the daemon can commit a `config patch` as one `config/set-many`
+/// batch: every staged write is one it can replay, and the batch is neither
+/// empty nor over its cap. The CLI saves any other patch itself.
+#[cfg(feature = "agent-runtime")]
+fn patch_batch_is_delegatable(entries: usize, replayable: bool) -> bool {
+    replayable
+        && (1..=zeroclaw_runtime::rpc::dispatch::RpcDispatcher::CONFIG_SET_MANY_MAX_ENTRIES)
+            .contains(&entries)
+}
+
+/// The API error for an authorization edit that failed a `config patch`, in
+/// the daemon or before a local save: a rejection as invalid params, a
+/// refusal of the principal the daemon bound, or a policy that would not
+/// compile, is a validation verdict (no code names a permission denial, and
+/// a refusal is a verdict on this edit, not a server fault); a `test` op the
+/// running daemon's live configuration could not be checked against is an
+/// unsupported op on its path; any other rejection, and an edit whose outcome
+/// is unknown (which names the property to check), is internal.
+#[cfg(feature = "agent-runtime")]
+fn daemon_commit_api_error(err: &anyhow::Error) -> ConfigApiError {
+    use config_publication::CommitFailure;
+    use zeroclaw_api::jsonrpc::error_codes::INVALID_PARAMS;
+
+    let message = err.to_string();
+    match err.downcast_ref::<CommitFailure>() {
+        Some(CommitFailure::Rejected { code, .. }) if *code == i64::from(INVALID_PARAMS) => {
+            ConfigApiError::new(ConfigApiCode::ValidationFailed, message)
+        }
+        Some(CommitFailure::Forbidden { .. } | CommitFailure::PolicyWouldNotCompile { .. }) => {
+            ConfigApiError::new(ConfigApiCode::ValidationFailed, message)
+        }
+        Some(CommitFailure::UncheckableTest { path }) => {
+            ConfigApiError::new(ConfigApiCode::OpNotSupported, message).with_path(path)
+        }
+        Some(CommitFailure::Unknown { path }) => {
+            ConfigApiError::new(ConfigApiCode::InternalError, message).with_path(path)
+        }
+        _ => ConfigApiError::new(ConfigApiCode::InternalError, message),
+    }
+}
+
+/// `envelope` with a `daemon` member saying what the running daemon did with
+/// an authorization edit, or unchanged when the daemon had no part in it.
+#[cfg(feature = "agent-runtime")]
+fn with_daemon_member(
+    mut envelope: serde_json::Value,
+    publication: &config_publication::Publication,
+) -> serde_json::Value {
+    if let (Some(members), Some(daemon)) = (envelope.as_object_mut(), publication.envelope_field())
+    {
+        members.insert("daemon".to_owned(), daemon);
+    }
+    envelope
 }
 
 fn parse_temperature(s: &str) -> std::result::Result<f64, String> {
@@ -859,6 +1007,26 @@ fn print_no_command_help(cmd: clap::Command) -> Result<()> {
     Ok(())
 }
 
+/// Make a serving process the owner of every process it spawns, so that
+/// killing it, by any means, also ends its browser sessions, MCP servers and
+/// shell commands instead of leaving them holding its listening port open.
+/// Only Windows needs this: there, the kernel does it through a kill-on-close
+/// job object. A host that refuses the job leaves the process unconfined, as
+/// before, with a warning.
+#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
+fn own_process_tree() {
+    #[cfg(windows)]
+    if let Err(error) = zeroclaw_config::platform::job_object::confine_process_tree() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({ "error": error.to_string() })),
+            "the process could not take ownership of its process tree; child processes may outlive it"
+        );
+    }
+}
+
 #[cfg(windows)]
 fn pause_after_no_command_help() {
     println!();
@@ -885,13 +1053,13 @@ mod agent;
 #[cfg(feature = "agent-runtime")]
 mod alias_cli;
 #[cfg(feature = "agent-runtime")]
-mod approval;
-#[cfg(feature = "agent-runtime")]
 mod auth;
 #[cfg(feature = "agent-runtime")]
 mod channels;
 #[cfg(feature = "agent-runtime")]
-mod cli_input;
+mod cli_input {
+    pub use zeroclaw::cli_input::*;
+}
 mod commands;
 #[cfg(feature = "agent-runtime")]
 mod rag {
@@ -901,21 +1069,21 @@ mod rag {
 mod browse;
 mod config;
 #[cfg(feature = "agent-runtime")]
+mod config_publication;
+#[cfg(feature = "agent-runtime")]
 mod cost;
 #[cfg(feature = "agent-runtime")]
 mod cron;
 #[cfg(feature = "agent-runtime")]
 mod daemon;
 #[cfg(feature = "agent-runtime")]
+mod daemon_rpc;
+#[cfg(feature = "agent-runtime")]
 mod doctor;
 #[cfg(feature = "gateway")]
 mod gateway;
 #[cfg(feature = "agent-runtime")]
 mod hardware;
-#[cfg(feature = "agent-runtime")]
-mod health;
-#[cfg(feature = "agent-runtime")]
-mod heartbeat;
 #[cfg(feature = "agent-runtime")]
 mod hooks;
 #[cfg(feature = "agent-runtime")]
@@ -929,13 +1097,9 @@ mod memory;
 #[cfg(feature = "agent-runtime")]
 mod migration;
 #[cfg(feature = "agent-runtime")]
-mod multimodal;
-#[cfg(feature = "agent-runtime")]
 mod observability;
 #[cfg(feature = "agent-runtime")]
 mod peripherals;
-#[cfg(feature = "agent-runtime")]
-mod platform;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_catalog;
 #[cfg(feature = "plugins-wasm")]
@@ -960,13 +1124,9 @@ mod sop;
 #[cfg(feature = "agent-runtime")]
 mod tools;
 #[cfg(feature = "agent-runtime")]
-mod trust;
-#[cfg(feature = "agent-runtime")]
 mod tunnel;
 #[cfg(feature = "agent-runtime")]
 mod util;
-#[cfg(feature = "agent-runtime")]
-mod verifiable_intent;
 
 use config::Config;
 
@@ -1144,7 +1304,7 @@ enum Commands {
         #[arg(long, hide = true)]
         model: Option<String>,
 
-        /// Memory backend (sqlite, lucid, markdown, none).
+        /// Memory backend (sqlite, markdown, none).
         #[arg(long, hide = true)]
         memory: Option<String>,
 
@@ -1327,19 +1487,20 @@ Examples:
         relay_command: RelayCommands,
     },
 
+    /// Emergency stop (not enforced: every form of this command refuses to run)
     Estop {
         #[command(subcommand)]
         estop_command: Option<EstopSubcommands>,
 
-        /// Level used when engaging estop from `zeroclaw estop`.
+        /// Level (not enforced: every form of this command refuses to run).
         #[arg(long, value_enum)]
         level: Option<EstopLevelArg>,
 
-        /// Domain pattern(s) for `domain-block` (repeatable).
+        /// Domain pattern(s). Accepted but ignored: the command is not enforced.
         #[arg(long = "domain")]
         domains: Vec<String>,
 
-        /// Tool name(s) for `tool-freeze` (repeatable).
+        /// Tool name(s). Accepted but ignored: the command is not enforced.
         #[arg(long = "tool")]
         tools: Vec<String>,
     },
@@ -1574,12 +1735,15 @@ and smoke test. Automatic rollback on failure.
 Use --check to only check for updates without installing.
 Use --force to skip the confirmation prompt.
 Use --version to target a specific release instead of latest.
+Use --standard in a CLI-only build to switch it to the standard build, \
+which adds the dashboard and web gateway.
 
 Examples:
   zeroclaw update                      # download and install latest
   zeroclaw update --check              # check only, don't install
   zeroclaw update --force              # install without confirmation
-  zeroclaw update --version 0.6.0      # install specific version")]
+  zeroclaw update --version 0.6.0      # install specific version
+  zeroclaw update --standard           # CLI-only build: switch to the standard build")]
     Update {
         /// Only check for updates, don't install
         #[arg(long)]
@@ -1593,6 +1757,10 @@ Examples:
         /// With --check, emit machine-readable JSON instead of human text
         #[arg(long)]
         json: bool,
+        /// In a CLI-only build, install the standard build, which adds the
+        /// dashboard and web gateway. No effect in a standard build
+        #[arg(long)]
+        standard: bool,
     },
 
     /// Run diagnostic self-tests
@@ -2163,7 +2331,7 @@ async fn run_quickstart_cli(
         drop(term);
         let pick = match outcome {
             QuickstartSelectorOutcome::Pick(pick) => pick,
-            QuickstartSelectorOutcome::Interrupt => std::process::exit(130),
+            QuickstartSelectorOutcome::Interrupt => exit_after_log_flush(130),
         };
         let action = quickstart_action_for_pick(&choices, pick);
 
@@ -2173,7 +2341,7 @@ async fn run_quickstart_cli(
                     "{}",
                     t(
                         "cli-quickstart-cancelled",
-                        "Quickstart cancelled. No config written."
+                        "Quickstart cancelled. Nothing was configured."
                     )
                 );
                 return Ok(());
@@ -2290,28 +2458,24 @@ async fn run_quickstart_cli(
                             continue;
                         }
                     }
-                    // For the model field, upgrade the descriptor with a
-                    // live catalog so `prompt_for_field` renders a picker
-                    // instead of a free-text input. Empty catalog (live=false)
-                    // leaves the descriptor unchanged → free-text fallback.
-                    let upgraded;
-                    let d_used = if d.key.eq_ignore_ascii_case("model") {
+                    // For the model field, list a live catalog from the
+                    // endpoint and key entered above and offer it as a picker.
+                    // Empty catalog (live=false) → free-text fallback.
+                    let collected = if d.key.eq_ignore_ascii_case("model") {
                         let (models, _pricing, live) =
-                            zeroclaw_runtime::quickstart::model_catalog(&chosen.kind).await;
+                            Box::pin(zeroclaw_runtime::quickstart::model_catalog_for_fields(
+                                &chosen.kind,
+                                &field_buf,
+                            ))
+                            .await;
                         if live && !models.is_empty() {
-                            upgraded = zeroclaw_runtime::quickstart::FieldDescriptor {
-                                kind: zeroclaw_config::traits::PropKind::Enum,
-                                enum_variants: Some(models),
-                                ..d.clone()
-                            };
-                            &upgraded
+                            prompt_for_catalog_model(d, &models)?
                         } else {
-                            d
+                            prompt_for_field(d, None)?
                         }
                     } else {
-                        d
+                        prompt_for_field(d, None)?
                     };
-                    let collected = prompt_for_field(d_used, None)?;
                     let Some(value) = collected else {
                         aborted = true;
                         break;
@@ -2374,12 +2538,11 @@ async fn run_quickstart_cli(
                 }
             }
             QuickstartChecklistAction::Memory => {
-                let kinds: [MemoryChoice; 6] = [
+                let kinds: [MemoryChoice; 5] = [
                     MemoryChoice::Sqlite,
                     MemoryChoice::Markdown,
                     MemoryChoice::Postgres,
                     MemoryChoice::Qdrant,
-                    MemoryChoice::Lucid,
                     MemoryChoice::None,
                 ];
                 #[allow(clippy::no_effect_underscore_binding)]
@@ -2388,7 +2551,6 @@ async fn run_quickstart_cli(
                     | MemoryChoice::Markdown
                     | MemoryChoice::Postgres
                     | MemoryChoice::Qdrant
-                    | MemoryChoice::Lucid
                     | MemoryChoice::None => (),
                 };
                 let labels: Vec<String> = kinds
@@ -2689,7 +2851,7 @@ async fn run_quickstart_cli(
                 let exit =
                     Box::pin(crate::quickstart_plugins::open_row(&cfg, &mut form.plugins)).await?;
                 if exit == crate::quickstart_plugins::RowExit::Interrupted {
-                    std::process::exit(130);
+                    exit_after_log_flush(130);
                 }
             }
             QuickstartChecklistAction::Agent => {
@@ -3000,7 +3162,7 @@ async fn run_quickstart_cli(
         Ok(phase) => phase,
         Err(halt) => match halt.report() {
             // Ctrl+C keeps the checklist's exit semantics.
-            None => std::process::exit(130),
+            None => exit_after_log_flush(130),
             Some(error) => return Err(error),
         },
     };
@@ -3173,10 +3335,14 @@ fn map_key_for_section_arg<'a>(section_path: &str, section_arg: &'a str) -> Opti
 fn alias_target_for_path<'a>(
     path: &'a str,
     split: impl Fn(&str, &'a str) -> Option<&'a str>,
+    include_keyed_lists: bool,
 ) -> Option<(&'static str, &'a str)> {
     Config::map_key_sections()
         .into_iter()
-        .filter(|section| section.kind == zeroclaw_config::traits::MapKeyKind::Map)
+        .filter(|section| {
+            section.kind == zeroclaw_config::traits::MapKeyKind::Map
+                || (include_keyed_lists && section.natural_key.is_some())
+        })
         .filter(|section| !section.resource_key)
         .filter_map(|section| split(section.path, path).map(|key| (section.path, key)))
         .max_by_key(|(section_path, _)| section_path.len())
@@ -3190,7 +3356,8 @@ fn alias_target_for_path<'a>(
 /// alias is an error, not a silent no-op.
 #[cfg(any(feature = "agent-runtime", test))]
 fn init_map_alias(config: &mut Config, section_arg: &str) -> Result<Option<String>> {
-    let Some((section_path, alias)) = alias_target_for_path(section_arg, map_key_for_section_arg)
+    let Some((section_path, alias)) =
+        alias_target_for_path(section_arg, map_key_for_section_arg, false)
     else {
         return Ok(None);
     };
@@ -3223,7 +3390,8 @@ fn mark_new_map_alias_dirty(config: &mut Config, alias_path: &str) {
 
 #[cfg(any(feature = "agent-runtime", test))]
 fn ensure_map_key_for_prop_path(config: &mut Config, prop_path: &str) -> Result<bool> {
-    let Some((section_path, key)) = alias_target_for_path(prop_path, map_key_for_prop_path) else {
+    let Some((section_path, key)) = alias_target_for_path(prop_path, map_key_for_prop_path, true)
+    else {
         return Ok(false);
     };
 
@@ -3356,6 +3524,39 @@ fn prompt_for_field(
     }
 }
 
+/// Model picker over a live catalog. The last entry lets the operator type a
+/// model ID instead, since a catalog can be incomplete or come from another
+/// server than the one meant.
+#[cfg(feature = "agent-runtime")]
+fn prompt_for_catalog_model(
+    desc: &zeroclaw_runtime::quickstart::FieldDescriptor,
+    models: &[String],
+) -> anyhow::Result<Option<String>> {
+    use dialoguer::FuzzySelect;
+    if !desc.help.is_empty() {
+        println!("  {}", desc.help);
+    }
+    let mut items = models.to_vec();
+    items.push(t("cli-quickstart-model-type-id", "Type a model ID…"));
+    let Some(i) = FuzzySelect::new()
+        .with_prompt(desc.label.clone())
+        .items(&items)
+        .default(0)
+        .max_length(items.len())
+        .interact_opt()?
+    else {
+        return Ok(None);
+    };
+    if let Some(model) = models.get(i) {
+        return Ok(Some(model.clone()));
+    }
+    let typed = zeroclaw_runtime::quickstart::FieldDescriptor {
+        help: String::new(),
+        ..desc.clone()
+    };
+    prompt_for_field(&typed, None)
+}
+
 #[cfg(feature = "agent-runtime")]
 fn pick_preset(
     prompt: &str,
@@ -3468,6 +3669,31 @@ enum PluginCommands {
         #[arg(long, value_enum, requires = "channel_alias")]
         egress: Option<EgressDecisionArg>,
     },
+    /// Replace installed plugins with another version from the registry, or
+    /// with a local package directory
+    Update {
+        /// Installed plugin names, each optionally pinned as name@version
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        plugins: Vec<String>,
+        /// Update every installed plugin
+        #[arg(long)]
+        all: bool,
+        /// Registry JSON URL to take versions from
+        #[arg(long, conflicts_with = "from")]
+        registry: Option<String>,
+        /// Replace the plugin with this local package directory instead
+        #[arg(long, value_name = "DIR", conflicts_with = "all")]
+        from: Option<String>,
+        /// Accept authority the new version adds (comma-separated):
+        /// permission:<name>, capability:<name>, provides:<id>,
+        /// publisher:<key>
+        #[arg(long, value_delimiter = ',', conflicts_with = "all")]
+        allow: Vec<String>,
+        /// Accept one complete authority token; repeat for multiple tokens
+        /// or values containing commas
+        #[arg(long, value_name = "TOKEN", conflicts_with = "all")]
+        allow_token: Vec<String>,
+    },
     /// Remove an installed plugin
     Remove {
         /// Plugin name
@@ -3524,6 +3750,46 @@ impl From<EgressDecisionArg> for crate::plugins::channel_instance::EgressDecisio
     }
 }
 
+/// Whether a tool plugin's package name is one the runtime reserves for a
+/// built-in under this configuration.
+#[cfg(feature = "plugins-wasm")]
+fn reserved_builtin_package_name(
+    config: &crate::config::schema::Config,
+    manifest: &zeroclaw::plugins::PluginManifest,
+) -> Option<String> {
+    let is_tool = manifest
+        .capabilities
+        .contains(&zeroclaw::plugins::PluginCapability::Tool);
+    (is_tool && zeroclaw_tools::inventory::is_reserved_builtin_tool_name(config, &manifest.name))
+        .then(|| manifest.name.clone())
+}
+
+/// Probe a tool component's guest-declared name and return it when the runtime
+/// reserves that name for a built-in under this configuration.
+#[cfg(feature = "plugins-wasm")]
+async fn reserved_builtin_guest_tool_name(
+    component: &zeroclaw::plugins::host::AdmittedComponent,
+    manifest: &zeroclaw::plugins::PluginManifest,
+    limits: zeroclaw::plugins::component::PluginLimits,
+    config: &crate::config::schema::Config,
+) -> Result<Option<String>> {
+    if !manifest
+        .capabilities
+        .contains(&zeroclaw::plugins::PluginCapability::Tool)
+    {
+        return Ok(None);
+    }
+    let Some(metadata) =
+        zeroclaw::plugins::validate::probe_tool_metadata(component, manifest, limits).await?
+    else {
+        return Ok(None);
+    };
+    Ok(
+        zeroclaw_tools::inventory::is_reserved_builtin_tool_name(config, &metadata.name)
+            .then_some(metadata.name),
+    )
+}
+
 /// Run the install-time load-check on an admitted source and decide whether
 /// the install may proceed. A plugin that does not instantiate against this
 /// host's WIT world would install cleanly and then be silently skipped at
@@ -3538,8 +3804,22 @@ async fn verify_plugin_loads_or_bail(
     admitted: &zeroclaw::plugins::host::AdmittedSource,
     limits: zeroclaw::plugins::component::PluginLimits,
     no_verify: bool,
+    config: &crate::config::schema::Config,
 ) -> Result<()> {
     let manifest = admitted.manifest();
+    if reserved_builtin_package_name(config, manifest).is_some() {
+        bail!(ta(
+            "cli-plugin-install-package-name-reserved",
+            &[
+                ("package", manifest.name.as_str()),
+                ("name", manifest.name.as_str())
+            ],
+            format!(
+                "install failed: '{}' will not register: package name '{}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name.",
+                manifest.name, manifest.name
+            ),
+        ));
+    }
     let Some(component) = admitted.component() else {
         return Ok(());
     };
@@ -3557,8 +3837,33 @@ async fn verify_plugin_loads_or_bail(
         );
         return Ok(());
     }
-    match zeroclaw::plugins::validate::verify_component_loads(component, manifest, limits).await {
-        Ok(()) => Ok(()),
+
+    if let Err(error) =
+        zeroclaw::plugins::validate::verify_component_loads(component, manifest, limits).await
+    {
+        let detail = format!("{error:#}");
+        bail!(ta(
+            "cli-plugin-install-verify-failed",
+            &[("name", manifest.name.as_str()), ("error", detail.as_str())],
+            format!(
+                "install failed: '{}' does not load against this host:\n{detail}\nOverride with --no-verify to install anyway.",
+                manifest.name
+            ),
+        ));
+    }
+
+    match reserved_builtin_guest_tool_name(component, manifest, limits, config).await {
+        Ok(Some(name)) => {
+            bail!(ta(
+                "cli-plugin-install-tool-name-reserved",
+                &[("package", manifest.name.as_str()), ("name", name.as_str())],
+                format!(
+                    "install failed: '{}' will not register: its tool name '{}' is reserved by a built-in tool. Declare a different tool name in the plugin.",
+                    manifest.name, name
+                ),
+            ));
+        }
+        Ok(None) => {}
         Err(error) => {
             let detail = format!("{error:#}");
             bail!(ta(
@@ -3568,9 +3873,36 @@ async fn verify_plugin_loads_or_bail(
                     "install failed: '{}' does not load against this host:\n{detail}\nOverride with --no-verify to install anyway.",
                     manifest.name
                 ),
-            ))
+            ));
         }
     }
+    Ok(())
+}
+
+/// Point an install refused because the package is already installed at
+/// the `plugin update` command that replaces it from the same source: the
+/// local directory, or the registry entry, pinned when the install was. A
+/// pointer at the registry after a local install would offer to replace a
+/// local build with a same-named registry package. The refusal still fails
+/// the command, and every other error passes through unchanged.
+#[cfg(feature = "plugins-wasm")]
+fn with_update_pointer(
+    error: zeroclaw::plugins::error::PluginError,
+    config_dir: &std::path::Path,
+    source: crate::plugins::update::UpdateSource<'_>,
+) -> anyhow::Error {
+    let zeroclaw::plugins::error::PluginError::AlreadyLoaded(name) = &error else {
+        return error.into();
+    };
+    let command = crate::plugins::update::update_command(config_dir, name, source, &[]);
+    let pointer = ta(
+        "cli-plugin-install-already-installed",
+        &[("name", name.as_str()), ("command", command.as_str())],
+        format!(
+            "install failed: '{name}' is already installed, and install never replaces a package. Update it with: {command}"
+        ),
+    );
+    anyhow::Error::from(error).context(pointer)
 }
 
 /// The load verdict for one *installed* plugin.
@@ -3580,7 +3912,18 @@ async fn verify_plugin_loads_or_bail(
 /// This is the verdict that separates the two, and it comes from the same
 /// `verify_component_loads` check `plugin install` gates on: a plugin that
 /// predates that gate, was installed with `--no-verify`, or outlived a host
-/// upgrade is exactly the case the install gate cannot cover.
+/// upgrade is exactly the case the install gate cannot cover. For a tool, the
+/// runtime also refuses an instance whose configuration does not resolve, so
+/// the verdict asks the runtime's own config check as well.
+#[cfg(feature = "plugins-wasm")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginNameRefusalKind {
+    /// The manifest package name itself is reserved.
+    Package,
+    /// The guest-declared tool metadata name is reserved.
+    Tool,
+}
+
 #[cfg(feature = "plugins-wasm")]
 #[derive(Debug)]
 enum PluginLoadStatus {
@@ -3589,39 +3932,110 @@ enum PluginLoadStatus {
     /// It does not. Carries the full wasmtime cause chain, including the
     /// WIT-drift rebuild hint when instantiation was what failed.
     Fails(String),
+    /// The component instantiates, but the runtime refuses the configuration
+    /// of the package's tool instance and skips the tool.
+    ConfigRefused {
+        /// The `[[plugins.entries]]` row the configuration is read from.
+        instance_key: String,
+        /// The runtime's reason, escaped for the terminal.
+        reason: String,
+    },
+    /// The component instantiates, but runtime registration refuses its
+    /// package or guest-declared tool name because a built-in reserves it.
+    NameRefused {
+        /// Which plugin-controlled name conflicts.
+        kind: PluginNameRefusalKind,
+        /// The reserved built-in tool name.
+        name: String,
+    },
     /// A skill-only package ships no component, so there is nothing to load.
     NoComponent,
+    /// The package is present on disk, but signature policy refused it before
+    /// component admission, so there is no component to type-check. Carries
+    /// admission's own refusal reason. `plugin list --verify` reports these
+    /// rows; the load check itself never produces one, because a refused
+    /// package is not in the host's admitted set.
+    SignatureRefused(String),
 }
 
 #[cfg(feature = "plugins-wasm")]
 impl PluginLoadStatus {
     /// Whether `plugin info` should exit non-zero, so a script can branch on
-    /// it. Only a real load failure qualifies: a skill-only package has
-    /// nothing to instantiate, which is not evidence that anything is broken.
+    /// it. A skill-only package has nothing to instantiate, which is not
+    /// evidence that anything is broken.
     const fn is_load_failure(&self) -> bool {
-        matches!(self, Self::Fails(_))
+        matches!(
+            self,
+            Self::Fails(_)
+                | Self::ConfigRefused { .. }
+                | Self::NameRefused { .. }
+                | Self::SignatureRefused(_)
+        )
     }
 }
 
-/// Run the load-check for one installed plugin.
+/// Run the load-check for one installed plugin: the component against this
+/// host's WIT world, then, for a component that instantiates, the runtime's
+/// check of the tool instance's configuration in `config`.
 #[cfg(feature = "plugins-wasm")]
 async fn installed_plugin_load_status(
     host: &zeroclaw::plugins::host::PluginHost,
     info: &zeroclaw::plugins::PluginInfo,
     limits: zeroclaw::plugins::component::PluginLimits,
+    config: &crate::config::schema::Config,
 ) -> Result<PluginLoadStatus> {
+    use zeroclaw_runtime::plugin_runtime::ToolConfigVerdict;
+
+    let manifest = host
+        .manifest(&info.name)
+        .ok_or_else(|| anyhow::Error::msg("installed plugin manifest is unavailable"))?;
+    if reserved_builtin_package_name(config, manifest).is_some() {
+        return Ok(PluginLoadStatus::NameRefused {
+            kind: PluginNameRefusalKind::Package,
+            name: manifest.name.clone(),
+        });
+    }
+
     // The host's admitted bytes, not a reread of `wasm_path`: these are what
     // the daemon compiles, so the verdict describes what will actually run.
     let Some(component) = host.admitted_component(&info.name) else {
         return Ok(PluginLoadStatus::NoComponent);
     };
-    let manifest = host
-        .manifest(&info.name)
-        .ok_or_else(|| anyhow::Error::msg("installed plugin manifest is unavailable"))?;
-    match zeroclaw::plugins::validate::verify_component_loads(component, manifest, limits).await {
-        Ok(()) => Ok(PluginLoadStatus::Loads),
-        Err(error) => Ok(PluginLoadStatus::Fails(format!("{error:#}"))),
+    if let Err(error) =
+        zeroclaw::plugins::validate::verify_component_loads(component, manifest, limits).await
+    {
+        return Ok(PluginLoadStatus::Fails(format!("{error:#}")));
     }
+    // An admitted manifest always forms its instance key, so the verdict
+    // cannot fail in practice. If it ever does, that is this plugin's load
+    // failure, never the whole command's.
+    match zeroclaw_runtime::plugin_runtime::tool_instance_config_verdict(config, manifest) {
+        Ok(ToolConfigVerdict::Refused {
+            instance_key,
+            error,
+        }) => {
+            return Ok(PluginLoadStatus::ConfigRefused {
+                instance_key,
+                // The resolver's message can quote publisher text, such as a
+                // schema property name.
+                reason: crate::plugins::channel_instance::escape_unprintable(&error.to_string()),
+            });
+        }
+        Ok(ToolConfigVerdict::Accepted | ToolConfigVerdict::NotATool) => {}
+        Err(error) => return Ok(PluginLoadStatus::Fails(format!("{error:#}"))),
+    }
+
+    match reserved_builtin_guest_tool_name(component, manifest, limits, config).await {
+        Ok(Some(name)) => {
+            return Ok(PluginLoadStatus::NameRefused {
+                kind: PluginNameRefusalKind::Tool,
+                name,
+            });
+        }
+        Ok(None) => {}
+        Err(error) => return Ok(PluginLoadStatus::Fails(format!("{error:#}"))),
+    }
+    Ok(PluginLoadStatus::Loads)
 }
 
 /// The first line of a diagnostic. A list row annotates each plugin with just
@@ -3668,7 +4082,8 @@ fn plugin_list_lines(
                 &args,
                 format!("{identity} [loads]"),
             ),
-            PluginLoadStatus::Fails(error) => {
+            PluginLoadStatus::Fails(error)
+            | PluginLoadStatus::ConfigRefused { reason: error, .. } => {
                 let cause = first_line(error);
                 let mut args = args.to_vec();
                 args.push(("error", cause));
@@ -3678,11 +4093,40 @@ fn plugin_list_lines(
                     format!("{identity} [does not load: {cause}]"),
                 )
             }
+            PluginLoadStatus::NameRefused { kind, name } => {
+                let mut args = args.to_vec();
+                args.push(("reserved", name.as_str()));
+                let (key, reason) = match kind {
+                    PluginNameRefusalKind::Package => (
+                        "cli-plugin-list-entry-package-name-reserved",
+                        format!("package name '{name}' is reserved by a built-in tool"),
+                    ),
+                    PluginNameRefusalKind::Tool => (
+                        "cli-plugin-list-entry-tool-name-reserved",
+                        format!("tool name '{name}' is reserved by a built-in tool"),
+                    ),
+                };
+                ta(
+                    key,
+                    &args,
+                    format!("{identity} [will not register: {reason}]"),
+                )
+            }
             PluginLoadStatus::NoComponent => ta(
                 "cli-plugin-list-entry-no-component",
                 &args,
                 format!("{identity} [no component to load]"),
             ),
+            PluginLoadStatus::SignatureRefused(reason) => {
+                let cause = first_line(reason);
+                let mut args = args.to_vec();
+                args.push(("error", cause));
+                ta(
+                    "cli-plugin-list-entry-signature-refused",
+                    &args,
+                    format!("{identity} [not loaded: {cause}]"),
+                )
+            }
         };
         lines.push(format!("  {row}"));
     }
@@ -3791,12 +4235,106 @@ fn plugin_info_lines(
                 "Loads: no. {error}\nRebuild the plugin against the WIT shipped with this host (see wit/v0) and reinstall it."
             ),
         ),
+        PluginLoadStatus::ConfigRefused {
+            instance_key,
+            reason,
+        } => ta(
+            "cli-plugin-info-load-config-refused",
+            &[("error", reason), ("key", instance_key)],
+            format!(
+                "Loads: no. The component instantiates against this host's WIT world, but the runtime refuses its configuration: {reason}\nThe configuration is the `config` map of the [[plugins.entries]] row named '{instance_key}'. Make it match the installed package's config_schema, or remove its values if the package declares none."
+            ),
+        ),
+        PluginLoadStatus::NameRefused { kind, name } => {
+            let (key, reason, remedy) = match kind {
+                PluginNameRefusalKind::Package => (
+                    "cli-plugin-info-package-name-reserved",
+                    format!("package name '{name}' is reserved by a built-in tool"),
+                    "Rename the plugin package so it does not use a reserved built-in tool name.",
+                ),
+                PluginNameRefusalKind::Tool => (
+                    "cli-plugin-info-tool-name-reserved",
+                    format!("tool name '{name}' is reserved by a built-in tool"),
+                    "Declare a different tool name in the plugin.",
+                ),
+            };
+            let explanation = match kind {
+                PluginNameRefusalKind::Package => format!(
+                    "Loads: no. The runtime refuses registration before loading the component: {reason}\n{remedy}"
+                ),
+                PluginNameRefusalKind::Tool => format!(
+                    "Loads: no. The component instantiates against this host's WIT world, but the runtime will not register it: {reason}\n{remedy}"
+                ),
+            };
+            ta(key, &[("name", name)], explanation)
+        }
         PluginLoadStatus::NoComponent => t(
             "cli-plugin-info-load-not-applicable",
             "Loads: not applicable. This is a skill-only plugin, so there is no component to instantiate.",
         ),
+        // `plugin info` reports a refused package before this rendering and
+        // never reaches it with one, because the package is not in the
+        // admitted set; the arm keeps the verdict complete for the list rows
+        // the variant is built for.
+        PluginLoadStatus::SignatureRefused(reason) => ta(
+            "cli-plugin-info-load-signature-refused",
+            &[("error", reason)],
+            format!(
+                "Loads: no. Signature policy refused the package at discovery, before component admission: {reason}"
+            ),
+        ),
     });
     lines
+}
+
+/// Whether `config set` takes `path` as a plain plugin setting rather than as
+/// secret input: `path` is `plugins.entries.<key>.config.<name>`, `<key>` is
+/// the row of an instance of an installed package, as `plugin info` lists
+/// them, that package's `config_schema` passes config admission, and it
+/// declares `<name>` with no `x-secret` marker reachable from it. Anything
+/// that cannot be established that way, including a plugins directory that
+/// is missing or cannot be read, is `false`, and the value stays secret input.
+///
+/// Discovery only reads the plugins directory: it is skipped when the
+/// directory is missing, since it would create one, and it takes no package
+/// lock.
+#[cfg(feature = "plugins-wasm")]
+fn plugin_setting_is_plain(config: &crate::config::schema::Config, path: &str) -> bool {
+    let Some((key, name)) = path
+        .strip_prefix("plugins.entries.")
+        .and_then(|rest| rest.split_once(".config."))
+    else {
+        return false;
+    };
+    if !config.plugins.resolved_plugins_dir().is_dir() {
+        return false;
+    }
+    let host = match plugin_host_with_configured_security(config) {
+        Ok(host) => host,
+        Err(error) => {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"path": path, "error": format!("{error:#}")})),
+                "Installed plugins could not be read; config set keeps masked input"
+            );
+            return false;
+        }
+    };
+    // The one installed package whose instance owns the row decides.
+    let Some(owner) = host
+        .list_plugins()
+        .iter()
+        .filter_map(|info| host.manifest(&info.name))
+        .find(|manifest| {
+            crate::plugins::channel_instance::instance_rows(config, manifest)
+                .is_ok_and(|rows| rows.iter().any(|row| row.key == key))
+        })
+    else {
+        return false;
+    };
+    zeroclaw::plugins::config::validate_manifest_config(owner).is_ok()
+        && crate::plugins::channel_instance::declares_plain_property(owner, name)
 }
 
 #[cfg(feature = "plugins-wasm")]
@@ -5211,8 +5749,8 @@ fn egress_repair_incomplete_line(package: &str, reason: &str, instance_key: &str
 
 /// The migration diagnostic, on the surface an operator already
 /// runs: for every instance of an installed plugin whose transport can use a
-/// declaration (`http_client` for the default tool binding, any governed
-/// transport for a bound channel alias), a terse report of the destinations
+/// declaration (any governed transport, for the default tool binding and for
+/// a bound channel alias alike), a terse report of the destinations
 /// it declares that its instance row does not grant — denials waiting to
 /// happen — and the exact command that closes the gap.
 ///
@@ -5315,8 +5853,8 @@ fn egress_deployment_gap_line(config: &crate::config::schema::Config) -> Option<
 /// `config set` replaces the list. This function only renders the plan.
 ///
 /// Every instance row of the package is reported on its own, in the order
-/// [`crate::plugins::channel_instance::instance_rows`] yields them, and under
-/// its own transport rule: the default tool binding first, named by the bare
+/// [`crate::plugins::channel_instance::instance_rows`] yields them: the
+/// default tool binding first, named by the bare
 /// package exactly as before, then each bound channel alias, named
 /// `package (plugin.<alias>)`.
 #[cfg(feature = "plugins-wasm")]
@@ -5363,14 +5901,14 @@ fn instance_row_egress_gap_lines(
     row: &crate::plugins::channel_instance::PluginInstanceRow,
     runtime: &crate::plugins::egress_ceremony::EgressRuntimeInputs,
 ) -> Vec<String> {
-    use crate::plugins::channel_instance::{declared_hosts_for_row, row_has_usable_transport};
+    use crate::plugins::channel_instance::{
+        declared_hosts_for_row, manifest_has_governed_transport,
+    };
     use crate::plugins::egress_ceremony::{plan_egress_gap, resolve_grant_state};
 
-    // Each row applies its own transport rule: `http_client` for the
-    // default tool binding, any governed transport for a channel row. A
-    // row whose transport cannot use a declaration is skipped, as a tool
-    // package without `http_client` always was.
-    if !row_has_usable_transport(manifest, row) {
+    // Every row applies the same transport rule: any governed transport. A
+    // row of a package without one cannot use a declaration and is skipped.
+    if !manifest_has_governed_transport(manifest) {
         return Vec::new();
     }
     let package = manifest.name.as_str();
@@ -5551,6 +6089,131 @@ fn render_egress_gap_plan(
     lines
 }
 
+/// The `[[plugins.entries]]` rows of a package's instances, as
+/// [`ensure_plugin_config_entries`] left them: the rows it created and the rows
+/// that already existed.
+#[cfg(feature = "plugins-wasm")]
+struct PluginConfigRows<'a> {
+    created: Vec<&'a String>,
+    existing: Vec<&'a String>,
+}
+
+/// [`ensure_plugin_config_entries`] refusing a package whose config row still
+/// uses the pre-1.0 key: the guidance for that row, rendered the way
+/// `plugin list` renders a stranded row ([`render_egress_gap_plan`]). The lines
+/// stay apart so `plugin update` prints each on its own line; the error text
+/// is the lines joined, which is what `plugin install` prints.
+#[cfg(feature = "plugins-wasm")]
+#[derive(Debug)]
+struct LegacyConfigRow(Vec<String>);
+
+#[cfg(feature = "plugins-wasm")]
+impl std::fmt::Display for LegacyConfigRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join("\n"))
+    }
+}
+
+#[cfg(feature = "plugins-wasm")]
+impl std::error::Error for LegacyConfigRow {}
+
+/// Find or create the `[[plugins.entries]]` rows of a package's instance keys,
+/// without granting, saving, or printing anything about them.
+///
+/// `config set plugins.entries.<instance-key>.config.<key>` routes through
+/// natural-key path resolution, which only matches entries already present in
+/// live config, so every instance needs its row. Existing rows and operator
+/// values remain untouched. A pre-typed-config row keyed by the package name
+/// is unsupported beta state: refuse before creating a canonical row and print
+/// the same ordered update guidance as `plugin list`, including its rule that
+/// a deployment-wide refusal is reported once, on its own, with no row steps
+/// that could not take effect. The operator's old row remains untouched.
+///
+/// Returns `None`, after a warning per instance, when the `[plugins]` section
+/// on disk is malformed and no row could be saved.
+#[cfg(feature = "plugins-wasm")]
+fn ensure_plugin_config_entries<'a>(
+    config: &mut crate::config::schema::Config,
+    package: &str,
+    entries: &'a [(zeroclaw::plugins::PluginCapability, String)],
+    declared_egress: &[String],
+) -> Result<Option<PluginConfigRows<'a>>> {
+    if plugins_section_degraded(config) {
+        for (_, instance_key) in entries {
+            eprintln!(
+                "{}",
+                ta(
+                    "cli-plugin-config-entry-seed-skipped",
+                    &[("name", instance_key)],
+                    "warning: skipped seeding the plugin config entry: the \
+                     [plugins] section on disk is malformed. Repair it, add \
+                     `[[plugins.entries]]` with the instance key, then set values \
+                     with `zeroclaw config set plugins.entries.<instance-key>.config.<key>`."
+                )
+            );
+        }
+        return Ok(None);
+    }
+
+    let mut created = Vec::new();
+    let mut existing = Vec::new();
+    for (_, instance_key) in entries {
+        let state = tool_row_grant_state(config, package, instance_key);
+        if matches!(
+            state,
+            crate::plugins::egress_ceremony::EgressGrantState::Stranded { .. }
+        ) {
+            // Same contract as `plugin list` and the existing-row report: under
+            // a deployment-wide refusal no per-row command can take effect, so
+            // the refusal is reported once, with its own paths, and the
+            // rename-then-grant steps wait until it is fixed. The install is
+            // still refused: the stranded row is unsupported state either way.
+            if let Some(line) = egress_deployment_gap_line(config) {
+                return Err(LegacyConfigRow(vec![line]).into());
+            }
+            let plan = crate::plugins::egress_ceremony::plan_egress_gap(
+                egress_command_config_dir(config),
+                instance_key,
+                declared_egress,
+                &state,
+                &egress_runtime_inputs(config),
+            );
+            let guidance = render_egress_gap_plan(package, instance_key, &plan);
+            return Err(LegacyConfigRow(guidance).into());
+        }
+        if config
+            .create_map_key("plugins.entries", instance_key)
+            .map_err(anyhow::Error::msg)?
+        {
+            config.mark_dirty(&format!("plugins.entries.{instance_key}"));
+            created.push(instance_key);
+        } else {
+            existing.push(instance_key);
+        }
+    }
+    Ok(Some(PluginConfigRows { created, existing }))
+}
+
+/// Persist new update rows before publishing them to the batch's live config.
+/// A failed save must leave no rows a later visit could mistake for persisted
+/// operator state. Config's owned clone also keeps earlier successful targets
+/// and the caller's dirty paths and load provenance intact on failure.
+#[cfg(feature = "plugins-wasm")]
+async fn prepare_plugin_update_config_entries<'a>(
+    config: &mut crate::config::schema::Config,
+    package: &str,
+    entries: &'a [(zeroclaw::plugins::PluginCapability, String)],
+    declared_egress: &[String],
+) -> Result<Option<PluginConfigRows<'a>>> {
+    let mut staged = config.clone();
+    let rows = ensure_plugin_config_entries(&mut staged, package, entries, declared_egress)?;
+    if rows.as_ref().is_some_and(|rows| !rows.created.is_empty()) {
+        Box::pin(staged.save_dirty()).await?;
+        *config = staged;
+    }
+    Ok(rows)
+}
+
 /// What [`stage_plugin_config_entries`] staged for the save that follows it.
 #[cfg(feature = "plugins-wasm")]
 #[derive(Debug, Default)]
@@ -5616,60 +6279,12 @@ fn stage_plugin_config_entries(
     if entries.is_empty() {
         return Ok(StagedPluginConfigEntries::default());
     }
-
-    if plugins_section_degraded(config) {
-        for (_, instance_key) in entries {
-            eprintln!(
-                "{}",
-                ta(
-                    "cli-plugin-config-entry-seed-skipped",
-                    &[("name", instance_key)],
-                    "warning: skipped seeding the plugin config entry: the \
-                     [plugins] section on disk is malformed. Repair it, add \
-                     `[[plugins.entries]]` with the instance key, then set values \
-                     with `zeroclaw config set plugins.entries.<instance-key>.config.<key>`."
-                )
-            );
-        }
+    let Some(rows) = ensure_plugin_config_entries(config, package, entries, declared_egress)?
+    else {
         return Ok(StagedPluginConfigEntries::default());
-    }
-
-    let mut created = Vec::new();
-    let mut existing = Vec::new();
-    for (_, instance_key) in entries {
-        let state = tool_row_grant_state(config, package, instance_key);
-        if matches!(
-            state,
-            crate::plugins::egress_ceremony::EgressGrantState::Stranded { .. }
-        ) {
-            // Same contract as `plugin list` and the existing-row report: under
-            // a deployment-wide refusal no per-row command can take effect, so
-            // the refusal is reported once, with its own paths, and the
-            // rename-then-grant steps wait until it is fixed. The install is
-            // still refused: the stranded row is unsupported state either way.
-            if let Some(line) = egress_deployment_gap_line(config) {
-                anyhow::bail!("{line}");
-            }
-            let plan = crate::plugins::egress_ceremony::plan_egress_gap(
-                egress_command_config_dir(config),
-                instance_key,
-                declared_egress,
-                &state,
-                &egress_runtime_inputs(config),
-            );
-            let guidance = render_egress_gap_plan(package, instance_key, &plan);
-            anyhow::bail!("{}", guidance.join("\n"));
-        }
-        if config
-            .create_map_key("plugins.entries", instance_key)
-            .map_err(anyhow::Error::msg)?
-        {
-            config.mark_dirty(&format!("plugins.entries.{instance_key}"));
-            created.push(instance_key.clone());
-        } else {
-            existing.push(instance_key.clone());
-        }
-    }
+    };
+    let created: Vec<String> = rows.created.into_iter().cloned().collect();
+    let existing: Vec<String> = rows.existing.into_iter().cloned().collect();
 
     // Seed the decided grant into the rows just created, before the save, so
     // the grant lands through the same dirty-path persistence the entry itself
@@ -5798,15 +6413,109 @@ fn created_plugin_config_entry_lines(
     lines
 }
 
+/// Name the recovery command when install is refused because something the
+/// host never admitted holds the package name, typically a directory an
+/// interrupted install by an older build left half-written. `plugin remove`
+/// deletes such a directory when it is empty, or when it holds only what an
+/// install writes and admission rejects its own contents. A staged copy the
+/// install kept, a move the platform cannot make safely, and a namespace
+/// change get their own messages; every other error passes through unchanged.
+#[cfg(feature = "plugins-wasm")]
+fn with_unadmitted_package_remedy(error: zeroclaw::plugins::error::PluginError) -> anyhow::Error {
+    // Install keeps its staged copy when it cannot publish it. A later
+    // `plugin remove` may sweep that copy, so the remedy is another install.
+    if let zeroclaw::plugins::error::PluginError::RecoveryRetained { path, reason } = &error {
+        return anyhow::Error::msg(ta(
+            "cli-plugin-install-retained",
+            &[("path", path.as_str()), ("reason", reason.as_str())],
+            format!(
+                "Install could not publish the package and kept the staged copy at {path}: {reason}. Resolve the occupied name or filesystem error, then run the install again."
+            ),
+        ));
+    }
+    // Without a rename that refuses an existing destination no install can
+    // publish here: install cleared its stage, and a retry would fail alike.
+    if let zeroclaw::plugins::error::PluginError::MoveUnsupported(reason) = &error {
+        return anyhow::Error::msg(ta(
+            "cli-plugin-install-move-unsupported",
+            &[("reason", reason.as_str())],
+            format!(
+                "Install needs a rename that refuses an existing destination, and this platform or filesystem has none ({reason}). Nothing was installed and no staged copy was kept. This build refuses that move on FreeBSD and other Unix systems besides Linux, Android and macOS. Linux before 3.15 and NFS mounts without no-replace support also lack the operation; choose a plugins directory on a filesystem that supports atomic no-replace moves."
+            ),
+        ));
+    }
+    if let zeroclaw::plugins::error::PluginError::MoveUnsupportedCleanup { path, reason } = &error {
+        return anyhow::Error::msg(ta(
+            "cli-plugin-install-move-unsupported-cleanup",
+            &[("path", path.as_str()), ("reason", reason.as_str())],
+            format!(
+                "Install cannot safely publish on this platform or filesystem ({reason}). Nothing was installed. Cleanup of its unpublished transaction could not be confirmed at {path}. Repair safe no-replace move support and resolve this cleanup failure before attempting another install."
+            ),
+        ));
+    }
+    if matches!(
+        &error,
+        zeroclaw::plugins::error::PluginError::NamespaceChanged(_)
+    ) {
+        return with_remove_refusal_reason(error);
+    }
+    let zeroclaw::plugins::error::PluginError::UnadmittedPackage { name, .. } = &error else {
+        return error.into();
+    };
+    let remedy = ta(
+        "cli-plugin-install-unadmitted-package",
+        &[("name", name.as_str())],
+        format!(
+            "install failed: '{name}' already exists in the plugins directory but is not an installed package, and install never overwrites it. If an interrupted install left it behind, delete it with `zeroclaw plugin remove {name}`, then install again."
+        ),
+    );
+    anyhow::Error::from(error).context(remedy)
+}
+
+/// Say why `plugin remove` kept what occupies a name it did not load, with
+/// the host's reason, and what the operator can do instead. Every other error
+/// passes through unchanged.
+#[cfg(feature = "plugins-wasm")]
+fn with_remove_refusal_reason(error: zeroclaw::plugins::error::PluginError) -> anyhow::Error {
+    if let zeroclaw::plugins::error::PluginError::NamespaceChanged(reason) = &error {
+        return anyhow::Error::msg(ta(
+            "cli-plugin-namespace-changed",
+            &[("reason", reason.as_str())],
+            format!(
+                "Plugin operation refused because filesystem ownership changed: {reason}. Inspect the plugins directory before retrying."
+            ),
+        ));
+    }
+    if let zeroclaw::plugins::error::PluginError::RecoveryRetained { path, reason } = &error {
+        return anyhow::Error::msg(ta(
+            "cli-plugin-recovery-retained",
+            &[("path", path.as_str()), ("reason", reason.as_str())],
+            format!(
+                "Recovery retained files at {path}: {reason}. Resolve the occupied destination or filesystem error, then retry plugin remove."
+            ),
+        ));
+    }
+    let zeroclaw::plugins::error::PluginError::UnadmittedPackage { name, reason } = &error else {
+        return error.into();
+    };
+    anyhow::Error::msg(ta(
+        "cli-plugin-remove-unadmitted-package",
+        &[("name", name.as_str()), ("reason", reason.as_str())],
+        format!(
+            "`zeroclaw plugin remove` left '{name}' in place: {reason}. It deletes a directory the host has not loaded only when the directory is empty, or when it holds only what an install writes and admission rejects its own contents rather than its signature; delete '{name}' by hand if it should go."
+        ),
+    ))
+}
+
 /// Publish a plugin and seed its config entries as one transaction.
 ///
 /// `host.install_admitted` either performs a *fresh publish* — copying the package into
 /// the plugins directory and inserting it into the loaded set — or, when the
-/// package is already loaded, fails with `AlreadyLoaded` *before* copying
-/// anything. So the only half-installed window is a fresh publish whose config
-/// seeding then fails: the package is on disk and in the loaded set, yet the
-/// command reports an error and a naive retry would hit `AlreadyLoaded`,
-/// forcing a manual removal.
+/// package is already loaded (`AlreadyLoaded`) or something unadmitted holds
+/// its name (`UnadmittedPackage`), fails *before* copying anything. So the only
+/// half-installed window is a fresh publish whose config seeding then fails: the
+/// package is on disk and in the loaded set, yet the command reports an error and
+/// a naive retry would hit `AlreadyLoaded`, forcing a manual removal.
 ///
 /// This closes that window. On any failure after a fresh publish the
 /// just-published package is rolled back with `host.remove` — the same removal
@@ -5858,15 +6567,16 @@ async fn publish_and_seed_plugin(
     // A fresh publish: the package is now on disk and in the loaded set. An
     // already-present package fails here, before any copy, so nothing past this
     // point ever runs against a package this call did not itself publish.
-    let name = host.install_admitted(admitted)?;
+    let name = host
+        .install_admitted(admitted)
+        .map_err(with_unadmitted_package_remedy)?;
 
     let seed_result: Result<Vec<String>> = async {
         let manifest = host
             .manifest(&name)
             .ok_or_else(|| anyhow::Error::msg("installed plugin manifest is unavailable"))?;
         let rows = instance_rows(config, manifest)?;
-        // The default tool binding's declaration, under that row's own
-        // transport rule.
+        // The default tool binding's declaration.
         let declared = rows
             .iter()
             .find(|row| !row.is_channel())
@@ -5985,6 +6695,974 @@ impl std::fmt::Display for PublishRollbackFailed {
     }
 }
 
+/// Where `zeroclaw plugin update` takes replacements from.
+#[cfg(feature = "plugins-wasm")]
+#[derive(Clone, Copy)]
+enum UpdateFrom<'a> {
+    /// The registry index, fetched once for the whole command, and the
+    /// `--registry` URL the operator passed, if any.
+    Registry {
+        index: &'a zeroclaw::plugins::registry::PluginRegistryIndex,
+        registry: Option<&'a str>,
+    },
+    /// A local package directory, as an absolute path.
+    Local(&'a std::path::Path),
+}
+
+/// What every plugin in one `zeroclaw plugin update` shares.
+#[cfg(feature = "plugins-wasm")]
+struct PluginUpdatePolicy<'a> {
+    from: UpdateFrom<'a>,
+    /// The `--allow` items: authority the operator accepts for the one plugin
+    /// they apply to.
+    allow: &'a [String],
+    limits: zeroclaw::plugins::component::PluginLimits,
+    /// Whether `--all` chose the plugins, so a package the registry does not
+    /// list is skipped rather than reported as a failure.
+    all: bool,
+}
+
+/// How one plugin's update ended.
+#[cfg(feature = "plugins-wasm")]
+#[derive(Debug)]
+enum PluginUpdateOutcome {
+    /// The package was replaced. `from` equals `to` when a local package was
+    /// reinstalled at the same version.
+    Updated { from: String, to: String },
+    /// The version the registry selects is the installed one.
+    UpToDate { version: String },
+    /// `--all` only: the registry does not list the package.
+    NotListed,
+    /// `--all` only: an interrupted update displaced the package after the
+    /// command listed it, so it was left where it is, with the note that names
+    /// the command that puts it back.
+    Displaced,
+    /// The replacement requests authority the installed version lacks and the
+    /// operator has not accepted. Nothing was changed.
+    NeedsApproval {
+        version: String,
+        items: Vec<String>,
+        command: String,
+    },
+    /// No package of that name is installed. `install` is the command that
+    /// installs it from the source the update named.
+    NotInstalled { install: String },
+    /// The installed package was not replaced. `kept` is its version, when
+    /// one is installed. Config rows created for the replacement, and a
+    /// displaced copy recovery put back, stay as they are.
+    Failed { error: String, kept: Option<String> },
+    /// The installed package, version `kept`, was not replaced because a
+    /// config row of it still uses the pre-1.0 key. `guidance` is what
+    /// `plugin install` prints for that row, one line each: its rename steps,
+    /// or a deployment-wide egress refusal reported in their place. Nothing
+    /// was changed.
+    LegacyRow { guidance: Vec<String>, kept: String },
+    /// The replacement failed and the previous package could not be moved
+    /// back: it is preserved at `preserved`. `command` puts it back and tries
+    /// the same update again, from the same source; authority the update adds
+    /// is asked for again.
+    Interrupted {
+        error: String,
+        preserved: std::path::PathBuf,
+        command: String,
+    },
+}
+
+/// `zeroclaw plugin update`: replace installed plugins one at a time, report
+/// each, and fail the command when any was not updated.
+#[cfg(feature = "plugins-wasm")]
+async fn run_plugin_update(
+    config: &mut crate::config::schema::Config,
+    plugins: Vec<String>,
+    all: bool,
+    registry: Option<String>,
+    from: Option<String>,
+    allow: Vec<String>,
+) -> Result<()> {
+    // The combinations clap cannot express. A local package and accepted
+    // authority each belong to one plugin, so they cannot apply to another,
+    // and authority accepted for a registry update is pinned to the version
+    // the operator reviewed, not whatever the registry selects later.
+    if from.is_some() && (plugins.len() != 1 || plugins.iter().any(|spec| spec.contains('@'))) {
+        bail!(t(
+            "cli-plugin-update-usage-from",
+            "--from takes exactly one plugin name, without a version: the package directory decides the version."
+        ));
+    }
+    if !allow.is_empty()
+        && (plugins.len() != 1
+            || (from.is_none() && !plugins.iter().all(|spec| spec.contains('@'))))
+    {
+        bail!(t(
+            "cli-plugin-update-usage-allow",
+            "--allow and --allow-token apply to exactly one plugin: name that plugin alone, pinned to the version you approve."
+        ));
+    }
+    if let Some(item) = crate::plugins::update::malformed_allow_item(&allow) {
+        bail!(ta(
+            "cli-plugin-update-usage-allow-item",
+            &[("item", item)],
+            format!(
+                "'{item}' is not an --allow or --allow-token item: use permission:<name>, capability:<name>, provides:<id>, or publisher:<key>."
+            ),
+        ));
+    }
+
+    let mut host = plugin_host_with_configured_security(config)?;
+    // Packages `--all` finds displaced count as skipped: the batch leaves each
+    // for the operator to name, as its note says.
+    let mut displaced_count = 0;
+    let targets: Vec<(String, Option<String>)> = if all {
+        // A package an interrupted update displaced is not put back by
+        // `--all`: only naming it does, so a copy is never restored unasked.
+        // Point at that command, as `plugin list` does. The list is judged
+        // under the lock, so it can name a package this host's discovery still
+        // lists, which the batch leaves out; one displaced later is left in
+        // place by the batch's recovery.
+        let displaced = host.displaced_packages()?;
+        for name in &displaced {
+            eprintln!(
+                "{}",
+                plugin_displaced_note(config, name, registry.as_deref())
+            );
+        }
+        displaced_count = displaced.len();
+        host.list_plugins()
+            .into_iter()
+            .filter(|info| !displaced.contains(&info.name))
+            .map(|info| (info.name, None))
+            .collect()
+    } else {
+        plugins
+            .iter()
+            .map(|spec| {
+                zeroclaw::plugins::registry::parse_plugin_spec(spec)
+                    .map(|spec| (spec.name, spec.version))
+            })
+            .collect::<Result<_>>()?
+    };
+    if targets.is_empty() {
+        // When packages are displaced, the notes above already say what to do.
+        if displaced_count == 0 {
+            println!("{}", t("cli-plugins-none", "No plugins installed."));
+        }
+        return Ok(());
+    }
+
+    // Interrupted updates are put back first, and names that are not
+    // installed are answered, before the registry is consulted: recovery then
+    // works offline, and an unreachable registry cannot hide either answer.
+    let local = from
+        .as_deref()
+        .map(|dir| std::path::absolute(dir).unwrap_or_else(|_| std::path::PathBuf::from(dir)));
+    let mut tally = PluginUpdateTally {
+        skipped: displaced_count,
+        ..PluginUpdateTally::default()
+    };
+    let mut pending = Vec::with_capacity(targets.len());
+    for (name, pin) in &targets {
+        if let Some(outcome) = recover_before_update(&mut host, name, all) {
+            if matches!(outcome, PluginUpdateOutcome::Displaced) {
+                eprintln!(
+                    "{}",
+                    plugin_displaced_note(config, name, registry.as_deref())
+                );
+            }
+            tally.report(name, &outcome);
+        } else if host.manifest(name).is_none() {
+            // Point at installing it from the source the update named, never
+            // at the registry for a local package.
+            let source = match &local {
+                Some(dir) => crate::plugins::update::UpdateSource::Local(dir),
+                None => crate::plugins::update::UpdateSource::Registry {
+                    version: pin.as_deref(),
+                    registry: registry.as_deref(),
+                },
+            };
+            let install = crate::plugins::update::install_command(
+                egress_command_config_dir(config),
+                name,
+                source,
+            );
+            tally.report(name, &PluginUpdateOutcome::NotInstalled { install });
+        } else {
+            pending.push((name.as_str(), pin.as_deref()));
+        }
+    }
+
+    if !pending.is_empty() {
+        let fetched;
+        let from = if let Some(dir) = &local {
+            UpdateFrom::Local(dir)
+        } else {
+            let registry_url = plugin_registry::registry_url(registry.as_deref());
+            println!(
+                "{}",
+                t(
+                    "cli-plugin-update-checking",
+                    "Checking the plugin registry for updates..."
+                )
+            );
+            fetched = plugin_registry::fetch_registry_index(&registry_url).await?;
+            zeroclaw::plugins::registry::write_cached_registry_index(
+                &config.data_dir,
+                &registry_url,
+                &fetched,
+            )?;
+            UpdateFrom::Registry {
+                index: &fetched,
+                registry: registry.as_deref(),
+            }
+        };
+        let policy = PluginUpdatePolicy {
+            from,
+            allow: &allow,
+            limits: zeroclaw_runtime::plugin_runtime::plugin_limits(config),
+            all,
+        };
+        for (name, pin) in pending {
+            let outcome = Box::pin(update_one_plugin(&mut host, config, name, pin, &policy)).await;
+            tally.report(name, &outcome);
+        }
+    }
+
+    let PluginUpdateTally {
+        updated,
+        current,
+        skipped,
+        not_updated,
+    } = tally;
+    if targets.len() + displaced_count > 1 {
+        println!(
+            "{}",
+            ta(
+                "cli-plugin-update-summary",
+                &[
+                    ("updated", &updated.to_string()),
+                    ("current", &current.to_string()),
+                    ("skipped", &skipped.to_string()),
+                    ("failed", &not_updated.to_string()),
+                ],
+                format!(
+                    "Updated: {updated}. Up to date: {current}. Skipped: {skipped}. Not updated: {not_updated}."
+                ),
+            )
+        );
+    }
+    if updated > 0 {
+        println!(
+            "{}",
+            t(
+                "cli-plugin-update-restart",
+                "Restart the daemon so plugin instances it has already started use the new version."
+            )
+        );
+    }
+    if not_updated > 0 {
+        bail!(ta(
+            "cli-plugin-update-failed-exit",
+            &[("count", &not_updated.to_string())],
+            format!("{not_updated} plugin(s) not updated."),
+        ));
+    }
+    Ok(())
+}
+
+/// How many plugins one `zeroclaw plugin update` updated, found up to date,
+/// skipped, and did not update: the summary line and the exit status.
+#[cfg(feature = "plugins-wasm")]
+#[derive(Default)]
+struct PluginUpdateTally {
+    updated: usize,
+    current: usize,
+    skipped: usize,
+    not_updated: usize,
+}
+
+#[cfg(feature = "plugins-wasm")]
+impl PluginUpdateTally {
+    /// Print one plugin's outcome and count it.
+    fn report(&mut self, name: &str, outcome: &PluginUpdateOutcome) {
+        for line in plugin_update_outcome_lines(name, outcome) {
+            println!("{line}");
+        }
+        match outcome {
+            PluginUpdateOutcome::Updated { .. } => self.updated += 1,
+            PluginUpdateOutcome::UpToDate { .. } => self.current += 1,
+            PluginUpdateOutcome::NotListed | PluginUpdateOutcome::Displaced => self.skipped += 1,
+            PluginUpdateOutcome::NeedsApproval { .. }
+            | PluginUpdateOutcome::NotInstalled { .. }
+            | PluginUpdateOutcome::Failed { .. }
+            | PluginUpdateOutcome::LegacyRow { .. }
+            | PluginUpdateOutcome::Interrupted { .. } => self.not_updated += 1,
+        }
+    }
+}
+
+/// Put back what an interrupted update of `name` left, before anything else
+/// about its update is decided and without the registry, so the recovery the
+/// operator is pointed at works offline. Returns the outcome to report when
+/// the plugin cannot be updated at all, or `None` to go on.
+///
+/// A `batch` (`--all`) did not name the package, so it only sweeps: a package
+/// an interrupted update displaced is left where it is and reported as
+/// [`PluginUpdateOutcome::Displaced`], since only naming it puts it back.
+#[cfg(feature = "plugins-wasm")]
+fn recover_before_update(
+    host: &mut zeroclaw::plugins::host::PluginHost,
+    name: &str,
+    batch: bool,
+) -> Option<PluginUpdateOutcome> {
+    use zeroclaw::plugins::host::UpdateRecovery;
+
+    let failed = |error: String| Some(PluginUpdateOutcome::Failed { error, kept: None });
+    let recovered = if batch {
+        host.sweep_interrupted_update(name)
+    } else {
+        host.recover_interrupted_update(name)
+    };
+    // What finished updates left that recovery could not delete is reported
+    // whatever else it found.
+    if let Ok(recovery) = &recovered {
+        for (path, error) in recovery.kept() {
+            print_update_line(&plugin_update_leftover_line(name, path, error));
+        }
+    }
+    match recovered {
+        Ok(UpdateRecovery::Displaced { .. }) => Some(PluginUpdateOutcome::Displaced),
+        Ok(UpdateRecovery::Nothing | UpdateRecovery::Swept { .. }) => None,
+        Ok(UpdateRecovery::Restored { .. }) => {
+            if let Some(info) = host.get_plugin(name) {
+                let version = &info.version;
+                print_update_line(&ta(
+                    "cli-plugin-update-restored",
+                    &[("name", name), ("version", version)],
+                    format!(
+                        "Restored '{name}' {version}, which an interrupted update had left displaced."
+                    ),
+                ));
+                return None;
+            }
+            // Put back, but the configured policy does not admit it, so there
+            // is nothing to update and `plugin install` would be refused too.
+            let path = host.plugins_dir().join(name).display().to_string();
+            failed(ta(
+                "cli-plugin-update-restored-not-admitted",
+                &[("path", &path)],
+                format!(
+                    "the copy an interrupted update left was put back at {path}, but this host does not admit it; run `zeroclaw plugin list --verbose` to see why"
+                ),
+            ))
+        }
+        Ok(UpdateRecovery::Ambiguous { displaced, .. }) => {
+            let paths = displaced
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            failed(ta(
+                "cli-plugin-update-displaced-ambiguous",
+                &[("name", name), ("paths", &paths)],
+                format!(
+                    "an interrupted update left several copies of '{name}' ({paths}), and which one was installed last is not known. Rename the one to keep to '{name}' in the plugins directory, then run this command again"
+                ),
+            ))
+        }
+        Ok(UpdateRecovery::Occupied {
+            displaced,
+            occupant,
+            ..
+        }) => {
+            let displaced = displaced.display().to_string();
+            let occupant = occupant.display().to_string();
+            failed(ta(
+                "cli-plugin-update-displaced-occupied",
+                &[("displaced", &displaced), ("occupant", &occupant)],
+                format!(
+                    "an interrupted update left it at {displaced}, but {occupant} is in the way. Move that aside, then run this command again"
+                ),
+            ))
+        }
+        Err(error) => failed(error.to_string()),
+    }
+}
+
+/// The note `plugin list` and `plugin update --all` print for a package an
+/// interrupted update left displaced, with both commands from
+/// [`plugin_displaced_commands`].
+#[cfg(feature = "plugins-wasm")]
+fn plugin_displaced_note(
+    config: &crate::config::schema::Config,
+    name: &str,
+    registry: Option<&str>,
+) -> String {
+    let (command, local) =
+        plugin_displaced_commands(egress_command_config_dir(config), name, registry);
+    let name = crate::plugins::update::printable(name);
+    ta(
+        "cli-plugin-list-displaced",
+        &[("name", &name), ("command", &command), ("local", &local)],
+        format!(
+            "Note: an interrupted update left '{name}' displaced, so it is not loaded. Run `{command}` to put it back and update it from the registry, or `{local}` to put it back and update it from a package directory instead."
+        ),
+    )
+}
+
+/// The two commands that put back a package an interrupted update displaced,
+/// for the selected configuration. Whoever prints them does not know where the
+/// package came from, so one updates it from the registry (`registry`, when
+/// the run named one) and the other from a package directory, left as the
+/// `<dir>` placeholder. Each is a complete command: `--from` and `--registry`
+/// never appear together, because `plugin update` refuses that pair.
+#[cfg(feature = "plugins-wasm")]
+fn plugin_displaced_commands(
+    config_dir: &std::path::Path,
+    name: &str,
+    registry: Option<&str>,
+) -> (String, String) {
+    use crate::plugins::update::{UpdateSource, update_command};
+
+    (
+        update_command(
+            config_dir,
+            name,
+            UpdateSource::Registry {
+                version: None,
+                registry,
+            },
+            &[],
+        ),
+        update_command(
+            config_dir,
+            name,
+            UpdateSource::Local(std::path::Path::new("<dir>")),
+            &[],
+        ),
+    )
+}
+
+/// The warning for a replaced package that could not be deleted.
+#[cfg(feature = "plugins-wasm")]
+fn plugin_update_leftover_line(name: &str, path: &std::path::Path, error: &str) -> String {
+    let path = path.display().to_string();
+    ta(
+        "cli-plugin-update-leftover",
+        &[("name", name), ("path", &path), ("error", error)],
+        format!(
+            "warning: the replaced version of '{name}' could not be deleted from {path} ({error}). It is not loaded; delete it by hand, or the next update of '{name}' tries to delete it again."
+        ),
+    )
+}
+
+/// Print one line of `zeroclaw plugin update` output. Lines carry manifest
+/// text, such as versions and schema locations, so every one goes through
+/// [`crate::plugins::update::printable`]: nothing a package declares can
+/// rewrite or rearrange what the operator reads, including an approval block
+/// a batch printed earlier.
+#[cfg(feature = "plugins-wasm")]
+fn print_update_line(line: &str) {
+    println!("{}", crate::plugins::update::printable(line));
+}
+
+/// Update one installed plugin: select and admit the replacement, require
+/// approval for authority it adds, check that it loads, create its missing
+/// config rows, and replace the package. Nothing before the replacement
+/// changes the installed package. Recovery of an interrupted update already
+/// ran, in [`recover_before_update`].
+#[cfg(feature = "plugins-wasm")]
+async fn update_one_plugin(
+    host: &mut zeroclaw::plugins::host::PluginHost,
+    config: &mut crate::config::schema::Config,
+    name: &str,
+    pin: Option<&str>,
+    policy: &PluginUpdatePolicy<'_>,
+) -> PluginUpdateOutcome {
+    use crate::plugins::update::{
+        AuthorityItem, UpdateSource, accepts_all, authority_increase, update_command,
+    };
+
+    let Some(installed) = host.manifest(name).cloned() else {
+        // The caller answers names that are not installed before this runs,
+        // so the package went away in between.
+        return PluginUpdateOutcome::Failed {
+            error: zeroclaw::plugins::error::PluginError::NotFound(name.to_string()).to_string(),
+            kept: None,
+        };
+    };
+    let failed = |error: String| PluginUpdateOutcome::Failed {
+        error,
+        kept: Some(installed.version.clone()),
+    };
+
+    // The replacement: a local package, or the registry entry the rule install
+    // uses selects, where the installed version is up to date.
+    let downloaded;
+    let (source_dir, source) = match policy.from {
+        UpdateFrom::Local(dir) => (dir.to_path_buf(), UpdateSource::Local(dir)),
+        UpdateFrom::Registry { index, registry } => {
+            let spec = zeroclaw::plugins::registry::PluginSpec {
+                name: name.to_string(),
+                version: pin.map(str::to_string),
+            };
+            let Ok(entry) = zeroclaw::plugins::registry::resolve_entry(index, &spec) else {
+                if policy.all {
+                    return PluginUpdateOutcome::NotListed;
+                }
+                let spec =
+                    pin.map_or_else(|| name.to_string(), |version| format!("{name}@{version}"));
+                return failed(ta(
+                    "cli-plugin-update-not-in-registry",
+                    &[("spec", &spec)],
+                    format!("the registry does not list '{spec}'"),
+                ));
+            };
+            if entry.version == installed.version {
+                return PluginUpdateOutcome::UpToDate {
+                    version: installed.version.clone(),
+                };
+            }
+            downloaded = match plugin_registry::download_registry_entry(entry).await {
+                Ok(downloaded) => downloaded,
+                Err(error) => return failed(format!("{error:#}")),
+            };
+            (
+                downloaded.plugin_dir().to_path_buf(),
+                UpdateSource::Registry {
+                    version: Some(&entry.version),
+                    registry,
+                },
+            )
+        }
+    };
+
+    let admitted = match host.admit_update(name, &source_dir.to_string_lossy()) {
+        Ok(admitted) => admitted,
+        Err(error) => return failed(error.to_string()),
+    };
+    let candidate = admitted.manifest().clone();
+
+    if let Some(reserved) = reserved_builtin_package_name(config, &candidate) {
+        return failed(ta(
+            "cli-plugin-update-package-name-reserved",
+            &[("name", &reserved)],
+            format!(
+                "it will not register: package name '{reserved}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name"
+            ),
+        ));
+    }
+
+    // Authority the replacement adds needs the operator's say-so, decided
+    // before its component is compiled.
+    let increase = authority_increase(&installed, &candidate);
+    if !accepts_all(&increase, policy.allow) {
+        return PluginUpdateOutcome::NeedsApproval {
+            version: candidate.version.clone(),
+            items: increase.iter().map(AuthorityItem::token).collect(),
+            command: update_command(egress_command_config_dir(config), name, source, &increase),
+        };
+    }
+
+    // The load check install runs, against the operator's limits. An update
+    // cannot skip it.
+    if let Some(component) = admitted.component() {
+        if let Err(error) = zeroclaw::plugins::validate::verify_component_loads(
+            component,
+            &candidate,
+            policy.limits,
+        )
+        .await
+        {
+            let detail = format!("{error:#}");
+            return failed(ta(
+                "cli-plugin-update-does-not-load",
+                &[("error", &detail)],
+                format!("it does not load against this host: {detail}"),
+            ));
+        }
+        match reserved_builtin_guest_tool_name(component, &candidate, policy.limits, config).await {
+            Ok(Some(reserved)) => {
+                return failed(ta(
+                    "cli-plugin-update-tool-name-reserved",
+                    &[("name", &reserved)],
+                    format!(
+                        "it will not register: its tool name '{reserved}' is reserved by a built-in tool. Declare a different tool name in the plugin"
+                    ),
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let detail = format!("{error:#}");
+                return failed(ta(
+                    "cli-plugin-update-does-not-load",
+                    &[("error", &detail)],
+                    format!("it does not load against this host: {detail}"),
+                ));
+            }
+        }
+    }
+
+    // Rows the replacement's instances need are created without a grant and
+    // saved before the package changes, so nothing after the replacement can
+    // fail and leave it half done. They are the rows install seeds, the default
+    // tool binding's: a channel instance's row belongs to its binding, which
+    // `plugin bind` creates.
+    let instances = match crate::plugins::channel_instance::instance_rows(config, &candidate) {
+        Ok(instances) => instances,
+        Err(error) => return failed(format!("{error:#}")),
+    };
+    // The default tool binding's declaration, under that row's own transport
+    // rule, as install takes it.
+    let declared = instances
+        .iter()
+        .find(|row| !row.is_channel())
+        .map(|row| crate::plugins::channel_instance::declared_hosts_for_row(&candidate, row))
+        .unwrap_or_default();
+    let entries = tool_binding_entries(instances);
+    let rows = match Box::pin(prepare_plugin_update_config_entries(
+        config, name, &entries, &declared,
+    ))
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            return match error.downcast::<LegacyConfigRow>() {
+                Ok(LegacyConfigRow(guidance)) => PluginUpdateOutcome::LegacyRow {
+                    guidance,
+                    kept: installed.version.clone(),
+                },
+                Err(error) => failed(format!("{error:#}")),
+            };
+        }
+    };
+    let rejected = plugin_config_rejections(config, &candidate);
+
+    let replaced = match host.update_admitted(admitted) {
+        Ok(replaced) => replaced,
+        Err(zeroclaw::plugins::error::PluginError::ReplacementInterrupted {
+            preserved,
+            cause,
+            ..
+        }) => {
+            return PluginUpdateOutcome::Interrupted {
+                error: cause,
+                preserved,
+                command: update_command(egress_command_config_dir(config), name, source, &[]),
+            };
+        }
+        Err(error) => return failed(error.to_string()),
+    };
+
+    if let Some(rows) = &rows {
+        let channel_rows = updated_channel_rows(config, name, &candidate);
+        for line in updated_plugin_config_entry_lines(config, name, rows, &declared, &channel_rows)
+        {
+            print_update_line(&line);
+        }
+    }
+    for (key, reason) in &rejected {
+        print_update_line(&ta(
+            "cli-plugin-update-config-rejected",
+            &[
+                ("name", name),
+                ("version", &candidate.version),
+                ("key", key),
+                ("error", reason),
+            ],
+            format!(
+                "warning: '{name}' {} rejects the configuration of its instance {key} ({reason}). That instance will not load until its configuration fits the new version.",
+                candidate.version
+            ),
+        ));
+    }
+    if let Some((path, error)) = &replaced.leftover {
+        print_update_line(&plugin_update_leftover_line(name, path, &error.to_string()));
+    }
+    PluginUpdateOutcome::Updated {
+        from: replaced.previous_version,
+        to: candidate.version,
+    }
+}
+
+/// A channel instance bound to an updated package whose config row exists,
+/// with the new version's declaration for it.
+#[cfg(feature = "plugins-wasm")]
+struct UpdatedChannelRow {
+    /// The instance as messages name it: the package and its alias.
+    shown: String,
+    key: String,
+    declared: Vec<String>,
+}
+
+/// The rows of the channel instances bound to `package` that already exist,
+/// each with `manifest`'s declaration under that row's own transport rule. A
+/// bound alias without a row is left out: `plugin bind` creates its row, and
+/// `plugin info` says so.
+#[cfg(feature = "plugins-wasm")]
+fn updated_channel_rows(
+    config: &crate::config::schema::Config,
+    package: &str,
+    manifest: &zeroclaw::plugins::PluginManifest,
+) -> Vec<UpdatedChannelRow> {
+    use crate::plugins::channel_instance::{bound_channel_rows, declared_hosts_for_row};
+
+    bound_channel_rows(config, manifest)
+        .into_iter()
+        .filter(|row| {
+            config
+                .plugins
+                .entries
+                .iter()
+                .any(|entry| entry.name == row.key)
+        })
+        .map(|row| UpdatedChannelRow {
+            shown: row.display_name(package),
+            declared: declared_hosts_for_row(manifest, &row),
+            key: row.key,
+        })
+        .collect()
+}
+
+/// What `plugin update` prints about the replaced package's config rows after
+/// the replacement: each row it created, then for every row of an instance the
+/// difference between the new version's egress declaration and the row's
+/// grant, the same report install prints for a row that already exists. The
+/// rows are the default tool binding's and, from `channel_rows`, those of the
+/// channel instances bound to the package. Nothing is granted: an update never
+/// extends an allowlist, not even in a row it created.
+#[cfg(feature = "plugins-wasm")]
+fn updated_plugin_config_entry_lines(
+    config: &crate::config::schema::Config,
+    package: &str,
+    rows: &PluginConfigRows<'_>,
+    declared_egress: &[String],
+    channel_rows: &[UpdatedChannelRow],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for instance_key in &rows.created {
+        lines.push(ta(
+            "cli-plugin-config-entry-seeded",
+            &[("name", instance_key)],
+            "Seeded config entry. Set plugin config values with \
+             `zeroclaw config set plugins.entries.<instance-key>.config.<key>`.",
+        ));
+    }
+    let reported: Vec<(&str, &str, &[String])> = rows
+        .created
+        .iter()
+        .chain(&rows.existing)
+        .map(|key| (package, key.as_str(), declared_egress))
+        .chain(channel_rows.iter().map(|row| {
+            (
+                row.shown.as_str(),
+                row.key.as_str(),
+                row.declared.as_slice(),
+            )
+        }))
+        .collect();
+    if !reported.is_empty()
+        && let Some(line) = egress_deployment_gap_line(config)
+    {
+        lines.push(line);
+    }
+    for (shown, key, declared) in reported {
+        lines.extend(existing_egress_grant_lines(config, shown, key, declared));
+    }
+    lines
+}
+
+/// The instances whose preserved configuration `manifest` rejects, as
+/// `(instance key, reason)`: the package's default tool binding and every
+/// `[channels.plugin.<alias>]` declared for it, resolved the way the runtime
+/// materializes config, with the manifest's requested permissions granted.
+/// The reasons name the schema's own properties and locations, such as a
+/// missing required property, never a configured value, nor a configured key
+/// the schema does not declare.
+#[cfg(feature = "plugins-wasm")]
+fn plugin_config_rejections(
+    config: &crate::config::schema::Config,
+    manifest: &zeroclaw::plugins::PluginManifest,
+) -> Vec<(String, String)> {
+    use zeroclaw::plugins::PluginCapability;
+    use zeroclaw::plugins::instance::PluginInstanceScope;
+
+    let grants = || manifest.permissions.iter().copied();
+    let mut scopes = Vec::new();
+    if manifest.capabilities.contains(&PluginCapability::Tool) {
+        scopes.push(PluginInstanceScope::for_package_binding(
+            manifest,
+            PluginCapability::Tool,
+            grants(),
+        ));
+    }
+    if manifest.capabilities.contains(&PluginCapability::Channel) {
+        for (alias, declaration) in &config.channels.plugin {
+            if declaration.package == manifest.name {
+                scopes.push(PluginInstanceScope::from_manifest(
+                    manifest,
+                    PluginCapability::Channel,
+                    alias.clone(),
+                    grants(),
+                ));
+            }
+        }
+    }
+
+    let mut rejected = Vec::new();
+    for scope in scopes.into_iter().flatten() {
+        let Ok(key) = scope.id().config_entry_key() else {
+            continue;
+        };
+        let resolved = match config.plugins.entry_config(&key) {
+            Ok(configured) => {
+                zeroclaw::plugins::config::resolve_plugin_config(manifest, &scope, configured)
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            }
+            Err(duplicate) => Err(duplicate.to_string()),
+        };
+        if let Err(reason) = resolved {
+            rejected.push((key, reason));
+        }
+    }
+    rejected.sort();
+    rejected
+}
+
+/// The lines `zeroclaw plugin update` prints for one plugin's outcome.
+///
+/// Versions, `provides` ids and publisher keys are manifest text, so every
+/// line is passed through [`crate::plugins::update::printable`]: an escape
+/// sequence in them cannot rewrite what the operator reads, least of all at
+/// the approval prompt. Lines break only where this host puts them apart. An
+/// error that spans lines, such as a parse error quoting the manifest, stays
+/// on one line with its breaks escaped, so manifest text never prints a line
+/// of its own.
+#[cfg(feature = "plugins-wasm")]
+fn plugin_update_outcome_lines(name: &str, outcome: &PluginUpdateOutcome) -> Vec<String> {
+    plugin_update_outcome_text(name, outcome)
+        .iter()
+        .map(|line| crate::plugins::update::printable(line))
+        .collect()
+}
+
+#[cfg(feature = "plugins-wasm")]
+fn plugin_update_outcome_text(name: &str, outcome: &PluginUpdateOutcome) -> Vec<String> {
+    match outcome {
+        PluginUpdateOutcome::Updated { from, to } if from == to => vec![ta(
+            "cli-plugin-update-reinstalled",
+            &[("name", name), ("version", to)],
+            format!("Reinstalled '{name}' {to}."),
+        )],
+        PluginUpdateOutcome::Updated { from, to }
+            if crate::plugins::update::is_older_version(to, from) =>
+        {
+            vec![ta(
+                "cli-plugin-update-downgraded",
+                &[("name", name), ("from", from), ("to", to)],
+                format!(
+                    "Replaced '{name}' {from} with {to}, an older version than the one installed."
+                ),
+            )]
+        }
+        PluginUpdateOutcome::Updated { from, to } => vec![ta(
+            "cli-plugin-update-updated",
+            &[("name", name), ("from", from), ("to", to)],
+            format!("Updated '{name}' from {from} to {to}."),
+        )],
+        PluginUpdateOutcome::UpToDate { version } => vec![ta(
+            "cli-plugin-update-up-to-date",
+            &[("name", name), ("version", version)],
+            format!("'{name}' is up to date ({version})."),
+        )],
+        PluginUpdateOutcome::NotListed => vec![ta(
+            "cli-plugin-update-not-listed",
+            &[("name", name)],
+            format!("Skipped '{name}': the registry does not list it."),
+        )],
+        // The displaced-package note was printed when the batch reached it.
+        PluginUpdateOutcome::Displaced => Vec::new(),
+        PluginUpdateOutcome::NeedsApproval {
+            version,
+            items,
+            command,
+        } => {
+            let mut lines = vec![ta(
+                "cli-plugin-update-needs-approval",
+                &[("name", name), ("version", version)],
+                format!(
+                    "'{name}' {version} requests authority the installed version does not have:"
+                ),
+            )];
+            // The row is indented in code, not in Fluent: Fluent trims the
+            // leading whitespace of a single-line value.
+            for item in items {
+                lines.push(format!(
+                    "  {}",
+                    ta(
+                        "cli-plugin-update-approval-item",
+                        &[("item", item)],
+                        format!("+ {item}")
+                    )
+                ));
+            }
+            lines.push(ta(
+                "cli-plugin-update-approval-command",
+                &[("command", command)],
+                format!("Nothing was changed. To accept it and update, run: {command}"),
+            ));
+            lines
+        }
+        PluginUpdateOutcome::NotInstalled { install } => vec![ta(
+            "cli-plugin-update-not-installed",
+            &[("name", name), ("command", install)],
+            format!("Could not update '{name}': it is not installed. Install it with: {install}"),
+        )],
+        PluginUpdateOutcome::Failed {
+            error,
+            kept: Some(version),
+        } => vec![ta(
+            "cli-plugin-update-failed-kept",
+            &[("name", name), ("error", error), ("version", version)],
+            format!("Could not update '{name}': {error}. Version {version} is still installed."),
+        )],
+        PluginUpdateOutcome::Failed { error, kept: None } => vec![ta(
+            "cli-plugin-update-failed",
+            &[("name", name), ("error", error)],
+            format!("Could not update '{name}': {error}"),
+        )],
+        PluginUpdateOutcome::LegacyRow { guidance, kept } => {
+            let mut lines = vec![ta(
+                "cli-plugin-update-legacy-row",
+                &[("name", name), ("version", kept)],
+                format!(
+                    "Could not update '{name}': its config row still uses the pre-1.0 key format. Version {kept} is still installed."
+                ),
+            )];
+            lines.extend(guidance.iter().cloned());
+            lines
+        }
+        PluginUpdateOutcome::Interrupted {
+            error,
+            preserved,
+            command,
+        } => {
+            let preserved = preserved.display().to_string();
+            vec![ta(
+                "cli-plugin-update-interrupted",
+                &[
+                    ("name", name),
+                    ("error", error),
+                    ("preserved", &preserved),
+                    ("command", command),
+                ],
+                format!(
+                    "Could not update '{name}': {error}. Its previous version was not moved back and is preserved at {preserved}. Run `{command}` to put it back and try the update again, unless a package named '{name}' is installed by then."
+                ),
+            )]
+        }
+    }
+}
+
 /// `plugin install --channel-alias <alias> [--egress declared|none]`: the
 /// channel instance to bind in the install transaction, and the decision on
 /// its new row's declared destinations.
@@ -6031,7 +7709,7 @@ async fn install_admitted_source(
             ))
         })?;
     }
-    verify_plugin_loads_or_bail(&admitted, limits, no_verify).await?;
+    verify_plugin_loads_or_bail(&admitted, limits, no_verify, config).await?;
     // The tool row is seeded with the declaration, as `plugin install` always
     // seeded it.
     Box::pin(publish_and_seed_plugin(
@@ -6045,15 +7723,192 @@ async fn install_admitted_source(
     .await
 }
 
+#[cfg(feature = "schema-export")]
+mod config_schema {
+    use serde_json::{Map, Value};
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, HashSet};
+
+    pub(super) fn fragment(root: &Value, prop_path: &str) -> anyhow::Result<Value> {
+        let mut target = root;
+        for segment in prop_path.split('.') {
+            if segment.trim().is_empty() {
+                anyhow::bail!("Unknown property '{prop_path}'");
+            }
+            let Some(next) = property(root, target, segment) else {
+                anyhow::bail!("Unknown property '{prop_path}'");
+            };
+            target = next;
+        }
+
+        let mut fragment = inline_reference(root, target, &mut HashSet::new())?;
+        let mut definitions = BTreeMap::new();
+        collect_definitions(root, fragment.as_value(), &mut definitions)?;
+
+        let schema = fragment.ensure_object();
+        // Use the original dialect when the fragment is read as a document.
+        if let Some(dialect) = root.get("$schema") {
+            schema
+                .entry("$schema".to_owned())
+                .or_insert_with(|| dialect.clone());
+        }
+        schema.extend(
+            definitions
+                .into_iter()
+                .map(|(keyword, group)| (keyword, Value::Object(group))),
+        );
+        schema.insert("x-zeroclaw-requested-path".into(), prop_path.into());
+        Ok(fragment.to_value())
+    }
+
+    fn property<'a>(root: &'a Value, schema: &'a Value, segment: &str) -> Option<&'a Value> {
+        let snake_case = zeroclaw_config::helpers::kebab_to_snake(segment);
+        let mut pending = vec![schema];
+        let mut visited = HashSet::new();
+        let mut normalized = None;
+        let mut map_value = None;
+        while let Some(schema) = pending.pop() {
+            if let Some(properties) = schema.get("properties") {
+                if let Some(value) = properties.get(segment) {
+                    return Some(value);
+                }
+                normalized = normalized.or_else(|| properties.get(&snake_case));
+            }
+            // Prefer named properties across all branches to arbitrary map keys.
+            map_value = map_value.or_else(|| {
+                schema
+                    .get("additionalProperties")
+                    .filter(|value| value.is_object())
+            });
+
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                    pending.extend(branches.iter().rev());
+                }
+            }
+            if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+                && visited.insert(reference)
+                && let Some(definition) =
+                    definition_pointer(reference).and_then(|pointer| root.pointer(&pointer))
+            {
+                pending.push(definition);
+            }
+        }
+        normalized.or(map_value)
+    }
+
+    fn definition_pointer(reference: &str) -> Option<Cow<'_, str>> {
+        let pointer = urlencoding::decode(reference.strip_prefix('#')?).ok()?;
+        (pointer.starts_with("/$defs/") || pointer.starts_with("/definitions/")).then_some(pointer)
+    }
+
+    fn inline_reference<'a>(
+        root: &'a Value,
+        target: &'a Value,
+        visited: &mut HashSet<&'a str>,
+    ) -> anyhow::Result<schemars::Schema> {
+        let Some(reference) = target.get("$ref").and_then(Value::as_str) else {
+            return Ok(schemars::Schema::try_from(target.clone())?);
+        };
+        anyhow::ensure!(
+            visited.insert(reference),
+            "Cyclic JSON Schema reference '{reference}'"
+        );
+        let definition = definition_pointer(reference)
+            .and_then(|pointer| root.pointer(&pointer))
+            .ok_or_else(|| {
+                anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"))
+            })?;
+        let mut schema = inline_reference(root, definition, visited)?;
+        if let Some(wrapper) = target.as_object() {
+            // The property's description and default take precedence over the type's.
+            schema.ensure_object().extend(
+                wrapper
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "$ref")
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        Ok(schema)
+    }
+
+    fn collect_definitions(
+        root: &Value,
+        schema: &Value,
+        definitions: &mut BTreeMap<String, Map<String, Value>>,
+    ) -> anyhow::Result<()> {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            let unresolved =
+                || anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"));
+            let pointer = definition_pointer(reference).ok_or_else(unresolved)?;
+            let (keyword, path) = pointer
+                .strip_prefix('/')
+                .and_then(|path| path.split_once('/'))
+                .ok_or_else(unresolved)?;
+            let name = path
+                .split('/')
+                .next()
+                .ok_or_else(unresolved)?
+                .replace("~1", "/")
+                .replace("~0", "~");
+            let definition = root
+                .get(keyword)
+                .and_then(|group| group.get(&name))
+                .ok_or_else(unresolved)?;
+            anyhow::ensure!(
+                root.pointer(&pointer).is_some(),
+                "Unresolved JSON Schema reference '{reference}'"
+            );
+
+            // Insert before following nested references so recursive types close the cycle.
+            let group = definitions.entry(keyword.to_owned()).or_default();
+            if let serde_json::map::Entry::Vacant(entry) = group.entry(name) {
+                entry.insert(definition.clone());
+                collect_definitions(root, definition, definitions)?;
+            }
+        }
+        if let Some(object) = schema.as_object() {
+            for (keyword, child) in object {
+                match keyword.as_str() {
+                    "properties" | "patternProperties" | "dependentSchemas" | "dependencies" => {
+                        if let Some(properties) = child.as_object() {
+                            for subschema in properties.values() {
+                                collect_definitions(root, subschema, definitions)?;
+                            }
+                        }
+                    }
+                    "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" => {
+                        if let Some(branches) = child.as_array() {
+                            for branch in branches {
+                                collect_definitions(root, branch, definitions)?;
+                            }
+                        } else {
+                            collect_definitions(root, child, definitions)?;
+                        }
+                    }
+                    "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "contains"
+                    | "additionalProperties"
+                    | "propertyNames"
+                    | "additionalItems"
+                    | "unevaluatedProperties"
+                    | "unevaluatedItems" => collect_definitions(root, child, definitions)?,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
-    /// Dump the full configuration JSON Schema to stdout. With `--path`, returns
-    /// the schema fragment for that property only — same payload `OPTIONS
-    /// /api/config/prop?path=...` returns over HTTP.
+    /// Print the configuration JSON Schema to stdout.
     Schema {
-        /// Property path to scope the schema dump (e.g.
-        /// `agents.researcher.model_provider`). Without it, dumps the
-        /// whole-config schema.
+        /// Print only the schema for this dotted property path (e.g. `agents.researcher.model_provider`).
         #[arg(long)]
         path: Option<String>,
     },
@@ -6261,6 +8116,55 @@ fn ca_key_protection_from_env() -> zeroclaw_tls::CaKeyProtection {
     zeroclaw_tls::CaKeyProtection::from_env()
 }
 
+/// The relay bridge's half of `[relay.dashboard]`: the origin the relay
+/// serves this daemon's dashboard at, from the registration key's label, and
+/// the ingress its connections are handed to. `None` when it is off.
+///
+/// Logs the address and the redirect URI to register with the identity
+/// provider, and warns that this one relay route is not end-to-end.
+#[cfg(feature = "agent-runtime")]
+fn relay_dashboard_bridge(
+    dashboard: &zeroclaw_config::schema::RelayDashboardConfig,
+    signing_key_pkcs8: &[u8],
+    ingress: zeroclaw_runtime::relay_dashboard::DashboardIngress,
+) -> Result<Option<zeroclaw_runtime::relay::DashboardBridge>> {
+    if !dashboard.enabled {
+        return Ok(None);
+    }
+    if cfg!(not(feature = "gateway")) {
+        bail!(qta("cli-relay-dashboard-no-gateway", &[]));
+    }
+    let label = zeroclaw_runtime::relay::dashboard_label(signing_key_pkcs8)?;
+    let origin = zeroclaw_runtime::relay_dashboard::DashboardOrigin::new(
+        &format!("{label}.{}", dashboard.domain),
+        dashboard.port,
+    )
+    .with_context(|| qta("cli-relay-dashboard-bad-origin", &[]))?;
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+            ::serde_json::json!({
+                "dashboard": format!("{}/", origin.origin()),
+                "redirect_uri": format!("{}/oidc/callback", origin.origin()),
+            })
+        ),
+        "relay dashboard: serving the dashboard through the relay. This route is NOT \
+         end-to-end: the relay ends the browser's TLS, so its operator can read and change \
+         this dashboard's traffic, including session cookies, and act as a signed-in user, \
+         with an administrator's session as an administrator. Administer this daemon over a \
+         direct connection or zerocode. Native clients through the relay stay end-to-end. \
+         Register redirect_uri exactly with the identity provider, and list this daemon in \
+         the relay's [dashboard] allow."
+    );
+    Ok(Some(zeroclaw_runtime::relay::DashboardBridge {
+        ingress,
+        origin,
+        // Inside the bridge's 256: enough for a few browsers (about six
+        // connections each), and never all of the native clients' slots.
+        max_conns: 64,
+    }))
+}
+
 /// Resolve the WSS mTLS policy without conflating the auto-CA and BYO-CA modes.
 ///
 /// The WSS plane is always mTLS. `enabled` controls only whether the configured
@@ -6438,7 +8342,8 @@ mod wss_client_auth_tests {
                 "relay.example.test".to_string(),
             ]
         );
-        assert!(wss_server_sans(&zeroclaw_config::schema::WssConfig::default(), &[]).is_empty());
+        let sans = wss_server_sans(&zeroclaw_config::schema::WssConfig::default(), &[]);
+        assert!(sans.is_empty(), "{sans:?}");
     }
 
     #[test]
@@ -6789,17 +8694,15 @@ mod wss_client_auth_tests {
         .unwrap();
         assert_eq!(sans, vec!["localhost", "127.0.0.1", "zero.tail1234.ts.net"]);
         // Default config, nothing known: empty keeps the default leaf path.
-        assert!(
-            effective_server_sans(
-                dir.path(),
-                &wss_with_sans(&[]),
-                TailnetSans::Unavailable {
-                    hostname_override: None
-                },
-            )
-            .unwrap()
-            .is_empty()
-        );
+        let sans = effective_server_sans(
+            dir.path(),
+            &wss_with_sans(&[]),
+            TailnetSans::Unavailable {
+                hostname_override: None,
+            },
+        )
+        .unwrap();
+        assert!(sans.is_empty(), "{sans:?}");
     }
 
     #[test]
@@ -7235,20 +9138,20 @@ fn list_wss_client_certs(config: &Config, json: bool) -> Result<()> {
 
 #[derive(Subcommand, Debug)]
 enum EstopSubcommands {
-    /// Print current estop status.
+    /// Not enforced: refuses to run.
     Status,
-    /// Resume from an engaged estop level.
+    /// Not enforced: refuses to run.
     Resume {
-        /// Resume only network kill.
+        /// Accepted but ignored: the command is not enforced.
         #[arg(long)]
         network: bool,
-        /// Resume one or more blocked domain patterns.
+        /// Accepted but ignored: the command is not enforced.
         #[arg(long = "domain")]
         domains: Vec<String>,
-        /// Resume one or more frozen tools.
+        /// Accepted but ignored: the command is not enforced.
         #[arg(long = "tool")]
         tools: Vec<String>,
-        /// OTP code. If omitted and OTP is required, a prompt is shown.
+        /// Accepted but ignored: the command is not enforced.
         #[arg(long)]
         otp: Option<String>,
     },
@@ -7268,7 +9171,7 @@ enum AuthCommands {
         #[arg(long)]
         device_code: bool,
         /// Import an existing auth.json file instead of starting a new login flow.
-        /// Supports `openai-codex` (`~/.codex/auth.json`) and `xai` (`~/.grok/auth.json`).
+        /// Supports `openai-codex` (`~/.codex/auth.json`), `gemini` (`~/.gemini/oauth_creds.json`), and `xai` (`~/.grok/auth.json`).
         #[arg(long, value_name = "PATH", conflicts_with = "device_code")]
         import: Option<PathBuf>,
     },
@@ -7339,6 +9242,15 @@ enum AuthCommands {
     List,
     /// Show auth status with active profile and token expiry info
     Status,
+    /// Show ChatGPT/Codex subscription usage (5-hour and weekly) for an `openai.<alias>` route
+    Usage {
+        /// Configured native Codex route, e.g. `openai.codex`
+        #[arg(long)]
+        model_provider: String,
+        /// Emit normalized JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
     /// Authenticate an email channel via OAuth2 device-code flow
     EmailLogin {
         /// Email channel alias from [channels.email.<alias>] (e.g. 'hotmail')
@@ -7509,6 +9421,14 @@ fn probe_config_dir(
 fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
     #[cfg(feature = "agent-runtime")]
     {
+        #[cfg(not(feature = "gateway"))]
+        let cmd = cmd.mut_subcommand("status", |cmd| {
+            cmd.mut_arg("format", |arg| {
+                arg.help(crate::i18n::get_required_cli_string(
+                    "cli-status-format-local-health",
+                ))
+            })
+        });
         apply_cmd_translations(cmd, "cli")
     }
     #[cfg(not(feature = "agent-runtime"))]
@@ -7702,6 +9622,9 @@ fn install_daemon_sigbus_reset() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "agent-runtime")]
+    zeroclaw::composition::install();
+
     let command = Cli::command();
 
     // Locale detection runs while clap builds localized help, so expose the CLI
@@ -7725,11 +9648,166 @@ fn main() -> Result<()> {
 /// abort the daemon. The size matches the 8 MiB main-thread stacks the
 /// workspace already requests via linker args on other targets.
 fn async_main(command: clap::Command) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)
         .build()?
-        .block_on(async_main_inner(command))
+        .block_on(async_main_inner(command));
+    // The runtime has been dropped, so nothing is still recording events.
+    flush_log_before_exit();
+    result
+}
+
+/// How long a process waits, as it exits, for the log writer to write what is
+/// still queued for it. Half of the 10 seconds the service wrapper gives a
+/// stopping daemon before it kills it (`SERVICE_STOP_TIMEOUT` in
+/// `zeroclaw-service`), so that teardown and this wait both fit in that.
+const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Set for a command that runs until it is stopped. Its last events should
+/// also survive the machine going down, so its exit syncs the log as well as
+/// writing what is queued.
+static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Give the log writer a bounded time to write what is queued for it. The
+/// writer is a detached thread: without this, a process that returns from
+/// `main` or calls `std::process::exit` ends with those events unwritten.
+/// Each way out of the process makes this one call, so `LOG_FLUSH_AT_EXIT`
+/// is all the time an exit spends on the log. The exception is a process
+/// that restarts itself, which also drains before it starts its successor
+/// (`respawn_if_requested_after_log_drain`).
+fn settle_log_before_exit() -> Result<()> {
+    if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
+        zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
+    } else {
+        // Written, not synced: that is enough to outlive the process, and a
+        // sync here would cost every short-lived command a disk flush.
+        zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT)
+    }
+}
+
+fn flush_log_before_exit() {
+    if let Err(err) = settle_log_before_exit() {
+        warn_log_incomplete(&err);
+    }
+}
+
+fn warn_log_incomplete(err: &anyhow::Error) {
+    use std::io::Write as _;
+    let error = format!("{err:#}");
+    // Best effort: `eprintln!` panics when stderr is closed, and this runs
+    // on the way to an exit whose status must stay what was asked for.
+    let _ = writeln!(
+        std::io::stderr(),
+        "{}",
+        ta(
+            "cli-log-flush-at-exit-failed",
+            &[("error", &error)],
+            "warning: the trace log may be missing events: {$error}",
+        )
+    );
+}
+
+/// `std::process::exit` for code that can run after the log writer is
+/// installed. Every such call sits in a command that needs the agent runtime.
+/// The runtime is still up here, so this covers what was recorded before the
+/// call and not what another task records after it.
+#[cfg(feature = "agent-runtime")]
+fn exit_after_log_flush(code: i32) -> ! {
+    flush_log_before_exit();
+    std::process::exit(code)
+}
+
+/// Start this process's successor, if an in-app upgrade asked for one. The
+/// successor writes to the same log, so this process's backlog goes in
+/// first, as far as `LOG_FLUSH_AT_EXIT` allows: the two are then not both
+/// appending and trimming for as long as that backlog lasts. Best effort.
+/// The successor is started whether or not the backlog got through, and
+/// before anything is said about it: a stderr that nobody reads can block.
+#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
+fn respawn_if_requested_after_log_drain() {
+    if !zeroclaw_runtime::restart::respawn_requested() {
+        return;
+    }
+    let drained = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
+    zeroclaw_runtime::restart::respawn_if_requested();
+    if let Err(err) = drained {
+        warn_log_incomplete(&err);
+    }
+}
+
+/// The message, as key and English text, for a saved config patch whose
+/// notice failed to be written or synced.
+#[cfg(feature = "agent-runtime")]
+const NOTICE_NOT_FLUSHED: (&str, &str) = (
+    "cli-config-patch-notice-flush-failed",
+    "Config patch was saved, but its notice could not be flushed",
+);
+
+/// The message for a saved config patch after which something about the log
+/// failed, when nothing says that it was the notice.
+#[cfg(feature = "agent-runtime")]
+const LOG_UNCONFIRMED: (&str, &str) = (
+    "cli-config-patch-log-unconfirmed",
+    "Config patch was saved, but the trace log could not be confirmed complete",
+);
+
+/// What the notice path of `config patch` makes of its two answers: the
+/// drain before the notice was recorded, and the flush after.
+#[cfg(feature = "agent-runtime")]
+#[derive(Debug)]
+enum NoticeOutcome {
+    /// The notice is written and synced, and nothing else needs saying.
+    Flushed,
+    /// The notice is written and synced. What was logged before it was not
+    /// written, or could not be confirmed. The command succeeds with the
+    /// warning every command gives when it cannot settle its log.
+    FlushedAfterEarlierFailure(anyhow::Error),
+    /// The command fails, with this message and cause.
+    Failed {
+        message: (&'static str, &'static str),
+        cause: anyhow::Error,
+    },
+}
+
+/// The notice is blamed (`NOTICE_NOT_FLUSHED`) only when the writer's own
+/// answer to the flush says that a write or the sync failed, and the drain
+/// before it had been answered, so that the failure is not something left
+/// over from before the notice. A flush that fails otherwise, or after a
+/// drain that went unanswered, fails the command with `LOG_UNCONFIRMED`.
+#[cfg(feature = "agent-runtime")]
+fn notice_outcome(earlier: Result<()>, notice: Result<()>) -> NoticeOutcome {
+    let is_unconfirmed =
+        |err: &anyhow::Error| err.downcast_ref::<zeroclaw_log::Unconfirmed>().is_some();
+    match (earlier, notice) {
+        (Ok(()), Ok(())) => NoticeOutcome::Flushed,
+        (Err(earlier), Ok(())) => NoticeOutcome::FlushedAfterEarlierFailure(earlier),
+        (Ok(()), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
+            } else {
+                NOTICE_NOT_FLUSHED
+            },
+            cause: notice,
+        },
+        // Both are said, the notice's own first.
+        (Err(earlier), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&earlier) || is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
+            } else {
+                NOTICE_NOT_FLUSHED
+            },
+            cause: anyhow::Error::msg(format!("{notice:#}; {earlier:#}")),
+        },
+    }
+}
+
+/// `exit_after_log_flush` for a command that has printed its error on stderr
+/// as one JSON document: no warning line follows it there.
+#[cfg(feature = "agent-runtime")]
+fn exit_after_quiet_log_flush(code: i32) -> ! {
+    let _ = settle_log_before_exit();
+    std::process::exit(code)
 }
 
 /// True when a desktop entry's `Name` deliberately identifies ZeroClaw: it is
@@ -8257,6 +10335,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         bail!("--config-dir cannot be empty");
     }
 
+    // Marked before anything can be logged, so that a daemon that fails
+    // while it is still starting up syncs its log on the way out too.
+    if matches!(&cli.command, Commands::Daemon { .. }) {
+        SYNC_LOG_AT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[cfg(target_os = "macos")]
     if matches!(&cli.command, Commands::Daemon { .. }) {
         install_daemon_sigbus_reset()?;
@@ -8535,33 +10619,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             config.data_dir.display()
         );
     }
-    #[cfg(feature = "agent-runtime")]
-    let standalone_authority = if let Some(expected_data_dir) = standalone_ownership_path.as_ref() {
-        anyhow::ensure!(
-            config.data_dir == *expected_data_dir,
-            "resolved config data directory changed during standalone startup: locked {}, loaded {}",
-            expected_data_dir.display(),
-            config.data_dir.display()
-        );
-        let ownership = standalone_ownership.ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "path": expected_data_dir.display().to_string(),
-                    })),
-                "standalone config ownership invariant failed"
-            );
-            anyhow::Error::msg("standalone ownership was not acquired")
-        })?;
-        Some(zeroclaw_runtime::LiveConfigAuthority::new_with_ownership(
-            config.clone(),
-            ownership,
-        ))
-    } else {
-        None
-    };
     let running_executable =
         running_executable_for_remediation().map(|path| path.display().to_string());
     for section in config
@@ -8596,27 +10653,36 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         };
         eprintln!("{warning}");
     }
-    for section in &config.retired_wati_config_sections {
-        let fallback = format!(
-            "warning: retired WATI channel config section '{section}' is ignored because WATI support was removed. Migrate to '[channels.whatsapp.<alias>]' using the Cloud API or WhatsApp Web, then revoke the unused WATI API token."
-        );
-        eprintln!(
-            "{}",
-            ta(
-                "cli-config-section-retired-wati",
-                &[("section", section)],
-                &fallback,
-            )
-        );
-    }
-    if config.retired_node_transport_config {
-        eprintln!(
-            "{}",
-            t(
-                "cli-config-section-retired-node-transport",
-                "warning: retired `[node_transport]` config is ignored because the legacy HMAC node transport was removed. Delete the section from config.toml."
-            )
-        );
+    // `config migrate` reports the same notices itself, as changes it wrote.
+    let reports_own_migration = matches!(
+        &cli.command,
+        Commands::Config {
+            config_command: ConfigCommands::Migrate { .. }
+        }
+    );
+    if !reports_own_migration && !config.migration_notices.is_empty() {
+        let path = config.config_path.display().to_string();
+        for notice in &config.migration_notices {
+            eprintln!("{}", migration_notice_text(notice, &path));
+        }
+        // Only a change to the file can be written; an ignored environment
+        // variable or a kept reference is for the operator to fix.
+        if config
+            .migration_notices
+            .iter()
+            .any(crate::config::migration::MigrationNotice::changes_file)
+        {
+            eprintln!(
+                "{}",
+                ta(
+                    "cli-config-migration-pending",
+                    &[("path", &path)],
+                    format!(
+                        "warning: these changes apply to this run only. Run `zeroclaw config migrate` to write them to {path}."
+                    ),
+                )
+            );
+        }
     }
     #[cfg(feature = "agent-runtime")]
     observability::runtime_trace::init_from_config(&config.observability, &config.data_dir);
@@ -8624,6 +10690,43 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     // The daemon reload arm calls the same helper against its reloaded config.
     #[cfg(feature = "agent-runtime")]
     warn_verifiable_intent_withheld(&config);
+    // This process has just become the data directory's only owner and has
+    // admitted nothing yet: any session turn still marked running belongs to
+    // a process that is gone. It happens once per process, so a reload does
+    // not repeat it. It follows the trace sink init above so that what it
+    // settles, or fails to, is on record.
+    #[cfg(feature = "agent-runtime")]
+    if let Some((_, ownership)) = daemon_ownership.as_ref() {
+        ownership.recover_abandoned_turns_or_log();
+    }
+    #[cfg(feature = "agent-runtime")]
+    let standalone_authority = if let Some(expected_data_dir) = standalone_ownership_path.as_ref() {
+        anyhow::ensure!(
+            config.data_dir == *expected_data_dir,
+            "resolved config data directory changed during standalone startup: locked {}, loaded {}",
+            expected_data_dir.display(),
+            config.data_dir.display()
+        );
+        let ownership = standalone_ownership.ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "path": expected_data_dir.display().to_string(),
+                    })),
+                "standalone config ownership invariant failed"
+            );
+            anyhow::Error::msg("standalone ownership was not acquired")
+        })?;
+        ownership.recover_abandoned_turns_or_log();
+        Some(zeroclaw_runtime::LiveConfigAuthority::new_with_ownership(
+            config.clone(),
+            ownership,
+        ))
+    } else {
+        None
+    };
     // Enrollment's contract is that stdout carries exactly the token and
     // nothing else, so the `oidc` commands are dispatched before any
     // startup prelude that may print: the OTP prelude below discloses a
@@ -8635,6 +10738,15 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             unreachable!("matched the Oidc variant above")
         };
         return handle_oidc_command(oidc_command, &config).await;
+    }
+    // After normal config loading, usage does not write auth or OTP state.
+    // Skip OTP enrollment so its URI cannot pollute --json stdout.
+    #[cfg(feature = "agent-runtime")]
+    if let Commands::Auth {
+        auth_command: auth_command @ AuthCommands::Usage { .. },
+    } = cli.command
+    {
+        return handle_auth_command(auth_command, &config).await;
     }
     #[cfg(feature = "agent-runtime")]
     if config.security.otp.enabled {
@@ -8792,11 +10904,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
 
     #[cfg(feature = "agent-runtime")]
     {
-        zeroclaw_runtime::cron::scheduler::register_delivery_fn(Box::new(
-            |config, channel, target, thread_id, output| {
+        zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
+            |config, channel, target, thread_id, unfurl, output| {
                 Box::pin(async move {
                     zeroclaw_channels::orchestrator::deliver_announcement(
-                        &config, &channel, &target, thread_id, &output,
+                        &config, &channel, &target, thread_id, unfurl, &output,
                     )
                     .await
                 })
@@ -8874,8 +10986,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 zeroclaw_channels::orchestrator::build_channel_map(config)
             }));
 
-            Box::pin(agent::run(
+            Box::pin(agent::run_with_capability_source(
                 config,
+                agent::AgentCapabilitySource::FromConfig(
+                    zeroclaw::composition::DefaultCapabilities::from_config,
+                ),
+                None,
                 &agent_alias,
                 message,
                 model_provider,
@@ -8953,6 +11069,9 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         }
 
         Commands::Gateway { gateway_command } => {
+            if !cfg!(feature = "gateway") {
+                bail!("{}", no_dashboard_in_build_message());
+            }
             match gateway_command {
                 Some(zeroclaw::GatewayCommands::Restart {
                     port,
@@ -9136,6 +11255,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 )
                             );
                             println!("     zeroclaw gateway start"); // i18n-exempt: literal command/identifier example
+                            // Surface the fetch failure to the process exit status so
+                            // scripts/automation can tell that no code was obtained.
+                            // Exit here (instead of `return Err(e)`) so anyhow does not
+                            // reprint the same error after the human-readable guidance.
+                            exit_after_log_flush(1);
                         }
                     }
                     Ok(())
@@ -9291,6 +11415,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             // swap the binary on disk (after which `current_exe()` resolves to a
             // "(deleted)" path on Linux). Used by the post-loop self-respawn.
             zeroclaw_runtime::restart::record_launch();
+            own_process_tree();
 
             // Reload loop. `daemon::run` returns DaemonExit::Shutdown on
             // SIGINT/SIGTERM (loop ends) or DaemonExit::Reload after a
@@ -9397,6 +11522,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     }
                     (Some(engine), Some(audit))
                 } else {
+                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
+                        &current_config.sop,
+                        &current_config.install_root_dir(),
+                    );
                     let unsettled = std::mem::take(&mut carried_unsettled_sop_runs);
                     if !unsettled.is_empty() {
                         ::zeroclaw_log::record!(
@@ -9415,7 +11544,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     (None, None)
                 };
 
-                // EPIC A1 + SOP cron: drive periodic maintenance and cron
+                // Drive periodic SOP maintenance and cron
                 // triggers against the shared engine for this daemon iteration.
                 // The generation-owned driver supervisor: exists whenever the
                 // SOP engine does, whether or not the maintenance tick runs.
@@ -9457,8 +11586,13 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     _ => None,
                 };
 
+                // Where the relay bridge hands a relay-served dashboard's browser
+                // connections to the gateway (`[relay.dashboard]`): in process,
+                // so they never arrive as loopback peers.
+                let dashboard_ingress = zeroclaw_runtime::relay_dashboard::DashboardIngress::new();
                 #[cfg(feature = "gateway")]
                 registry.register_gateway(Box::new({
+                    let dashboard_ingress = dashboard_ingress.clone();
                     let sop_e = sop_engine.clone();
                     let sop_a = sop_audit.clone();
                     let sop_dh = sop_driver_supervisor
@@ -9473,13 +11607,32 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                           reload_controls,
                           tui_registry,
                           daemon_authority,
+                          gateway_sessions,
                           ready_tx| {
                         let canvas_store = canvas_store_for_gateway.clone();
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
                         let sop_driver_handles = sop_dh.clone();
                         let plugin_webhooks = Arc::clone(&plugin_webhooks);
+                        // Only a generation whose config serves the dashboard
+                        // through the relay takes its connections.
+                        let dashboard_ingress = config
+                            .relay
+                            .dashboard
+                            .enabled
+                            .then(|| dashboard_ingress.clone());
                         Box::pin(async move {
+                            let supervision = zeroclaw_gateway::GatewaySupervision::new(
+                                ready_tx,
+                                plugin_webhooks,
+                                authority,
+                                sop_driver_handles,
+                            )
+                            .with_session_coordination(gateway_sessions);
+                            let supervision = match dashboard_ingress {
+                                Some(ingress) => supervision.with_dashboard_ingress(ingress),
+                                None => supervision,
+                            };
                             Box::pin(zeroclaw_gateway::run_gateway_with_plugin_webhooks(
                                 &host,
                                 port,
@@ -9491,12 +11644,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 sop_engine,
                                 sop_audit,
                                 daemon_authority,
-                                zeroclaw_gateway::GatewaySupervision::new(
-                                    ready_tx,
-                                    plugin_webhooks,
-                                    authority,
-                                    sop_driver_handles,
-                                ),
+                                supervision,
                             ))
                             .await
                         })
@@ -9665,7 +11813,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 )
                             }
                         };
-                        // Connect-time revocation refusal (A5): default to the
+                        // Connect-time revocation refusal: default to the
                         // ledger-materialized list under <data_dir>/tls/revoked
                         // (the daemon rewrites it on every revoke), overridable by
                         // [wss.client_auth].crl_path.
@@ -9751,6 +11899,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 // inner mTLS terminates; it never decrypts anything.
                 registry.register_relay(Box::new(move |ctx, cancel, _client_count| {
                     let enroll_bridge_ports_for_bridge = enroll_bridge_ports_for_bridge.clone();
+                    let dashboard_ingress = dashboard_ingress.clone();
                     Box::pin(async move {
                         let (relay_cfg, wss_cfg, enroll_cfg, data_dir) = {
                             let cfg = ctx.config.read();
@@ -9808,6 +11957,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         } else {
                             relay_cfg.relay_host.clone()
                         };
+                        let dashboard = relay_dashboard_bridge(
+                            &relay_cfg.dashboard,
+                            &signing_key_pkcs8,
+                            dashboard_ingress,
+                        )?;
                         // Rotation is permitted only for an auto-minted id (a
                         // pinned [relay].node_id is fixed).
                         let rotation_allowed = relay_cfg.node_id.trim().is_empty();
@@ -9832,7 +11986,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             outer_client_key: Some(relay_cfg.outer_client_key)
                                 .filter(|p| !p.is_empty()),
                             max_conns: 256,
-                            // Bridge-side OPEN-flood cap (A6): fast-reject beyond
+                            // Bridge-side OPEN-flood cap: fast-reject beyond
                             // ~20 new conns/sec (burst 60) so an OPEN flood cannot
                             // force unbounded loopback mTLS handshakes.
                             open_burst: 60,
@@ -9840,6 +11994,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             data_dir: data_dir.clone(),
                             node_id_rotation_days,
                             rotation_allowed,
+                            dashboard,
                         };
                         zeroclaw_runtime::relay::run_relay_bridge(bridge_cfg, cancel).await
                     })
@@ -9964,12 +12119,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         // One-time pairing code gates enrollment. Print it AND the
                         // CA-bound short-auth-string so the operator reads both to
                         // the client out of band (no blind trust-on-first-use).
-                        let pairing = std::sync::Arc::new(zeroclaw_config::pairing::PairingGuard::new(
-                            true,
-                            &[],
-                            startup_pairing_code_policy,
-                        ));
-                        if let Some(code) = pairing.pairing_code() {
+                        // The code lives in the enrollment slot of the daemon's
+                        // canonical pairing authority: it enrolls but never
+                        // pairs a bearer, and it leaves the gateway's pending
+                        // code alone. Enrollment always requires a code, even
+                        // with gateway pairing disabled.
+                        let pairing = std::sync::Arc::clone(ctx.auth.pairing());
+                        {
+                            let code = pairing.enrollment_code(startup_pairing_code_policy);
                             let sas = zeroclaw_tls::enrollment_sas(&code, &ca_fingerprint);
                             let enroll_bind = enroll_cfg.bind.to_string();
                             let enroll_port = enroll_cfg.port.to_string();
@@ -10165,39 +12322,19 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 handle.abort();
             }
             if zeroclaw_runtime::restart::desktop_restart_requested() {
-                std::process::exit(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
+                exit_after_log_flush(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
             }
             // Bare-process auto-restart: the daemon has now torn down (the
             // gateway listener is released), so launch the upgraded binary as a
             // detached child before we exit. No-op unless an in-app upgrade
             // requested a self-respawn.
-            zeroclaw_runtime::restart::respawn_if_requested();
+            respawn_if_requested_after_log_drain();
             Ok(())
         }
 
         Commands::Status { format } => {
             if format.as_deref() == Some("exit-code") {
-                // Lightweight health probe for Docker HEALTHCHECK
-                let port = config.gateway.port;
-                let host = if config.gateway.host == "[::]" || config.gateway.host == "0.0.0.0" {
-                    "127.0.0.1"
-                } else {
-                    &config.gateway.host
-                };
-                let url = format!("http://{}:{}/health", host, port);
-                match reqwest::Client::new()
-                    .get(&url)
-                    .timeout(std::time::Duration::from_secs(5))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        std::process::exit(0);
-                    }
-                    _ => {
-                        std::process::exit(1);
-                    }
-                }
+                exit_after_log_flush(i32::from(!status_is_healthy(&config).await));
             }
             println!("{}", t("cli-status-title", "🦀 ZeroClaw Status"));
             println!();
@@ -10367,7 +12504,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     }
                 }
             }
-            let effective_memory_backend = config.resolve_active_storage().kind();
+            #[cfg(not(feature = "gateway"))]
+            println!(
+                "{}",
+                t(
+                    "cli-status-web-ui-not-in-build",
+                    "🌐 Web UI:        not included in this build (CLI-only)"
+                )
+            );
             let heartbeat_value = if config.heartbeat.enabled {
                 let interval_minutes = config.heartbeat.interval_minutes.to_string();
                 let heartbeat_every_fallback = format!("every {}min", interval_minutes);
@@ -10388,7 +12532,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     &heartbeat_fallback
                 )
             );
-            let memory_backend = effective_memory_backend.to_string();
+            let runtime_agent = config
+                .resolved_runtime_agent_alias()
+                .filter(|alias| config.agents.get(*alias).is_some_and(|agent| agent.enabled))
+                .or_else(|| agent_aliases.first().map(|alias| alias.as_str()));
+            let memory_backend = zeroclaw_memory::configured_memory_backend(&config, runtime_agent);
             let memory_auto_save = if config.memory.auto_save {
                 t("cli-status-word-on", "on")
             } else {
@@ -10626,7 +12774,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 ta(
                     "cli-status-estop",
                     &[("v", &config.security.estop.enabled.to_string())],
-                    "E-stop enabled"
+                    "E-stop enabled: (not enforced)"
                 )
             );
             println!();
@@ -10778,12 +12926,7 @@ Add pricing to the active provider profile or supply a catalog entry."
             }
         },
 
-        Commands::Estop {
-            estop_command,
-            level,
-            domains,
-            tools,
-        } => handle_estop_command(&config, estop_command, level, domains, tools),
+        Commands::Estop { .. } => handle_estop_command(),
 
         Commands::Cron { cron_command } => cron::handle_command(cron_command, &config),
 
@@ -10930,9 +13073,13 @@ Add pricing to the active provider profile or supply a catalog entry."
                     );
                     (Some(engine), Some(audit))
                 } else {
+                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
+                        &config.sop,
+                        &config.install_root_dir(),
+                    );
                     (None, None)
                 };
-                // EPIC A1 + SOP cron: same tick as the full daemon path.
+                // SOP maintenance + cron: same tick as the full daemon path.
                 let sop_driver_supervisor = sop_engine
                     .as_ref()
                     .map(|engine| SopDriverSupervisor::new(Vec::new(), engine));
@@ -10983,6 +13130,12 @@ Add pricing to the active provider profile or supply a catalog entry."
                     drop(supervisor.shutdown().await);
                 }
                 result
+            }
+            #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+            ChannelCommands::XmppInbox { args } => {
+                let result = zeroclaw_channels::xmpp::inbox_admin::run(&args)?;
+                println!("{}", serde_json::to_string(&result)?);
+                Ok(())
             }
             ChannelCommands::Doctor => Box::pin(channels::doctor_channels(config)).await,
             other => Box::pin(channels::handle_command(other, &config)).await,
@@ -11042,6 +13195,10 @@ Add pricing to the active provider profile or supply a catalog entry."
         Commands::Desktop {
             install: do_install,
         } => {
+            // The companion app needs the gateway this build does not have.
+            if !cfg!(feature = "gateway") {
+                bail!("{}", no_dashboard_in_build_message());
+            }
             // The marketing download page is not live; point at the GitHub
             // releases page, which hosts the desktop download assets (.deb /
             // .AppImage / .dmg) for the latest release.
@@ -11226,7 +13383,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "connects to the same gateway as the CLI."
                         )
                     );
-                    std::process::exit(1);
+                    exit_after_log_flush(1);
                 }
             }
         }
@@ -11242,9 +13399,10 @@ Add pricing to the active provider profile or supply a catalog entry."
             force,
             version,
             json,
+            standard,
         } => {
             if check {
-                let info = commands::update::check(version.as_deref()).await?;
+                let info = commands::update::check(version.as_deref(), standard).await?;
                 if json {
                     // Machine-readable shape consumed by the gateway's
                     // `GET /api/version/check`. Keep field names stable.
@@ -11283,7 +13441,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 }
                 Ok(())
             } else {
-                commands::update::run(version.as_deref(), force).await
+                commands::update::run(version.as_deref(), force, standard).await
             }
         }
 
@@ -11296,7 +13454,7 @@ Add pricing to the active provider profile or supply a catalog entry."
             commands::self_test::print_results(&results);
             let failed = results.iter().filter(|r| !r.passed).count();
             if failed > 0 {
-                std::process::exit(1);
+                exit_after_log_flush(1);
             }
             Ok(())
         }
@@ -11316,7 +13474,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // status; a passing run returns normally so shutdown runs.
                 match report.exit_code() {
                     0 => Ok(()),
-                    code => std::process::exit(code),
+                    code => exit_after_log_flush(code),
                 }
             }
         },
@@ -11326,21 +13484,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "schema-export")]
                 {
                     let schema = schemars::schema_for!(config::Config);
+                    let value =
+                        serde_json::to_value(&schema).context("failed to serialize JSON Schema")?;
                     let value = match path.as_deref() {
-                        None => serde_json::to_value(&schema)
-                            .context("failed to serialize JSON Schema")?,
-                        Some(prop_path) => {
-                            let full = serde_json::to_value(&schema)
-                                .context("failed to serialize JSON Schema")?;
-                            let mut out = full;
-                            if let serde_json::Value::Object(ref mut map) = out {
-                                map.insert(
-                                    "x-zeroclaw-requested-path".into(),
-                                    serde_json::Value::String(prop_path.into()),
-                                );
-                            }
-                            out
-                        }
+                        Some(prop_path) => config_schema::fragment(&value, prop_path)?,
+                        None => value,
                     };
                     println!("{}", serde_json::to_string_pretty(&value)?);
                     Ok(())
@@ -11456,7 +13604,8 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 .with_path(&path);
                             if json {
                                 eprintln!("{}", serde_json::to_string_pretty(&api_err)?);
-                                std::process::exit(1);
+                                // The caller reads stderr as one JSON document.
+                                exit_after_quiet_log_flush(1);
                             }
                             anyhow::bail!("{e}");
                         }
@@ -11474,11 +13623,30 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let known_paths: Vec<String> =
                     config.prop_fields().into_iter().map(|f| f.name).collect();
                 let mut path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
+                // Taken before the map key is materialized: an edit that
+                // creates a roster or OIDC entry then counts as an
+                // authorization edit, and whether the policy compiled is
+                // judged without the entry's empty defaults.
+                let mut before = config_publication::AuthSnapshot::capture(&config)?;
                 if ensure_map_key_for_prop_path(&mut config, &path)? {
                     let known_paths: Vec<String> =
                         config.prop_fields().into_iter().map(|f| f.name).collect();
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
                 }
+                // Every value in a plugin instance's `config` map is stored
+                // encrypted, but only a property the installed package marks
+                // `x-secret` is secret input.
+                #[cfg(feature = "plugins-wasm")]
+                let plain_plugin_setting =
+                    !no_interactive && plugin_setting_is_plain(&config, &path);
+                #[cfg(not(feature = "plugins-wasm"))]
+                let plain_plugin_setting = false;
+                let value_prompt = || {
+                    i18n::get_required_cli_string_with_args(
+                        "cli-config-value-prompt",
+                        &[("path", &path)],
+                    )
+                };
                 let selected_value = if no_interactive {
                     value.ok_or_else(|| {
                         ::zeroclaw_log::record!(
@@ -11492,15 +13660,13 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "Value required in --no-interactive mode. Usage: zeroclaw config set --no-interactive {path} <value>"
                         ))
                     })?
-                } else if Config::prop_is_secret(&path) {
+                } else if Config::prop_is_secret(&path) && !plain_plugin_setting {
                     if value.is_some() {
                         eprintln!(
                             "  \u{26a0} {path} is an encrypted secret \u{2014} using masked input."
                         );
                     }
-                    let secret_value = secret_prompt(&format!("Enter value for {path}"), false)?
-                        .trim()
-                        .to_string();
+                    let secret_value = secret_prompt(&value_prompt(), false)?.trim().to_string();
                     if !secret_value.is_empty() {
                         eprintln!("{}", ta("cli-secret-received", &[], "  ✓ Secret received"));
                     }
@@ -11510,6 +13676,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                     secret_value
                 } else if let Some(val) = value {
                     val
+                } else if plain_plugin_setting {
+                    dialoguer::Input::<String>::new()
+                        .with_prompt(value_prompt())
+                        .interact_text()?
                 } else if let Some(provider_type) = model_path_provider_type(&path) {
                     use dialoguer::{FuzzySelect, Input};
                     let provider_ref = path
@@ -11621,7 +13791,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership =
+                let offline_ownership =
                     if zeroclaw_config::alias_refs::agent_alias_for_prop_path(&path).is_some() {
                         match crate::alias_cli::route_agent_mutation(
                             &mut config,
@@ -11651,6 +13821,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 return Ok(());
                             }
                             crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
+                                // The route reloaded `config` from disk once it
+                                // held ownership, so the snapshot is retaken from
+                                // that config before the edit is staged on it again.
+                                before = config_publication::AuthSnapshot::capture(&config)?;
                                 Some(ownership)
                             }
                         }
@@ -11665,12 +13839,38 @@ Add pricing to the active provider profile or supply a catalog entry."
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
                 }
                 config.set_prop_persistent(&path, &selected_value)?;
-                Box::pin(config.save_dirty()).await?;
-                if let Some(c) = comment.as_ref()
-                    && !c.is_empty()
-                {
-                    apply_comment_inline(&config.config_path, &path, c).await?;
-                }
+                // An offline agent route already holds the configuration's
+                // ownership lock, which no daemon can hold meanwhile.
+                let holds_config_ownership = offline_ownership.is_some();
+                let publication = if daemon_replays_write(&config, &path, &selected_value) {
+                    Box::pin(config_publication::commit_set(
+                        &before,
+                        &config,
+                        &path,
+                        &selected_value,
+                        comment.as_deref(),
+                        holds_config_ownership,
+                    ))
+                    .await?
+                } else {
+                    config_publication::classify_local_save(
+                        &before,
+                        &config,
+                        std::slice::from_ref(&path),
+                        config_publication::PendingReason::NotReplayable,
+                        true,
+                        holds_config_ownership,
+                    )?
+                };
+                // The daemon-applied path is already saved. Pending local
+                // writes validate the final persisted policy at the writer.
+                let annotations: Vec<(String, String)> = comment
+                    .iter()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| (path.clone(), c.clone()))
+                    .collect();
+                Box::pin(publication.save_local(&mut config, true, &annotations)).await?;
+                publication.report(json);
                 if json {
                     let envelope = if Config::prop_is_secret(&path) {
                         serde_json::json!({"path": path, "populated": true})
@@ -11678,6 +13878,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                         let value_str = config.get_prop(&path).unwrap_or_default();
                         serde_json::json!({"path": path, "value": value_str})
                     };
+                    let envelope = with_daemon_member(envelope, &publication);
                     println!("{}", serde_json::to_string_pretty(&envelope)?);
                 } else {
                     println!(
@@ -11689,9 +13890,9 @@ Add pricing to the active provider profile or supply a catalog entry."
             }
             ConfigCommands::Init { section, json } => {
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership = if let Some(("agents", alias)) = section
+                let offline_ownership = if let Some(("agents", alias)) = section
                     .as_deref()
-                    .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg))
+                    .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg, false))
                 {
                     match crate::alias_cli::route_agent_mutation(
                         &mut config,
@@ -11743,6 +13944,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     None
                 };
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
+                let before = config_publication::AuthSnapshot::capture(&config)?;
                 let mut initialized: Vec<String> = config
                     .init_defaults(section.as_deref())
                     .into_iter()
@@ -11760,11 +13962,28 @@ Add pricing to the active provider profile or supply a catalog entry."
                     mark_new_map_alias_dirty(&mut config, &created);
                     initialized.push(created);
                 }
+                // `config init` has no daemon path for a roster, profile or
+                // OIDC entry: one it creates waits for the running daemon's
+                // next reload. Check its effective policy here and the final
+                // persisted policy at the local save. An offline agent route
+                // already holds the configuration's ownership lock.
+                let publication = config_publication::classify_local_save(
+                    &before,
+                    &config,
+                    &initialized,
+                    config_publication::PendingReason::OfflineCommand,
+                    true,
+                    offline_ownership.is_some(),
+                )?;
                 if !initialized.is_empty() {
-                    Box::pin(config.save_dirty()).await?;
+                    Box::pin(publication.save_local(&mut config, true, &[])).await?;
                 }
+                publication.report(json);
                 if json {
-                    let envelope = serde_json::json!({"initialized": initialized});
+                    let envelope = with_daemon_member(
+                        serde_json::json!({"initialized": initialized}),
+                        &publication,
+                    );
                     println!("{}", serde_json::to_string_pretty(&envelope)?);
                 } else if initialized.is_empty() {
                     println!(
@@ -11797,14 +14016,31 @@ Add pricing to the active provider profile or supply a catalog entry."
                 Ok(())
             }
             ConfigCommands::Migrate { json } => {
+                // Load-time notices that do not change the file (retired
+                // ZEROCLAW_* env overrides) are skipped by the startup
+                // `reports_own_migration` gate. Surface them here so
+                // `config migrate` is the one place an operator sees them.
+                let env_notices: Vec<_> = config
+                    .migration_notices
+                    .iter()
+                    .filter(|notice| !notice.changes_file())
+                    .cloned()
+                    .collect();
                 match crate::config::migration::migrate_file_in_place(&config.config_path)? {
                     Some(report) => {
                         let to = report.to_version;
+                        let mut notices = report.notices;
+                        notices.extend(env_notices.iter().cloned());
                         if json {
                             let envelope = serde_json::json!({
                                 "migrated": true,
                                 "backup_path": report.backup_path.display().to_string(),
+                                "version_backup_path": report
+                                    .version_backup_path
+                                    .as_ref()
+                                    .map(|path| path.display().to_string()),
                                 "schema_version": to,
+                                "notices": notices,
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                         } else {
@@ -11816,10 +14052,26 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     "Backed up to"
                                 )
                             );
+                            if let Some(kept) = &report.version_backup_path {
+                                let kept = kept.display().to_string();
+                                let from = report.from_version.to_string();
+                                println!(
+                                    "{}",
+                                    ta(
+                                        "cli-config-kept-original",
+                                        &[("version", &from), ("path", &kept)],
+                                        "Kept the schema V{$version} original as {$path}, readable only by you. It is never replaced, and it still holds any secrets the migration removed; delete it once you no longer need to go back to an older ZeroClaw."
+                                    )
+                                );
+                            }
                             println!(
                                 "Migrated {} to schema version {to}.",
                                 config.config_path.display()
                             );
+                            let path = config.config_path.display().to_string();
+                            for notice in &notices {
+                                eprintln!("{}", migration_notice_text(notice, &path));
+                            }
                         }
                     }
                     None => {
@@ -11836,10 +14088,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 "schema_version": crate::config::migration::CURRENT_SCHEMA_VERSION,
                                 "valid": strict_error.is_none(),
                                 "error": strict_error,
+                                "notices": env_notices,
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                             if strict_error.is_some() {
-                                std::process::exit(1);
+                                exit_after_log_flush(1);
                             }
                         } else {
                             println!(
@@ -11849,6 +14102,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     "Config already at current schema version."
                                 )
                             );
+                            let path = config.config_path.display().to_string();
+                            for notice in &env_notices {
+                                eprintln!("{}", migration_notice_text(notice, &path));
+                            }
                             if let Some(error) = strict_error {
                                 anyhow::bail!(
                                     "config at {} does not deserialize strictly; the resilient \
@@ -11937,7 +14194,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let verifiable_intent_was_enabled = config.verifiable_intent.enabled;
 
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership = if ops.iter().any(|op| {
+                let offline_ownership = if ops.iter().any(|op| {
                     let op_name = op.get("op").and_then(|value| value.as_str());
                     let path = op.get("path").and_then(|value| value.as_str()).map(|path| {
                         path.strip_prefix('/')
@@ -11965,8 +14222,22 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
+                // Taken before any op is staged, so an op that creates a roster,
+                // profile or OIDC entry counts as an authorization edit.
+                let before = config_publication::AuthSnapshot::capture(&config)?;
 
                 let mut results: Vec<serde_json::Value> = Vec::with_capacity(ops.len());
+                // The staged writes in order, which the daemon replays as one
+                // `config/set-many` batch when the patch writes or changes the
+                // authorization inputs. A patch it cannot replay (one that
+                // clears or masks a secret or creates a keyed list row) is
+                // saved here instead.
+                let mut sets: Vec<(String, String)> = Vec::with_capacity(ops.len());
+                let mut replayable = true;
+                // The properties the patch's `test` ops checked, on this copy
+                // of config.toml. A daemon that commits the batch applies its
+                // writes to its live configuration instead.
+                let mut tested: Vec<String> = Vec::new();
 
                 for (idx, op) in ops.iter().enumerate() {
                     let object = match op.as_object() {
@@ -12012,6 +14283,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     } else {
                         raw_path.to_string()
                     };
+                    let list_rows = keyed_list_rows(&config);
                     if matches!(op_name, "add" | "replace")
                         && config.ensure_map_or_list_key_for_path(&path)
                     {
@@ -12026,6 +14298,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                         );
                         config_patch_fail_json_or_human(json, err, human)?;
                     }
+                    replayable &= keyed_list_rows(&config) == list_rows;
                     let comment = match object.get("comment") {
                         Some(value) => match value.as_str() {
                             Some(comment) => Some(comment),
@@ -12090,6 +14363,8 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     config_patch_fail_json_or_human(json, api_err, human)?;
                                 }
                             }
+                            sets.push((path.clone(), value_str.clone()));
+                            replayable &= daemon_replays_write(&config, &path, &value_str);
                             if is_secret {
                                 serde_json::json!({
                                     "op": op_name,
@@ -12116,6 +14391,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     config_patch_fail_json_or_human(json, api_err, human)?;
                                 }
                             }
+                            // The daemon reads an empty value as a reset to the
+                            // default, the same as the write above.
+                            sets.push((path.clone(), String::new()));
+                            replayable &= daemon_replays_write(&config, &path, "");
                             if is_secret {
                                 serde_json::json!({
                                     "op": "remove",
@@ -12193,6 +14472,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 );
                                 config_patch_fail_json_or_human(json, err, human)?;
                             }
+                            tested.push(path.clone());
                             serde_json::json!({
                                 "op": "test",
                                 "path": path,
@@ -12231,7 +14511,61 @@ Add pricing to the active provider profile or supply a catalog entry."
                     );
                     config_patch_fail_json_or_human(json, api_err, human)?;
                 }
-                Box::pin(config.save_dirty()).await?;
+                // An offline agent route already holds the configuration's
+                // ownership lock, which no daemon can hold meanwhile.
+                let holds_config_ownership = offline_ownership.is_some();
+                let publication = if patch_batch_is_delegatable(sets.len(), replayable) {
+                    match Box::pin(config_publication::commit_set_many(
+                        &before,
+                        &config,
+                        &sets,
+                        &tested,
+                        holds_config_ownership,
+                    ))
+                    .await
+                    {
+                        Ok(publication) => publication,
+                        // The daemon's verdict, or a `test` op that cannot be
+                        // checked where the daemon would apply the batch,
+                        // fails the whole patch, in the same envelope its
+                        // other failures use.
+                        Err(err) => config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?,
+                    }
+                } else {
+                    let touched: Vec<String> = sets.iter().map(|(path, _)| path.clone()).collect();
+                    match config_publication::classify_local_save(
+                        &before,
+                        &config,
+                        &touched,
+                        config_publication::PendingReason::NotReplayable,
+                        false,
+                        holds_config_ownership,
+                    ) {
+                        Ok(publication) => publication,
+                        Err(err) => config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?,
+                    }
+                };
+                if let Err(err) = Box::pin(publication.save_local(&mut config, false, &[])).await {
+                    if err
+                        .downcast_ref::<config_publication::CommitFailure>()
+                        .is_some()
+                    {
+                        config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?;
+                    }
+                    return Err(err);
+                }
 
                 // Report only a new enable transition: startup already recorded
                 // an enabled section. Drain this post-save notice before the
@@ -12239,15 +14573,29 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // if the persistence writer reports a failure.
                 #[cfg(feature = "agent-runtime")]
                 if !verifiable_intent_was_enabled && config.verifiable_intent.enabled {
+                    // Settle what this process logged before the notice, so
+                    // that the answer after it is about the notice.
+                    let earlier = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
                     warn_verifiable_intent_withheld(&config);
-                    zeroclaw_log::flush().context(t(
-                        "cli-config-patch-notice-flush-failed",
-                        "Config patch was saved, but its notice could not be flushed",
-                    ))?;
+                    let notice = zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT);
+                    match notice_outcome(earlier, notice) {
+                        NoticeOutcome::Flushed => {}
+                        NoticeOutcome::FlushedAfterEarlierFailure(earlier) => {
+                            warn_log_incomplete(&earlier);
+                        }
+                        NoticeOutcome::Failed {
+                            message: (key, english),
+                            cause,
+                        } => return Err(cause.context(t(key, english))),
+                    }
                 }
 
+                publication.report(json);
                 if json {
-                    let body = serde_json::json!({"saved": true, "results": results});
+                    let body = with_daemon_member(
+                        serde_json::json!({"saved": true, "results": results}),
+                        &publication,
+                    );
                     println!("{}", serde_json::to_string_pretty(&body)?);
                 } else {
                     println!(
@@ -12348,7 +14696,18 @@ Add pricing to the active provider profile or supply a catalog entry."
                     for info in &plugins {
                         entries.push((
                             info.clone(),
-                            Some(installed_plugin_load_status(&host, info, limits).await?),
+                            Some(installed_plugin_load_status(&host, info, limits, &config).await?),
+                        ));
+                    }
+                    // A package trust policy refuses never enters the admitted
+                    // set, but it is still installed: list it with its refusal
+                    // rather than report an empty installation.
+                    for refusal in host.discover_signature_refusals()? {
+                        entries.push((
+                            refusal.info().clone(),
+                            Some(PluginLoadStatus::SignatureRefused(
+                                refusal.reason().to_string(),
+                            )),
                         ));
                     }
                     for line in plugin_list_lines(&entries) {
@@ -12382,6 +14741,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                              run `zeroclaw plugin migrate` to move them.",
                         )
                     );
+                }
+                // The note is advisory. A plugins directory this process cannot
+                // lock, such as a read-only one, has nothing it could recover.
+                for name in host.displaced_packages().unwrap_or_default() {
+                    eprintln!("{}", plugin_displaced_note(&config, &name, None));
                 }
                 Ok(())
             }
@@ -12456,7 +14820,15 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let mut host = plugin_host_with_configured_security(&config)?;
                 let limits = zeroclaw_runtime::plugin_runtime::plugin_limits(&config);
                 let channel_lines = if plugin_registry::is_local_plugin_source(&source) {
-                    let admitted = host.admit_source(&source)?;
+                    let local = std::path::absolute(&source)
+                        .unwrap_or_else(|_| std::path::PathBuf::from(&source));
+                    let admitted = host.admit_source(&source).map_err(|error| {
+                        with_update_pointer(
+                            error,
+                            egress_command_config_dir(&config),
+                            crate::plugins::update::UpdateSource::Local(&local),
+                        )
+                    })?;
                     Box::pin(install_admitted_source(
                         &mut host,
                         &mut config,
@@ -12493,7 +14865,19 @@ Add pricing to the active provider profile or supply a catalog entry."
                     )
                     .await?;
                     let plugin_dir = downloaded.plugin_dir().display().to_string();
-                    let admitted = host.admit_source(&plugin_dir)?;
+                    let pinned = zeroclaw::plugins::registry::parse_plugin_spec(&source)
+                        .ok()
+                        .and_then(|spec| spec.version);
+                    let admitted = host.admit_source(&plugin_dir).map_err(|error| {
+                        with_update_pointer(
+                            error,
+                            egress_command_config_dir(&config),
+                            crate::plugins::update::UpdateSource::Registry {
+                                version: pinned.as_deref(),
+                                registry: registry.as_deref(),
+                            },
+                        )
+                    })?;
                     Box::pin(install_admitted_source(
                         &mut host,
                         &mut config,
@@ -12542,7 +14926,22 @@ Add pricing to the active provider profile or supply a catalog entry."
                         crate::plugins::channel_instance::unkeyed_channel_aliases(&config, manifest)
                     })
                     .unwrap_or_default();
-                host.remove(&name)?;
+                let retained = host
+                    .remove_with_report(&name)
+                    .map_err(with_remove_refusal_reason)?;
+                for path in retained {
+                    println!(
+                        "{}",
+                        ta(
+                            "cli-plugin-staging-retained",
+                            &[("path", path.to_string_lossy().as_ref())],
+                            format!(
+                                "Retained staging at {} because its ownership could not be proved abandoned. The recovered package can be installed again using fresh staging.",
+                                path.display()
+                            )
+                        )
+                    );
+                }
                 println!(
                     "{}",
                     ta("cli-plugin-removed", &[("name", &name)], "Plugin removed")
@@ -12581,7 +14980,8 @@ Add pricing to the active provider profile or supply a catalog entry."
                         // The load-check always runs here. "Why does my plugin
                         // not show up?" is the question this command is reached
                         // for, and discovery metadata cannot answer it.
-                        let status = installed_plugin_load_status(&host, &info, limits).await?;
+                        let status =
+                            installed_plugin_load_status(&host, &info, limits, &config).await?;
                         for line in plugin_info_lines(
                             &info,
                             &instance_rows,
@@ -12603,12 +15003,54 @@ Add pricing to the active provider profile or supply a catalog entry."
                     }
                     // A name that is not installed is an error, not a report:
                     // a script asking about a plugin must not read exit 0 as
-                    // "it is here and loads".
-                    None => bail!(ta(
-                        "cli-plugin-not-found",
-                        &[("name", &name)],
-                        "Plugin not found"
-                    )),
+                    // "it is here and loads". A package present on disk but
+                    // refused by signature policy is not missing either:
+                    // report the refusal and the setting behind it. Only the
+                    // strict mode refuses, so the setting the report names is
+                    // the one in effect whenever a refusal exists.
+                    None => {
+                        if let Some(refusal) = host.discover_signature_refusal(&name)? {
+                            println!(
+                                "{}",
+                                ta(
+                                    "cli-plugin-info-signature-refused",
+                                    &[
+                                        ("name", &refusal.info().name),
+                                        ("version", &refusal.info().version),
+                                    ],
+                                    format!(
+                                        "Plugin '{}' v{} is installed but not loaded.",
+                                        refusal.info().name,
+                                        refusal.info().version,
+                                    ),
+                                )
+                            );
+                            println!(
+                                "{}",
+                                ta(
+                                    "cli-plugin-info-signature-refused-reason",
+                                    &[("reason", refusal.reason())],
+                                    format!(
+                                        "Refused by signature_mode = strict: {}",
+                                        refusal.reason()
+                                    ),
+                                )
+                            );
+                            bail!(ta(
+                                "cli-plugin-info-signature-refused-exit",
+                                &[("name", &refusal.info().name)],
+                                format!(
+                                    "plugin '{}' is installed but trust policy refuses it",
+                                    refusal.info().name
+                                ),
+                            ));
+                        }
+                        bail!(ta(
+                            "cli-plugin-not-found",
+                            &[("name", &name)],
+                            "Plugin not found"
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -12636,15 +15078,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let target_str = target.display().to_string();
                 let legacy_dirs = crate::config::schema::legacy_plugin_dirs_with_entries(&config);
                 let mut total = 0usize;
+                let mut skipped = 0usize;
                 for legacy in &legacy_dirs {
-                    let moved = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
-                    if moved > 0 {
+                    let report = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
+                    if report.moved > 0 {
                         println!(
                             "{}",
                             ta(
                                 "cli-plugin-migrated",
                                 &[
-                                    ("count", &moved.to_string()),
+                                    ("count", &report.moved.to_string()),
                                     ("path", &legacy.display().to_string()),
                                     ("target", &target_str),
                                 ],
@@ -12652,218 +15095,64 @@ Add pricing to the active provider profile or supply a catalog entry."
                             )
                         );
                     }
-                    total += moved;
+                    for name in &report.skipped {
+                        println!(
+                            "{}",
+                            ta(
+                                "cli-plugin-migrate-skipped",
+                                &[
+                                    ("name", name),
+                                    ("path", &legacy.display().to_string()),
+                                    ("target", &target_str),
+                                ],
+                                format!(
+                                    "Skipped {name} from {}: a package named {name} already exists in {target_str}.",
+                                    legacy.display()
+                                ),
+                            )
+                        );
+                    }
+                    skipped += report.skipped.len();
+                    total += report.moved;
                 }
-                if total == 0 {
+                if total == 0 && skipped == 0 {
                     println!("{}", t("cli-plugin-migrate-none", "Nothing to migrate."));
                 }
                 Ok(())
+            }
+            PluginCommands::Update {
+                plugins,
+                all,
+                registry,
+                from,
+                mut allow,
+                allow_token,
+            } => {
+                allow.extend(allow_token);
+                Box::pin(run_plugin_update(
+                    &mut config,
+                    plugins,
+                    all,
+                    registry,
+                    from,
+                    allow,
+                ))
+                .await
             }
         },
     }
 }
 
 #[cfg(feature = "agent-runtime")]
-fn handle_estop_command(
-    config: &Config,
-    estop_command: Option<EstopSubcommands>,
-    level: Option<EstopLevelArg>,
-    domains: Vec<String>,
-    tools: Vec<String>,
-) -> Result<()> {
-    if !config.security.estop.enabled {
-        bail!("Emergency stop is disabled. Enable [security.estop].enabled = true in config.toml");
-    }
-
-    let config_dir = config
-        .config_path
-        .parent()
-        .context("Config path must have a parent directory")?;
-    let mut manager = security::EstopManager::load(&config.security.estop, config_dir)?;
-
-    match estop_command {
-        Some(EstopSubcommands::Status) => {
-            print_estop_status(&manager.status());
-            Ok(())
-        }
-        Some(EstopSubcommands::Resume {
-            network,
-            domains,
-            tools,
-            otp,
-        }) => {
-            let selector = build_resume_selector(network, domains, tools)?;
-            let mut otp_code = otp;
-            let otp_validator = if config.security.estop.require_otp_to_resume {
-                if !config.security.otp.enabled {
-                    bail!(
-                        "security.estop.require_otp_to_resume=true but security.otp.enabled=false"
-                    );
-                }
-                if otp_code.is_none() {
-                    let entered = secret_prompt("Enter OTP code", false)?;
-                    if !entered.is_empty() {
-                        eprintln!("{}", ta("cli-otp-received", &[], "  ✓ OTP received"));
-                    }
-                    otp_code = Some(entered);
-                }
-
-                let store = security::SecretStore::new(config_dir, config.secrets.encrypt);
-                let (validator, enrollment_uri) =
-                    security::OtpValidator::from_config(&config.security.otp, config_dir, &store)?;
-                if let Some(uri) = enrollment_uri {
-                    println!(
-                        "{}",
-                        t(
-                            "cli-otp-initialized",
-                            "Initialized OTP secret for ZeroClaw."
-                        )
-                    );
-                    println!(
-                        "{}",
-                        ta("cli-otp-enrollment-uri", &[("uri", &uri)], "Enrollment URI")
-                    );
-                }
-                Some(validator)
-            } else {
-                None
-            };
-
-            manager.resume(selector, otp_code.as_deref(), otp_validator.as_ref())?;
-            println!("{}", t("cli-estop-resume-done", "Estop resume completed."));
-            print_estop_status(&manager.status());
-            Ok(())
-        }
-        None => {
-            let engage_level = build_engage_level(level, domains, tools)?;
-            manager.engage(engage_level)?;
-            println!("{}", t("cli-estop-engaged", "Estop engaged."));
-            print_estop_status(&manager.status());
-            Ok(())
-        }
-    }
-}
-
-#[cfg(feature = "agent-runtime")]
-fn build_engage_level(
-    level: Option<EstopLevelArg>,
-    domains: Vec<String>,
-    tools: Vec<String>,
-) -> Result<security::EstopLevel> {
-    let requested = level.unwrap_or(EstopLevelArg::KillAll);
-    match requested {
-        EstopLevelArg::KillAll => {
-            if !domains.is_empty() || !tools.is_empty() {
-                bail!("--domain/--tool are only valid with --level domain-block/tool-freeze");
-            }
-            Ok(security::EstopLevel::KillAll)
-        }
-        EstopLevelArg::NetworkKill => {
-            if !domains.is_empty() || !tools.is_empty() {
-                bail!("--domain/--tool are not valid with --level network-kill");
-            }
-            Ok(security::EstopLevel::NetworkKill)
-        }
-        EstopLevelArg::DomainBlock => {
-            if domains.is_empty() {
-                bail!("--level domain-block requires at least one --domain");
-            }
-            if !tools.is_empty() {
-                bail!("--tool is not valid with --level domain-block");
-            }
-            Ok(security::EstopLevel::DomainBlock(domains))
-        }
-        EstopLevelArg::ToolFreeze => {
-            if tools.is_empty() {
-                bail!("--level tool-freeze requires at least one --tool");
-            }
-            if !domains.is_empty() {
-                bail!("--domain is not valid with --level tool-freeze");
-            }
-            Ok(security::EstopLevel::ToolFreeze(tools))
-        }
-    }
-}
-
-#[cfg(feature = "agent-runtime")]
-fn build_resume_selector(
-    network: bool,
-    domains: Vec<String>,
-    tools: Vec<String>,
-) -> Result<security::ResumeSelector> {
-    let selected =
-        usize::from(network) + usize::from(!domains.is_empty()) + usize::from(!tools.is_empty());
-    if selected > 1 {
-        bail!("Use only one of --network, --domain, or --tool for estop resume");
-    }
-    if network {
-        return Ok(security::ResumeSelector::Network);
-    }
-    if !domains.is_empty() {
-        return Ok(security::ResumeSelector::Domains(domains));
-    }
-    if !tools.is_empty() {
-        return Ok(security::ResumeSelector::Tools(tools));
-    }
-    Ok(security::ResumeSelector::KillAll)
-}
-
-#[cfg(feature = "agent-runtime")]
-fn print_estop_status(state: &security::EstopState) {
-    println!("{}", t("cli-estop-status", "Estop status:"));
-    println!(
-        "  engaged:        {}",
-        if state.is_engaged() { "yes" } else { "no" }
-    );
-    println!(
-        "  kill_all:       {}",
-        if state.kill_all { "active" } else { "inactive" }
-    );
-    println!(
-        "  network_kill:   {}",
-        if state.network_kill {
-            "active"
-        } else {
-            "inactive"
-        }
-    );
-    if state.blocked_domains.is_empty() {
-        println!(
-            "{}",
-            t("cli-estop-domains-none", "  domain_blocks:  (none)")
-        );
-    } else {
-        println!(
-            "{}",
-            ta(
-                "cli-estop-domains",
-                &[("v", &state.blocked_domains.join(", "))],
-                "domain_blocks"
-            )
-        );
-    }
-    if state.frozen_tools.is_empty() {
-        println!("{}", t("cli-estop-tools-none", "  tool_freeze:    (none)"));
-    } else {
-        println!(
-            "{}",
-            ta(
-                "cli-estop-tools",
-                &[("v", &state.frozen_tools.join(", "))],
-                "tool_freeze"
-            )
-        );
-    }
-    if let Some(updated_at) = &state.updated_at {
-        println!(
-            "{}",
-            ta(
-                "cli-estop-updated-at",
-                &[("v", &updated_at.to_string())],
-                "updated_at"
-            )
-        );
-    }
+fn handle_estop_command() -> Result<()> {
+    // No runtime path reads the estop state file, so engaging it would stop
+    // nothing. Refuse every form of the command before looking at its
+    // arguments, so the operator learns at once that nothing was stopped.
+    bail!(ta(
+        "cli-estop-not-enforced",
+        &[],
+        "`zeroclaw estop` is not enforced: no running agent, daemon, or tool reads the estop state file, so engaging it would not stop anything. The estop state was not changed. To halt the agent now, stop the ZeroClaw process itself."
+    ))
 }
 
 fn write_shell_completion<W: Write>(shell: CompletionShell, writer: &mut W) -> Result<()> {
@@ -13008,19 +15297,52 @@ async fn shutdown_gateway(host: &str, port: u16, path_prefix: Option<&str>) -> R
     }
 }
 
-/// Dispatch the gateway-backed SOP verbs. Requires the `agent-runtime` build (the
-/// gateway HTTP client + `gateway_admin_url` live behind it, like `shutdown_gateway`);
-/// without it these verbs cannot reach the daemon, so they error clearly.
-#[cfg(feature = "agent-runtime")]
-async fn sop_admin_dispatch(cmd: SopCommands, config: &crate::config::Config) -> Result<()> {
-    sop_admin_request(cmd, config).await
+/// Standard builds retain the gateway HTTP probe used by Docker HEALTHCHECK.
+#[cfg(all(feature = "agent-runtime", feature = "gateway"))]
+async fn status_is_healthy(config: &crate::config::Config) -> bool {
+    let port = config.gateway.port;
+    let host = if config.gateway.host == "[::]" || config.gateway.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        &config.gateway.host
+    };
+    reqwest::Client::new()
+        .get(format!("http://{host}:{port}/health"))
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
 }
 
-/// CLI -> daemon dispatch for the out-of-band SOP approval verbs (EPIC C, C8).
+#[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
+async fn status_is_healthy(config: &crate::config::Config) -> bool {
+    let request = zeroclaw_runtime::rpc::local::call_local(config, "health", serde_json::json!({}));
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), request).await,
+        Ok(Ok(snapshot)) if daemon_reports_healthy(&snapshot)
+    )
+}
+
+#[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
+fn daemon_reports_healthy(snapshot: &serde_json::Value) -> bool {
+    snapshot
+        .pointer("/components/daemon/status")
+        .and_then(serde_json::Value::as_str)
+        == Some("ok")
+}
+
+/// These SOP verbs depend on the gateway's administration routes.
+#[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
+#[allow(clippy::unused_async)]
+async fn sop_admin_dispatch(_cmd: SopCommands, _config: &crate::config::Config) -> Result<()> {
+    bail!("{}", no_dashboard_in_build_message())
+}
+
+/// CLI -> daemon dispatch for the out-of-band SOP approval verbs.
 /// Posts to `/admin/sop/*` on the running gateway (mirrors `shutdown_gateway`);
 /// never builds a throwaway local engine, which cannot see the daemon's runs.
-#[cfg(feature = "agent-runtime")]
-async fn sop_admin_request(cmd: SopCommands, config: &crate::config::Config) -> Result<()> {
+#[cfg(all(feature = "agent-runtime", feature = "gateway"))]
+async fn sop_admin_dispatch(cmd: SopCommands, config: &crate::config::Config) -> Result<()> {
     let host = config.gateway.host.clone();
     let port = config.gateway.port;
     let prefix = config.gateway.path_prefix.as_deref();
@@ -13220,7 +15542,7 @@ async fn sop_admin_request(cmd: SopCommands, config: &crate::config::Config) -> 
 }
 
 /// POST a JSON body to a gateway SOP admin endpoint and report the outcome.
-#[cfg(feature = "agent-runtime")]
+#[cfg(all(feature = "agent-runtime", feature = "gateway"))]
 async fn sop_admin_post(
     client: &reqwest::Client,
     url: &str,
@@ -13584,6 +15906,90 @@ fn read_plain_input(prompt: &str) -> Result<String> {
         .with_prompt(prompt)
         .interact_text()?;
     Ok(input.trim().to_string())
+}
+
+#[cfg(feature = "agent-runtime")]
+fn codex_usage_error_text(
+    err: &zeroclaw_providers::openai_codex::usage::CodexUsageError,
+) -> String {
+    use zeroclaw_providers::openai_codex::usage::CodexUsageError as E;
+    let key = match err {
+        E::UnsupportedRoute(_) => "cli-auth-usage-err-unsupported-route",
+        E::AuthStoreUnreadable => "cli-auth-usage-err-auth-store",
+        E::ProfileNotFound {
+            explicit_override: true,
+        } => "cli-auth-usage-err-profile-not-found",
+        E::ProfileNotFound {
+            explicit_override: false,
+        } => "cli-auth-usage-err-no-profile",
+        E::ProfileNotOAuth => "cli-auth-usage-err-not-oauth",
+        E::AccessTokenMissing => "cli-auth-usage-err-access-token-missing",
+        E::TokenExpired => "cli-auth-usage-err-token-expired",
+        E::AccountIdMissing => "cli-auth-usage-err-account-missing",
+        E::AccountIdMismatch => "cli-auth-usage-err-account-mismatch",
+        E::ResponseAccountMismatch => "cli-auth-usage-err-response-account",
+        E::ClientUnavailable => "cli-auth-usage-err-client",
+        E::Transport => "cli-auth-usage-err-transport",
+        E::HttpStatus(_) => "cli-auth-usage-err-http-status",
+        E::BodyTooLarge => "cli-auth-usage-err-body-too-large",
+        E::MalformedResponse => "cli-auth-usage-err-malformed",
+        E::AmbiguousWindows => "cli-auth-usage-err-ambiguous",
+        E::NoRecognizedWindows => "cli-auth-usage-err-no-windows",
+    };
+    let status = match err {
+        E::HttpStatus(status) => status.to_string(),
+        _ => String::new(),
+    };
+    zeroclaw_runtime::i18n::get_required_cli_string_with_args(key, &[("status", &status)])
+}
+
+/// Percentage with at most one decimal, trailing `.0` dropped (`12`, `12.5`).
+#[cfg(feature = "agent-runtime")]
+fn format_usage_percent(percent: f64) -> String {
+    let rounded = format!("{percent:.1}");
+    rounded.strip_suffix(".0").unwrap_or(&rounded).to_string()
+}
+
+#[cfg(feature = "agent-runtime")]
+fn render_codex_usage(
+    usage: &zeroclaw_providers::openai_codex::usage::CodexUsage,
+    json: bool,
+) -> Result<String> {
+    use zeroclaw_runtime::i18n::{
+        get_required_cli_string as get, get_required_cli_string_with_args as geta,
+    };
+    if json {
+        return Ok(serde_json::to_string_pretty(usage)?);
+    }
+    let mut lines = vec![get("cli-auth-usage-heading")];
+    for (label_key, window) in [
+        ("cli-auth-usage-window-five-hour", &usage.five_hour),
+        ("cli-auth-usage-window-weekly", &usage.weekly),
+    ] {
+        let label = get(label_key);
+        let line = match window {
+            None => geta("cli-auth-usage-window-not-reported", &[("window", &label)]),
+            Some(window) => {
+                let used = match window.used_percent {
+                    Some(percent) => geta(
+                        "cli-auth-usage-percent",
+                        &[("percent", &format_usage_percent(percent))],
+                    ),
+                    None => get("cli-auth-usage-unknown"),
+                };
+                let reset = match window.resets_at {
+                    Some(at) => at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                    None => get("cli-auth-usage-unknown"),
+                };
+                geta(
+                    "cli-auth-usage-window",
+                    &[("window", &label), ("used", &used), ("reset", &reset)],
+                )
+            }
+        };
+        lines.push(line);
+    }
+    Ok(lines.join("\n"))
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -14271,6 +16677,23 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
             Ok(())
         }
 
+        AuthCommands::Usage {
+            model_provider,
+            json,
+        } => {
+            let provider = zeroclaw_providers::openai_codex::usage::codex_usage_provider_for_route(
+                config,
+                &model_provider,
+            )
+            .map_err(|err| anyhow::Error::msg(codex_usage_error_text(&err)))?;
+            let usage = provider
+                .fetch_usage()
+                .await
+                .map_err(|err| anyhow::Error::msg(codex_usage_error_text(&err)))?;
+            println!("{}", render_codex_usage(&usage, json)?);
+            Ok(())
+        }
+
         AuthCommands::EmailLogin { channel, profile } => {
             let email_cfg = config.channels.email.get(&channel).ok_or_else(|| {
                 anyhow::Error::msg(format!(
@@ -14631,7 +17054,7 @@ fn reap_orphaned_sop_drivers(
     }))
 }
 
-/// Spawn the periodic SOP maintenance tick (EPIC A1 + SOP cron): on each interval it
+/// Spawn the periodic SOP maintenance tick (plus SOP cron): on each interval it
 /// fires fail-closed approval timeouts, reaps expired concurrency-claim leases,
 /// prunes terminal runs past the retention policy, and dispatches cached cron
 /// SOP triggers. Returns `None` (no task) when the tick is disabled
@@ -15076,9 +17499,9 @@ async fn run_sop_maintenance_tick(
                 zeroclaw_runtime::sop::dispatch::DispatchResult::Skipped { .. }
                 | zeroclaw_runtime::sop::dispatch::DispatchResult::Deferred { .. }
                 | zeroclaw_runtime::sop::dispatch::DispatchResult::Coalesced { .. } => {
-                    // A2: deferred (backpressure) / coalesced triggers did not start a
-                    // run this tick; the cron schedule re-fires them next pass. The
-                    // precise outcome is logged by process_headless_results below.
+                    // Deferred (backpressure) / coalesced triggers did not start a
+                    // run this tick. The precise outcome is logged by
+                    // process_headless_results below.
                     report.cron_skipped += 1;
                 }
                 zeroclaw_runtime::sop::dispatch::DispatchResult::BlockedUnsafe { .. } => {
@@ -15123,6 +17546,7 @@ async fn run_gateway_if_enabled(
     // can self-respawn after the listener is released. Must mirror the same
     // call in the Daemon branch.
     zeroclaw_runtime::restart::record_launch();
+    own_process_tree();
     // With no daemon, this command owns what the daemon would: the
     // live-pricing refresher and the gateway-start hook, which fires once
     // the listener reports its bound address.
@@ -15145,7 +17569,7 @@ async fn run_gateway_if_enabled(
     // Self-respawn after the listener is released, if an in-app upgrade
     // requested it. No-op when no respawn was requested or on supervised
     // restart modes.
-    zeroclaw_runtime::restart::respawn_if_requested();
+    respawn_if_requested_after_log_drain();
     match result {
         Err(err) if is_addr_in_use_error(&err) => {
             let restart_port = available_gateway_restart_hint_port(host, port);
@@ -15166,10 +17590,20 @@ async fn run_gateway_if_enabled(
     _config: zeroclaw::config::Config,
     _event_bus: Option<zeroclaw_runtime::observability::EventBus>,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("Gateway feature is not enabled. Rebuild with --features gateway")
+    anyhow::bail!("{}", no_dashboard_in_build_message())
 }
 
-#[cfg(any(feature = "agent-runtime", test))]
+/// The answer a build without the gateway gives for the gateway commands and
+/// the desktop companion: they need the standard build, which has the dashboard.
+#[cfg(feature = "agent-runtime")]
+fn no_dashboard_in_build_message() -> String {
+    t(
+        "cli-no-dashboard-in-build",
+        "This ZeroClaw build has no dashboard or web gateway (CLI-only build). To use them, install the standard build: curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | sh",
+    )
+}
+
+#[cfg(any(feature = "gateway", test))]
 fn is_addr_in_use_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
@@ -15178,7 +17612,7 @@ fn is_addr_in_use_error(err: &anyhow::Error) -> bool {
     })
 }
 
-#[cfg(any(feature = "agent-runtime", test))]
+#[cfg(any(feature = "gateway", test))]
 fn is_default_gateway_addr(host: &str, port: u16, default_host: &str, default_port: u16) -> bool {
     host == default_host && port == default_port
 }
@@ -15192,7 +17626,7 @@ fn gateway_browser_host(host: &str) -> &str {
     }
 }
 
-#[cfg(any(feature = "agent-runtime", test))]
+#[cfg(any(feature = "gateway", test))]
 fn gateway_addr_in_use_message(
     host: &str,
     port: u16,
@@ -15236,7 +17670,7 @@ fn gateway_addr_in_use_message(
     lines.join("\n")
 }
 
-#[cfg(any(feature = "agent-runtime", test))]
+#[cfg(any(feature = "gateway", test))]
 fn gateway_restart_recovery_command(host: &str, port: u16, default_host: &str) -> String {
     let mut command = format!("    zeroclaw gateway start --port {port}");
     if host != default_host {
@@ -15245,7 +17679,7 @@ fn gateway_restart_recovery_command(host: &str, port: u16, default_host: &str) -
     command
 }
 
-#[cfg(any(feature = "agent-runtime", test))]
+#[cfg(any(feature = "gateway", test))]
 fn gateway_paircode_recovery_command(
     host: &str,
     port: u16,
@@ -15263,7 +17697,7 @@ fn gateway_paircode_recovery_command(
     command
 }
 
-#[cfg(any(feature = "agent-runtime", test))]
+#[cfg(any(feature = "gateway", test))]
 fn available_gateway_restart_hint_port(host: &str, port: u16) -> Option<u16> {
     const SCAN_LIMIT: u16 = 20;
 
@@ -15283,11 +17717,53 @@ fn available_gateway_restart_hint_port(host: &str, port: u16) -> Option<u16> {
     None
 }
 
+/// Upper bound on the context-window lookup `models set` makes, so an
+/// unresponsive provider cannot stall the command.
+#[cfg(feature = "agent-runtime")]
+const MODELS_SET_CONTEXT_WINDOW_FETCH_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(3);
+
 /// Persist `model` as the default for the first configured provider.
 #[cfg(feature = "agent-runtime")]
 async fn handle_models_set(config: &mut Config, model: &str) -> Result<()> {
+    handle_models_set_with(config, model, |provider_type, provider_config| async move {
+        tokio::time::timeout(
+            MODELS_SET_CONTEXT_WINDOW_FETCH_TIMEOUT,
+            zeroclaw_providers::fetch_context_window(&provider_type, &provider_config),
+        )
+        .await
+        .ok()
+        .flatten()
+    })
+    .await
+}
+
+/// `models set` with the context-window lookup injected, so tests stay
+/// offline.
+///
+/// An entry's `context_window` describes the model the entry names (see
+/// `Config::resolved_model_context_window_for_route`), so a model change must
+/// not carry the previous model's window over. The provider's own model list
+/// supplies the new window when it publishes one. Otherwise the effective
+/// window is never raised beyond ZeroClaw's unconfigured-window fallback or
+/// what the runtime profile declares: a previous window above the fallback is
+/// removed, and one at or below it is kept.
+#[cfg(feature = "agent-runtime")]
+async fn handle_models_set_with<F, Fut>(
+    config: &mut Config,
+    model: &str,
+    fetch_context_window: F,
+) -> Result<()>
+where
+    F: FnOnce(String, crate::config::schema::ModelProviderConfig) -> Fut,
+    Fut: std::future::Future<Output = Option<usize>>,
+{
+    let model = model.trim();
+    if model.is_empty() {
+        anyhow::bail!("Model name must not be empty.");
+    }
     crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
-    let (type_key, alias) = {
+    let (type_key, alias, previous) = {
         let entry = config
             .providers
             .models
@@ -15298,22 +17774,93 @@ async fn handle_models_set(config: &mut Config, model: &str) -> Result<()> {
                     "No model provider configured. Run `zeroclaw config init` first.",
                 )
             })?;
-        (entry.0, entry.1.to_string())
+        (entry.0, entry.1.to_string(), entry.2.clone())
     };
-    let prop_path = format!("providers.models.{type_key}.{alias}.model");
-    config.set_prop_persistent(&prop_path, model)?;
+    let provider_ref = format!("{type_key}.{alias}");
+    let entry_path = format!("providers.models.{provider_ref}");
+    let window_path = format!("{entry_path}.context_window");
+    let model_changed = previous.model.as_deref().map(str::trim) != Some(model);
+
+    let refreshed_window = if model_changed {
+        let lookup_config = crate::config::schema::ModelProviderConfig {
+            model: Some(model.to_string()),
+            ..previous.clone()
+        };
+        fetch_context_window(type_key.to_string(), lookup_config).await
+    } else {
+        None
+    };
+    let fallback = crate::config::schema::UNCONFIGURED_CONTEXT_WINDOW_FALLBACK;
+    let window_change = match (model_changed, refreshed_window, previous.context_window) {
+        (true, Some(window), _) => WindowChange::Refreshed(window),
+        (true, None, Some(stale)) if stale > fallback => WindowChange::Removed(stale),
+        (true, None, Some(kept)) => WindowChange::KeptBelowFallback(kept),
+        _ => WindowChange::Unchanged,
+    };
+
+    config.set_prop_persistent(&format!("{entry_path}.model"), model)?;
+    match window_change {
+        WindowChange::Refreshed(window) => {
+            config.set_prop_persistent(&window_path, &window.to_string())?;
+        }
+        WindowChange::Removed(_) => config.set_prop_persistent(&window_path, "")?,
+        WindowChange::KeptBelowFallback(_) | WindowChange::Unchanged => {}
+    }
     Box::pin(config.save_dirty()).await?;
+
     println!(
         "{}",
         crate::i18n::get_required_cli_string_with_args(
             "cli-models-set-ok",
-            &[
-                ("model", model),
-                ("provider", &format!("{type_key}.{alias}")),
-            ]
+            &[("model", model), ("provider", &provider_ref)]
         )
     );
+    match window_change {
+        WindowChange::Refreshed(window) => println!(
+            "{}",
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-models-set-context-window",
+                &[("tokens", &window.to_string()), ("provider", &provider_ref)]
+            )
+        ),
+        WindowChange::Removed(stale) => eprintln!(
+            "{}",
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-models-set-context-window-removed",
+                &[
+                    ("model", model),
+                    ("provider", &provider_ref),
+                    ("tokens", &stale.to_string()),
+                    ("fallback", &fallback.to_string()),
+                    ("path", &window_path),
+                ]
+            )
+        ),
+        WindowChange::KeptBelowFallback(kept) => eprintln!(
+            "{}",
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-models-set-context-window-kept",
+                &[
+                    ("model", model),
+                    ("provider", &provider_ref),
+                    ("tokens", &kept.to_string()),
+                    ("path", &window_path),
+                ]
+            )
+        ),
+        WindowChange::Unchanged => {}
+    }
     Ok(())
+}
+
+/// How `models set` changed the entry's `context_window`.
+#[cfg(feature = "agent-runtime")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowChange {
+    Refreshed(usize),
+    Removed(usize),
+    KeptBelowFallback(usize),
+    Unchanged,
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -15358,9 +17905,257 @@ async fn dispatch_models_command(model_command: ModelCommands, config: &mut Conf
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "agent-runtime")]
+    #[test]
+    fn the_notice_is_blamed_only_when_the_answers_say_it_failed() {
+        // Each answer is fine, an answer from the writer that something
+        // failed, or no answer about the events at all.
+        let fine = || -> anyhow::Result<()> { Ok(()) };
+        let failed =
+            |what: &str| -> anyhow::Result<()> { Err(anyhow::Error::msg(what.to_string())) };
+        let unconfirmed = |what: &str| -> anyhow::Result<()> {
+            Err(anyhow::Error::new(zeroclaw_log::Unconfirmed(
+                what.to_string(),
+            )))
+        };
+        let failure = |outcome: NoticeOutcome| match outcome {
+            NoticeOutcome::Failed { message, cause } => (message, cause.to_string()),
+            other => panic!("the command should fail: {other:?}"),
+        };
+        let warning = |outcome: NoticeOutcome| match outcome {
+            NoticeOutcome::FlushedAfterEarlierFailure(earlier) => earlier.to_string(),
+            other => panic!("the command should succeed with a warning: {other:?}"),
+        };
+
+        // The notice is written and synced: the command succeeds, with a
+        // warning when what came before it failed or went unanswered.
+        assert!(matches!(
+            notice_outcome(fine(), fine()),
+            NoticeOutcome::Flushed
+        ));
+        assert_eq!(
+            warning(notice_outcome(failed("earlier"), fine())),
+            "earlier"
+        );
+        assert_eq!(
+            warning(notice_outcome(unconfirmed("no answer"), fine())),
+            "no answer"
+        );
+
+        // The writer says the notice failed, after answering for what came
+        // before: the notice is blamed, and both causes are given, its own
+        // first.
+        assert_eq!(
+            failure(notice_outcome(fine(), failed("notice"))),
+            (NOTICE_NOT_FLUSHED, "notice".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(failed("earlier"), failed("notice"))),
+            (NOTICE_NOT_FLUSHED, "notice; earlier".to_string())
+        );
+
+        // Nothing says it was the notice: the drain before it went
+        // unanswered, so the failure may be left over from then, or the
+        // flush itself got no answer about the events.
+        assert_eq!(
+            failure(notice_outcome(unconfirmed("no answer"), failed("leftover"))),
+            (LOG_UNCONFIRMED, "leftover; no answer".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(fine(), unconfirmed("no answer"))),
+            (LOG_UNCONFIRMED, "no answer".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(failed("earlier"), unconfirmed("no answer"))),
+            (LOG_UNCONFIRMED, "no answer; earlier".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(unconfirmed("first"), unconfirmed("second"))),
+            (LOG_UNCONFIRMED, "second; first".to_string())
+        );
+        assert_ne!(NOTICE_NOT_FLUSHED.0, LOG_UNCONFIRMED.0);
+    }
+
     use super::*;
     use clap::{CommandFactory, Parser};
     use std::net::TcpListener;
+
+    #[cfg(feature = "schema-export")]
+    mod config_schema_tests {
+        use super::{Config, config_schema::fragment};
+        use serde_json::{Value, json};
+
+        fn full_schema() -> Value {
+            serde_json::to_value(schemars::schema_for!(Config)).expect("serialize config schema")
+        }
+
+        #[test]
+        fn exports_scalar_for_snake_and_kebab_case() {
+            let root = full_schema();
+            for path in [
+                "runtime_profiles.bench.max_actions_per_hour",
+                "runtime_profiles.bench.max-actions-per-hour",
+            ] {
+                let schema = fragment(&root, path).expect("runtime profile field");
+                assert_eq!(schema["type"], "integer");
+                assert!(schema["description"].as_str().is_some_and(|description| {
+                    description.starts_with("Maximum actions allowed per hour.")
+                }));
+                assert_eq!(schema["x-zeroclaw-requested-path"], path);
+                assert!(schema.get("$defs").is_none());
+                assert!(serde_json::to_vec_pretty(&schema).unwrap().len() < 1_024);
+            }
+        }
+
+        #[test]
+        fn exports_section_and_keeps_property_annotations() {
+            let root = full_schema();
+            let schema = fragment(&root, "gateway").expect("gateway section");
+            assert_eq!(schema["type"], "object");
+            assert!(schema["properties"]["port"].is_object());
+            assert_eq!(
+                schema["description"],
+                root["properties"]["gateway"]["description"]
+            );
+            assert_eq!(schema["default"], root["properties"]["gateway"]["default"]);
+            assert_eq!(schema["x-zeroclaw-requested-path"], "gateway");
+            assert!(schema.get("$ref").is_none());
+            assert!(
+                serde_json::to_vec_pretty(&schema).unwrap().len()
+                    < serde_json::to_vec_pretty(&root).unwrap().len() / 10
+            );
+        }
+
+        #[test]
+        fn exports_map_entries_and_descendant_fields() {
+            let root = full_schema();
+            let agent = fragment(&root, "agents.bench").expect("agent map value");
+            assert_eq!(agent["type"], "object");
+            assert_eq!(agent["properties"]["enabled"]["type"], "boolean");
+            assert_eq!(agent["x-zeroclaw-requested-path"], "agents.bench");
+            assert!(agent.get("$ref").is_none());
+            assert!(
+                agent["$defs"].as_object().unwrap().len()
+                    < root["$defs"].as_object().unwrap().len()
+            );
+
+            fn check_refs(root: &Value, schema: &Value) {
+                if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+                    let pointer = reference.strip_prefix('#').expect("local schema reference");
+                    assert!(root.pointer(pointer).is_some(), "missing {reference}");
+                }
+                match schema {
+                    Value::Object(object) => {
+                        object.values().for_each(|child| check_refs(root, child));
+                    }
+                    Value::Array(array) => array.iter().for_each(|child| check_refs(root, child)),
+                    _ => {}
+                }
+            }
+            check_refs(&agent, &agent);
+
+            let tools =
+                fragment(&root, "risk_profiles.bench.allowed_tools").expect("risk profile field");
+            assert_eq!(tools["type"], "array");
+            assert_eq!(tools["items"]["type"], "string");
+            assert!(tools.get("$defs").is_none());
+
+            let provider =
+                fragment(&root, "providers.models.openai.bench").expect("provider map value");
+            assert!(provider["properties"]["model"].is_object());
+        }
+
+        #[test]
+        fn rejects_unknown_and_empty_path_segments() {
+            let root = full_schema();
+            for path in [
+                "nonsense.key",
+                "autonomy",
+                "autonomy.max_actions_per_hour",
+                "autonomy.no_such_field",
+                "autonomy..max_actions_per_hour",
+                "gateway.no_such_field",
+                "agents.bench.no_such_field",
+                "",
+                "  ",
+                ".gateway",
+                "gateway.",
+                "gateway..port",
+                "runtime_profiles. .max_actions_per_hour",
+            ] {
+                let error = fragment(&root, path).expect_err("reject invalid property path");
+                assert_eq!(error.to_string(), format!("Unknown property '{path}'"));
+            }
+
+            let unrestricted =
+                schemars::schema_for!(std::collections::HashMap<String, Value>).to_value();
+            assert_eq!(unrestricted["additionalProperties"], true);
+            assert!(fragment(&unrestricted, "arbitrary").is_err());
+        }
+
+        #[test]
+        fn looks_through_wrappers_and_prefers_named_properties() {
+            let root = json!({
+                "properties": {
+                    "optional": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Entry"}]},
+                },
+                "$defs": {
+                    "Entry": {"allOf": [{"oneOf": [
+                        {"additionalProperties": {"type": "boolean"}},
+                        {"properties": {"max_count": {"type": "number"}}},
+                        {"properties": {"max-count": {"type": "integer"}}},
+                    ]}]},
+                },
+            });
+            assert_eq!(
+                fragment(&root, "optional.max_count").unwrap()["type"],
+                "number"
+            );
+            assert_eq!(
+                fragment(&root, "optional.max-count").unwrap()["type"],
+                "integer"
+            );
+            assert_eq!(
+                fragment(&root, "optional.alias").unwrap()["type"],
+                "boolean"
+            );
+        }
+
+        #[test]
+        fn includes_only_transitive_definitions_and_handles_recursive_types() {
+            let root = json!({
+                "properties": {
+                    "entry": {"$ref": "#/definitions/Entry"},
+                    "cycle": {"$ref": "#/definitions/Cycle"},
+                },
+                "definitions": {
+                    "Entry": {"properties": {"field": {"$ref": "#/definitions/Outer~1%20~0"}}},
+                    "Outer/ ~": {"items": {"$ref": "#/definitions/Inner"}},
+                    "Inner": {"properties": {"next": {"$ref": "#/definitions/Outer~1%20~0"}}},
+                    "Unused": {"type": "boolean"},
+                    "Cycle": {"$ref": "#/definitions/Cycle"},
+                },
+            });
+            let schema = fragment(&root, "entry").expect("recursive fragment");
+            assert_eq!(
+                schema["definitions"],
+                json!({
+                    "Outer/ ~": root["definitions"]["Outer/ ~"],
+                    "Inner": root["definitions"]["Inner"],
+                })
+            );
+            assert!(
+                fragment(&root, "cycle")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Cyclic JSON Schema reference")
+            );
+            assert_eq!(
+                fragment(&root, "cycle.missing").unwrap_err().to_string(),
+                "Unknown property 'cycle.missing'"
+            );
+        }
+    }
 
     #[cfg(feature = "plugins-wasm")]
     #[test]
@@ -16090,23 +18885,23 @@ mod tests {
         let locales: [(&str, &str); 5] = [
             (
                 "en",
-                include_str!("../crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/en/cli.ftl"),
             ),
             (
                 "es",
-                include_str!("../crates/zeroclaw-runtime/locales/es/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/es/cli.ftl"),
             ),
             (
                 "fr",
-                include_str!("../crates/zeroclaw-runtime/locales/fr/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/fr/cli.ftl"),
             ),
             (
                 "ja",
-                include_str!("../crates/zeroclaw-runtime/locales/ja/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/ja/cli.ftl"),
             ),
             (
                 "zh-CN",
-                include_str!("../crates/zeroclaw-runtime/locales/zh-CN/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/zh-CN/cli.ftl"),
             ),
         ];
 
@@ -16152,6 +18947,66 @@ mod tests {
         }
     }
 
+    /// Every retirement reason a migration notice can show has its text in
+    /// every locale the CLI ships.
+    #[test]
+    fn every_retirement_reason_is_in_every_cli_locale() {
+        let locales: [(&str, &str); 5] = [
+            (
+                "en",
+                include_str!("../crates/zeroclaw-i18n/locales/en/cli.ftl"),
+            ),
+            (
+                "es",
+                include_str!("../crates/zeroclaw-i18n/locales/es/cli.ftl"),
+            ),
+            (
+                "fr",
+                include_str!("../crates/zeroclaw-i18n/locales/fr/cli.ftl"),
+            ),
+            (
+                "ja",
+                include_str!("../crates/zeroclaw-i18n/locales/ja/cli.ftl"),
+            ),
+            (
+                "zh-CN",
+                include_str!("../crates/zeroclaw-i18n/locales/zh-CN/cli.ftl"),
+            ),
+        ];
+        for key in crate::config::migration::RETIRED_KEYS {
+            for (locale, cli_ftl) in locales {
+                let entry = format!("{} = ", key.reason_id);
+                assert!(
+                    cli_ftl.lines().any(|line| line.starts_with(&entry)),
+                    "{locale}: missing `{}` for {:?}",
+                    key.reason_id,
+                    key.path
+                );
+            }
+        }
+        // Lowered and replaced values: each reason, and the notice line that
+        // carries it.
+        let capped = crate::config::migration::CAPPED_KEYS
+            .iter()
+            .map(|key| key.reason_id)
+            .chain(["cli-config-capped-key-lowered"])
+            .chain(
+                crate::config::migration::RETIRED_VALUES
+                    .iter()
+                    .map(|value| value.reason_id),
+            )
+            .chain(["cli-config-retired-value-replaced"]);
+        for id in capped {
+            for (locale, cli_ftl) in locales {
+                let entry = format!("{id} = ");
+                assert!(
+                    cli_ftl.lines().any(|line| line.starts_with(&entry)),
+                    "{locale}: missing `{id}`"
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "agent-runtime")]
     #[test]
     fn quickstart_selector_rejects_widths_that_erase_action_labels() {
@@ -16160,7 +19015,7 @@ mod tests {
         // 1 and every label fitted to ".". Both must now be rejected before
         // any interaction can start.
         let rows = quickstart_checklist_rows_for_locale(include_str!(
-            "../crates/zeroclaw-runtime/locales/en/cli.ftl"
+            "../crates/zeroclaw-i18n/locales/en/cli.ftl"
         ));
 
         for width in [0usize, 1, 2, 3, 4, 5, 10, 19] {
@@ -16935,6 +19790,90 @@ mod tests {
     }
 
     #[test]
+    fn auth_usage_cli_parses_route_and_json_flag() {
+        let cli = Cli::try_parse_from([
+            "zeroclaw",
+            "auth",
+            "usage",
+            "--model-provider",
+            "openai.codex",
+            "--json",
+        ])
+        .expect("auth usage should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Auth {
+                auth_command: AuthCommands::Usage { model_provider, json: true }
+            } if model_provider == "openai.codex"
+        ));
+        let cli =
+            Cli::try_parse_from(["zeroclaw", "auth", "usage", "--model-provider", "openai.x"])
+                .expect("auth usage without --json should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Auth {
+                auth_command: AuthCommands::Usage { json: false, .. }
+            }
+        ));
+        // The route is mandatory, and there is no endpoint/profile/url override flag.
+        assert!(Cli::try_parse_from(["zeroclaw", "auth", "usage"]).is_err());
+        for flag in ["--url", "--endpoint", "--profile"] {
+            assert!(
+                Cli::try_parse_from([
+                    "zeroclaw",
+                    "auth",
+                    "usage",
+                    "--model-provider",
+                    "openai.x",
+                    flag,
+                    "v",
+                ])
+                .is_err(),
+                "{flag} must not exist"
+            );
+        }
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    #[test]
+    fn codex_usage_renders_plain_and_json_without_inventing_values() {
+        use zeroclaw_providers::openai_codex::usage::{CodexUsage, CodexUsageWindow};
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let usage = CodexUsage {
+            five_hour: Some(CodexUsageWindow {
+                used_percent: Some(0.0),
+                resets_at: Some(at),
+            }),
+            weekly: Some(CodexUsageWindow {
+                used_percent: None,
+                resets_at: None,
+            }),
+        };
+        let text = render_codex_usage(&usage, false).unwrap();
+        assert!(text.contains("UTC"), "{text}");
+        assert!(text.contains("0%"), "real zero is shown as 0%: {text}");
+        assert!(text.contains("2027-01-15 08:00 UTC"), "{text}");
+        assert!(text.to_lowercase().contains("unknown"), "{text}");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&render_codex_usage(&usage, true).unwrap()).unwrap();
+        assert_eq!(json["five_hour"]["used_percent"], 0.0);
+        assert_eq!(json["weekly"]["used_percent"], serde_json::Value::Null);
+        assert_eq!(json["weekly"]["resets_at"], serde_json::Value::Null);
+        assert_eq!(json.as_object().unwrap().len(), 2);
+
+        let weekly_only = CodexUsage {
+            five_hour: None,
+            weekly: usage.weekly.clone(),
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&render_codex_usage(&weekly_only, true).unwrap()).unwrap();
+        assert_eq!(json["five_hour"], serde_json::Value::Null);
+        assert_eq!(format_usage_percent(12.0), "12");
+        assert_eq!(format_usage_percent(12.34), "12.3");
+    }
+
+    #[test]
     fn sop_logs_cli_parses_run_limit_and_json_output() {
         let cli = Cli::try_parse_from([
             "zeroclaw",
@@ -16955,6 +19894,29 @@ mod tests {
                     json: true,
                 }
             } if run_id == "run-123-0001"
+        ));
+    }
+
+    #[test]
+    fn update_cli_parses_standard_with_version_and_force() {
+        let cli = Cli::try_parse_from([
+            "zeroclaw",
+            "update",
+            "--standard",
+            "--version",
+            "0.9.0",
+            "--force",
+        ])
+        .expect("update --standard should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Update {
+                check: false,
+                force: true,
+                version: Some(version),
+                json: false,
+                standard: true,
+            } if version == "0.9.0"
         ));
     }
 
@@ -17150,6 +20112,39 @@ mod tests {
 
     #[test]
     #[cfg(feature = "agent-runtime")]
+    fn relay_dashboard_no_gateway_error_resolves_to_its_catalogue_text() {
+        assert_eq!(
+            qta("cli-relay-dashboard-no-gateway", &[]),
+            "[relay.dashboard] is enabled, but this build has no gateway to serve the dashboard. \
+             Use a build with the `gateway` feature, or disable [relay.dashboard]."
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "agent-runtime", feature = "gateway"))]
+    fn relay_dashboard_bad_origin_error_resolves_to_its_catalogue_text() {
+        let key = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .expect("generate an Ed25519 key");
+        let dashboard = zeroclaw_config::schema::RelayDashboardConfig {
+            enabled: true,
+            domain: "not a domain".into(),
+            port: 443,
+        };
+        let Err(error) = relay_dashboard_bridge(
+            &dashboard,
+            key.as_ref(),
+            zeroclaw_runtime::relay_dashboard::DashboardIngress::new(),
+        ) else {
+            panic!("a domain that is not a DNS name must not form a dashboard origin");
+        };
+        assert_eq!(
+            error.to_string(),
+            "[relay.dashboard] domain and port must form the dashboard's HTTPS origin"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
     fn cli_quickstart_uses_advertised_local_provider_runtime_default() {
         let providers = vec![zeroclaw_runtime::quickstart::QuickstartTypeOption {
             kind: "lmstudio".into(),
@@ -17311,6 +20306,22 @@ mod tests {
             has_model_flag,
             "onboard help should include --model for quick setup overrides"
         );
+    }
+
+    #[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
+    #[test]
+    fn cli_only_health_requires_the_daemon_component_to_report_ok() {
+        for state in ["starting", "error", "unknown"] {
+            assert!(!daemon_reports_healthy(&serde_json::json!({
+                "components": { "daemon": { "status": state } }
+            })));
+        }
+        assert!(!daemon_reports_healthy(&serde_json::json!({
+            "components": { "channel:example": { "status": "ok" } }
+        })));
+        assert!(daemon_reports_healthy(&serde_json::json!({
+            "components": { "daemon": { "status": "ok" }, "channel:example": { "status": "error" } }
+        })));
     }
 
     #[test]
@@ -17709,7 +20720,7 @@ mod tests {
 
     /// Operator revocation through the `revoke-client-cert` handler writes the
     /// fingerprint into `<data_dir>/tls/revoked` - the exact file the WSS
-    /// verifier reads - so a revoked cert is refused at the next handshake (A5).
+    /// verifier reads - so a revoked cert is refused at the next handshake.
     /// Guards the production trigger for revocation (the path the ledger revoke
     /// API exposes but nothing operator-facing reached before this command).
     #[test]
@@ -18281,7 +21292,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "agent-runtime")]
-    fn cli_parses_estop_default_engage() {
+    fn cli_parses_estop_without_subcommand() {
         let cli = Cli::try_parse_from(["zeroclaw", "estop"]).expect("estop command should parse");
 
         match cli.command {
@@ -18293,8 +21304,8 @@ mod tests {
             } => {
                 assert!(estop_command.is_none());
                 assert!(level.is_none());
-                assert!(domains.is_empty());
-                assert!(tools.is_empty());
+                assert!(domains.is_empty(), "{domains:?}");
+                assert!(tools.is_empty(), "{tools:?}");
             }
             other => panic!("expected estop command, got {other:?}"),
         }
@@ -18312,6 +21323,50 @@ mod tests {
                 ..
             } => assert_eq!(domains, vec!["*.chase.com".to_string()]),
             other => panic!("expected estop resume command, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    fn run_estop_from_argv(argv: &[&str]) -> Result<()> {
+        let mut full = vec!["zeroclaw", "estop"];
+        full.extend_from_slice(argv);
+        let cli = Cli::try_parse_from(full).expect("estop command should parse");
+        match cli.command {
+            Commands::Estop { .. } => handle_estop_command(),
+            other => panic!("expected estop command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn estop_refuses_every_form_instead_of_reporting_a_stop() {
+        let expected = ta("cli-estop-not-enforced", &[], "");
+        assert!(
+            expected.contains("zeroclaw estop"),
+            "the catalog must define cli-estop-not-enforced, got {expected:?}"
+        );
+
+        let invocations: &[&[&str]] = &[
+            &[],
+            &["--level", "kill-all"],
+            &["--level", "network-kill"],
+            &["--level", "domain-block", "--domain", "*.example.com"],
+            &["--level", "tool-freeze", "--tool", "shell"],
+            &["status"],
+            &["resume"],
+            &["resume", "--network"],
+            &["resume", "--domain", "*.example.com"],
+            &["resume", "--tool", "shell"],
+            &["resume", "--otp", "123456"],
+            &["resume", "--network", "--otp", "123456"],
+            &["--level", "domain-block"],
+            &["--level", "kill-all", "--domain", "*.example.com"],
+            &["resume", "--network", "--tool", "shell"],
+        ];
+        for argv in invocations {
+            let err = run_estop_from_argv(argv)
+                .expect_err("estop must not report success while nothing enforces it");
+            assert_eq!(err.to_string(), expected, "argv: {argv:?}");
         }
     }
 
@@ -18826,6 +21881,166 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_set_keeps_clearing_a_secret_off_the_daemon() {
+        let mut config = Config::default();
+        assert!(
+            !config.ensure_map_key_for_path("oidc.corp.client_secret"),
+            "an OIDC entry is not a reserved alias"
+        );
+        for masked in ["", zeroclaw_config::traits::MASKED_SECRET, "****"] {
+            assert!(
+                !daemon_replays_write(&config, "oidc.corp.client_secret", masked),
+                "the daemon refuses to overwrite a secret with {masked:?}"
+            );
+        }
+        assert!(daemon_replays_write(
+            &config,
+            "oidc.corp.client_secret",
+            "rotated"
+        ));
+        assert!(
+            daemon_replays_write(&config, "users.me.permission_profiles", ""),
+            "an empty value resets a plain field on both sides"
+        );
+        assert!(
+            daemon_replays_write(&config, "oidc.corp.issuer", "****"),
+            "only a secret refuses a masked-looking value"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_patch_reports_a_daemon_verdict_with_the_matching_api_error() {
+        use zeroclaw_api::jsonrpc::error_codes::{INTERNAL_ERROR, INVALID_PARAMS};
+
+        let rejected = |code: i32| -> anyhow::Error {
+            config_publication::CommitFailure::Rejected {
+                message: "users.bob.permission_profiles is required".into(),
+                code: i64::from(code),
+                suggest_patch: false,
+            }
+            .into()
+        };
+        let invalid = daemon_commit_api_error(&rejected(INVALID_PARAMS));
+        assert_eq!(invalid.code, ConfigApiCode::ValidationFailed);
+        assert!(
+            invalid
+                .message
+                .contains("users.bob.permission_profiles is required"),
+            "{}",
+            invalid.message
+        );
+        assert_eq!(invalid.path, None);
+        assert_eq!(
+            daemon_commit_api_error(&rejected(INTERNAL_ERROR)).code,
+            ConfigApiCode::InternalError,
+            "a rejection for another reason than the edit's validity is internal"
+        );
+
+        let unknown: anyhow::Error = config_publication::CommitFailure::Unknown {
+            path: "users.bob.uid".into(),
+        }
+        .into();
+        let unknown = daemon_commit_api_error(&unknown);
+        assert_eq!(unknown.code, ConfigApiCode::InternalError);
+        assert_eq!(
+            unknown.path.as_deref(),
+            Some("users.bob.uid"),
+            "an unknown outcome names the property to check"
+        );
+
+        let forbidden: anyhow::Error = config_publication::CommitFailure::Forbidden {
+            message: "Principal is not granted config:update".into(),
+        }
+        .into();
+        let forbidden = daemon_commit_api_error(&forbidden);
+        assert_eq!(
+            forbidden.code,
+            ConfigApiCode::ValidationFailed,
+            "a refusal of the bound principal is a verdict on the edit, not a server fault"
+        );
+        assert!(
+            forbidden
+                .message
+                .contains("Principal is not granted config:update"),
+            "{}",
+            forbidden.message
+        );
+
+        let uncheckable: anyhow::Error = config_publication::CommitFailure::UncheckableTest {
+            path: "users.bob.permission_profiles".into(),
+        }
+        .into();
+        let uncheckable = daemon_commit_api_error(&uncheckable);
+        assert_eq!(uncheckable.code, ConfigApiCode::OpNotSupported);
+        assert_eq!(
+            uncheckable.path.as_deref(),
+            Some("users.bob.permission_profiles"),
+            "the error names the `test` op's property"
+        );
+
+        let uncompilable: anyhow::Error =
+            config_publication::CommitFailure::PolicyWouldNotCompile {
+                error: "users.bob.permission_profiles is required".into(),
+                suggest_patch: false,
+            }
+            .into();
+        assert_eq!(
+            daemon_commit_api_error(&uncompilable).code,
+            ConfigApiCode::ValidationFailed
+        );
+        assert_eq!(
+            daemon_commit_api_error(&anyhow::Error::msg("encoding failed")).code,
+            ConfigApiCode::InternalError
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_patch_delegates_only_batches_the_daemon_can_replay() {
+        let cap = zeroclaw_runtime::rpc::dispatch::RpcDispatcher::CONFIG_SET_MANY_MAX_ENTRIES;
+        assert!(patch_batch_is_delegatable(1, true));
+        assert!(patch_batch_is_delegatable(cap, true));
+        assert!(
+            !patch_batch_is_delegatable(0, true),
+            "the daemon refuses an empty batch"
+        );
+        assert!(
+            !patch_batch_is_delegatable(cap + 1, true),
+            "the daemon refuses a batch over its cap"
+        );
+        assert!(
+            !patch_batch_is_delegatable(1, false),
+            "a write the daemon cannot replay keeps the whole patch local"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_patch_counts_only_the_keyed_list_rows_it_creates() {
+        let mut config = Config::default();
+        let rows = keyed_list_rows(&config);
+
+        assert!(!config.ensure_map_or_list_key_for_path("users.alice.uid"));
+        assert_eq!(
+            keyed_list_rows(&config),
+            rows,
+            "a roster entry is a map key, which the daemon creates too"
+        );
+
+        let key = "zpi1_WyJ3ZWF0aGVyLXRvb2wiLCJ0b29sIiwid2VhdGhlci10b29sIl0";
+        assert!(
+            !config.ensure_map_or_list_key_for_path(&format!("plugins.entries.{key}.egress_hosts"))
+        );
+        assert_eq!(
+            keyed_list_rows(&config),
+            rows + 1,
+            "a plugin row is a keyed list row, which only the CLI creates"
+        );
+    }
+
     /// Fixture for the cron-dispatch regressions: a one-step SOP on a
     /// once-a-minute cron trigger, a mock OpenAI-compatible provider so the
     /// step's agent turn actually completes, and the engine/audit/cache trio
@@ -19154,7 +22369,11 @@ mod tests {
             assert_eq!(supervisor.drivers.lock().unwrap().len(), 1);
             let teardown = supervisor.shutdown().await;
             assert!(teardown.still_running.is_empty());
-            assert!(teardown.unsettled_runs.is_empty());
+            assert!(
+                teardown.unsettled_runs.is_empty(),
+                "{:?}",
+                teardown.unsettled_runs
+            );
             assert_eq!(store.claim_counts(name).unwrap().0, 1);
 
             let reopened =
@@ -20501,7 +23720,11 @@ mod tests {
 
         // Clean posture: no gate, no nag.
         let clean = Config::default();
-        assert!(clean.degraded_security.is_empty());
+        assert!(
+            clean.degraded_security.is_empty(),
+            "{:?}",
+            clean.degraded_security
+        );
         let handle = gate_security_posture(&clean, false).expect("clean posture must pass");
         assert!(handle.is_none(), "clean posture must not spawn a nag");
 
@@ -20617,6 +23840,214 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "agent-runtime")]
+    fn models_set_fixture(
+        tmp: &tempfile::TempDir,
+        context_window: Option<usize>,
+    ) -> crate::config::schema::Config {
+        use crate::config::schema::{Config, ModelProviderConfig, TogetherModelProviderConfig};
+
+        let config_path = tmp.path().join("config.toml");
+        let window_line = context_window
+            .map(|window| format!("context_window = {window}\n"))
+            .unwrap_or_default();
+        std::fs::write(
+            &config_path,
+            format!(
+                "schema_version = {}\n\n[providers.models.together.default]\nmodel = \"old-model\"\n{window_line}",
+                crate::config::migration::CURRENT_SCHEMA_VERSION,
+            ),
+        )
+        .unwrap();
+        let mut config = Config {
+            config_path,
+            data_dir: tmp.path().join("workspace"),
+            schema_version: crate::config::migration::CURRENT_SCHEMA_VERSION,
+            ..Config::default()
+        };
+        config.providers.models.together.insert(
+            "default".to_string(),
+            TogetherModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("old-model".to_string()),
+                    uri: Some("https://gateway.example.invalid/v1".to_string()),
+                    api_key: Some("test-key".to_string()),
+                    context_window,
+                    ..Default::default()
+                },
+            },
+        );
+        config
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    fn together_entry<'a>(
+        config: &'a crate::config::schema::Config,
+        alias: &str,
+    ) -> &'a crate::config::schema::ModelProviderConfig {
+        &config
+            .providers
+            .models
+            .together
+            .get(alias)
+            .expect("fixture entry")
+            .base
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_refreshes_the_context_window_from_the_providers_model_list() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(1_000_000));
+
+        handle_models_set_with(
+            &mut config,
+            "new-model",
+            |provider_type, lookup| async move {
+                assert_eq!(provider_type, "together", "lookup uses the entry's family");
+                assert_eq!(
+                    lookup.model.as_deref(),
+                    Some("new-model"),
+                    "lookup is for the new model"
+                );
+                assert_eq!(
+                    lookup.uri.as_deref(),
+                    Some("https://gateway.example.invalid/v1"),
+                    "lookup asks the endpoint the entry is configured for"
+                );
+                assert_eq!(lookup.api_key.as_deref(), Some("test-key"));
+                Some(200_000)
+            },
+        )
+        .await
+        .expect("models set succeeds");
+
+        let entry = together_entry(&config, "default");
+        assert_eq!(entry.model.as_deref(), Some("new-model"));
+        assert_eq!(
+            entry.context_window,
+            Some(200_000),
+            "the new model must not keep the previous model's window"
+        );
+        let contents = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(
+            contents.contains("context_window = 200000"),
+            "the refreshed window is persisted; got:\n{contents}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_removes_a_previous_window_above_the_fallback_when_none_is_reported() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(1_000_000));
+
+        handle_models_set_with(&mut config, "unlisted-model", |_, _| async { None })
+            .await
+            .expect("models set succeeds without a reported window");
+
+        let entry = together_entry(&config, "default");
+        assert_eq!(entry.model.as_deref(), Some("unlisted-model"));
+        assert_eq!(
+            entry.context_window, None,
+            "a larger window from another model must not be applied to the new one"
+        );
+        let contents = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(
+            !contents.contains("context_window"),
+            "the stale window is removed on disk; got:\n{contents}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_keeps_a_previous_window_at_or_below_the_fallback_when_none_is_reported() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(2_048));
+
+        handle_models_set_with(&mut config, "sibling-model", |_, _| async { None })
+            .await
+            .expect("models set succeeds without a reported window");
+
+        assert_eq!(
+            together_entry(&config, "default").context_window,
+            Some(2_048),
+            "removing a small window would raise the effective window to the fallback"
+        );
+        let contents = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(
+            contents.contains("context_window = 2048"),
+            "got:\n{contents}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_to_the_same_model_keeps_a_tuned_window_without_a_lookup() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(16_384));
+
+        handle_models_set_with(&mut config, " old-model ", |_, _| async {
+            panic!("re-setting the current model must not look anything up")
+        })
+        .await
+        .expect("models set succeeds");
+
+        let entry = together_entry(&config, "default");
+        assert_eq!(entry.model.as_deref(), Some("old-model"));
+        assert_eq!(entry.context_window, Some(16_384));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_rejects_an_empty_model() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(16_384));
+
+        handle_models_set_with(&mut config, "   ", |_, _| async {
+            panic!("an empty model must be rejected before any lookup")
+        })
+        .await
+        .expect_err("an empty model name is rejected");
+
+        assert_eq!(
+            together_entry(&config, "default").model.as_deref(),
+            Some("old-model")
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_changes_only_the_entry_it_switches() {
+        use crate::config::schema::{ModelProviderConfig, TogetherModelProviderConfig};
+
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(1_000_000));
+        // `iter_entries` visits aliases in sorted order, so "default" is the
+        // entry `models set` switches.
+        config.providers.models.together.insert(
+            "other".to_string(),
+            TogetherModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("old-model".to_string()),
+                    context_window: Some(1_000_000),
+                    ..Default::default()
+                },
+            },
+        );
+
+        handle_models_set_with(&mut config, "new-model", |_, _| async { Some(200_000) })
+            .await
+            .expect("models set succeeds");
+
+        let switched = together_entry(&config, "default");
+        assert_eq!(switched.model.as_deref(), Some("new-model"));
+        assert_eq!(switched.context_window, Some(200_000));
+        let other = together_entry(&config, "other");
+        assert_eq!(other.model.as_deref(), Some("old-model"));
+        assert_eq!(other.context_window, Some(1_000_000));
+    }
+
     /// The in-tree tool component, for every test in this binary that needs a
     /// real one: the plugin load-check tests below and the Quickstart plugin
     /// step's tests. Both run with the Cranelift backend, the one that
@@ -20638,42 +24069,60 @@ mod tests {
                 .to_path_buf()
         }
 
+        fn build_wasm(target_name: &str, extra_args: &[&str]) -> PathBuf {
+            let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("crates/zeroclaw-plugins/tests/fixtures/tool-fixture");
+            // Its own target directory, so the nested Cargo invocation
+            // cannot contend with this test process's build lock.
+            let target_dir = cargo_target_dir().join(format!("tmp/{target_name}"));
+            let mut command = Command::new(env!("CARGO"));
+            command
+                .current_dir(&fixture_dir)
+                .args([
+                    "build",
+                    "--locked",
+                    "--quiet",
+                    "--package",
+                    "zeroclaw-tool-plugin-fixture",
+                    "--target",
+                    "wasm32-wasip2",
+                    "--target-dir",
+                ])
+                .arg(&target_dir)
+                .args(extra_args);
+            let status = command
+                .status()
+                .expect("run Cargo for the tool component fixture");
+            assert!(
+                status.success(),
+                "tool fixture must build; install the wasm32-wasip2 target"
+            );
+
+            let wasm = target_dir.join("wasm32-wasip2/debug/zeroclaw_tool_plugin_fixture.wasm");
+            assert!(wasm.is_file(), "tool fixture WASM was not produced");
+            wasm
+        }
+
         /// The component, built once per test process. There is no skip path:
         /// a fixture that cannot be built is a test failure, not a silently
         /// green run.
         pub(crate) fn wasm() -> PathBuf {
             static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
             FIXTURE
-                .get_or_init(|| {
-                    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("crates/zeroclaw-plugins/tests/fixtures/tool-fixture");
-                    // Its own target directory, so the nested Cargo invocation
-                    // cannot contend with this test process's build lock.
-                    let target_dir = cargo_target_dir().join("tmp/plugin-load-check-fixture");
-                    let status = Command::new(env!("CARGO"))
-                        .current_dir(&fixture_dir)
-                        .args([
-                            "build",
-                            "--locked",
-                            "--quiet",
-                            "--package",
-                            "zeroclaw-tool-plugin-fixture",
-                            "--target",
-                            "wasm32-wasip2",
-                            "--target-dir",
-                        ])
-                        .arg(&target_dir)
-                        .status()
-                        .expect("run Cargo for the tool component fixture");
-                    assert!(
-                        status.success(),
-                        "tool fixture must build; install the wasm32-wasip2 target"
-                    );
+                .get_or_init(|| build_wasm("plugin-load-check-fixture", &[]))
+                .clone()
+        }
 
-                    let wasm =
-                        target_dir.join("wasm32-wasip2/debug/zeroclaw_tool_plugin_fixture.wasm");
-                    assert!(wasm.is_file(), "tool fixture WASM was not produced");
-                    wasm
+        /// The same component with its guest-declared tool name set to the
+        /// reserved built-in `weather`.
+        pub(crate) fn weather_named_wasm() -> PathBuf {
+            static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
+            FIXTURE
+                .get_or_init(|| {
+                    build_wasm(
+                        "plugin-load-check-fixture-weather",
+                        &["--features", "namespace-weather"],
+                    )
                 })
                 .clone()
         }
@@ -20744,6 +24193,34 @@ type = "string"
             host
         }
 
+        /// Install the fixture under a caller-chosen package and component,
+        /// bypassing the CLI install gate the way a pre-existing installation
+        /// or one made with `--no-verify` can.
+        fn install_fixture_as(workspace: &Path, package: &str, wasm: PathBuf) -> PluginHost {
+            let source = workspace.join(format!("source/{package}"));
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::copy(wasm, source.join("tool-fixture.wasm")).unwrap();
+            std::fs::write(
+                source.join("manifest.toml"),
+                FIXTURE_MANIFEST
+                    .replace("name = \"tool-fixture\"", &format!("name = \"{package}\"")),
+            )
+            .unwrap();
+
+            let mut host = PluginHost::new(workspace).expect("throwaway plugin host");
+            let installed = host
+                .install(source.to_str().expect("utf-8 temp path"))
+                .expect("install the in-tree tool fixture");
+            assert_eq!(installed, package);
+            host
+        }
+
+        fn minimal_tools_config() -> crate::config::schema::Config {
+            let mut config = crate::config::schema::Config::default();
+            config.tools.optional.clear();
+            config
+        }
+
         #[tokio::test]
         async fn plugin_info_reports_that_the_installed_fixture_loads() {
             let workspace = tempfile::tempdir().unwrap();
@@ -20758,9 +24235,14 @@ type = "string"
             )
             .unwrap();
 
-            let status = installed_plugin_load_status(&host, &info, verifier_limits())
-                .await
-                .unwrap();
+            let status = installed_plugin_load_status(
+                &host,
+                &info,
+                verifier_limits(),
+                &crate::config::schema::Config::default(),
+            )
+            .await
+            .unwrap();
             assert!(
                 matches!(status, PluginLoadStatus::Loads),
                 "the in-tree tool fixture must load against this host; got {status:?}"
@@ -20792,6 +24274,115 @@ type = "string"
             );
         }
 
+        #[cfg(feature = "tools-external")]
+        #[tokio::test]
+        async fn package_named_for_a_reserved_builtin_reports_that_it_will_not_register() {
+            let workspace = tempfile::tempdir().unwrap();
+            let host = install_fixture_as(
+                workspace.path(),
+                "weather",
+                super::tool_component_fixture::wasm(),
+            );
+            let info = host.get_plugin("weather").unwrap();
+            let config = minimal_tools_config();
+
+            let status = installed_plugin_load_status(&host, &info, verifier_limits(), &config)
+                .await
+                .unwrap();
+            let PluginLoadStatus::NameRefused {
+                kind: PluginNameRefusalKind::Package,
+                name,
+            } = &status
+            else {
+                panic!("a package named `weather` must not report as loading: {status:?}");
+            };
+            assert_eq!(name, "weather");
+            assert!(status.is_load_failure(), "plugin info exits non-zero");
+
+            let rows = installed_instance_rows(&config, &host, &info.name).unwrap();
+            let info_lines = plugin_info_lines(&info, &rows, &[], &[], &status);
+            let verdict = info_lines.last().unwrap();
+            assert!(
+                verdict.contains("refuses registration") && verdict.contains("weather"),
+                "plugin info must say why the plugin never registers: {info_lines:#?}"
+            );
+            let listed = plugin_list_lines(&[(info.clone(), Some(status))]);
+            assert!(
+                listed[1].contains("will not register") && listed[1].contains("weather"),
+                "list --verify must say why the plugin never registers: {listed:#?}"
+            );
+        }
+
+        #[cfg(feature = "tools-external")]
+        #[tokio::test]
+        async fn guest_tool_named_for_a_reserved_builtin_reports_that_it_will_not_register() {
+            let workspace = tempfile::tempdir().unwrap();
+            let host = install_fixture_as(
+                workspace.path(),
+                "weather-plugin",
+                super::tool_component_fixture::weather_named_wasm(),
+            );
+            let info = host.get_plugin("weather-plugin").unwrap();
+            let config = minimal_tools_config();
+
+            let status = installed_plugin_load_status(&host, &info, verifier_limits(), &config)
+                .await
+                .unwrap();
+            let PluginLoadStatus::NameRefused {
+                kind: PluginNameRefusalKind::Tool,
+                name,
+            } = &status
+            else {
+                panic!("a guest tool named `weather` must not report as loading: {status:?}");
+            };
+            assert_eq!(name, "weather");
+        }
+
+        #[cfg(feature = "tools-external")]
+        #[tokio::test]
+        async fn install_refuses_a_package_named_for_a_reserved_builtin() {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut config = super::config_in_dir(workspace.path());
+            config.tools.optional.clear();
+            let source = workspace.path().join("source/weather");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::copy(
+                super::tool_component_fixture::wasm(),
+                source.join("tool-fixture.wasm"),
+            )
+            .unwrap();
+            std::fs::write(
+                source.join("manifest.toml"),
+                FIXTURE_MANIFEST.replace("name = \"tool-fixture\"", "name = \"weather\""),
+            )
+            .unwrap();
+            let mut host = PluginHost::new(workspace.path()).expect("throwaway plugin host");
+            let admitted = host
+                .admit_source(source.to_str().expect("utf-8 temp path"))
+                .expect("admit the fixture");
+
+            let error = Box::pin(install_admitted_source(
+                &mut host,
+                &mut config,
+                admitted,
+                None,
+                verifier_limits(),
+                false,
+                |_| {},
+            ))
+            .await
+            .expect_err("the reserved package name must refuse the install");
+            assert!(
+                error.to_string().contains("will not register")
+                    && error.to_string().contains("weather"),
+                "{error:#}"
+            );
+            assert!(
+                host.get_plugin("weather").is_none(),
+                "a refused install must not publish the package"
+            );
+        }
+
         #[tokio::test]
         async fn load_verdict_uses_the_runtime_resolved_plugin_limits() {
             let workspace = tempfile::tempdir().unwrap();
@@ -20806,6 +24397,7 @@ type = "string"
                 &host,
                 &info,
                 zeroclaw_runtime::plugin_runtime::plugin_limits(&constrained),
+                &constrained,
             )
             .await
             .expect("the load verdict is reported, not raised");
@@ -20814,9 +24406,14 @@ type = "string"
                 "a limit below the component's required instances must not report loads: {constrained_status:?}"
             );
 
-            let default_status = installed_plugin_load_status(&host, &info, verifier_limits())
-                .await
-                .expect("the load verdict is reported, not raised");
+            let default_status = installed_plugin_load_status(
+                &host,
+                &info,
+                verifier_limits(),
+                &crate::config::schema::Config::default(),
+            )
+            .await
+            .expect("the load verdict is reported, not raised");
             assert!(
                 matches!(default_status, PluginLoadStatus::Loads),
                 "the same component must load under the default runtime limits: {default_status:?}"
@@ -20854,9 +24451,14 @@ type = "string"
                 "discovery still calls the package loaded, which is why the check is needed"
             );
 
-            let status = installed_plugin_load_status(&host, &info, verifier_limits())
-                .await
-                .unwrap();
+            let status = installed_plugin_load_status(
+                &host,
+                &info,
+                verifier_limits(),
+                &crate::config::schema::Config::default(),
+            )
+            .await
+            .unwrap();
             let PluginLoadStatus::Fails(cause) = &status else {
                 panic!("a non-component artifact must not report as loading; got {status:?}");
             };
@@ -20975,9 +24577,14 @@ type = "string"
                 .expect("the skill bundle is discovered");
             assert!(info.wasm_path.is_none(), "the fixture ships no component");
 
-            let status = installed_plugin_load_status(&host, &info, verifier_limits())
-                .await
-                .unwrap();
+            let status = installed_plugin_load_status(
+                &host,
+                &info,
+                verifier_limits(),
+                &crate::config::schema::Config::default(),
+            )
+            .await
+            .unwrap();
             assert!(
                 matches!(status, PluginLoadStatus::NoComponent),
                 "a component-less package is not applicable, not broken; got {status:?}"
@@ -20985,11 +24592,190 @@ type = "string"
             assert!(!status.is_load_failure(), "and must not fail the exit code");
         }
 
+        /// The fixture as a release that stopped reading config ships it: no
+        /// permission and no `config_schema`.
+        const FIXTURE_MANIFEST_WITHOUT_CONFIG: &str = r#"name = "tool-fixture"
+version = "0.0.0"
+wasm_path = "tool-fixture.wasm"
+capabilities = ["tool"]
+permissions = []
+"#;
+
+        /// The runtime's reason for refusing values handed to a package without
+        /// a `config_schema`. Like a load failure's cause, it is not translated.
+        const NO_SCHEMA_REFUSAL: &str = "has configured values but declares no config_schema";
+
+        /// Install the fixture under `manifest` through `plugin install`'s own
+        /// path: the load check, the publish and the row seeding.
+        async fn install_fixture_with(
+            host: &mut PluginHost,
+            config: &mut crate::config::schema::Config,
+            source: &Path,
+            manifest: &str,
+        ) {
+            std::fs::create_dir_all(source).unwrap();
+            std::fs::copy(
+                super::tool_component_fixture::wasm(),
+                source.join("tool-fixture.wasm"),
+            )
+            .unwrap();
+            std::fs::write(source.join("manifest.toml"), manifest).unwrap();
+            let admitted = host
+                .admit_source(source.to_str().expect("utf-8 temp path"))
+                .expect("admit the fixture");
+            Box::pin(install_admitted_source(
+                host,
+                config,
+                admitted,
+                None,
+                verifier_limits(),
+                false,
+                |_| {},
+            ))
+            .await
+            .expect("install the fixture");
+        }
+
+        /// In the order an operator meets it: a value set for the package that
+        /// reads config stays on its row after `plugin remove`, and a
+        /// reinstall without a `config_schema` meets it. The runtime refuses
+        /// that tool instance, so `plugin info` and `plugin list --verify` say
+        /// it does not load. With the value removed it loads.
+        #[tokio::test]
+        async fn values_left_for_a_reinstall_without_a_config_schema_do_not_load() {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut config = super::config_in_dir(workspace.path());
+            let mut host = PluginHost::new(workspace.path()).expect("throwaway plugin host");
+
+            install_fixture_with(
+                &mut host,
+                &mut config,
+                &workspace.path().join("source/with-config"),
+                FIXTURE_MANIFEST,
+            )
+            .await;
+            let key = installed_instance_rows(&config, &host, "tool-fixture")
+                .unwrap()
+                .into_iter()
+                .find(|row| !row.is_channel())
+                .expect("install seeds the tool row")
+                .key;
+            // `config set plugins.entries.<key>.config.label masked`
+            config
+                .plugins
+                .entries
+                .iter_mut()
+                .find(|entry| entry.name == key)
+                .expect("the seeded row")
+                .config
+                .insert("label".to_string(), "masked".to_string());
+            let info = host.get_plugin("tool-fixture").unwrap();
+            let status = installed_plugin_load_status(&host, &info, verifier_limits(), &config)
+                .await
+                .unwrap();
+            assert!(
+                matches!(status, PluginLoadStatus::Loads),
+                "the package whose schema declares the value loads with it: {status:?}"
+            );
+
+            host.remove_with_report("tool-fixture")
+                .expect("remove the package");
+            install_fixture_with(
+                &mut host,
+                &mut config,
+                &workspace.path().join("source/without-config"),
+                FIXTURE_MANIFEST_WITHOUT_CONFIG,
+            )
+            .await;
+
+            let info = host.get_plugin("tool-fixture").unwrap();
+            let status = installed_plugin_load_status(&host, &info, verifier_limits(), &config)
+                .await
+                .unwrap();
+            let PluginLoadStatus::ConfigRefused {
+                instance_key,
+                reason,
+            } = &status
+            else {
+                panic!("the runtime skips this tool, so it must not report as loading: {status:?}");
+            };
+            assert_eq!(instance_key, &key, "the verdict names the row it read");
+            assert!(reason.contains(NO_SCHEMA_REFUSAL), "{reason}");
+            assert!(status.is_load_failure(), "plugin info exits non-zero");
+
+            let rows = installed_instance_rows(&config, &host, &info.name).unwrap();
+            let info_lines = plugin_info_lines(&info, &rows, &[], &[], &status);
+            let verdict = info_lines.last().unwrap();
+            assert!(
+                verdict.contains(&key) && verdict.contains(NO_SCHEMA_REFUSAL),
+                "the info verdict carries the row and the reason: {info_lines:#?}"
+            );
+            let listed = plugin_list_lines(&[(info.clone(), Some(status))]);
+            let loads = plugin_list_lines(&[(info.clone(), Some(PluginLoadStatus::Loads))]);
+            assert!(
+                listed[1].contains("tool-fixture") && listed[1].contains(NO_SCHEMA_REFUSAL),
+                "the verified row names the refusal: {listed:#?}"
+            );
+            assert_ne!(listed[1], loads[1], "and is not the [loads] row");
+
+            // The remedy the verdict names: remove the values from the row.
+            config
+                .plugins
+                .entries
+                .iter_mut()
+                .find(|entry| entry.name == key)
+                .unwrap()
+                .config
+                .clear();
+            let status = installed_plugin_load_status(&host, &info, verifier_limits(), &config)
+                .await
+                .unwrap();
+            assert!(
+                matches!(status, PluginLoadStatus::Loads),
+                "with the values removed the reinstalled package loads: {status:?}"
+            );
+        }
+
+        /// The issue's other shape, `config_read` without a `config_schema`, is
+        /// refused when the package is admitted, so neither `plugin install`
+        /// nor the runtime ever meets it.
+        #[test]
+        fn a_package_requesting_config_read_without_a_schema_is_refused_at_install() {
+            let workspace = tempfile::tempdir().unwrap();
+            let source = workspace.path().join("source/readless");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(
+                source.join("manifest.toml"),
+                FIXTURE_MANIFEST_WITHOUT_CONFIG
+                    .replace("permissions = []", "permissions = [\"config_read\"]"),
+            )
+            .unwrap();
+            std::fs::write(source.join("tool-fixture.wasm"), b"\0asm").unwrap();
+            let host = PluginHost::new(workspace.path()).expect("throwaway plugin host");
+
+            let Err(error) = host.admit_source(source.to_str().expect("utf-8 temp path")) else {
+                panic!("a config_read package without a schema must not be admitted");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("requests config_read but declares no config_schema"),
+                "{error}"
+            );
+        }
+
         #[test]
         fn only_a_real_load_failure_makes_plugin_info_exit_non_zero() {
             // The exit code is the scriptable part of the contract. A package
             // with no component must not be reported as broken.
             assert!(PluginLoadStatus::Fails("boom".to_string()).is_load_failure());
+            assert!(
+                PluginLoadStatus::ConfigRefused {
+                    instance_key: "zpi1_key".to_string(),
+                    reason: "refused".to_string(),
+                }
+                .is_load_failure()
+            );
             assert!(!PluginLoadStatus::Loads.is_load_failure());
             assert!(!PluginLoadStatus::NoComponent.is_load_failure());
         }
@@ -21161,6 +24947,167 @@ type = "string"
                 ..crate::config::schema::PluginChannelConfig::default()
             },
         );
+    }
+
+    /// `config set` takes a plugin setting as typed only for a property the
+    /// installed package declares without `x-secret`, on a row one of its
+    /// instances owns: the tool row, or a bound channel alias's row. Anything
+    /// else stays secret input.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn only_a_declared_non_secret_plugin_setting_is_plain_input() {
+        let tmp = tempfile::tempdir().expect("plugins dir");
+        let package = tmp.path().join("chat-bridge");
+        std::fs::create_dir_all(&package).expect("package dir");
+        std::fs::write(
+            package.join("manifest.toml"),
+            r#"name = "chat-bridge"
+version = "1.0.0"
+wasm_path = "plugin.wasm"
+capabilities = ["tool", "channel"]
+permissions = ["config_read"]
+
+[config_schema]
+type = "object"
+additionalProperties = false
+
+[config_schema.properties.guild_ids]
+type = "array"
+
+[config_schema.properties.bot_token]
+type = "string"
+x-secret = true
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(package.join("plugin.wasm"), b"\0asm").expect("write component");
+        // A second package that declares `bot_token` plainly: only the
+        // package that owns a row decides for it.
+        let relay = tmp.path().join("relay-bridge");
+        std::fs::create_dir_all(&relay).expect("package dir");
+        std::fs::write(
+            relay.join("manifest.toml"),
+            r#"name = "relay-bridge"
+version = "1.0.0"
+wasm_path = "plugin.wasm"
+capabilities = ["tool"]
+permissions = ["config_read"]
+
+[config_schema]
+type = "object"
+additionalProperties = false
+
+[config_schema.properties.bot_token]
+type = "string"
+"#,
+        )
+        .expect("write manifest");
+        std::fs::write(relay.join("plugin.wasm"), b"\0asm").expect("write component");
+        let mut config = crate::config::schema::Config::default();
+        config.plugins.plugins_dir = tmp.path().display().to_string();
+        bind_channel_alias(&mut config, "acceptance", "chat-bridge", true);
+        let host = plugin_host_with_configured_security(&config).expect("plugin host");
+        let manifest = host
+            .manifest("chat-bridge")
+            .expect("the package is installed");
+        let tool_key = expected_instance_key(manifest);
+        let channel_key = expected_channel_instance_key(manifest, "acceptance");
+        let setting = |key: &str, name: &str| format!("plugins.entries.{key}.config.{name}");
+
+        for key in [&tool_key, &channel_key] {
+            assert!(plugin_setting_is_plain(&config, &setting(key, "guild_ids")));
+            assert!(
+                !plugin_setting_is_plain(&config, &setting(key, "bot_token")),
+                "an x-secret property stays secret input"
+            );
+            assert!(!plugin_setting_is_plain(
+                &config,
+                &setting(key, "undeclared")
+            ));
+        }
+        let unbound = expected_channel_instance_key(manifest, "unbound");
+        assert!(
+            !plugin_setting_is_plain(&config, &setting(&unbound, "guild_ids")),
+            "no instance owns the row of an alias nothing binds"
+        );
+        assert!(!plugin_setting_is_plain(
+            &config,
+            &format!("plugins.entries.{tool_key}.egress_hosts")
+        ));
+
+        let relay_key = expected_instance_key(host.manifest("relay-bridge").expect("installed"));
+        assert!(plugin_setting_is_plain(
+            &config,
+            &setting(&relay_key, "bot_token")
+        ));
+
+        let missing = tmp.path().join("missing");
+        config.plugins.plugins_dir = missing.display().to_string();
+        assert!(
+            !plugin_setting_is_plain(&config, &setting(&tool_key, "guild_ids")),
+            "without the installed package the schema is unknown"
+        );
+        assert!(
+            !missing.exists(),
+            "config set never creates the plugins directory"
+        );
+    }
+
+    /// A package whose schema puts a secret marker below a top-level
+    /// property, behind a `$ref`, in a `oneOf` branch, or writes it as
+    /// something other than `true`, never has a setting taken as plain, even
+    /// placed in the plugins directory by hand.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn a_hand_placed_schema_that_hides_a_secret_marker_keeps_masked_input() {
+        let tmp = tempfile::tempdir().expect("plugins dir");
+        let shapes = [
+            (
+                "nested-secret",
+                "auth",
+                "[config_schema.properties.auth]\ntype = \"object\"\nadditionalProperties = false\n\n\
+                 [config_schema.properties.auth.properties.token]\ntype = \"string\"\nx-secret = true\n",
+            ),
+            (
+                "ref-secret",
+                "creds",
+                "[config_schema.properties.creds]\n\"$ref\" = \"#/$defs/creds\"\n\n\
+                 [config_schema.\"$defs\".creds]\ntype = \"string\"\nx-secret = true\n",
+            ),
+            (
+                "oneof-secret",
+                "login",
+                "[config_schema.properties.login]\n\
+                 oneOf = [{ type = \"string\", x-secret = true }, { type = \"integer\" }]\n",
+            ),
+            (
+                "string-secret",
+                "token",
+                "[config_schema.properties.token]\ntype = \"string\"\nx-secret = \"true\"\n",
+            ),
+        ];
+        let mut config = crate::config::schema::Config::default();
+        config.plugins.plugins_dir = tmp.path().display().to_string();
+        for (package, property, schema) in shapes {
+            let manifest = format!(
+                "name = \"{package}\"\nversion = \"1.0.0\"\nwasm_path = \"plugin.wasm\"\n\
+                 capabilities = [\"tool\"]\npermissions = [\"config_read\"]\n\n\
+                 [config_schema]\ntype = \"object\"\nadditionalProperties = false\n\n{schema}"
+            );
+            let dir = tmp.path().join(package);
+            std::fs::create_dir_all(&dir).expect("package dir");
+            std::fs::write(dir.join("manifest.toml"), &manifest).expect("write manifest");
+            std::fs::write(dir.join("plugin.wasm"), b"\0asm").expect("write component");
+            let key = expected_instance_key(&manifest_from_toml(&manifest));
+
+            assert!(
+                !plugin_setting_is_plain(
+                    &config,
+                    &format!("plugins.entries.{key}.config.{property}")
+                ),
+                "{package}: {property} stays secret input"
+            );
+        }
     }
 
     /// The entries `plugin install` seeds for `manifest` under `config`,
@@ -21486,6 +25433,7 @@ type = "string"
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -21605,6 +25553,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let lines = egress_grant_gap_lines(&config, &manifest).expect("gap lines must build");
@@ -22001,6 +25950,7 @@ type = "string"
             egress_hosts: vec![" api.example.com ".to_string(), String::new()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -22028,11 +25978,8 @@ type = "string"
             runtime_accepts_row(&config, &instance_key),
             "the repaired row must be one the runtime's own constructor accepts"
         );
-        assert!(
-            egress_grant_gap_lines(&config, &manifest)
-                .expect("gap lines must build")
-                .is_empty()
-        );
+        let gap_lines = egress_grant_gap_lines(&config, &manifest).expect("gap lines must build");
+        assert!(gap_lines.is_empty(), "{gap_lines:?}");
     }
 
     /// REGRESSION (deployment-wide refusal blamed on a row): the row is valid
@@ -22063,6 +26010,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string(), "10.0.0.5".to_string()],
             egress_allow_private: vec!["10.0.0.5".to_string()],
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let install = existing_egress_grant_lines(&config, "weather-tool", &instance_key, &[]);
@@ -22096,10 +26044,11 @@ type = "string"
         // A row that grants nothing has nothing to inherit or keep.
         config.plugins.entries[0].egress_hosts.clear();
         config.plugins.entries[0].egress_allow_private.clear();
-        assert!(
-            existing_egress_grant_lines(&config, "weather-tool", &instance_key, &[]).is_empty()
-        );
-        assert!(removed_plugin_kept_grant_lines(&config, "weather-tool", &rows).is_empty());
+        let existing_lines =
+            existing_egress_grant_lines(&config, "weather-tool", &instance_key, &[]);
+        assert!(existing_lines.is_empty(), "{existing_lines:?}");
+        let kept_lines = removed_plugin_kept_grant_lines(&config, "weather-tool", &rows);
+        assert!(kept_lines.is_empty(), "{kept_lines:?}");
     }
 
     #[test]
@@ -22119,6 +26068,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         config.security.nat64_prefixes = vec!["2001:db8::/97".to_string()];
         assert!(
@@ -22188,6 +26138,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: vec!["other.example.com".to_string()],
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -22242,6 +26193,7 @@ type = "string"
             egress_hosts: vec!["*.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -22464,7 +26416,8 @@ type = "string"
         let mut config = crate::config::schema::Config::default();
         bind_channel_alias(&mut config, "elsewhere", "other-bridge", true);
 
-        assert!(bound_channel_aliases(&config, "chat-bridge").is_empty());
+        let bound_aliases = bound_channel_aliases(&config, "chat-bridge");
+        assert!(bound_aliases.is_empty(), "{bound_aliases:?}");
         let rows = instance_rows(&config, &manifest).expect("rows must derive");
         assert!(rows.is_empty(), "no binding, no instance, no row: {rows:?}");
     }
@@ -22492,14 +26445,14 @@ type = "string"
         );
     }
 
-    /// The transport rule differs by row, on purpose. A channel row uses its
-    /// declaration through any governed transport, so a socket-only or
-    /// WebSocket-only channel is seeded and diagnosed. The default tool
-    /// binding keeps its `http_client`-only rule unchanged. Without any
-    /// governed transport no row can use the declaration.
+    /// Every row uses its declaration through any governed transport, the
+    /// default tool binding's row as much as a channel row, so a socket-only
+    /// or WebSocket-only package is seeded and diagnosed whichever it
+    /// provides. Without any governed transport no row can use the
+    /// declaration.
     #[test]
     #[cfg(feature = "plugins-wasm")]
-    fn declared_hosts_count_any_governed_transport_for_channel_rows_but_only_http_for_tool_rows() {
+    fn declared_hosts_count_any_governed_transport_for_every_row() {
         use crate::plugins::channel_instance::{declared_hosts_for_row, instance_rows};
 
         let mut config = crate::config::schema::Config::default();
@@ -22522,35 +26475,155 @@ type = "string"
             (manifest, rows)
         };
 
-        for permission in ["socket_client", "websocket_client"] {
-            let (manifest, rows) = rows_for(&[permission]);
-            assert_eq!(
-                declared_hosts_for_row(&manifest, &rows[1]),
-                declared,
-                "a channel row uses its declaration through {permission}"
-            );
-            assert!(
-                declared_hosts_for_row(&manifest, &rows[0]).is_empty(),
-                "the tool row keeps its http_client-only rule, so {permission} alone uses no \
-                 declaration"
-            );
+        // Every permission, and exactly the three transports use the
+        // declaration. The match does not compile once a permission is added
+        // until it is sorted into one side.
+        use zeroclaw::plugins::PluginPermission as P;
+        for permission in [
+            P::HttpClient,
+            P::WebSocketClient,
+            P::SocketClient,
+            P::FileRead,
+            P::FileWrite,
+            P::ConfigRead,
+            P::MemoryRead,
+            P::MemoryWrite,
+            P::StateRead,
+            P::StateWrite,
+            P::AgentDispatch,
+            P::CallerIdentity,
+        ] {
+            let uses_declaration = match permission {
+                P::HttpClient | P::WebSocketClient | P::SocketClient => true,
+                P::FileRead
+                | P::FileWrite
+                | P::ConfigRead
+                | P::MemoryRead
+                | P::MemoryWrite
+                | P::StateRead
+                | P::StateWrite
+                | P::AgentDispatch
+                | P::CallerIdentity => false,
+            };
+            let name = serde_json::to_value(permission).expect("a permission serializes");
+            let (manifest, rows) = rows_for(&[name.as_str().expect("a permission is a string")]);
+            let expected = if uses_declaration {
+                declared.clone()
+            } else {
+                Vec::new()
+            };
+            for row in &rows {
+                assert_eq!(
+                    declared_hosts_for_row(&manifest, row),
+                    expected,
+                    "{permission:?}: {row:?}"
+                );
+            }
         }
+    }
 
-        let (manifest, rows) = rows_for(&["http_client"]);
-        for row in &rows {
-            assert_eq!(
-                declared_hosts_for_row(&manifest, row),
-                declared,
-                "http_client serves both rows: {row:?}"
+    /// A tool package's declaration counts through any governed transport.
+    /// For an installed package with no row yet, `plugin list` reports the
+    /// command that creates the row with the declared host. `plugin install`
+    /// creates the row seeded with that host, which closes the gap. A row an
+    /// earlier install left empty, as one for a WebSocket- or socket-only tool
+    /// was, is reported with the command that grants the host. A tool that
+    /// speaks only over a WebSocket or a socket is handled as an HTTP tool is.
+    /// Without a transport nothing is reported, and install creates the row
+    /// with an empty grant.
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn a_tool_declaration_is_seeded_and_reported_through_any_governed_transport() {
+        use crate::plugins::egress_ceremony::{egress_create_command, egress_set_command};
+        use zeroclaw::plugins::host::PluginHost;
+
+        const HOST: &str = "relay.example.net";
+        for (permissions, uses_declaration) in [
+            ("\"http_client\"", true),
+            ("\"websocket_client\"", true),
+            ("\"socket_client\"", true),
+            ("", false),
+        ] {
+            let manifest_toml = format!(
+                "name = \"relay-tool\"\n\
+                 version = \"1.0.0\"\n\
+                 wasm_path = \"plugin.wasm\"\n\
+                 capabilities = [\"tool\"]\n\
+                 permissions = [{permissions}]\n\
+                 [egress]\n\
+                 hosts = [\"{HOST}\"]\n"
             );
-        }
+            let source = tempfile::tempdir().expect("source dir");
+            std::fs::write(source.path().join("manifest.toml"), &manifest_toml)
+                .expect("write manifest");
+            std::fs::write(source.path().join("plugin.wasm"), b"\0asm").expect("write wasm");
+            let manifest = manifest_from_toml(&manifest_toml);
+            let key = expected_instance_key(&manifest);
+            let tmp = tempfile::tempdir().expect("config dir");
+            let mut config = config_in_dir(tmp.path());
 
-        let (manifest, rows) = rows_for(&["memory_read"]);
-        for row in &rows {
+            let lines = egress_grant_gap_lines(&config, &manifest).expect("gap lines must build");
+            if uses_declaration {
+                let command =
+                    egress_create_command(egress_command_config_dir(&config), &key, &[HOST.into()]);
+                assert!(
+                    lines.len() == 1 && lines[0].contains(&command),
+                    "[{permissions}]: `plugin list` names the command that creates the row with \
+                     the declared host: {lines:?}"
+                );
+            } else {
+                assert!(lines.is_empty(), "[{permissions}]: {lines:?}");
+            }
+
+            let plugins = tempfile::tempdir().expect("plugins dir");
+            let mut host = PluginHost::from_plugins_dir(plugins.path()).expect("host");
+            let admitted = host
+                .admit_source(source.path().to_str().unwrap())
+                .expect("admit");
+            Box::pin(publish_and_seed_plugin(
+                &mut host,
+                &mut config,
+                admitted,
+                None,
+                crate::plugins::channel_instance::EgressDecision::SeedDeclared,
+                |_| {},
+            ))
+            .await
+            .expect("install");
+            let granted = config
+                .plugins
+                .entries
+                .iter()
+                .find(|entry| entry.name == key)
+                .map(|entry| entry.egress_hosts.clone());
+            let expected = if uses_declaration {
+                vec![HOST.to_string()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(granted, Some(expected), "[{permissions}]: the seeded grant");
             assert!(
-                declared_hosts_for_row(&manifest, row).is_empty(),
-                "without a governed transport no row can use the declaration: {row:?}"
+                egress_grant_gap_lines(&config, &manifest)
+                    .expect("gap lines must build")
+                    .is_empty(),
+                "[{permissions}]: nothing is left to report after install"
             );
+
+            for entry in &mut config.plugins.entries {
+                entry.egress_hosts.clear();
+            }
+            let lines = egress_grant_gap_lines(&config, &manifest).expect("gap lines must build");
+            if uses_declaration {
+                let command =
+                    egress_set_command(egress_command_config_dir(&config), &key, &[HOST.into()]);
+                assert!(
+                    lines.len() == 1 && lines[0].contains(&command),
+                    "[{permissions}]: an existing empty row gets the command that grants the \
+                     declared host: {lines:?}"
+                );
+            } else {
+                assert!(lines.is_empty(), "[{permissions}]: {lines:?}");
+            }
         }
     }
 
@@ -22776,6 +26849,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
         // The tool row and the `operations` row keep a grant; `support` has no
         // row at all.
@@ -23023,8 +27097,7 @@ type = "string"
     /// the `[channels.plugin.<alias>]` binding and the instance's row in one
     /// save, grants the row exactly the canonical declaration, and prints the
     /// grant with the command that edits it. A socket-only channel is seeded
-    /// the same way: a channel row counts every governed transport, where the
-    /// default tool binding counts only `http_client`.
+    /// the same way: a row counts every governed transport.
     #[tokio::test]
     #[cfg(all(feature = "plugins-wasm", feature = "agent-runtime"))]
     async fn bind_creates_the_binding_and_seeds_the_declaration_on_declared() {
@@ -23356,6 +27429,7 @@ hosts = ["irc.example.net"]
                     client_certificate_secret: None,
                     client_private_key_secret: None,
                 }],
+                ..Default::default()
             });
         config.mark_dirty(&format!("plugins.entries.{operations_key}"));
         // `support`: a binding with no row.
@@ -23451,6 +27525,7 @@ hosts = ["irc.example.net"]
                 egress_hosts: Vec::new(),
                 egress_allow_private: Vec::new(),
                 tls_profiles: Vec::new(),
+                ..Default::default()
             });
         config.mark_dirty(&format!("plugins.entries.{key}"));
         Box::pin(config.save_dirty())
@@ -23471,7 +27546,8 @@ hosts = ["irc.example.net"]
             config.plugins.entry_egress(&key).0.is_empty(),
             "the existing grant stays empty"
         );
-        assert!(granted_on_disk(&config.config_path, &key).is_empty());
+        let granted = granted_on_disk(&config.config_path, &key);
+        assert!(granted.is_empty(), "{granted:?}");
         let name = "chat-bridge (plugin.operations)";
         for expected in [
             format!(
@@ -23705,6 +27781,7 @@ hosts = ["irc.example.net"]
             egress_hosts: hosts.iter().map(|host| (*host).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
         config.plugins.entries = vec![
             row(&tool_key, &["tool.example.net"]),
@@ -24589,7 +28666,7 @@ maxLength = 1
         )
         .expect("staging must succeed");
         assert_eq!(staged.granted, canonical);
-        assert!(staged.withheld.is_empty());
+        assert!(staged.withheld.is_empty(), "{:?}", staged.withheld);
         let ceremony = egress_grant_ceremony_lines(
             egress_command_config_dir(&config),
             "weather-tool",
@@ -24785,6 +28862,204 @@ maxLength = 1
                 .any(|e| e.name == instance_key),
             "the retry must seed the instance-key row"
         );
+    }
+
+    /// A package directory an older installer stranded half-written blocks the
+    /// next install of that name. The refusal names the recovery command,
+    /// announces nothing, and leaves the directory alone; running that command
+    /// and installing again succeeds.
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn an_install_blocked_by_a_stranded_directory_names_plugin_remove() {
+        use zeroclaw::plugins::host::PluginHost;
+
+        let manifest_toml = "name = \"stranded-probe\"\n\
+             version = \"1.0.0\"\n\
+             wasm_path = \"plugin.wasm\"\n\
+             capabilities = [\"tool\"]\n";
+        let source = tempfile::tempdir().expect("source dir");
+        std::fs::write(source.path().join("manifest.toml"), manifest_toml).expect("write manifest");
+        std::fs::write(source.path().join("plugin.wasm"), b"\0asm").expect("write wasm");
+        let source_arg = source.path().to_str().expect("utf-8 source path");
+
+        // The manifest landed, the payload never did: discovery skips it.
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let stranded = plugins.path().join("stranded-probe");
+        std::fs::create_dir(&stranded).expect("stranded dir");
+        std::fs::write(stranded.join("manifest.toml"), manifest_toml).expect("stranded manifest");
+        let mut host = PluginHost::from_plugins_dir(plugins.path()).expect("host");
+        assert!(host.get_plugin("stranded-probe").is_none());
+
+        let dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(dir.path());
+        let announced = std::cell::Cell::new(false);
+        let admitted = host.admit_source(source_arg).expect("admit the source");
+        let err = Box::pin(publish_and_seed_plugin(
+            &mut host,
+            &mut config,
+            admitted,
+            None,
+            crate::plugins::channel_instance::EgressDecision::SeedDeclared,
+            |_name| announced.set(true),
+        ))
+        .await
+        .expect_err("the stranded directory must refuse the install");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("`zeroclaw plugin remove stranded-probe`"),
+            "the refusal must name the recovery command: {rendered}"
+        );
+        assert!(!announced.get(), "a refused install must not announce");
+        assert!(
+            stranded.join("manifest.toml").is_file() && !stranded.join("plugin.wasm").exists(),
+            "the refused install must leave the stranded directory as it was"
+        );
+
+        host.remove("stranded-probe")
+            .expect("the named command must clear the stranded directory");
+        let admitted = host.admit_source(source_arg).expect("admit the source");
+        Box::pin(publish_and_seed_plugin(
+            &mut host,
+            &mut config,
+            admitted,
+            None,
+            crate::plugins::channel_instance::EgressDecision::SeedDeclared,
+            |_name| announced.set(true),
+        ))
+        .await
+        .expect("the install must succeed once the directory is cleared");
+        assert!(announced.get());
+        assert_eq!(
+            std::fs::read(stranded.join("plugin.wasm")).expect("installed component"),
+            b"\0asm"
+        );
+    }
+
+    /// `plugin remove` keeps a complete package this host rejects for its
+    /// signature policy, and the refusal the operator reads carries the host's
+    /// reason instead of a bare "not admitted".
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn a_refused_plugin_remove_says_why_and_keeps_the_package() {
+        use zeroclaw::plugins::host::PluginHost;
+        use zeroclaw::plugins::signature::SignatureMode;
+
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let package = plugins.path().join("unsigned-probe");
+        std::fs::create_dir(&package).expect("package dir");
+        std::fs::write(
+            package.join("manifest.toml"),
+            "name = \"unsigned-probe\"\n\
+             version = \"1.0.0\"\n\
+             wasm_path = \"plugin.wasm\"\n\
+             capabilities = [\"tool\"]\n",
+        )
+        .expect("write manifest");
+        std::fs::write(package.join("plugin.wasm"), b"\0asm").expect("write wasm");
+        let mut host = PluginHost::from_plugins_dir_with_security(
+            plugins.path(),
+            SignatureMode::Strict,
+            Vec::new(),
+        )
+        .expect("strict host");
+
+        let err = host
+            .remove("unsigned-probe")
+            .map_err(with_remove_refusal_reason)
+            .expect_err("strict policy keeps a complete unsigned package");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("'unsigned-probe'")
+                && rendered.contains("unsigned and signature verification is required"),
+            "the refusal must name the package and the host's reason: {rendered}"
+        );
+        assert!(package.join("plugin.wasm").is_file(), "the package is kept");
+    }
+
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn retained_recovery_diagnostic_names_actual_claim_without_left_untouched() {
+        let error = zeroclaw::plugins::error::PluginError::RecoveryRetained {
+            path: "/synthetic/plugins/.probe.recovering-v1-test/package".into(),
+            reason: "destination occupied".into(),
+        };
+        let rendered = with_remove_refusal_reason(error).to_string();
+        assert!(
+            rendered.contains(".probe.recovering-v1-test/package"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("destination occupied"), "{rendered}");
+        assert!(!rendered.contains("left untouched"), "{rendered}");
+    }
+
+    /// An install that could not publish keeps its staged copy and says to run
+    /// the install again, not `plugin remove`, which may sweep that copy.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn a_retained_install_points_at_installing_again() {
+        let error = zeroclaw::plugins::error::PluginError::RecoveryRetained {
+            path: "/synthetic/plugins/.probe.installing-v1-test/package".into(),
+            reason: "File exists (os error 17)".into(),
+        };
+        let rendered = with_unadmitted_package_remedy(error).to_string();
+        assert!(
+            rendered.contains(".probe.installing-v1-test/package")
+                && rendered.contains("File exists (os error 17)")
+                && rendered.contains("run the install again"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("plugin remove"), "{rendered}");
+    }
+
+    /// An install refused for want of a no-replace rename kept nothing, so it
+    /// names the platforms that lack one and never says to install again.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn an_unsupported_install_move_names_the_platforms_and_no_retry() {
+        let error = zeroclaw::plugins::error::PluginError::MoveUnsupported(
+            "atomic no-replace package move unavailable".into(),
+        );
+        let rendered = with_unadmitted_package_remedy(error).to_string();
+        assert!(
+            rendered.contains("atomic no-replace package move unavailable")
+                && rendered.contains("Nothing was installed")
+                && rendered.contains("FreeBSD")
+                && rendered.contains("NFS"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("run the install again"), "{rendered}");
+        assert!(
+            rendered.contains("NFS mounts without no-replace support"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn an_unsupported_install_cleanup_names_its_failed_phase_without_retry() {
+        for path in [
+            "/synthetic/plugins/.probe.installing-v1-test/package",
+            "/synthetic/plugins/.probe.installing-v1-test",
+        ] {
+            let error = zeroclaw::plugins::error::PluginError::MoveUnsupportedCleanup {
+                path: path.into(),
+                reason: "atomic move unavailable; cleanup I/O fault".into(),
+            };
+            let rendered = with_unadmitted_package_remedy(error).to_string();
+            assert!(rendered.contains(path), "{rendered}");
+            assert!(rendered.contains("cleanup I/O fault"), "{rendered}");
+            assert!(rendered.contains("Nothing was installed"), "{rendered}");
+            assert!(
+                rendered.contains("Repair safe no-replace move support"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("run the install again"), "{rendered}");
+            assert!(!rendered.contains("kept the staged copy"), "{rendered}");
+            assert!(!rendered.contains("no staged copy was kept"), "{rendered}");
+            if !path.ends_with("/package") {
+                assert!(!rendered.contains(&format!("{path}/package")), "{rendered}");
+            }
+        }
     }
 
     /// REGRESSION (unsupported beta config): removing a pre-typed plugin leaves
@@ -25091,6 +29366,7 @@ hosts = ["api.example.com", "api2.example.com"]
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
 
         let dir_a = tempfile::tempdir().expect("profile a");
@@ -25175,6 +29451,1301 @@ hosts = ["api.example.com", "api2.example.com"]
             b_after.contains("gitea.b.example.net"),
             "premise: profile B's operator-only grant is on disk: {b_after}"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn update_config_save_failure_keeps_rows_and_metadata_out_of_live_config() {
+        use zeroclaw_config::schema::ObservabilityBackend;
+
+        let dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(dir.path());
+        config.loaded_from = Some(config.config_path.clone());
+        // Canonical seeding keeps this control on normal persisted defaults.
+        // Empty-array input has separate config persistence regressions.
+        Box::pin(config.save())
+            .await
+            .expect("seed canonical config");
+        let canonical_disk =
+            std::fs::read_to_string(&config.config_path).expect("canonical config");
+        assert!(
+            !canonical_disk.contains("[observability]"),
+            "default observability is pruned from the canonical fixture"
+        );
+        // This table stays untouched; schema_version is replaced on every save.
+        let disk = format!(
+            "{canonical_disk}\n[observability]\n# operator comment\nbackend = {:?}\n",
+            config.observability.backend.as_wire()
+        );
+        std::fs::write(&config.config_path, &disk).expect("operator config");
+        let saved_backend = config.observability.backend;
+        let saved_backend_wire = saved_backend.as_wire().to_owned();
+        config.observability.backend = ObservabilityBackend::Log;
+        config
+            .env_overridden_paths
+            .insert("observability.backend".to_string());
+        config
+            .pre_override_snapshots
+            .insert("observability.backend".to_string(), saved_backend_wire);
+        let manifest = tool_manifest_with("weather", &[], &["config_read"], true);
+        let entries = install_entries(&config, &manifest);
+        let fault = "cost.rates.providers.models.openai.ghost-model.input_per_mtok";
+        config.mark_dirty(fault);
+        let before = config.clone();
+
+        for _ in 0..2 {
+            let error = Box::pin(prepare_plugin_update_config_entries(
+                &mut config,
+                "weather",
+                &entries,
+                &[],
+            ))
+            .await
+            .err()
+            .expect("every visit must attempt persistence and fail");
+            assert!(error.to_string().contains(fault), "{error:#}");
+            assert_eq!(
+                serde_json::to_value(&config).expect("live config"),
+                serde_json::to_value(&before).expect("prior config")
+            );
+            assert_eq!(config.dirty_paths, before.dirty_paths);
+            assert_eq!(config.loaded_from, before.loaded_from);
+            assert_eq!(config.config_path, before.config_path);
+            assert_eq!(config.env_overridden_paths, before.env_overridden_paths);
+            assert_eq!(config.pre_override_snapshots, before.pre_override_snapshots);
+            assert_eq!(
+                std::fs::read_to_string(&config.config_path).expect("disk config"),
+                disk
+            );
+        }
+
+        config.dirty_paths.remove(fault);
+        let rows = Box::pin(prepare_plugin_update_config_entries(
+            &mut config,
+            "weather",
+            &entries,
+            &[],
+        ))
+        .await
+        .expect("save after removing the fault")
+        .expect("rows");
+        assert_eq!(rows.created.len(), entries.len());
+        assert!(config.dirty_paths.is_empty());
+        let saved = std::fs::read_to_string(&config.config_path).expect("saved config");
+        assert!(saved.contains("# operator comment"));
+        let reloaded = zeroclaw_config::migration::migrate_to_current(&saved)
+            .expect("reload saved config through canonical migration");
+        assert_eq!(reloaded.observability.backend, saved_backend);
+        assert_eq!(config.observability.backend, ObservabilityBackend::Log);
+        assert_eq!(reloaded.plugins.entries.len(), entries.len());
+        for (_, key) in &entries {
+            let row = reloaded
+                .plugins
+                .entries
+                .iter()
+                .find(|row| &row.name == key)
+                .expect("row persisted");
+            assert!(row.egress_hosts.is_empty(), "seeding grants no egress");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn update_config_failure_preserves_an_earlier_target_and_existing_rows() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(dir.path());
+        config.loaded_from = Some(config.config_path.clone());
+        Box::pin(config.save())
+            .await
+            .expect("seed canonical config");
+        let first = tool_manifest_with("first", &[], &["config_read"], true);
+        let first_entries = install_entries(&config, &first);
+        Box::pin(prepare_plugin_update_config_entries(
+            &mut config,
+            "first",
+            &first_entries,
+            &[],
+        ))
+        .await
+        .expect("earlier target persists its row");
+        let disk_before = std::fs::read(&config.config_path).expect("prior target on disk");
+        let second = tool_manifest_with("second", &[], &["config_read"], true);
+        let second_entries = install_entries(&config, &second);
+        let fault = "cost.rates.providers.models.openai.ghost-model.input_per_mtok";
+        config.mark_dirty(fault);
+        let before = config.clone();
+
+        assert!(
+            Box::pin(prepare_plugin_update_config_entries(
+                &mut config,
+                "second",
+                &second_entries,
+                &[],
+            ))
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(&config).expect("live config"),
+            serde_json::to_value(&before).expect("prior config")
+        );
+        assert_eq!(config.dirty_paths, before.dirty_paths);
+        assert_eq!(config.loaded_from, before.loaded_from);
+        assert_eq!(
+            std::fs::read(&config.config_path).expect("disk"),
+            disk_before
+        );
+
+        // An existing row does not need a save and cannot consume another
+        // target's pending dirty paths, even while that save would fail.
+        let rows = Box::pin(prepare_plugin_update_config_entries(
+            &mut config,
+            "first",
+            &first_entries,
+            &[],
+        ))
+        .await
+        .expect("existing row needs no persistence")
+        .expect("rows");
+        assert!(rows.created.is_empty(), "{:?}", rows.created);
+        assert_eq!(rows.existing.len(), first_entries.len());
+        assert_eq!(config.dirty_paths, before.dirty_paths);
+        assert_eq!(
+            std::fs::read(&config.config_path).expect("disk"),
+            disk_before
+        );
+
+        config.dirty_paths.remove(fault);
+        Box::pin(prepare_plugin_update_config_entries(
+            &mut config,
+            "second",
+            &second_entries,
+            &[],
+        ))
+        .await
+        .expect("next target persists after repair");
+        let saved = std::fs::read_to_string(&config.config_path).expect("saved config");
+        let reloaded = zeroclaw_config::migration::migrate_to_current(&saved)
+            .expect("reload both targets through canonical migration");
+        for (_, key) in first_entries.iter().chain(&second_entries) {
+            assert!(reloaded.plugins.entries.iter().any(|row| &row.name == key));
+        }
+    }
+
+    #[cfg(feature = "plugins-wasm")]
+    fn parsed_update_allow(cli: Cli) -> Vec<String> {
+        let Commands::Plugin { plugin_command } = cli.command else {
+            panic!("expected plugin command");
+        };
+        let PluginCommands::Update {
+            mut allow,
+            allow_token,
+            ..
+        } = plugin_command
+        else {
+            panic!("expected update command");
+        };
+        allow.extend(allow_token);
+        allow
+    }
+
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn update_allow_token_parser_keeps_commas_and_legacy_csv_and_exact_matching() {
+        use crate::plugins::update::{AuthorityItem, accepts_all, malformed_allow_item};
+        let increase = [
+            AuthorityItem::Permission(zeroclaw::plugins::PluginPermission::StateRead),
+            AuthorityItem::Capability(zeroclaw::plugins::PluginCapability::Channel),
+            AuthorityItem::Provides("alpha,beta".to_string()),
+            AuthorityItem::Publisher(Some("key,other".to_string())),
+        ];
+        let cli = Cli::try_parse_from([
+            "zeroclaw",
+            "plugin",
+            "update",
+            "weather@2.0.0",
+            "--allow",
+            "permission:state_read,capability:channel",
+            "--allow-token",
+            "provides:alpha,beta",
+            "--allow-token=publisher:key,other",
+        ])
+        .expect("legacy CSV and repeated full tokens can be mixed");
+        let allowed = parsed_update_allow(cli);
+        assert_eq!(
+            allowed,
+            increase
+                .iter()
+                .map(AuthorityItem::token)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(malformed_allow_item(&allowed), None);
+        assert!(accepts_all(&increase, &allowed));
+
+        let legacy = parsed_update_allow(
+            Cli::try_parse_from([
+                "zeroclaw",
+                "plugin",
+                "update",
+                "weather@2.0.0",
+                "--allow",
+                "provides:alpha,beta",
+            ])
+            .expect("legacy CSV still splits on commas"),
+        );
+        assert_eq!(malformed_allow_item(&legacy), Some("beta"));
+        assert!(!accepts_all(&increase[2..3], &legacy));
+        for bad in ["grant:alpha,beta", "provides:", "alpha,beta"] {
+            let parsed = parsed_update_allow(
+                Cli::try_parse_from([
+                    "zeroclaw",
+                    "plugin",
+                    "update",
+                    "weather@2.0.0",
+                    "--allow-token",
+                    bad,
+                ])
+                .expect("semantic validation follows parsing"),
+            );
+            assert_eq!(malformed_allow_item(&parsed), Some(bad));
+        }
+        let fragments = [
+            "provides:alpha",
+            "provides:beta",
+            "publisher:key",
+            "publisher:other",
+        ]
+        .map(str::to_string);
+        assert_eq!(malformed_allow_item(&fragments), None);
+        for item in &increase[2..] {
+            assert!(!accepts_all(std::slice::from_ref(item), &fragments));
+        }
+        assert!(
+            Cli::try_parse_from([
+                "zeroclaw",
+                "plugin",
+                "update",
+                "--all",
+                "--allow-token",
+                "provides:alpha,beta",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "plugins-wasm", unix))]
+    fn rendered_update_tokens_roundtrip_through_posix_shell_and_real_clap() {
+        use crate::plugins::egress_ceremony::ShellDialect;
+        use crate::plugins::update::{
+            AuthorityItem, UpdateSource, accepts_all, malformed_allow_item, update_command_for,
+        };
+        let increase = [
+            AuthorityItem::Permission(zeroclaw::plugins::PluginPermission::StateRead),
+            AuthorityItem::Capability(zeroclaw::plugins::PluginCapability::Channel),
+            AuthorityItem::Provides("alpha,beta' $(printf unexpected)".to_string()),
+            AuthorityItem::Publisher(Some("key,other".to_string())),
+        ];
+        let command = update_command_for(
+            ShellDialect::Posix,
+            std::path::Path::new("/tmp/profile with spaces"),
+            "weather",
+            UpdateSource::Registry {
+                version: Some("2.0.0@rc.1"),
+                registry: Some("https://registry.example.test/index.json"),
+            },
+            &increase,
+        );
+        // The shell only tokenizes these synthetic literals into positional
+        // arguments; it never runs the rendered zeroclaw command.
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("set -- {command}; printf '%s\\0' \"$@\""))
+            .output()
+            .expect("POSIX shell");
+        assert!(out.status.success());
+        let argv = String::from_utf8(out.stdout).expect("literal UTF-8 argv");
+        let cli = Cli::try_parse_from(argv.split_terminator('\0'))
+            .expect("the emitted command must parse");
+        assert_eq!(cli.config_dir.as_deref(), Some("/tmp/profile with spaces"));
+        let Commands::Plugin {
+            plugin_command: PluginCommands::Update { plugins, .. },
+        } = &cli.command
+        else {
+            panic!("expected plugin update");
+        };
+        // The retry pins the version it was offered, `@` and all.
+        assert_eq!(
+            plugins
+                .iter()
+                .map(|target| zeroclaw::plugins::registry::parse_plugin_spec(target).unwrap())
+                .collect::<Vec<_>>(),
+            [zeroclaw::plugins::registry::PluginSpec {
+                name: "weather".to_string(),
+                version: Some("2.0.0@rc.1".to_string()),
+            }]
+        );
+        let allowed = parsed_update_allow(cli);
+        assert_eq!(
+            allowed,
+            increase
+                .iter()
+                .map(AuthorityItem::token)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(malformed_allow_item(&allowed), None);
+        assert!(accepts_all(&increase, &allowed));
+    }
+
+    /// A tool package source whose component is a stub that does not load;
+    /// `extra` is appended to the manifest.
+    #[cfg(feature = "plugins-wasm")]
+    fn write_tool_update_source(dir: &std::path::Path, name: &str, version: &str, extra: &str) {
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"{version}\"\nwasm_path = \"plugin.wasm\"\ncapabilities = [\"tool\"]\n{extra}"
+            ),
+        )
+        .expect("write manifest");
+        std::fs::write(dir.join("plugin.wasm"), b"\0asm stub").expect("write component");
+    }
+
+    /// A host over `plugins` with `name` 1.0.0 installed.
+    #[cfg(feature = "plugins-wasm")]
+    fn host_with_installed_tool(
+        plugins: &std::path::Path,
+        name: &str,
+    ) -> zeroclaw::plugins::host::PluginHost {
+        let source = tempfile::tempdir().expect("source dir");
+        write_tool_update_source(source.path(), name, "1.0.0", "");
+        let mut host =
+            zeroclaw::plugins::host::PluginHost::from_plugins_dir(plugins).expect("host");
+        host.install(source.path().to_str().expect("utf-8 temp path"))
+            .expect("install 1.0.0");
+        host
+    }
+
+    /// A one-entry registry index whose archive nothing may fetch: its URL
+    /// refuses connections, so an update that downloads it fails.
+    #[cfg(feature = "plugins-wasm")]
+    fn unfetchable_index(
+        name: &str,
+        version: &str,
+    ) -> zeroclaw::plugins::registry::PluginRegistryIndex {
+        zeroclaw::plugins::registry::PluginRegistryIndex {
+            plugins: vec![zeroclaw::plugins::registry::PluginRegistryEntry {
+                name: name.to_string(),
+                version: version.to_string(),
+                description: None,
+                author: None,
+                capabilities: Vec::new(),
+                url: "http://127.0.0.1:9/never-downloaded.zip".to_string(),
+                sha256: None,
+            }],
+            registry_url: None,
+        }
+    }
+
+    #[cfg(feature = "plugins-wasm")]
+    fn update_policy<'a>(
+        from: UpdateFrom<'a>,
+        allow: &'a [String],
+        all: bool,
+    ) -> PluginUpdatePolicy<'a> {
+        PluginUpdatePolicy {
+            from,
+            allow,
+            limits: zeroclaw_runtime::plugin_runtime::plugin_limits(
+                &crate::config::schema::Config::default(),
+            ),
+            all,
+        }
+    }
+
+    /// REGRESSION (plugin update authority): a replacement that requests a
+    /// permission the installed version lacks is refused before its component
+    /// is compiled (the stub here would fail the load check), nothing changes,
+    /// and the refusal carries the command that accepts exactly that increase.
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn update_refuses_added_authority_before_the_load_check_and_changes_nothing() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather-update-fixture");
+        let source = tempfile::tempdir().expect("source dir");
+        write_tool_update_source(
+            source.path(),
+            "weather-update-fixture",
+            "2.0.0",
+            "permissions = [\"http_client\"]\n[egress]\nhosts = [\"api.example.com\"]\n",
+        );
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+
+        let policy = update_policy(UpdateFrom::Local(source.path()), &[], false);
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather-update-fixture",
+            None,
+            &policy,
+        ))
+        .await;
+
+        let PluginUpdateOutcome::NeedsApproval {
+            version,
+            items,
+            command,
+        } = outcome
+        else {
+            panic!("expected NeedsApproval, got {outcome:?}");
+        };
+        assert_eq!(version, "2.0.0");
+        assert_eq!(items, ["permission:http_client"]);
+        for part in [
+            "plugin update",
+            "--from",
+            "--allow",
+            "permission:http_client",
+        ] {
+            assert!(command.contains(part), "{part:?} missing from {command}");
+        }
+        assert_eq!(
+            host.get_plugin("weather-update-fixture")
+                .expect("installed")
+                .version,
+            "1.0.0"
+        );
+        assert!(
+            config.plugins.entries.is_empty(),
+            "a refused update creates no config row"
+        );
+    }
+
+    /// Accepting the added authority does not skip the load check: an update
+    /// cannot install a component that does not load, and the installed
+    /// version stays in place.
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn update_with_the_authority_accepted_still_refuses_a_component_that_does_not_load() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather-update-fixture");
+        let source = tempfile::tempdir().expect("source dir");
+        write_tool_update_source(
+            source.path(),
+            "weather-update-fixture",
+            "2.0.0",
+            "permissions = [\"http_client\"]\n",
+        );
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+
+        let allow = ["permission:http_client".to_string()];
+        let policy = update_policy(UpdateFrom::Local(source.path()), &allow, false);
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather-update-fixture",
+            None,
+            &policy,
+        ))
+        .await;
+
+        let PluginUpdateOutcome::Failed { error, kept } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(kept.as_deref(), Some("1.0.0"));
+        assert!(error.contains("failed to load WASM component"), "{error}");
+        assert_eq!(
+            host.get_plugin("weather-update-fixture")
+                .expect("installed")
+                .version,
+            "1.0.0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(plugins.path().join("weather-update-fixture/manifest.toml"))
+                .expect("installed manifest")
+                .lines()
+                .nth(1),
+            Some("version = \"1.0.0\"")
+        );
+        assert!(config.plugins.entries.is_empty());
+    }
+
+    /// REGRESSION (reserved plugin names): a replacement whose package name is
+    /// already reserved by a built-in is refused before its component is
+    /// compiled, and the installed version stays in place.
+    #[tokio::test]
+    #[cfg(all(feature = "plugins-wasm", feature = "tools-external"))]
+    async fn update_refuses_a_package_named_for_a_reserved_builtin() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let source = tempfile::tempdir().expect("source dir");
+        write_tool_update_source(source.path(), "weather", "2.0.0", "");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        config.tools.optional.clear();
+
+        let policy = update_policy(UpdateFrom::Local(source.path()), &[], false);
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather",
+            None,
+            &policy,
+        ))
+        .await;
+
+        let PluginUpdateOutcome::Failed { error, kept } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(kept.as_deref(), Some("1.0.0"));
+        assert!(
+            error.contains("will not register") && error.contains("package name 'weather'"),
+            "{error}"
+        );
+        assert_eq!(
+            host.get_plugin("weather").expect("installed").version,
+            "1.0.0"
+        );
+    }
+
+    /// REGRESSION (reserved plugin names): a replacement may use a free
+    /// package name and still declare the reserved built-in as its guest tool
+    /// name. The update probes that metadata after the ABI check and keeps the
+    /// installed version.
+    #[tokio::test]
+    #[cfg(all(feature = "plugins-wasm-cranelift", feature = "tools-external"))]
+    async fn update_refuses_a_guest_tool_named_for_a_reserved_builtin() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather-plugin");
+        let source = tempfile::tempdir().expect("source dir");
+        std::fs::write(
+            source.path().join("manifest.toml"),
+            r#"name = "weather-plugin"
+version = "2.0.0"
+wasm_path = "plugin.wasm"
+capabilities = ["tool"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::copy(
+            crate::tests::tool_component_fixture::weather_named_wasm(),
+            source.path().join("plugin.wasm"),
+        )
+        .expect("copy weather-named fixture");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        config.tools.optional.clear();
+
+        let policy = update_policy(UpdateFrom::Local(source.path()), &[], false);
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather-plugin",
+            None,
+            &policy,
+        ))
+        .await;
+
+        let PluginUpdateOutcome::Failed { error, kept } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(kept.as_deref(), Some("1.0.0"));
+        assert!(
+            error.contains("will not register") && error.contains("tool name 'weather'"),
+            "{error}"
+        );
+        assert_eq!(
+            host.get_plugin("weather-plugin")
+                .expect("installed")
+                .version,
+            "1.0.0"
+        );
+    }
+
+    /// The version the registry selects being the installed one is up to date,
+    /// decided without a download: the entry's archive refuses connections.
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn update_to_the_installed_version_is_up_to_date_without_a_download() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        let index = unfetchable_index("weather", "1.0.0");
+        let policy = update_policy(
+            UpdateFrom::Registry {
+                index: &index,
+                registry: None,
+            },
+            &[],
+            false,
+        );
+
+        for pin in [None, Some("1.0.0")] {
+            let outcome = Box::pin(update_one_plugin(
+                &mut host,
+                &mut config,
+                "weather",
+                pin,
+                &policy,
+            ))
+            .await;
+            assert!(
+                matches!(&outcome, PluginUpdateOutcome::UpToDate { version } if version == "1.0.0"),
+                "pin {pin:?}: {outcome:?}"
+            );
+        }
+    }
+
+    /// A package the registry does not list is skipped when `--all` chose it,
+    /// and is a failure when the operator named it, pinned or not.
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn a_package_the_registry_does_not_list_is_skipped_with_all_and_failed_by_name() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        let index = unfetchable_index("weather", "1.0.0");
+        let from = UpdateFrom::Registry {
+            index: &index,
+            registry: None,
+        };
+
+        let all = update_policy(from, &[], true);
+        let named = update_policy(from, &[], false);
+        let other = unfetchable_index("calendar", "1.0.0");
+        let unlisted = update_policy(
+            UpdateFrom::Registry {
+                index: &other,
+                registry: None,
+            },
+            &[],
+            true,
+        );
+
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather",
+            None,
+            &unlisted,
+        ))
+        .await;
+        assert!(
+            matches!(outcome, PluginUpdateOutcome::NotListed),
+            "{outcome:?}"
+        );
+
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather",
+            Some("9.9.9"),
+            &named,
+        ))
+        .await;
+        let PluginUpdateOutcome::Failed { error, kept } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert!(error.contains("weather@9.9.9"), "{error}");
+        assert_eq!(kept.as_deref(), Some("1.0.0"));
+
+        // `--all` never pins, so the installed version is simply up to date.
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather",
+            None,
+            &all,
+        ))
+        .await;
+        assert!(
+            matches!(outcome, PluginUpdateOutcome::UpToDate { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn a_package_that_goes_away_before_its_update_is_a_failure() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host =
+            zeroclaw::plugins::host::PluginHost::from_plugins_dir(plugins.path()).expect("host");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        let index = unfetchable_index("weather", "2.0.0");
+        let policy = update_policy(
+            UpdateFrom::Registry {
+                index: &index,
+                registry: None,
+            },
+            &[],
+            false,
+        );
+
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather",
+            None,
+            &policy,
+        ))
+        .await;
+        // The command answers names that are not installed before it gets
+        // here; reaching it means the package went away in between, which is
+        // a failure with nothing kept.
+        assert!(
+            matches!(&outcome, PluginUpdateOutcome::Failed { kept: None, error } if error.contains("weather")),
+            "{outcome:?}"
+        );
+    }
+
+    /// The transaction an update that stopped between claiming the installed
+    /// `name` and publishing its replacement leaves in `plugins`: a hidden
+    /// `replacing` directory whose lease no process holds. Returns where its
+    /// claimed package goes.
+    #[cfg(feature = "plugins-wasm")]
+    fn abandoned_claim(plugins: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let claim = plugins.join(format!(".{name}.replacing-v1-{}", "0".repeat(32)));
+        std::fs::create_dir(&claim).expect("claim directory");
+        std::fs::write(claim.join("lease"), b"").expect("lease");
+        claim.join("package")
+    }
+
+    /// `--all` leaves a package where an interrupted update displaced it, even
+    /// one displaced after the command's discovery listed it: the batch's
+    /// recovery reports it as displaced and moves nothing, and naming the
+    /// package then puts it back.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn a_batch_leaves_a_package_displaced_after_discovery_where_it_is() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let claimed = abandoned_claim(plugins.path(), "weather");
+        std::fs::rename(plugins.path().join("weather"), &claimed)
+            .expect("claim the package the way a stopped update leaves it");
+        assert!(
+            host.get_plugin("weather").is_some(),
+            "premise: the batch's discovery still lists it"
+        );
+
+        assert!(matches!(
+            recover_before_update(&mut host, "weather", true),
+            Some(PluginUpdateOutcome::Displaced)
+        ));
+        assert!(claimed.join("manifest.toml").is_file());
+        assert!(!plugins.path().join("weather").exists());
+
+        assert!(recover_before_update(&mut host, "weather", false).is_none());
+        assert!(plugins.path().join("weather/manifest.toml").is_file());
+        assert!(host.get_plugin("weather").is_some());
+    }
+
+    /// After an update, the new version's declaration is reported against the
+    /// grant of each channel instance bound to the package whose row exists, as
+    /// it is for the tool row, and the lines name the instance. A bound alias
+    /// without a row is left to `plugin bind`.
+    #[test]
+    #[cfg(all(feature = "plugins-wasm", feature = "agent-runtime"))]
+    fn an_update_reports_the_grant_of_each_bound_channel_row() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mut config = config_in_dir(tmp.path());
+        let manifest = manifest_with(
+            "chat-bridge",
+            &["channel"],
+            &["api.example.com"],
+            &["http_client"],
+            false,
+        );
+        bind_channel_alias(&mut config, "operations", "chat-bridge", true);
+        bind_channel_alias(&mut config, "support", "chat-bridge", true);
+        let key = expected_channel_instance_key(&manifest, "operations");
+        config.plugins.entries = vec![crate::config::schema::PluginEntryConfig {
+            name: key.clone(),
+            config: std::collections::HashMap::new(),
+            egress_hosts: Vec::new(),
+            egress_allow_private: Vec::new(),
+            tls_profiles: Vec::new(),
+            ..Default::default()
+        }];
+
+        let channel_rows = updated_channel_rows(&config, "chat-bridge", &manifest);
+        assert_eq!(
+            channel_rows
+                .iter()
+                .map(|row| row.key.as_str())
+                .collect::<Vec<_>>(),
+            [key.as_str()]
+        );
+        let tool_rows = PluginConfigRows {
+            created: Vec::new(),
+            existing: Vec::new(),
+        };
+        let lines = updated_plugin_config_entry_lines(
+            &config,
+            "chat-bridge",
+            &tool_rows,
+            &[],
+            &channel_rows,
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("chat-bridge (plugin.operations)"), "{text}");
+        assert!(text.contains("+ api.example.com"), "{text}");
+        assert!(
+            text.contains(&key),
+            "the grant command names the row: {text}"
+        );
+        assert!(!text.contains("support"), "{text}");
+    }
+
+    /// A package an interrupted update left displaced is put back before the
+    /// update is decided, so the operator's retry recovers it and the update
+    /// then proceeds against the restored version.
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn update_puts_back_a_package_an_interrupted_update_displaced() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        drop(host_with_installed_tool(plugins.path(), "weather"));
+        let claimed = abandoned_claim(plugins.path(), "weather");
+        std::fs::rename(plugins.path().join("weather"), &claimed)
+            .expect("claim the package the way a stopped update leaves it");
+        let mut host =
+            zeroclaw::plugins::host::PluginHost::from_plugins_dir(plugins.path()).expect("host");
+        assert!(host.get_plugin("weather").is_none());
+
+        assert!(
+            recover_before_update(&mut host, "weather", false).is_none(),
+            "a restored package goes on to its update"
+        );
+        assert!(plugins.path().join("weather/manifest.toml").is_file());
+        assert!(!claimed.exists());
+
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        let index = unfetchable_index("weather", "1.0.0");
+        let policy = update_policy(
+            UpdateFrom::Registry {
+                index: &index,
+                registry: None,
+            },
+            &[],
+            false,
+        );
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather",
+            None,
+            &policy,
+        ))
+        .await;
+
+        assert!(
+            matches!(outcome, PluginUpdateOutcome::UpToDate { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// A displaced copy the configured policy no longer admits is still put
+    /// back, but reported as not updated, naming where it is, rather than as
+    /// "not installed", whose install pointer would be refused because the
+    /// name is occupied.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn a_restored_copy_the_policy_rejects_is_reported_where_it_is() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let displaced = abandoned_claim(plugins.path(), "weather");
+        std::fs::create_dir(&displaced).expect("claimed package");
+        write_tool_update_source(&displaced, "weather", "1.0.0", "");
+        let mut host = zeroclaw::plugins::host::PluginHost::from_plugins_dir_with_security(
+            plugins.path(),
+            zeroclaw::plugins::signature::SignatureMode::Strict,
+            Vec::new(),
+        )
+        .expect("host");
+
+        let outcome = recover_before_update(&mut host, "weather", false);
+
+        let Some(PluginUpdateOutcome::Failed { error, kept }) = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(kept, None);
+        let restored = plugins.path().join("weather");
+        assert!(
+            error.contains(&restored.display().to_string()),
+            "the report names where the copy is: {error}"
+        );
+        assert!(restored.join("manifest.toml").is_file());
+        assert!(host.get_plugin("weather").is_none());
+    }
+
+    /// The preserved-config report names the instance and what the new schema
+    /// rejects, never the configured value.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn config_rejections_name_the_instance_and_never_the_value() {
+        let manifest = manifest_from_toml(
+            r#"name = "weather"
+version = "2.0.0"
+wasm_path = "plugin.wasm"
+capabilities = ["tool"]
+permissions = ["config_read"]
+
+[config_schema]
+"$schema" = "https://json-schema.org/draft/2020-12/schema"
+type = "object"
+additionalProperties = false
+required = ["retries"]
+
+[config_schema.properties.retries]
+type = "integer"
+"#,
+        );
+        let key = expected_instance_key(&manifest);
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+
+        let rejected = plugin_config_rejections(&config, &manifest);
+        assert_eq!(
+            rejected.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            [key.as_str()],
+            "a newly required property with no row is reported"
+        );
+        assert!(
+            rejected[0].1.contains("'retries'"),
+            "the reason names the missing property: {:?}",
+            rejected[0]
+        );
+
+        config
+            .plugins
+            .entries
+            .push(crate::config::schema::PluginEntryConfig {
+                name: key.clone(),
+                config: std::collections::HashMap::from([(
+                    "retries".to_string(),
+                    "sekrit-not-a-number".to_string(),
+                )]),
+                ..Default::default()
+            });
+        let rejected = plugin_config_rejections(&config, &manifest);
+        assert_eq!(rejected.len(), 1);
+        assert!(rejected[0].1.contains("retries"), "{:?}", rejected[0]);
+        assert!(!rejected[0].1.contains("sekrit"), "{:?}", rejected[0]);
+
+        config.plugins.entries[0]
+            .config
+            .insert("retries".to_string(), "3".to_string());
+        let rejections = plugin_config_rejections(&config, &manifest);
+        assert!(rejections.is_empty(), "{rejections:?}");
+    }
+
+    /// An update to a lower version says so instead of reading as a normal
+    /// update, and one to a higher version is still reported as updated.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn an_update_to_an_older_version_says_so() {
+        let older = plugin_update_outcome_text(
+            "weather",
+            &PluginUpdateOutcome::Updated {
+                from: "2.0.0".to_string(),
+                to: "1.2.5".to_string(),
+            },
+        );
+        let newer = plugin_update_outcome_text(
+            "weather",
+            &PluginUpdateOutcome::Updated {
+                from: "1.2.5".to_string(),
+                to: "2.0.0".to_string(),
+            },
+        );
+        let down = [("name", "weather"), ("from", "2.0.0"), ("to", "1.2.5")];
+        let up = [("name", "weather"), ("from", "1.2.5"), ("to", "2.0.0")];
+        assert_eq!(
+            older,
+            [ta("cli-plugin-update-downgraded", &down, String::new())]
+        );
+        assert_eq!(newer, [ta("cli-plugin-update-updated", &up, String::new())]);
+        assert_ne!(
+            older[0],
+            ta("cli-plugin-update-updated", &down, String::new())
+        );
+    }
+
+    /// Manifest text reaches the terminal escaped: a control sequence in a
+    /// version, a `provides` id or the printed command cannot rewrite what the
+    /// operator reads at the approval prompt.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn update_lines_print_manifest_control_characters_as_escapes() {
+        let lines = plugin_update_outcome_lines(
+            "weather",
+            &PluginUpdateOutcome::NeedsApproval {
+                version: "2.0.0\u{1b}[2K".to_string(),
+                items: vec!["provides:tele\u{1b}[8mgram".to_string()],
+                command: "zeroclaw plugin update 'weather@2.0.0\u{1b}[2K'".to_string(),
+            },
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains('\u{1b}')),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("\\u{1b}[8m")),
+            "the sequence is shown, escaped: {lines:#?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn a_refused_update_prints_each_item_indented_and_then_the_command() {
+        let command = "zeroclaw plugin update 'weather@2.0.0' --allow 'permission:http_client,capability:channel'";
+        let lines = plugin_update_outcome_lines(
+            "weather",
+            &PluginUpdateOutcome::NeedsApproval {
+                version: "2.0.0".to_string(),
+                items: vec![
+                    "permission:http_client".to_string(),
+                    "capability:channel".to_string(),
+                ],
+                command: command.to_string(),
+            },
+        );
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert!(
+            lines[0].contains("weather") && lines[0].contains("2.0.0"),
+            "{lines:#?}"
+        );
+        assert!(lines[1].starts_with("  ") && lines[1].contains("permission:http_client"));
+        assert!(lines[2].starts_with("  ") && lines[2].contains("capability:channel"));
+        assert!(lines[3].contains(command), "{lines:#?}");
+    }
+
+    /// A refusal over a pre-1.0 config row prints each step of its guidance on
+    /// its own line, indented under the result. A line break inside one line
+    /// is manifest text, so it is escaped rather than starting a line.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn a_legacy_row_refusal_prints_each_step_on_its_own_line() {
+        let lines = plugin_update_outcome_lines(
+            "weather",
+            &PluginUpdateOutcome::LegacyRow {
+                guidance: vec![
+                    "  weather: declares api.example.com\nUpdated 'weather'".to_string(),
+                    "    1) migrate the row".to_string(),
+                    "    2) grant: zeroclaw config set".to_string(),
+                ],
+                kept: "1.0.0".to_string(),
+            },
+        );
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert!(
+            lines[0].contains("weather") && lines[0].contains("1.0.0"),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            lines[1],
+            "  weather: declares api.example.com\\u{a}Updated 'weather'"
+        );
+        assert_eq!(lines[2], "    1) migrate the row");
+        assert_eq!(lines[3], "    2) grant: zeroclaw config set");
+    }
+
+    /// The displaced-package note cannot know where the package came from, so
+    /// it offers two complete commands for the selected configuration: one
+    /// from the run's registry, one from a package directory. Each parses as
+    /// printed; `--from` never joins `--registry`, which `plugin update`
+    /// refuses.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn the_displaced_note_offers_two_commands_for_the_selected_configuration() {
+        use crate::plugins::egress_ceremony::ShellDialect;
+
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let config = config_in_dir(config_dir.path());
+        let registry = "https://registry.example/i.json";
+        let (command, local) =
+            plugin_displaced_commands(config_dir.path(), "weather", Some(registry));
+
+        assert!(
+            command.contains("--registry") && !command.contains("--from"),
+            "{command}"
+        );
+        assert!(
+            local.contains("--from") && !local.contains("--registry"),
+            "{local}"
+        );
+        let note = plugin_displaced_note(&config, "weather", Some(registry));
+        assert!(note.contains(&command) && note.contains(&local), "{note}");
+
+        // The exact form, and parsing it back, follow the host shell's quoting.
+        if matches!(ShellDialect::host(), ShellDialect::Posix) {
+            let dir = config_dir.path().display();
+            assert!(
+                command.ends_with(&format!(
+                    "--config-dir '{dir}' plugin update 'weather' --registry '{registry}'"
+                )),
+                "{command}"
+            );
+            assert!(
+                local.ends_with(&format!(
+                    "--config-dir '{dir}' plugin update 'weather' --from '<dir>'"
+                )),
+                "{local}"
+            );
+            for printed in [&command, &local] {
+                assert!(
+                    Cli::try_parse_from(posix_words(printed)).is_ok(),
+                    "the printed command must parse: {printed}"
+                );
+            }
+            assert!(
+                Cli::try_parse_from(posix_words(&format!("{command} --from '<dir>'"))).is_err(),
+                "premise: `plugin update` refuses --from with --registry"
+            );
+        }
+    }
+
+    /// Split a command the way a POSIX shell would, for the quoting this crate
+    /// prints: bare words and single-quoted strings, with `'\''` for a quote
+    /// inside one.
+    #[cfg(feature = "plugins-wasm")]
+    fn posix_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut in_word = false;
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => {
+                    in_word = true;
+                    for quoted in chars.by_ref() {
+                        if quoted == '\'' {
+                            break;
+                        }
+                        word.push(quoted);
+                    }
+                }
+                '\\' => {
+                    in_word = true;
+                    word.extend(chars.next());
+                }
+                ' ' => {
+                    if in_word {
+                        words.push(std::mem::take(&mut word));
+                        in_word = false;
+                    }
+                }
+                other => {
+                    in_word = true;
+                    word.push(other);
+                }
+            }
+        }
+        if in_word {
+            words.push(word);
+        }
+        words
+    }
+
+    /// An interrupted update points at the command that puts the previous
+    /// version back and tries again from the same source: a local package
+    /// directory stays the source, never the registry.
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn an_interrupted_update_points_back_at_its_own_source() {
+        use crate::plugins::egress_ceremony::ShellDialect;
+        use crate::plugins::update::{UpdateSource, update_command};
+
+        let command = update_command(
+            std::path::Path::new("/cfg"),
+            "weather",
+            UpdateSource::Local(std::path::Path::new("/work/weather-plugin")),
+            &[],
+        );
+        let lines = plugin_update_outcome_lines(
+            "weather",
+            &PluginUpdateOutcome::Interrupted {
+                error: "rename failed".to_string(),
+                preserved: std::path::PathBuf::from(
+                    "/plugins/.weather.replacing-v1-0123456789abcdef0123456789abcdef/package",
+                ),
+                command: command.clone(),
+            },
+        );
+
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(
+            lines[0].contains(
+                "/plugins/.weather.replacing-v1-0123456789abcdef0123456789abcdef/package"
+            ) && lines[0].contains(&command),
+            "{lines:#?}"
+        );
+        let quote = |raw: &str| ShellDialect::host().quote_literal(raw);
+        assert!(
+            command.contains(&format!("--config-dir {}", quote("/cfg")))
+                && command.contains(&format!("--from {}", quote("/work/weather-plugin"))),
+            "{command}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "plugins-wasm")]
+    fn installing_an_installed_package_points_at_plugin_update() {
+        use crate::plugins::update::UpdateSource;
+        use zeroclaw::plugins::error::PluginError;
+
+        let config_dir = std::path::Path::new("/cfg");
+        let already = || PluginError::AlreadyLoaded("weather".to_string());
+
+        // A local install points at an update from the same directory, never
+        // at the registry, which could replace a local build with a
+        // same-named registry package.
+        let local = format!(
+            "{:#}",
+            with_update_pointer(
+                already(),
+                config_dir,
+                UpdateSource::Local(std::path::Path::new("/work/weather-plugin")),
+            )
+        );
+        assert!(
+            local.contains("plugin update") && local.contains("--from"),
+            "{local}"
+        );
+        assert!(local.contains("/work/weather-plugin"), "{local}");
+        assert!(local.contains("already loaded"), "{local}");
+
+        // A pinned registry install keeps its pin.
+        let pinned = format!(
+            "{:#}",
+            with_update_pointer(
+                already(),
+                config_dir,
+                UpdateSource::Registry {
+                    version: Some("1.2.0"),
+                    registry: None,
+                },
+            )
+        );
+        assert!(pinned.contains("weather@1.2.0"), "{pinned}");
+        assert!(!pinned.contains("--from"), "{pinned}");
+
+        let other = format!(
+            "{:#}",
+            with_update_pointer(
+                PluginError::NotFound("weather".to_string()),
+                config_dir,
+                UpdateSource::Registry {
+                    version: None,
+                    registry: None,
+                },
+            )
+        );
+        assert!(!other.contains("plugin update"), "{other}");
     }
 
     /// `plugin install --channel-alias` binds the channel instance inside the
@@ -26046,6 +31617,7 @@ hosts = ["api.example.com", "api2.example.com"]
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let rows = instance_rows(&config, manifest).expect("the package's rows still derive");

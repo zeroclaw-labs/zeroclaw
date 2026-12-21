@@ -442,9 +442,18 @@ fn create_doctor_model_provider(
     );
 
     match provider_name.split_once('.') {
-        Some((family, alias)) => zeroclaw_providers::create_model_provider_for_alias(
-            config, family, alias, api_key, &options,
-        ),
+        Some((family, alias)) => {
+            // Pass the alias's `uri` as the runtime does, so the key-prefix
+            // guard treats an operator-set endpoint as custom.
+            let api_url = config
+                .providers
+                .models
+                .find(family, alias)
+                .and_then(|entry| entry.uri.as_deref());
+            zeroclaw_providers::create_model_provider_for_alias_with_url(
+                config, family, alias, api_key, api_url, &options,
+            )
+        }
         None => {
             zeroclaw_providers::create_model_provider_with_options(provider_name, api_key, &options)
         }
@@ -536,19 +545,40 @@ pub fn persist_model_cache(
     // let two concurrent refreshes collide on the same inode, or let a
     // pre-existing symlink at that predictable path get followed and
     // truncated; `tempfile` picks a fresh random name each call and removes
-    // the file automatically if we return before `persist`.
+    // the file automatically if we return before the rename.
     let mut tmp = tempfile::Builder::new()
         .prefix(MODEL_CACHE_FILE)
         .suffix(".tmp")
-        .tempfile_in(&cache_dir)
+        .make_in(&cache_dir, create_staging_file)
         .context("Failed to create model cache temp file")?;
     tmp.write_all(json.as_bytes())
         .context("Failed to write model cache temp file")?;
-    tmp.persist(&cache_path)
-        .map_err(|e| e.error)
-        .context("Failed to rename model cache temp file")?;
+    let mut staged = tmp.into_temp_path();
+    // `std::fs::rename`, not `persist`: the channel reader behind `/model`
+    // opens this cache without the refresh lock, and on Windows `persist` is
+    // a bare `MoveFileExW`, which cannot replace a file that any reader holds
+    // open. `rename` retries that refusal with POSIX semantics, which swap the
+    // name while open readers keep the old contents, as long as they opened it
+    // with delete sharing (std's own opens do). On Unix both are rename(2).
+    std::fs::rename(&staged, &cache_path).context("Failed to rename model cache temp file")?;
+    // The staging name no longer exists, so there is nothing left to clean up.
+    staged.disable_cleanup(true);
 
     Ok(())
+}
+
+/// Create a staging file the way `NamedTempFile::new_in` does (exclusively,
+/// owner-only on Unix) but without the Windows temporary attribute: `persist`
+/// would clear that attribute, and the plain rename that publishes the file
+/// would carry it onto the cache.
+fn create_staging_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)
 }
 
 pub async fn run_models(
@@ -1267,7 +1297,7 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
     // TTS provider api_key presence. Unlike the model_provider check above,
     // a missing key on `openai`, `elevenlabs`, or `google` is not "may rely
     // on env vars or model_provider defaults" — `OpenAiTtsProvider::new` and
-    // its siblings (`crates/zeroclaw-channels/src/tts.rs`) bail on a
+    // its siblings (`crates/zeroclaw-providers/src/tts.rs`) bail on a
     // missing/blank `api_key` before the entry is ever registered, so the
     // provider silently drops out of `[providers.tts.*]` entirely.
     // `edge` and `piper` have no key gate and are never checked here.
@@ -1299,7 +1329,7 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
     // Transcription provider api_key presence — same shape as the TTS check
     // above. `groq`, `openai`, `deepgram`, `assemblyai`, and `google` all
     // gate registration on `api_key` in
-    // `crates/zeroclaw-channels/src/transcription.rs`. `local_whisper` has
+    // `crates/zeroclaw-providers/src/transcription.rs`. `local_whisper` has
     // no api_key concept (its optional `bearer_token` is a different field)
     // and is never checked here.
     {
@@ -1312,7 +1342,8 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
                 TranscriptionProviderEntry::Deepgram(c) => c.base.api_key.as_deref(),
                 TranscriptionProviderEntry::AssemblyAi(c) => c.base.api_key.as_deref(),
                 TranscriptionProviderEntry::Google(c) => c.base.api_key.as_deref(),
-                TranscriptionProviderEntry::LocalWhisper(_) => continue,
+                TranscriptionProviderEntry::LocalWhisper(_)
+                | TranscriptionProviderEntry::Custom(_) => continue,
             };
             let label = format!("providers.transcription.{family}.{alias}");
             if api_key.map(str::trim).is_some_and(|k| !k.is_empty()) {
@@ -1505,6 +1536,12 @@ fn localized_validation_warning_message(
         zeroclaw_config::validation_warnings::SECURITY_AUDIT_DISABLED_DROPS_CERTIFICATE_RECORD => {
             crate::i18n::get_required_cli_string(
                 "cli-doctor-security-audit-disabled-drops-certificate-record",
+            )
+        }
+        zeroclaw_config::validation_warnings::DEAD_DELEGATE_GRANTS => {
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-doctor-dead-delegate-grants",
+                &[("path", warning.path.as_str())],
             )
         }
         _ => warning.message.clone(),
@@ -2356,7 +2393,9 @@ mod tests {
         config.providers.transcription.local_whisper.insert(
             "default".to_string(),
             zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
+                model: None,
                 uri: "http://localhost:8001/inference".to_string(),
+                stream_uri: None,
                 bearer_token: None,
                 language: None,
                 max_audio_bytes: 25 * 1024 * 1024,
@@ -2467,24 +2506,70 @@ mod tests {
         assert_eq!(ch_item.unwrap().severity, Severity::Warn);
     }
 
+    /// The Codex argument warning is raised where the tool is compiled in. In
+    /// a build without it, an enabled `[codex_cli]` is reported once, as
+    /// compiled out, and its arguments, which reach no process, are not.
     #[test]
-    fn diagnose_surfaces_codex_cli_security_boundary_warning() {
-        let mut config = Config::default();
+    fn diagnose_surfaces_codex_cli_warnings_for_the_build() {
+        use zeroclaw_config::opt_in_tools::OptInTool;
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
+        config.codex_cli.enabled = true;
         config.codex_cli.extra_args =
             vec!["--sandbox".to_string(), "danger-full-access".to_string()];
 
         let results = diagnose(&config);
-        let warning = results.iter().find(|item| {
+        let argument_warning = results.iter().find(|item| {
             item.category == "config"
                 && item.severity == Severity::Warn
                 && item.message.contains("Codex CLI argument")
                 && item.message.contains("--sandbox")
                 && item.message.contains("codex_cli.extra_args[0]")
         });
-        assert!(
-            warning.is_some(),
-            "doctor should surface the canonical Codex CLI warning: {results:?}"
-        );
+        let compiled_out = results
+            .iter()
+            .filter(|item| item.message.contains("tool-codex-cli"))
+            .count();
+        if OptInTool::CodexCli.compiled() {
+            assert!(
+                argument_warning.is_some(),
+                "doctor should surface the canonical Codex CLI warning: {results:?}"
+            );
+            assert_eq!(compiled_out, 0, "{results:?}");
+        } else {
+            assert!(argument_warning.is_none(), "{results:?}");
+            assert_eq!(compiled_out, 1, "{results:?}");
+        }
+    }
+
+    /// A build without an opt-in tool reports an enabled section for it once,
+    /// as compiled out, and nothing about the tool's own settings; a build
+    /// with the tool reports no such line.
+    #[test]
+    fn diagnose_reports_an_enabled_tool_the_build_lacks_once() {
+        use zeroclaw_config::opt_in_tools::OptInTool;
+        let mut config = Config::default();
+        config.project_intel.enabled = true;
+        config.project_intel.templates_dir = Some("/nonexistent/zeroclaw-templates".into());
+
+        let results = diagnose(&config);
+        let compiled_out: Vec<_> = results
+            .iter()
+            .filter(|item| item.message.contains("tool-project-intel"))
+            .collect();
+        if OptInTool::ProjectIntel.compiled() {
+            assert!(compiled_out.is_empty(), "{results:?}");
+        } else {
+            assert_eq!(compiled_out.len(), 1, "{results:?}");
+            assert_eq!(compiled_out[0].severity, Severity::Warn);
+            assert!(compiled_out[0].message.contains("project_intel.enabled"));
+            assert!(
+                !results
+                    .iter()
+                    .any(|item| item.message.contains("templates_dir")),
+                "nothing about the settings of a tool the build lacks: {results:?}"
+            );
+        }
     }
 
     #[test]
@@ -2571,9 +2656,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn doctor_model_provider_treats_alias_uri_as_custom_endpoint() {
+        // An Anthropic-compatible endpoint whose key does not look like an
+        // Anthropic key (e.g. MiniMax) must not trip the key-prefix guard.
+        let mut config = Config::default();
+        let profile = config
+            .providers
+            .models
+            .ensure("anthropic", "minimax")
+            .expect("known model_provider type");
+        profile.api_key = Some("sk-cp-redacted-test-key".to_string());
+        profile.uri = Some("https://anthropic-compatible.example.test/anthropic".to_string());
+
+        if let Err(error) = create_doctor_model_provider(&config, "anthropic.minimax") {
+            panic!("doctor model probe should honor the alias uri: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn structured_run_includes_model_probe_results() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         let profile = config
             .providers
             .models
@@ -2745,6 +2849,31 @@ mod tests {
         assert!(raw.contains("openrouter"));
     }
 
+    /// The channel reader behind `/model` opens the cache without the refresh
+    /// lock, so it can hold the file open while a refresh replaces it. That
+    /// must not stop the refresh, and the reader keeps the catalog it opened.
+    /// Windows refuses a plain replace of an open file, so this pins the
+    /// replace itself rather than leaving it to a race.
+    #[test]
+    fn persist_model_cache_replaces_a_cache_a_reader_holds_open() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
+        persist_model_cache(&config, "openrouter", &["old-model".to_string()]).unwrap();
+        let cache_path = tmp.path().join("state").join(MODEL_CACHE_FILE);
+        let mut held = std::fs::File::open(&cache_path).unwrap();
+
+        persist_model_cache(&config, "openrouter", &["new-model".to_string()])
+            .expect("an open reader must not stop the refresh");
+
+        let held_cache = std::io::read_to_string(&mut held).unwrap();
+        assert!(held_cache.contains("old-model"), "{held_cache}");
+        let raw = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(
+            raw.contains("new-model") && !raw.contains("old-model"),
+            "{raw}"
+        );
+    }
+
     #[tokio::test]
     async fn run_models_targeted_refresh_fails_when_cache_write_fails() {
         let server = wiremock::MockServer::start().await;
@@ -2787,7 +2916,8 @@ mod tests {
     async fn run_structured_with_timeout_preserves_prior_diagnostics() {
         use std::time::Duration;
 
-        let config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
 
         // A never-completing probe forces the timeout branch on every run.
         let (results, timed_out_phase) = run_structured_with_probe(
@@ -2855,7 +2985,8 @@ mod tests {
     async fn run_structured_with_timeout_under_deadline() {
         use std::time::Duration;
 
-        let config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
 
         // A probe that completes immediately with a real result — this proves
         // completed probe rows survive to the output, which the old
@@ -3624,6 +3755,27 @@ mod tests {
     }
 
     #[test]
+    fn dead_delegate_grants_warning_uses_fluent() {
+        let structured_message = "structured API fallback";
+        let warning = zeroclaw_config::validation_warnings::ValidationWarning::new(
+            zeroclaw_config::validation_warnings::DEAD_DELEGATE_GRANTS,
+            structured_message,
+            "agents.projects_assistant.delegates",
+        );
+
+        let localized = localized_validation_warning_message(&warning);
+        assert_ne!(localized, structured_message);
+        assert!(
+            !localized.starts_with("{cli-doctor-dead-delegate-grants"),
+            "the Fluent key must resolve: {localized}"
+        );
+        assert!(
+            localized.contains("agents.projects_assistant.delegates"),
+            "the localized line must name the config path: {localized}"
+        );
+    }
+
+    #[test]
     fn disabled_security_audit_warning_uses_fluent() {
         let structured_message = "structured API fallback";
         let warning = zeroclaw_config::validation_warnings::ValidationWarning::new(
@@ -3648,11 +3800,37 @@ mod tests {
     }
 
     #[test]
+    fn diagnose_reports_an_enabled_removed_gemini_cli_section() {
+        let mut config = Config::default();
+        config.gemini_cli.enabled = true;
+
+        let results = diagnose(&config);
+        let hit = results.iter().find(|item| {
+            item.category == "config"
+                && item.message.contains("(at gemini_cli.enabled)")
+                && item.message.contains("the `gemini_cli` tool is removed")
+        });
+        assert!(
+            hit.is_some(),
+            "doctor must explain why an enabled [gemini_cli] tool is gone; got: {results:?}"
+        );
+
+        config.gemini_cli.enabled = false;
+        assert!(
+            !diagnose(&config)
+                .iter()
+                .any(|item| item.message.contains("gemini_cli.enabled")),
+            "a disabled [gemini_cli] section is not reported"
+        );
+    }
+
+    #[test]
     fn diagnose_flags_web_dist_dir_with_tilde() {
         // Asserts the localized Fluent message resolves and inlines the path +
         // the tilde reason — the diagnostic now goes through Fluent per
-        // AGENTS.mdRound 3).
-        let mut config = Config::default();
+        // AGENTS.md "User-Facing Text".
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("~/web-dist".to_string());
 
         let expected_reason = crate::i18n::get_required_cli_string("cli-web-dist-dir-reason-tilde");
@@ -3675,7 +3853,8 @@ mod tests {
 
     #[test]
     fn diagnose_flags_web_dist_dir_with_env_var() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("$HOME/web-dist".to_string());
 
         let expected_reason =
@@ -3698,7 +3877,8 @@ mod tests {
 
     #[test]
     fn diagnose_accepts_literal_web_dist_dir() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("/srv/zeroclaw/web-dist".to_string());
 
         let results = diagnose(&config);

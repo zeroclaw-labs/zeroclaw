@@ -1,5 +1,7 @@
 //! Unified log emission surface for the ZeroClaw workspace.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod broadcast;
 pub mod chain;
 pub mod config;
@@ -11,6 +13,7 @@ pub mod migrate;
 pub mod observer_bridge;
 pub mod reader;
 mod subscriber;
+mod temp_guard;
 pub mod tool_io;
 pub mod writer;
 
@@ -78,8 +81,8 @@ pub use subscriber::{
 };
 pub use tool_io::{ToolIoCapture, capture_llm_request, capture_tool_input, capture_tool_output};
 pub use writer::{
-    active_log_path, active_log_query_scope, flush, flush_for_test, init_from_config,
-    llm_request_payload_policy, record_event, runtime_trace_path,
+    Unconfirmed, active_log_path, active_log_query_scope, drain_within, flush, flush_for_test,
+    flush_within, init_from_config, llm_request_payload_policy, record_event, runtime_trace_path,
 };
 
 mod r#macro;
@@ -103,6 +106,18 @@ pub fn __private_test_writer_lock() -> impl Drop {
 #[must_use]
 pub fn __private_test_hook_lock() -> impl Drop {
     crate::broadcast::HOOK_TEST_LOCK.lock()
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn __private_test_try_writer_lock_until(deadline: std::time::Instant) -> Option<impl Drop> {
+    crate::writer::WRITER_TEST_LOCK.try_lock_until(deadline)
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn __private_test_try_hook_lock_until(deadline: std::time::Instant) -> Option<impl Drop> {
+    crate::broadcast::HOOK_TEST_LOCK.try_lock_until(deadline)
 }
 
 /// Test support: whether the dispatcher active on the calling thread

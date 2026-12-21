@@ -13,7 +13,12 @@ mkdir -p "$repo_root/crates/zeroclaw-channels" \
     "$repo_root/crates/zeroclaw-api" \
     "$repo_root/crates/zeroclaw-config" \
     "$repo_root/crates/zeroclaw-plugins" \
+    "$repo_root/crates/zeroclaw-kernel" \
     "$repo_root/crates/zeroclaw-runtime" \
+    "$repo_root/crates/zeroclaw-i18n" \
+    "$repo_root/crates/zeroclaw-observability" \
+    "$repo_root/crates/zeroclaw-security" \
+    "$repo_root/crates/zeroclaw-service" \
     "$repo_root/crates/zeroclaw-gateway" \
     "$repo_root/crates/zeroclaw-providers" \
     "$repo_root/crates/zeroclaw-plugins/tests/fixtures/channel-fixture" \
@@ -27,7 +32,12 @@ cat > "$metadata_file" <<EOF
     {"id": "path+file://${repo_root}/crates/zeroclaw-channels#zeroclaw-channels 0.8.4", "name": "zeroclaw-channels", "manifest_path": "crates/zeroclaw-channels/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-config#zeroclaw-config 0.8.4", "name": "zeroclaw-config", "manifest_path": "crates/zeroclaw-config/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-plugins#zeroclaw-plugins 0.8.4", "name": "zeroclaw-plugins", "manifest_path": "crates/zeroclaw-plugins/Cargo.toml"},
+    {"id": "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4", "name": "zeroclaw-kernel", "manifest_path": "crates/zeroclaw-kernel/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4", "name": "zeroclaw-runtime", "manifest_path": "crates/zeroclaw-runtime/Cargo.toml"},
+    {"id": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4", "name": "zeroclaw-i18n", "manifest_path": "crates/zeroclaw-i18n/Cargo.toml"},
+    {"id": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4", "name": "zeroclaw-observability", "manifest_path": "crates/zeroclaw-observability/Cargo.toml"},
+    {"id": "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4", "name": "zeroclaw-security", "manifest_path": "crates/zeroclaw-security/Cargo.toml"},
+    {"id": "path+file://${repo_root}/crates/zeroclaw-service#zeroclaw-service 0.8.4", "name": "zeroclaw-service", "manifest_path": "crates/zeroclaw-service/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-gateway#zeroclaw-gateway 0.8.4", "name": "zeroclaw-gateway", "manifest_path": "crates/zeroclaw-gateway/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-providers#zeroclaw-providers 0.8.4", "name": "zeroclaw-providers", "manifest_path": "crates/zeroclaw-providers/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-plugins/tests/fixtures/channel-fixture#zeroclaw-channel-plugin-fixture 0.1.0", "name": "zeroclaw-channel-plugin-fixture", "manifest_path": "crates/zeroclaw-plugins/tests/fixtures/channel-fixture/Cargo.toml"},
@@ -39,7 +49,12 @@ cat > "$metadata_file" <<EOF
     "path+file://${repo_root}/crates/zeroclaw-channels#zeroclaw-channels 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-config#zeroclaw-config 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-plugins#zeroclaw-plugins 0.8.4",
+    "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4",
+    "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4",
+    "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4",
+    "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4",
+    "path+file://${repo_root}/crates/zeroclaw-service#zeroclaw-service 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-gateway#zeroclaw-gateway 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-providers#zeroclaw-providers 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-plugins/tests/fixtures/channel-fixture#zeroclaw-channel-plugin-fixture 0.1.0",
@@ -52,7 +67,12 @@ cat > "$metadata_file" <<EOF
       {"id": "path+file://${repo_root}/crates/zeroclaw-channels#zeroclaw-channels 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-config#zeroclaw-config 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-plugins#zeroclaw-plugins 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-api#zeroclaw-api 0.8.4"}]},
-      {"id": "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4", "deps": []},
+      {"id": "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-service#zeroclaw-service 0.8.4"}]},
+      {"id": "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-service#zeroclaw-service 0.8.4"}]},
+      {"id": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4", "deps": []},
+      {"id": "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}]},
+      {"id": "path+file://${repo_root}/crates/zeroclaw-service#zeroclaw-service 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}]},
+      {"id": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-gateway#zeroclaw-gateway 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-providers#zeroclaw-providers 0.8.4"}]},
       {"id": "path+file://${repo_root}/crates/zeroclaw-providers#zeroclaw-providers 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-plugins/tests/fixtures/channel-fixture#zeroclaw-channel-plugin-fixture 0.1.0", "deps": []},
@@ -146,8 +166,8 @@ assert_selection "package build script" scoped '["zeroclaw","zeroclaw-channels"]
 printf '%s\n' 'build.rs' > "$paths_file"
 assert_selection "root build script" full '[]' '' "$paths_file"
 
-printf '%s\n' 'crates/zeroclaw-runtime/locales/en/cli.ftl' > "$paths_file"
-assert_selection "plugin-host package locale resource" scoped '["zeroclaw","zeroclaw-runtime"]' '' "$paths_file" true
+printf '%s\n' 'crates/zeroclaw-i18n/locales/en/cli.ftl' > "$paths_file"
+assert_selection "i18n package locale resource" scoped '["zeroclaw","zeroclaw-i18n","zeroclaw-kernel","zeroclaw-runtime","zeroclaw-security","zeroclaw-service"]' '' "$paths_file" false
 
 printf '%s\n' 'locales/en/cli.ftl' > "$paths_file"
 assert_selection "root package locale resource" full '[]' '' "$paths_file"
@@ -357,7 +377,7 @@ for name, path in (("zeroclaw-spawn", "crates/zeroclaw-spawn"), ("zerocode", "ap
     packages.append(package)
     metadata["workspace_members"].append(name)
 by_name = {package["name"]: package for package in packages}
-for dependent, dependency in (("zeroclaw-runtime", "zeroclaw-config"), ("zeroclaw-channels", "zeroclaw-config"), ("zeroclaw-config", "zeroclaw-api"), ("zeroclaw-runtime", "zeroclaw-spawn")):
+for dependent, dependency in (("zeroclaw-runtime", "zeroclaw-config"), ("zeroclaw-service", "zeroclaw-config"), ("zeroclaw-channels", "zeroclaw-config"), ("zeroclaw-config", "zeroclaw-api"), ("zeroclaw-runtime", "zeroclaw-spawn"), ("zeroclaw-service", "zeroclaw-spawn")):
     by_name[dependent]["dependencies"].append({
         "name": dependency, "rename": "renamed_dependency", "optional": True,
         "kind": "dev", "target": "cfg(windows)",
@@ -383,16 +403,20 @@ run(["apps/zerocode/Cargo.toml"], (False, False, False, False))
 run(["apps/zerocode/build.rs"], (False, False, False, False))
 run(["docs/README.md"], (False, False, False, False))
 run(["src/main.rs"], (True, False, False, False))
+run(["scripts/install_windows_prebuilt.ps1"], (True, False, False, False))
 run(["crates/zeroclaw-runtime/src/sop/engine.rs", "src/main.rs"], (True, False, False, False))
 run(["crates/zeroclaw-gateway/Cargo.toml"], (True, False, False, False))
 run(["crates/zeroclaw-gateway/build.rs"], (True, False, False, False))
 run(["crates/zeroclaw-config/src/lib.rs"], (True, True, False, True))
 run(["crates/zeroclaw-api/Cargo.toml"], (True, True, True, True))
-run(["crates/zeroclaw-runtime/Cargo.toml"], (True, False, True, True))
+run(["crates/zeroclaw-runtime/Cargo.toml"], (True, False, True, False))
+run(["crates/zeroclaw-service/Cargo.toml"], (True, False, True, True))
 run(["crates/zeroclaw-spawn/src/lib.rs"], (True, False, False, True))
-for path in ("crates/zeroclaw-runtime/src/control_plane/authority.rs", "crates/zeroclaw-runtime/src/control_plane/task_registry.rs"):
+for path in ("crates/zeroclaw-kernel/src/control_plane/authority.rs", "crates/zeroclaw-kernel/src/control_plane/task_registry.rs"):
     run([path], (True, False, True, False))
-for path in ("crates/zeroclaw-runtime/src/service/mod.rs", "crates/zeroclaw-runtime/examples/windows_service_smoke_fixture.rs"):
+run(["crates/zeroclaw-config/src/platform/job_object.rs"], (True, True, True, True))
+run(["crates/zeroclaw-config/src/platform/pipe_server.rs"], (True, True, True, True))
+for path in ("crates/zeroclaw-service/src/lib.rs", "crates/zeroclaw-service/examples/windows_service_smoke_fixture.rs"):
     run([path], (True, False, False, True))
 run(["crates/zeroclaw-runtime/src/lib.rs"], (True, False, True, True))
 for path in ("Cargo.lock", "Cargo.toml", "build.rs", "rust-toolchain.toml", ".cargo/config.toml", ".github/actions/rust-cache/action.yml", ".github/workflows/ci.yml", "scripts/ci/windows_service_smoke.ps1", "crates/unknown/Cargo.toml", "../outside.rs"):
@@ -474,8 +498,9 @@ plugin_condition = 'if [[ "$NEEDS_PLUGIN_HOST" == "true" ]]; then'
 plugin_components_command = 'cargo nextest run --locked --no-fail-fast \\\n              -p zeroclaw-plugins'
 plugin_root_command = 'cargo nextest run --locked --no-fail-fast \\\n              --features plugins-wasm-cranelift \\\n              --test plugin_channel_runtime_e2e'
 plugin_lib_command = "cargo nextest run --locked --no-fail-fast \\\n              -p zeroclaw-plugins \\\n              --no-default-features \\\n              --features plugins-wasm-cranelift \\\n              --lib"
-plugin_runtime_config_command = "cargo nextest run --locked --no-fail-fast \\\n              -p zeroclaw-runtime \\\n              --features plugins-wasm-cranelift \\\n              --lib \\\n              live_agent_plugin_tool_observes_config_reload_after_construction"
-plugin_runtime_admission_command = "cargo nextest run --locked --no-fail-fast \\\n              -p zeroclaw-runtime \\\n              --features plugins-wasm-cranelift \\\n              --lib \\\n              plugin_runtime::"
+plugin_runtime_config_command = "cargo nextest run --locked --no-fail-fast \\\n              -p zeroclaw-kernel \\\n              --features plugins-wasm-cranelift \\\n              --lib \\\n              live_agent_plugin_tool_observes_config_reload_after_construction"
+plugin_runtime_admission_command = "cargo nextest run --locked --no-fail-fast \\\n              -p zeroclaw-kernel \\\n              --features plugins-wasm-cranelift \\\n              --lib \\\n              plugin_runtime::"
+plugin_update_cli_command = "cargo nextest run --locked --no-fail-fast \\\n              --features plugins-wasm-cranelift \\\n              --test component \\\n              plugin_update_cli plugin_info_cli"
 assert "bash scripts/ci/windows_test_scope.test.sh" in scope_job
 metadata_fallback = 'if ! cargo metadata --locked --format-version 1 > "$metadata_file"; then'
 assert metadata_fallback in scope_job
@@ -499,6 +524,26 @@ assert "-p zeroclaw-gateway" in windows_job
 assert "--features plugins-wasm" in windows_job
 assert "--bin zeroclaw" in windows_job
 assert "plugin_registry::" in windows_job
+for update_filter in (
+    "tests::a_batch_leaves_a_package_displaced",
+    "tests::a_legacy_row_refusal",
+    "tests::a_package_that_goes_away",
+    "tests::a_package_the_registry_does_not_list",
+    "tests::a_refused_update",
+    "tests::a_restored_copy_the_policy_rejects",
+    "tests::an_interrupted_update",
+    "tests::an_update_",
+    "tests::config_rejections_name_the_instance",
+    "tests::installing_an_installed_package_points_at_plugin_update",
+    "tests::rendered_update_tokens",
+    "tests::the_displaced_note",
+    "tests::update_",
+):
+    assert update_filter in windows_job
+assert plugin_update_cli_command in windows_job
+for component_filter in ("plugin_update_cli", "plugin_info_cli"):
+    assert component_filter in plugin_backend_job
+    assert component_filter in plugin_update_cli_command
 for admission_filter in (
     "plugin_runtime::",
     "tools::tests::shared_ceiling",
@@ -513,19 +558,28 @@ for target in ("channel_plugin_e2e", "tool_plugin_timeout_e2e", "reference_plugi
     assert f"--test {target}" in windows_job
 assert plugin_root_command in windows_job
 assert "--test plugin_channel_runtime_e2e" in plugin_backend_job
+for gateway_command in (
+    "cargo test --locked -p zeroclaw-gateway --features plugins-wasm --lib plugin_webhook",
+    "cargo test --locked -p zeroclaw-gateway --features plugins-wasm --test golden_frames plugin_webhook",
+):
+    assert gateway_command in plugin_backend_job
 assert 'plugin_components_status=${PIPESTATUS[0]}' in windows_job
 assert 'plugin_lib_status=${PIPESTATUS[0]}' in windows_job
 assert 'plugin_runtime_config_status=${PIPESTATUS[0]}' in windows_job
 assert 'plugin_runtime_admission_status=${PIPESTATUS[0]}' in windows_job
 assert 'plugin_gateway_status=${PIPESTATUS[0]}' in windows_job
 assert 'plugin_cli_status=${PIPESTATUS[0]}' in windows_job
+assert 'plugin_update_cli_status=${PIPESTATUS[0]}' in windows_job
 assert 'plugin_root_status=${PIPESTATUS[0]}' in windows_job
 assert 'plugin_gateway_status != 0' in windows_job
 assert 'plugin_cli_status != 0' in windows_job
+assert 'plugin_update_cli_status != 0' in windows_job
 assert '}plugin-gateway"' in windows_job
 assert '}plugin-cli"' in windows_job
+assert '}plugin-update-cli"' in windows_job
 assert 'Plugin-host gateway status' in windows_job
 assert 'Plugin-host CLI status' in windows_job
+assert 'Plugin-host update CLI status' in windows_job
 assert 'Failure inventory' in windows_job
 assert 'Baseline duration' in windows_job
 assert 'Plugin-host duration' in windows_job
@@ -544,7 +598,9 @@ assert windows_job.index('plugin_runtime_admission_status=${PIPESTATUS[0]}') < w
 assert windows_job.index("-p zeroclaw-gateway") < windows_job.index('plugin_gateway_status=${PIPESTATUS[0]}')
 assert windows_job.index('plugin_gateway_status=${PIPESTATUS[0]}') < windows_job.index("--bin zeroclaw")
 assert windows_job.index("--bin zeroclaw") < windows_job.index('plugin_cli_status=${PIPESTATUS[0]}')
-assert windows_job.index('plugin_cli_status=${PIPESTATUS[0]}') < windows_job.index(plugin_root_command)
+assert windows_job.index('plugin_cli_status=${PIPESTATUS[0]}') < windows_job.index(plugin_update_cli_command)
+assert windows_job.index(plugin_update_cli_command) < windows_job.index('plugin_update_cli_status=${PIPESTATUS[0]}')
+assert windows_job.index('plugin_update_cli_status=${PIPESTATUS[0]}') < windows_job.index(plugin_root_command)
 assert windows_job.index(plugin_root_command) < windows_job.index('plugin_root_status=${PIPESTATUS[0]}')
 scoped_case = windows_job.split("\n            scoped)\n", 1)[1].split(
     "\n              ;;\n", 1

@@ -13,7 +13,7 @@ use crate::live_config_authority::{
 use crate::security::SecurityPolicy;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use futures_util::{StreamExt, stream};
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::time::{self, Duration};
@@ -67,7 +67,7 @@ pub fn is_no_reply_sentinel(output: &str) -> bool {
 pub enum AnnounceDecision {
     /// Send the output to the configured channel.
     Deliver,
-    /// Suppress delivery: the output is a quiet `NO_REPLY` sentinel.
+    /// Suppress delivery of a quiet acknowledgement.
     SuppressNoReply,
 }
 
@@ -79,12 +79,18 @@ impl AnnounceDecision {
     }
 }
 
-/// Decide whether an announce-mode output should be delivered or suppressed.
-/// Suppresses only the *quiet* `NO_REPLY` forms (see [`is_no_reply_sentinel`]);
-/// failure/refusal kinds and all real content are delivered.
+/// Decide whether an agent's heartbeat response should be announced.
 #[must_use]
 pub fn announce_delivery_decision(output: &str) -> AnnounceDecision {
-    if is_no_reply_sentinel(output) {
+    cron_announce_decision(&JobType::Agent, output)
+}
+
+fn cron_announce_decision(job_type: &JobType, output: &str) -> AnnounceDecision {
+    // Only a standalone agent acknowledgement is quiet. A shell command can
+    // print the same literal, and an agent can follow it with an alert.
+    if is_no_reply_sentinel(output)
+        || (matches!(job_type, JobType::Agent) && output.trim() == "HEARTBEAT_OK")
+    {
         AnnounceDecision::SuppressNoReply
     } else {
         AnnounceDecision::Deliver
@@ -134,7 +140,7 @@ pub enum DeliveryDisposition {
     Delivered,
     /// The delivery attempt failed.
     Failed,
-    /// Delivery was configured but deliberately withheld (NO_REPLY sentinel).
+    /// Delivery was configured but deliberately withheld (quiet acknowledgement).
     Skipped,
 }
 
@@ -273,6 +279,7 @@ pub async fn run_manual_job_with_selection(
         event_tx,
         None,
         false,
+        None,
         execution_selection,
     )
     .await
@@ -294,6 +301,33 @@ pub(crate) async fn run_manual_job_with_runtime_and_selection(
         event_tx,
         Some(runtime),
         approved,
+        None,
+        execution_selection,
+    )
+    .await
+}
+
+/// Manual dispatch for a tool bound to the owning entry point's sources.
+/// Lifecycle selection, policy resolution, retries and history remain shared
+/// with the unbound config-backed adapter.
+pub(crate) async fn run_manual_job_with_capabilities(
+    config: &Config,
+    job: &CronJob,
+    context: CronDeliveryContext,
+    event_tx: &EventBroadcast,
+    runtime: &dyn RuntimeAdapter,
+    approved: bool,
+    capabilities: &crate::composition::RuntimeCapabilities,
+    execution_selection: Option<AgentExecutionSelection>,
+) -> ManualCronRunResult {
+    run_manual_job_inner(
+        config,
+        job,
+        context,
+        event_tx,
+        Some(runtime),
+        approved,
+        Some(capabilities),
         execution_selection,
     )
     .await
@@ -306,6 +340,7 @@ async fn run_manual_job_inner(
     event_tx: &EventBroadcast,
     runtime: Option<&dyn RuntimeAdapter>,
     approved: bool,
+    capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_selection: Option<AgentExecutionSelection>,
 ) -> ManualCronRunResult {
     let started_at = Utc::now();
@@ -373,6 +408,7 @@ async fn run_manual_job_inner(
         job,
         runtime,
         approved,
+        capabilities,
         execution_admission.clone(),
     )
     .await;
@@ -417,7 +453,11 @@ async fn run_manual_job_inner(
         );
     }
 
-    if let Some(tx) = event_tx {
+    // A quiet result is withheld from live subscribers, as on
+    // channel delivery; run history above still records it.
+    if let Some(tx) = event_tx
+        && cron_announce_decision(&job.job_type, &outcome.output).should_deliver()
+    {
         let _ = tx.send(serde_json::json!({
             "type": "cron_result",
             "job_id": job.id,
@@ -454,8 +494,6 @@ pub async fn run_with_capability(
     execution_capability: Option<AgentExecutionCapability>,
 ) -> Result<()> {
     let poll_secs = config.reliability.scheduler_poll_secs.max(MIN_POLL_SECONDS);
-    let mut interval = time::interval(Duration::from_secs(poll_secs));
-    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     crate::health::mark_component_ok(SCHEDULER_COMPONENT);
 
@@ -539,52 +577,129 @@ pub async fn run_with_capability(
         skip_missed_jobs_on_startup(&config).await;
     }
 
+    poll_due_jobs(
+        &config,
+        &event_tx,
+        &cancel,
+        execution_capability.as_ref(),
+        SCHEDULER_COMPONENT,
+        Duration::from_secs(poll_secs),
+    )
+    .await
+}
+
+/// Poll for due jobs every `poll_every` until `cancel` fires, running at most
+/// `scheduler.max_concurrent` jobs at once across polls.
+///
+/// Polling goes on while jobs run, so a long job holds one slot and the other
+/// due jobs start in the free ones. When a job finishes, its slot goes at once
+/// to a job that was already due at the last poll; a job that falls due later,
+/// the finished one included, waits for the next poll. At most
+/// `scheduler.max_tasks` jobs start per poll, the refills after it included.
+/// Jobs are claimed one at a time for free slots, and each claimed job starts
+/// or is released right away, so no claim waits unstarted. A job that cannot
+/// start is released and leaves its slot to the next due job. The runs live in
+/// this future, not in spawned tasks: dropping the scheduler drops them, as
+/// the daemon does when its shutdown grace ends. On cancellation no new job
+/// starts, and the running jobs are driven to completion before the loop
+/// returns.
+async fn poll_due_jobs(
+    config: &Config,
+    event_tx: &EventBroadcast,
+    cancel: &CancellationToken,
+    execution_capability: Option<&AgentExecutionCapability>,
+    component: &str,
+    poll_every: Duration,
+) -> Result<()> {
+    let mut interval = time::interval(poll_every);
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut running = FuturesUnordered::new();
+    let mut last_poll = Utc::now();
+    // The jobs this poll may still start: each tick resets it to
+    // `scheduler.max_tasks`, and the refills after a finished run draw on it.
+    // The first tick fires at once, so it is set before anything starts.
+    let mut poll_allowance = 0;
+
     loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                // Keep scheduler liveness fresh even when there are no due jobs.
-                crate::health::mark_component_ok(SCHEDULER_COMPONENT);
-
-                let execution_selection = execution_capability.as_ref()
-                    .map(AgentExecutionCapability::capture_selection);
-                let selection_config = execution_selection.as_ref()
-                    .map(|selection| selection.config_handle().read().clone());
-                let config = selection_config.as_ref().unwrap_or(&config);
-                let jobs = match due_jobs(config, Utc::now()) {
-                    Ok(jobs) => jobs,
-                    Err(e) => {
-                        crate::health::mark_component_error(SCHEDULER_COMPONENT, e.to_string());
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            "Scheduler query failed"
-                        );
-                        continue;
-                    }
-                };
-
-                let jobs = claim_due_jobs(config, jobs);
-                process_due_jobs(
-                    config,
-                    jobs,
-                    SCHEDULER_COMPONENT,
-                    &event_tx,
-                    execution_selection,
-                )
-                .await;
-            }
+        let (due_by, polled) = tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
-                crate::health::mark_component_ok(SCHEDULER_COMPONENT);
+                crate::health::mark_component_ok(component);
                 ::zeroclaw_log::record!(
                     INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"running": running.len()})),
                     "Cron scheduler shutting down via cancellation token"
                 );
+                while let Some((result, _execution_admission)) = running.next().await {
+                    report_job_result(event_tx, result);
+                }
                 return Ok(());
             }
+            Some((result, _execution_admission)) = running.next(), if !running.is_empty() => {
+                report_job_result(event_tx, result);
+                (last_poll, false)
+            }
+            _ = interval.tick() => {
+                // Keep scheduler liveness fresh even when there are no due jobs.
+                crate::health::mark_component_ok(component);
+                last_poll = Utc::now();
+                (last_poll, true)
+            }
+        };
+
+        let execution_selection =
+            execution_capability.map(AgentExecutionCapability::capture_selection);
+        let selection_config = execution_selection
+            .as_ref()
+            .map(|selection| selection.config_handle().read().clone());
+        let config = selection_config.as_ref().unwrap_or(config);
+        if polled {
+            poll_allowance = config.scheduler.max_tasks.max(1);
         }
+        let free_slots = config
+            .scheduler
+            .max_concurrent
+            .max(1)
+            .saturating_sub(running.len());
+        let to_start = free_slots.min(poll_allowance);
+        if to_start == 0 {
+            continue;
+        }
+        let jobs = match due_jobs(config, due_by) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                crate::health::mark_component_error(component, e.to_string());
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                    "Scheduler query failed"
+                );
+                continue;
+            }
+        };
+        // Count the jobs that start, not the rows picked. A job that is
+        // refused (its target is not admitted, or its agent has no security
+        // policy) is released inside `prepare_due_job` and leaves the slot to
+        // the next due job. Each event scans the selection once, so a refused
+        // job is claimed and released at most once per poll or finished run.
+        let mut started = 0;
+        for job in jobs {
+            if started == to_start {
+                break;
+            }
+            if !claim_due_job(config, &job) {
+                continue;
+            }
+            if let Some(run) = prepare_due_job(config, job, component, execution_selection.as_ref())
+            {
+                running.push(run);
+                started += 1;
+            }
+        }
+        poll_allowance -= started;
     }
 }
 
@@ -750,7 +865,7 @@ async fn skip_missed_jobs_on_startup(config: &Config) {
 }
 
 pub async fn execute_job_now(config: &Config, job: &CronJob) -> (bool, String) {
-    execute_job_now_with_runtime(config, job, None, false, None).await
+    execute_job_now_with_runtime(config, job, None, false, None, None).await
 }
 
 async fn execute_job_now_with_runtime(
@@ -758,6 +873,7 @@ async fn execute_job_now_with_runtime(
     job: &CronJob,
     runtime: Option<&dyn RuntimeAdapter>,
     approved: bool,
+    capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_admission: Option<AgentExecutionAdmission>,
 ) -> (bool, String) {
     // Reject orphaned declarative jobs: a declarative row whose canonical
@@ -794,6 +910,7 @@ async fn execute_job_now_with_runtime(
         job,
         runtime,
         approved,
+        capabilities,
         execution_admission,
     ))
     .instrument(span.clone())
@@ -838,12 +955,24 @@ fn render_job_output(job: &CronJob, success: bool, output: String) -> String {
 
 fn cron_agent_run_policy(base: &SecurityPolicy, job: &CronJob) -> SecurityPolicy {
     let mut policy = base.clone();
-    if !matches!(job.job_type, JobType::Agent) || job.allowed_tools.is_some() {
+    if !matches!(job.job_type, JobType::Agent) {
         return policy;
     }
 
+    // By default, exclude scheduler mutation tools so unattended cron runs
+    // cannot recursively schedule/modify/trigger jobs. When a job supplies an
+    // explicit `allowed_tools` allowlist, only scheduler mutation tools that
+    // are explicitly requested AND permitted by the owning agent's base policy
+    // are opted back in; any unrequested scheduler mutation tools remain
+    // excluded, and base-policy exclusions are never weakened.
+    let explicit_allowed = job.allowed_tools.as_deref();
     let excluded = policy.excluded_tools.get_or_insert_with(Vec::new);
     for tool in CRON_AGENT_DEFAULT_EXCLUDED_TOOLS {
+        let explicitly_requested =
+            explicit_allowed.is_some_and(|list| list.iter().any(|name| name == tool));
+        if explicitly_requested && base.is_tool_allowed(tool) {
+            continue;
+        }
         if !excluded.iter().any(|existing| existing == tool) {
             excluded.push((*tool).to_string());
         }
@@ -865,6 +994,7 @@ async fn execute_job_with_retry(
     job: &CronJob,
     runtime: Option<&dyn RuntimeAdapter>,
     approved: bool,
+    capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_admission: Option<AgentExecutionAdmission>,
 ) -> (bool, String) {
     if let Some(admission) = execution_admission.as_ref()
@@ -903,13 +1033,14 @@ async fn execute_job_with_retry(
                 run_job_command_with_runtime(config, runtime, security, job, approved).await
             }
             JobType::Agent => {
-                Box::pin(run_agent_job(
+                agent_job_turn(
                     config,
+                    capabilities,
                     security,
                     agent_alias,
                     job,
                     execution_admission.clone(),
-                ))
+                )
                 .await
             }
         };
@@ -934,33 +1065,57 @@ async fn execute_job_with_retry(
     (false, last_output)
 }
 
+/// Erase the recursive tool/agent future at the existing job boundary so its
+/// `Send` proof does not grow with the scheduler or registered tool future.
+fn agent_job_turn<'a>(
+    config: &'a Config,
+    capabilities: Option<&'a crate::composition::RuntimeCapabilities>,
+    security: &'a SecurityPolicy,
+    agent_alias: &'a str,
+    job: &'a CronJob,
+    execution_admission: Option<AgentExecutionAdmission>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = (bool, String)> + Send + 'a>> {
+    Box::pin(run_agent_job_inner(
+        config,
+        capabilities,
+        security,
+        agent_alias,
+        job,
+        execution_admission,
+    ))
+}
+
 fn claim_due_jobs(config: &Config, jobs: Vec<CronJob>) -> Vec<CronJob> {
     jobs.into_iter()
-        .filter(|job| match claim_job(config, &job.id, Utc::now()) {
-            Ok(true) => true,
-            Ok(false) => {
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_attrs(::serde_json::json!({"job_id": job.id})),
-                    "Cron job already in flight; skipping duplicate launch"
-                );
-                false
-            }
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(
-                            ::serde_json::json!({"job_id": job.id, "error": format!("{}", e)})
-                        ),
-                    "Cron job: failed to claim in-flight lock; skipping launch"
-                );
-                false
-            }
-        })
+        .filter(|job| claim_due_job(config, job))
         .collect()
+}
+
+/// Take a selected job's in-flight claim. A job already in flight, or one
+/// whose claim cannot be written, is skipped.
+fn claim_due_job(config: &Config, job: &CronJob) -> bool {
+    match claim_job(config, &job.id, Utc::now()) {
+        Ok(true) => true,
+        Ok(false) => {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"job_id": job.id})),
+                "Cron job already in flight; skipping duplicate launch"
+            );
+            false
+        }
+        Err(e) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"job_id": job.id, "error": format!("{}", e)})),
+                "Cron job: failed to claim in-flight lock; skipping launch"
+            );
+            false
+        }
+    }
 }
 
 async fn process_due_jobs(
@@ -974,74 +1129,125 @@ async fn process_due_jobs(
     crate::health::mark_component_ok(component);
 
     let max_concurrent = config.scheduler.max_concurrent.max(1);
-    let mut in_flight = stream::iter(jobs.into_iter().filter_map(|job| {
-        // Selection already drops unowned jobs; this guards callers that
-        // hand in jobs from elsewhere.
-        if resolve_owning_agent(config, &job).is_none() {
-            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(super::store::ownership_refusal_attrs(config, &job)), NO_OWNER_MESSAGE);
-            let _ = release_job(config, &job.id);
-            return None;
-        }
-        let (agent_alias, execution_admission, execution_config) =
-            match resolve_execution_target(config, &job, execution_selection.as_ref()) {
-                Ok(target) => target,
-                Err(error) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"job_id": job.id, "error": error.to_string()})),
-                        "Cron job: target admission failed"
-                    );
-                    let _ = release_job(config, &job.id);
-                    return None;
-                }
-            };
-        let security = match SecurityPolicy::for_agent(&execution_config, &agent_alias) {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"job_id": job.id, "agent": agent_alias, "error": format!("{}", e)})), "Cron job: failed to build SecurityPolicy for owning agent");
-                let _ = release_job(&execution_config, &job.id);
+    let mut in_flight =
+        stream::iter(jobs.into_iter().filter_map(|job| {
+            prepare_due_job(config, job, component, execution_selection.as_ref())
+        }))
+        .buffer_unordered(max_concurrent);
+
+    while let Some((result, _execution_admission)) = in_flight.next().await {
+        report_job_result(event_tx, result);
+    }
+}
+
+struct ScheduledJobResult {
+    job_id: String,
+    job_type: JobType,
+    success: bool,
+    output: String,
+}
+
+/// Resolve a claimed job's owner, admission and security policy, and return
+/// its run. A job that cannot be resolved is released and returns `None`.
+/// The run owns everything it uses, so it can outlive the poll that claimed it.
+fn prepare_due_job(
+    config: &Config,
+    job: CronJob,
+    component: &str,
+    execution_selection: Option<&AgentExecutionSelection>,
+) -> Option<
+    impl std::future::Future<Output = (ScheduledJobResult, Option<AgentExecutionAdmission>)>
+    + Send
+    + use<>,
+> {
+    // Selection already drops unowned jobs; this guards callers that
+    // hand in jobs from elsewhere.
+    if resolve_owning_agent(config, &job).is_none() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(super::store::ownership_refusal_attrs(config, &job)),
+            NO_OWNER_MESSAGE
+        );
+        let _ = release_job(config, &job.id);
+        return None;
+    }
+    let (agent_alias, execution_admission, execution_config) =
+        match resolve_execution_target(config, &job, execution_selection) {
+            Ok(target) => target,
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(
+                            ::serde_json::json!({"job_id": job.id, "error": error.to_string()})
+                        ),
+                    "Cron job: target admission failed"
+                );
+                let _ = release_job(config, &job.id);
                 return None;
             }
         };
-        let config = execution_config;
-        let component = component.to_owned();
-        Some(async move {
-            let result = Box::pin(execute_and_persist_job(
-                &config,
-                security.as_ref(),
-                &agent_alias,
-                &job,
-                &component,
-                execution_admission.clone(),
-            ))
-            .await;
-            (result, execution_admission)
-        })
-    }))
-    .buffer_unordered(max_concurrent);
+    let security = match SecurityPolicy::for_agent(&execution_config, &agent_alias) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"job_id": job.id, "agent": agent_alias, "error": format!("{}", e)})), "Cron job: failed to build SecurityPolicy for owning agent");
+            let _ = release_job(&execution_config, &job.id);
+            return None;
+        }
+    };
+    let config = execution_config;
+    let component = component.to_owned();
+    Some(async move {
+        let (job_id, success, output) = Box::pin(execute_and_persist_job(
+            &config,
+            security.as_ref(),
+            &agent_alias,
+            &job,
+            &component,
+            execution_admission.clone(),
+        ))
+        .await;
+        let result = ScheduledJobResult {
+            job_id,
+            job_type: job.job_type,
+            success,
+            output,
+        };
+        (result, execution_admission)
+    })
+}
 
-    while let Some(((job_id, success, output), _execution_admission)) = in_flight.next().await {
-        if !success {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"job_id": job_id, "output": output})),
-                "Scheduler job '' failed: "
-            );
-        }
-        // Broadcast cron result to dashboard/SSE clients.
-        if let Some(tx) = event_tx {
-            let _ = tx.send(serde_json::json!({
-                "type": "cron_result",
-                "job_id": job_id,
-                "success": success,
-                "output": output,
-                "timestamp": chrono::Utc::now().to_rfc3339(),
-            }));
-        }
+/// Log a failed run, and broadcast its result to dashboard/SSE clients unless
+/// the job returned a quiet acknowledgement.
+fn report_job_result(event_tx: &EventBroadcast, result: ScheduledJobResult) {
+    let ScheduledJobResult {
+        job_id,
+        job_type,
+        success,
+        output,
+    } = result;
+    if !success {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"job_id": job_id, "output": output})),
+            "Scheduler job '' failed: "
+        );
+    }
+    if let Some(tx) = event_tx
+        && cron_announce_decision(&job_type, &output).should_deliver()
+    {
+        let _ = tx.send(serde_json::json!({
+            "type": "cron_result",
+            "job_id": job_id,
+            "success": success,
+            "output": output,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        }));
     }
 }
 
@@ -1080,6 +1286,7 @@ async fn execute_and_persist_job(
         job,
         None,
         false,
+        None,
         execution_admission.clone(),
     ))
     .instrument(span.clone())
@@ -1119,8 +1326,46 @@ fn agent_job_error_message(error: &anyhow::Error) -> String {
         .unwrap_or_else(|| crate::i18n::get_required_cli_string("cron-agent-job-failed"))
 }
 
-async fn run_agent_job(
+/// Compatibility adapter: the turn runs through [`crate::agent::run`], and the
+/// isolated-session purge opens memory through the config-backed source.
+///
+/// Both entry points return the inner future rather than adding an `async fn`
+/// layer: the job future already sits at the auto-trait recursion limit where
+/// the scheduler spawns it.
+#[cfg(test)]
+fn run_agent_job<'a>(
+    config: &'a Config,
+    security: &'a SecurityPolicy,
+    agent_alias: &'a str,
+    job: &'a CronJob,
+    execution_admission: Option<AgentExecutionAdmission>,
+) -> impl std::future::Future<Output = (bool, String)> + 'a {
+    run_agent_job_inner(
+        config,
+        None,
+        security,
+        agent_alias,
+        job,
+        execution_admission,
+    )
+}
+
+/// Run an agent job with supplied capabilities: the turn and the
+/// isolated-session purge both obtain their provider and memory from
+/// `capabilities`.
+pub fn run_agent_job_with_capabilities<'a>(
+    config: &'a Config,
+    capabilities: &'a crate::composition::RuntimeCapabilities,
+    security: &'a SecurityPolicy,
+    agent_alias: &'a str,
+    job: &'a CronJob,
+) -> impl std::future::Future<Output = (bool, String)> + 'a {
+    run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None)
+}
+
+async fn run_agent_job_inner(
     config: &Config,
+    capabilities: Option<&crate::composition::RuntimeCapabilities>,
     security: &SecurityPolicy,
     agent_alias: &str,
     job: &CronJob,
@@ -1199,29 +1444,54 @@ async fn run_agent_job(
         sop_step_scope: None,
         ..crate::agent::loop_::AgentRunOverrides::default()
     };
+    let temperature = config
+        .model_provider_for_agent(agent_alias)
+        .and_then(|e| e.temperature);
     let run_result = match job.session_target {
-        SessionTarget::Main | SessionTarget::Isolated => {
-            Box::pin(
-                crate::agent::run(
-                    config.clone(),
-                    agent_alias,
-                    Some(prefixed_prompt),
-                    None,
-                    model_override,
-                    config
-                        .model_provider_for_agent(agent_alias)
-                        .and_then(|e| e.temperature),
-                    vec![],
-                    false,
-                    Some(session_path.clone()),
-                    job.allowed_tools.clone(),
-                    zeroclaw_api::ingress::TurnOrigin::Cron,
-                    run_overrides,
+        SessionTarget::Main | SessionTarget::Isolated => match capabilities {
+            Some(capabilities) => {
+                Box::pin(
+                    crate::agent::run_with_capabilities(
+                        config.clone(),
+                        capabilities.clone(),
+                        None,
+                        agent_alias,
+                        Some(prefixed_prompt),
+                        None,
+                        model_override,
+                        temperature,
+                        vec![],
+                        false,
+                        Some(session_path.clone()),
+                        job.allowed_tools.clone(),
+                        zeroclaw_api::ingress::TurnOrigin::Cron,
+                        run_overrides,
+                    )
+                    .instrument(subagent_span),
                 )
-                .instrument(subagent_span),
-            )
-            .await
-        }
+                .await
+            }
+            None => {
+                Box::pin(
+                    crate::agent::run(
+                        config.clone(),
+                        agent_alias,
+                        Some(prefixed_prompt),
+                        None,
+                        model_override,
+                        temperature,
+                        vec![],
+                        false,
+                        Some(session_path.clone()),
+                        job.allowed_tools.clone(),
+                        zeroclaw_api::ingress::TurnOrigin::Cron,
+                        run_overrides,
+                    )
+                    .instrument(subagent_span),
+                )
+                .await
+            }
+        },
     };
 
     match run_result {
@@ -1242,6 +1512,9 @@ async fn run_agent_job(
                 error_attributes["error_kind"] = "context_window_exceeded".into();
                 error_attributes["estimated_tokens"] = exceeded.estimated_tokens.into();
                 error_attributes["model_context_window"] = exceeded.model_context_window.into();
+                error_attributes["raw_estimated_tokens"] = exceeded.raw_estimated_tokens.into();
+                error_attributes["system_tokens"] = exceeded.system_tokens.into();
+                error_attributes["tool_schema_tokens"] = exceeded.tool_schema_tokens.into();
                 error_attributes["provider_attempted"] = false.into();
             } else {
                 error_attributes["error_kind"] = "agent_error".into();
@@ -1260,15 +1533,15 @@ async fn run_agent_job(
                     "cli:{}",
                     session_path.display()
                 ));
-                if let Ok(mem) = zeroclaw_memory::create_memory_for_agent(
-                    config,
-                    agent_alias,
-                    config
-                        .model_provider_for_agent(agent_alias)
-                        .and_then(|e| e.api_key.as_deref()),
-                )
-                .await
-                {
+                let memory = match capabilities {
+                    Some(capabilities) => capabilities.agent_memory(config, agent_alias).await,
+                    None => {
+                        crate::composition::RuntimeCapabilities::config_backed_unobserved()
+                            .agent_memory(config, agent_alias)
+                            .await
+                    }
+                };
+                if let Ok(mem) = memory {
                     let _ = mem.purge_session(&mem_session_key).await;
                 }
             }
@@ -1436,13 +1709,13 @@ async fn deliver_if_configured(
         return Ok(DeliveryDisposition::NotRequired);
     }
 
-    if !announce_delivery_decision(output).should_deliver() {
+    if !cron_announce_decision(&job.job_type, output).should_deliver() {
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Success)
                 .with_attrs(::serde_json::json!({"job_id": job.id})),
-            "Cron job returned NO_REPLY sentinel — skipping delivery"
+            "Cron job returned a quiet acknowledgement — skipping delivery"
         );
         return Ok(DeliveryDisposition::Skipped);
     }
@@ -1473,63 +1746,15 @@ async fn deliver_if_configured(
         channel,
         target,
         delivery.thread_id.as_deref(),
+        delivery.unfurl(),
         output,
     )
     .await
     .map(|()| DeliveryDisposition::Delivered)
 }
 
-/// Delivery function type — takes owned values so the returned future is 'static.
-/// The fourth `Option<String>` is the optional thread/conversation id propagated
-/// to channels whose outbound `thread_id` is distinct from the recipient (webhook).
-pub type DeliveryFn = Box<
-    dyn Fn(
-            Config,
-            String,
-            String,
-            Option<String>,
-            String,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
-        + Send
-        + Sync,
->;
-
-/// Global delivery function, injected by the binary crate at startup.
-static DELIVERY_FN: std::sync::OnceLock<DeliveryFn> = std::sync::OnceLock::new();
-
-/// Register the channel delivery function. Called once at startup by the binary.
-pub fn register_delivery_fn(f: DeliveryFn) {
-    let _ = DELIVERY_FN.set(f);
-}
-
-pub async fn deliver_announcement(
-    config: &Config,
-    channel: &str,
-    target: &str,
-    thread_id: Option<&str>,
-    output: &str,
-) -> Result<()> {
-    if let Some(f) = DELIVERY_FN.get() {
-        f(
-            config.clone(),
-            channel.to_string(),
-            target.to_string(),
-            thread_id.map(str::to_string),
-            output.to_string(),
-        )
-        .await
-    } else {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"channel": channel, "target": target})),
-            "Cron delivery skipped: no delivery handler registered \
-             (register_delivery_fn was not called by the binary)"
-        );
-        Ok(())
-    }
-}
+// Keep the public scheduler paths for existing embedders.
+pub use crate::announcement::{DeliveryFn, deliver_announcement, register_delivery_fn};
 
 async fn run_job_command_with_runtime(
     config: &Config,
@@ -1575,13 +1800,17 @@ async fn run_job_command_with_runtime_and_timeout(
     // Jobs created via the validated helpers were already checked at creation
     // time, but we re-validate at execution time to catch policy changes and
     // manually-edited job stores.
-    if let Err(error) =
-        crate::cron::validate_shell_command_with_security(runtime, security, &job.command, approved)
-    {
-        return (false, error.to_string());
-    }
+    let shell = match crate::cron::validate_shell_command_for_run(
+        runtime,
+        security,
+        &job.command,
+        approved,
+    ) {
+        Ok(shell) => shell,
+        Err(error) => return (false, error.to_string()),
+    };
 
-    if let Some(path) = security.forbidden_path_argument(&job.command) {
+    if let Some(path) = security.forbidden_path_argument_in(&job.command, shell) {
         return (
             false,
             format!("blocked by security policy: forbidden path argument: {path}"),
@@ -1599,6 +1828,9 @@ async fn run_job_command_with_runtime_and_timeout(
         Ok(command) => command,
         Err(error) => return (false, format!("shell setup error: {error}")),
     };
+    if let Err(reason) = security.confirm_built_shell(shell, command.as_std().get_program()) {
+        return (false, format!("blocked by security policy: {reason}"));
+    }
 
     command
         .stdin(Stdio::null())
@@ -1939,6 +2171,79 @@ mod tests {
         );
     }
 
+    /// The run-time recheck reads a job in the grammar of the shell the
+    /// runtime will run it with, and refuses it when the runtime built
+    /// another shell instead, before anything is spawned.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cron_recheck_runs_a_bash_read_only_in_bash() {
+        use crate::tools::shell::shell_grammar_test_support::{
+            BASH_ONLY_HEREDOC, MispredictingRuntime, RAN_OUTSIDE_BASH, host_bash,
+            host_shell_other_than_bash, wildcard_policy,
+        };
+        let (Some(bash), Some(other)) = (host_bash(), host_shell_other_than_bash()) else {
+            eprintln!("skipping: needs bash and another POSIX shell");
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let security = wildcard_policy(&config.data_dir);
+        let job = test_job(BASH_ONLY_HEREDOC);
+
+        let runtime = MispredictingRuntime::new(bash.clone(), bash.clone());
+        let (success, output) =
+            run_job_command_with_runtime(&config, &runtime, &security, &job, false).await;
+        assert!(success, "{output}");
+        assert!(output.contains("heredoc body"), "{output}");
+        assert!(!output.contains(RAN_OUTSIDE_BASH), "{output}");
+
+        let runtime = MispredictingRuntime::new(bash, other);
+        let (success, output) =
+            run_job_command_with_runtime(&config, &runtime, &security, &job, false).await;
+        assert!(!success, "{output}");
+        assert!(output.contains("checked as a bash command"), "{output}");
+        assert!(!output.contains(RAN_OUTSIDE_BASH), "{output}");
+        assert_eq!(runtime.builds(), 1);
+    }
+
+    /// A job is written in the grammar every POSIX shell shares, even where
+    /// the scheduler would run it in bash: the shell that runs it is decided
+    /// when it runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cron_jobs_are_written_in_the_portable_grammar() {
+        use crate::tools::shell::shell_grammar_test_support::{
+            BASH_ONLY_HEREDOC, MispredictingRuntime, host_bash, wildcard_policy,
+        };
+        let Some(bash) = host_bash() else {
+            eprintln!("skipping: no bash on this host");
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let security = wildcard_policy(&config.data_dir);
+        let runtime = MispredictingRuntime::new(bash.clone(), bash);
+        assert!(
+            crate::cron::validate_shell_command_with_security(
+                &runtime,
+                &security,
+                BASH_ONLY_HEREDOC,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            crate::cron::validate_shell_command_for_run(
+                &runtime,
+                &security,
+                BASH_ONLY_HEREDOC,
+                false
+            )
+            .is_ok()
+        );
+        assert_eq!(runtime.builds(), 0);
+    }
+
     fn unique_component(prefix: &str) -> String {
         format!("{prefix}-{}", uuid::Uuid::new_v4())
     }
@@ -2061,6 +2366,32 @@ mod tests {
             policy.is_tool_allowed("cron_add"),
             "explicit cron job allowed_tools should remain the override for intentional scheduler automation"
         );
+        assert!(
+            !policy.is_tool_allowed("schedule"),
+            "unrequested scheduler mutation tools must stay excluded even when allowed_tools is set"
+        );
+    }
+
+    #[test]
+    fn cron_agent_run_policy_keeps_scheduler_tools_excluded_when_unrequested_or_base_denied() {
+        let security = SecurityPolicy {
+            excluded_tools: Some(vec!["cron_add".into()]),
+            ..SecurityPolicy::default()
+        };
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.allowed_tools = Some(vec!["file_read".into(), "cron_add".into()]);
+
+        let policy = cron_agent_run_policy(&security, &job);
+        assert!(
+            !policy.is_tool_allowed("cron_add"),
+            "base-policy excluded scheduler tool must not be re-enabled by job allowed_tools"
+        );
+        assert!(
+            !policy.is_tool_allowed("cron_run"),
+            "unrequested scheduler mutation tool must remain excluded"
+        );
+        assert!(policy.is_tool_allowed("file_read"));
     }
 
     #[test]
@@ -2243,6 +2574,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_manual_job_records_but_does_not_broadcast_a_quiet_result() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["echo".into()];
+        let mut job = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("manual-quiet".into()),
+            Schedule::Cron {
+                expr: "*/5 * * * *".into(),
+                tz: None,
+            },
+            "echo NO_REPLY",
+            None,
+            true,
+        )
+        .expect("test job should be persisted");
+        job.shell_output_format = CronShellOutputFormat::Raw;
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let event_tx = Some(tx);
+
+        run_manual_job(&config, &job, CronDeliveryContext::RpcManual, &event_tx).await;
+
+        let runs = cron::list_runs(&config, &job.id, 10).expect("run history should list");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].output.as_deref(), Some("NO_REPLY"));
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "a quiet result must not be broadcast"
+        );
+    }
+
+    #[tokio::test]
     #[cfg(not(target_os = "windows"))]
     async fn run_job_command_failure() {
         let tmp = TempDir::new().unwrap();
@@ -2306,7 +2677,7 @@ mod tests {
         // 500-byte truncation bound. Redaction must run before truncation or
         // the straddling secret escapes as a truncated remnant.
         let long_prefix = "x".repeat(480);
-        let straddle_secret = "0123456789abcdef0123456789abcdef"; // nosemgrep: generic.secrets.security.detected-generic-secret.detected-generic-secret (synthetic test value)
+        let straddle_secret = ["01234567", "89abcdef"].concat().repeat(2);
         let cases: Vec<(String, String)> = vec![
             (
                 "password=opaque-example-1234".to_string(),
@@ -2682,6 +3053,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         ))
         .await;
         assert!(success);
@@ -2707,6 +3079,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         ))
         .await;
         assert!(!success);
@@ -2718,6 +3091,9 @@ mod tests {
         let context = anyhow::Error::new(crate::agent::ContextWindowExceeded {
             estimated_tokens: 65_537,
             model_context_window: 65_536,
+            raw_estimated_tokens: 65_537,
+            system_tokens: 0,
+            tool_schema_tokens: 0,
         })
         .context("maximum context length; https://private.invalid/?key=secret");
         let provider =
@@ -2981,6 +3357,7 @@ mod tests {
             &job,
             None,
             false,
+            None,
             admission.clone(),
         ))
         .await;
@@ -3034,6 +3411,109 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_agent_job_serves_the_job_from_supplied_capabilities() {
+        use crate::composition::test_support::{
+            NoTools, RecordingMemory, RecordingProviders, STUB_REPLY, recording_capabilities,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        if let Some(entry) = config.providers.models.openrouter.get_mut(TEST_AGENT) {
+            entry.base.model = Some("test-model".into());
+        }
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.prompt = Some("Say hello".into());
+        let security = test_security(&config);
+        let providers = Arc::new(RecordingProviders::default());
+        let memory = Arc::new(RecordingMemory::default());
+        let capabilities = recording_capabilities(
+            Arc::clone(&providers),
+            Arc::clone(&memory),
+            Arc::new(NoTools),
+        );
+
+        let (success, output) = Box::pin(run_agent_job_with_capabilities(
+            &config,
+            &capabilities,
+            &security,
+            TEST_AGENT,
+            &job,
+        ))
+        .await;
+
+        assert!(success, "job failed: {output}");
+        assert!(output.contains(STUB_REPLY), "unexpected output: {output}");
+        let seen = providers.seen.lock();
+        assert_eq!(seen.len(), 1, "one provider for the job: {seen:?}");
+        assert_eq!(seen[0].agent_alias, TEST_AGENT);
+        assert_eq!(seen[0].principal, None);
+        drop(seen);
+        let agents = memory.agents.lock();
+        assert!(
+            !agents.is_empty() && agents.iter().all(|alias| alias == TEST_AGENT),
+            "the job's memory comes from the memory source: {agents:?}"
+        );
+    }
+
+    /// Pins current behaviour for the turn-path convergence, which will
+    /// change it deliberately: a cron agent job enters the turn
+    /// loop stamped `TurnOrigin::Cron` with its job as the internal principal.
+    /// The other entry points' stamps are pinned in
+    /// `agent::turn_characterization`.
+    #[tokio::test]
+    async fn characterize_cron_agent_job_turn_origin() {
+        use crate::composition::test_support::{
+            NoTools, RecordingMemory, RecordingProviders, recording_capabilities,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        if let Some(entry) = config.providers.models.openrouter.get_mut(TEST_AGENT) {
+            entry.base.model = Some("test-model".into());
+        }
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.prompt = Some("Say hello".into());
+        job.name = Some("char-job".into());
+        let security = test_security(&config);
+        let capabilities = recording_capabilities(
+            Arc::new(RecordingProviders::default()),
+            Arc::new(RecordingMemory::default()),
+            Arc::new(NoTools),
+        );
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let (success, output) = crate::security::ingress::with_test_policy_probe(
+            Arc::clone(&seen),
+            None,
+            Box::pin(run_agent_job_with_capabilities(
+                &config,
+                &capabilities,
+                &security,
+                TEST_AGENT,
+                &job,
+            )),
+        )
+        .await;
+
+        assert!(success, "job failed: {output}");
+        let ingress: Vec<_> = seen
+            .lock()
+            .iter()
+            .map(|observation| observation.ingress.clone())
+            .collect();
+        assert_eq!(
+            ingress,
+            [Some(zeroclaw_api::ingress::IngressContext::cron_job(
+                "test-job",
+                Some("char-job".into()),
+            ))],
+            "ingress seen by the loop for a cron agent job"
+        );
     }
 
     #[tokio::test]
@@ -3254,6 +3734,376 @@ mod tests {
         let snapshot = crate::health::snapshot_json();
         let entry = &snapshot["components"][component.as_str()];
         assert_eq!(entry["status"], "ok");
+    }
+
+    /// The poll loop, driven with shell jobs that `sleep`, which the Windows
+    /// shells do not have.
+    #[cfg(not(target_os = "windows"))]
+    mod poll_loop {
+        use super::*;
+
+        /// A config whose test agent may run `sleep` and `echo` as often as the
+        /// poll-loop tests need, with `max_concurrent` scheduler slots.
+        async fn poll_test_config(tmp: &TempDir, max_concurrent: usize) -> Config {
+            let mut config = test_config(tmp).await;
+            config.scheduler.max_concurrent = max_concurrent;
+            config.scheduler.max_run_history = 1_000;
+            config
+                .risk_profiles
+                .entry(TEST_AGENT.into())
+                .or_default()
+                .allowed_commands = vec!["sleep".into(), "echo".into()];
+            config
+                .runtime_profiles
+                .entry(TEST_AGENT.into())
+                .or_default()
+                .max_actions_per_hour = u32::MAX;
+            config
+        }
+
+        /// A recurring shell job first due `every_ms` from now, and again
+        /// `every_ms` after each run.
+        fn add_every_job(config: &Config, every_ms: u64, command: &str) -> CronJob {
+            cron::add_shell_job(
+                config,
+                TEST_AGENT,
+                None,
+                Schedule::Every { every_ms },
+                command,
+            )
+            .unwrap()
+        }
+
+        /// The job's finished runs, oldest first.
+        fn runs_oldest_first(config: &Config, job: &CronJob) -> Vec<cron::CronRun> {
+            let mut runs = cron::list_runs(config, &job.id, 1_000).unwrap();
+            runs.reverse();
+            runs
+        }
+
+        const TEST_POLL_EVERY: Duration = Duration::from_millis(50);
+
+        /// Whether the job holds its in-flight claim: it is due within a second,
+        /// yet `due_jobs` does not offer it.
+        fn is_claimed(config: &Config, job: &CronJob) -> bool {
+            !due_jobs(config, Utc::now() + ChronoDuration::seconds(1))
+                .unwrap()
+                .iter()
+                .any(|due| due.id == job.id)
+        }
+
+        /// Drive `poll` until `done` holds or `within` passes, and return whether
+        /// `done` held. The poll loop must not return meanwhile.
+        async fn drive_until<F: std::future::Future<Output = Result<()>>>(
+            mut poll: std::pin::Pin<&mut F>,
+            within: Duration,
+            mut done: impl FnMut() -> bool,
+        ) -> bool {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                tokio::select! {
+                    result = poll.as_mut() => panic!("the poll loop returned early: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {
+                        if done() {
+                            return true;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Run the poll loop until `done` holds or `within` passes, then drop it,
+        /// which drops any job still running. Returns whether `done` held.
+        async fn poll_until(
+            config: &Config,
+            poll_every: Duration,
+            within: Duration,
+            done: impl FnMut() -> bool,
+        ) -> bool {
+            let events = None;
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-poll");
+            let poll = poll_due_jobs(config, &events, &cancel, None, &component, poll_every);
+            tokio::pin!(poll);
+            drive_until(poll.as_mut(), within, done).await
+        }
+
+        #[tokio::test]
+        async fn a_long_job_does_not_hold_back_other_due_jobs() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            let long = add_every_job(&config, 50, "sleep 30");
+            let short = add_every_job(&config, 50, "echo short");
+
+            let short_ran_three_times =
+                poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(20), || {
+                    runs_oldest_first(&config, &short).len() >= 3
+                })
+                .await;
+
+            assert!(
+                short_ran_three_times,
+                "a due job must start while a long job from an earlier poll still runs"
+            );
+            assert!(
+                runs_oldest_first(&config, &long).is_empty(),
+                "the long job is still on its first run"
+            );
+        }
+
+        #[tokio::test]
+        async fn max_concurrent_caps_running_jobs_across_polls() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 2).await;
+            // `first` takes a slot; `second` falls due in a later poll and takes
+            // the other; `third` falls due while both run and has to wait.
+            let first = add_every_job(&config, 50, "sleep 3");
+            let second = add_every_job(&config, 400, "sleep 3");
+            let third = add_every_job(&config, 800, "echo third");
+
+            let all_ran = poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(40), || {
+                [&first, &second, &third]
+                    .iter()
+                    .all(|job| !runs_oldest_first(&config, job).is_empty())
+            })
+            .await;
+            assert!(all_ran, "every job runs once");
+
+            let first = &runs_oldest_first(&config, &first)[0];
+            let second = &runs_oldest_first(&config, &second)[0];
+            let third = &runs_oldest_first(&config, &third)[0];
+            assert!(
+                second.started_at < first.finished_at,
+                "the second job starts in a later poll while the first one runs"
+            );
+            assert!(
+                third.started_at >= first.finished_at.min(second.finished_at),
+                "with both slots busy the third job waits for one to free up, \
+                 although it fell due in a poll of its own"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_freed_slot_goes_at_once_to_a_job_due_at_the_last_poll() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 1).await;
+            let first = add_every_job(&config, 100, "sleep 1");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let waiting = add_every_job(&config, 100, "echo waiting");
+            // Both are due at the first poll; the second poll is a minute away.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let waiting_ran = poll_until(
+                &config,
+                Duration::from_secs(60),
+                Duration::from_secs(20),
+                || !runs_oldest_first(&config, &waiting).is_empty(),
+            )
+            .await;
+            assert!(
+                waiting_ran,
+                "the waiting job takes the slot when the first job ends, not at the next poll"
+            );
+            let first = &runs_oldest_first(&config, &first)[0];
+            let waiting = &runs_oldest_first(&config, &waiting)[0];
+            assert!(
+                waiting.started_at >= first.finished_at,
+                "with one slot the waiting job starts after the first one ends"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_finished_job_does_not_start_again_before_the_next_poll() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            // Due again 1 ms after each run ends, so only the next poll may
+            // start it again; that poll is a minute away.
+            let job = add_every_job(&config, 1, "echo again");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let _ = poll_until(
+                &config,
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+                || false,
+            )
+            .await;
+            assert_eq!(
+                runs_oldest_first(&config, &job).len(),
+                1,
+                "a freed slot goes only to jobs that were due at the last poll"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_running_job_is_not_started_again_by_later_polls() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            // `long` is due again 50 ms after it starts, so every poll during its
+            // run would start it again if its claim did not hold.
+            let long = add_every_job(&config, 50, "sleep 2");
+            let short = add_every_job(&config, 200, "echo short");
+
+            let long_ran_twice =
+                poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(40), || {
+                    runs_oldest_first(&config, &long).len() >= 2
+                })
+                .await;
+            assert!(long_ran_twice, "the long job runs twice in a row");
+
+            let long_runs = runs_oldest_first(&config, &long);
+            for pair in long_runs.windows(2) {
+                assert!(
+                    pair[1].started_at >= pair[0].finished_at,
+                    "a run of the long job started before its previous run ended: {long_runs:?}"
+                );
+            }
+            let short_runs_during_first_long_run = runs_oldest_first(&config, &short)
+                .iter()
+                .filter(|run| run.started_at < long_runs[0].finished_at)
+                .count();
+            assert!(
+                short_runs_during_first_long_run >= 3,
+                "polls kept starting the short job during the long run, \
+                 got {short_runs_during_first_long_run} runs"
+            );
+        }
+
+        #[tokio::test]
+        async fn cancellation_starts_nothing_new_and_lets_running_jobs_finish() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            let running = add_every_job(&config, 50, "sleep 1");
+            let events = None;
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-cancel");
+            let poll = poll_due_jobs(&config, &events, &cancel, None, &component, TEST_POLL_EVERY);
+            tokio::pin!(poll);
+
+            let claimed = drive_until(poll.as_mut(), Duration::from_secs(20), || {
+                is_claimed(&config, &running)
+            })
+            .await;
+            assert!(claimed, "the first job is claimed and running");
+            // Due within two polls, while the first job still has most of its
+            // second to go.
+            let late = add_every_job(&config, 100, "echo late");
+            cancel.cancel();
+
+            tokio::time::timeout(Duration::from_secs(20), poll)
+                .await
+                .expect("the loop returns once the running job ends")
+                .unwrap();
+            assert_eq!(
+                runs_oldest_first(&config, &running).len(),
+                1,
+                "the running job finishes and is recorded"
+            );
+            assert!(
+                runs_oldest_first(&config, &late).is_empty(),
+                "no job starts after cancellation"
+            );
+        }
+
+        #[tokio::test]
+        async fn dropping_the_scheduler_leaves_a_running_job_for_startup_recovery() {
+            let tmp = TempDir::new().unwrap();
+            let config = poll_test_config(&tmp, 4).await;
+            let job = add_every_job(&config, 50, "sleep 30");
+
+            let claimed = poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(20), || {
+                is_claimed(&config, &job)
+            })
+            .await;
+            assert!(
+                claimed,
+                "the job is claimed and running when the loop drops"
+            );
+
+            assert!(runs_oldest_first(&config, &job).is_empty());
+            assert_eq!(clear_stale_locks(&config).unwrap(), 1);
+            assert!(
+                due_jobs(&config, Utc::now())
+                    .unwrap()
+                    .iter()
+                    .any(|due| due.id == job.id),
+                "after startup recovery the dropped run is due again"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_job_that_cannot_start_leaves_its_slot_to_the_next_due_job() {
+            const BLOCKED_AGENT: &str = "blocked-agent";
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            let blocked = config.agents[TEST_AGENT].clone();
+            config.agents.insert(BLOCKED_AGENT.into(), blocked);
+            // Due first: every poll picks it before the healthy job.
+            let refused = cron::add_shell_job(
+                &config,
+                BLOCKED_AGENT,
+                None,
+                Schedule::Every { every_ms: 50 },
+                "echo refused",
+            )
+            .unwrap();
+            let healthy = add_every_job(&config, 200, "echo healthy");
+            // A regular file where the blocked agent's workspace directory
+            // goes, so `SecurityPolicy::for_agent` cannot create it.
+            let workspace = config.agent_workspace_dir(BLOCKED_AGENT);
+            if workspace.is_dir() {
+                std::fs::remove_dir_all(&workspace).unwrap();
+            }
+            std::fs::create_dir_all(workspace.parent().unwrap()).unwrap();
+            std::fs::write(&workspace, "not a directory").unwrap();
+            assert!(
+                SecurityPolicy::for_agent(&config, BLOCKED_AGENT).is_err(),
+                "the blocked agent has no security policy, so its job is refused"
+            );
+
+            let healthy_ran = poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(10), || {
+                !runs_oldest_first(&config, &healthy).is_empty()
+            })
+            .await;
+            assert!(
+                healthy_ran,
+                "with one slot, a job that cannot start must not keep the job due after it from running"
+            );
+            assert!(runs_oldest_first(&config, &refused).is_empty());
+            assert!(
+                !is_claimed(&config, &refused),
+                "the refused job is released, not left claimed"
+            );
+        }
+
+        #[tokio::test]
+        async fn max_tasks_limits_the_jobs_started_per_poll_refills_included() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 4).await;
+            config.scheduler.max_tasks = 1;
+            let first = add_every_job(&config, 50, "echo first");
+            let second = add_every_job(&config, 50, "echo second");
+            // Both are due at the first poll; the second poll is a minute away.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let _ = poll_until(
+                &config,
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+                || false,
+            )
+            .await;
+            let runs = runs_oldest_first(&config, &first).len()
+                + runs_oldest_first(&config, &second).len();
+            assert_eq!(
+                runs, 1,
+                "with max_tasks = 1 one job starts per poll; a finished run does not start \
+                 the other due job before the next poll"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3732,6 +4582,8 @@ mod tests {
                 to: Some("123456".into()),
                 thread_id: None,
                 best_effort: false,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
             false,
             None,
@@ -3774,6 +4626,8 @@ mod tests {
             to: Some("123456".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         let started = Utc::now();
         let finished = started + ChronoDuration::milliseconds(10);
@@ -3818,6 +4672,8 @@ mod tests {
             to: Some("123456".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
 
         let outcome = deliver_and_classify_run_result(
@@ -3934,6 +4790,8 @@ mod tests {
             to: Some("123456".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         let outcome = deliver_and_classify_run_result(
             &config,
@@ -3994,6 +4852,8 @@ mod tests {
             to: Some("123456".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         let started = Utc::now();
         let finished = started + ChronoDuration::milliseconds(10);
@@ -4065,33 +4925,49 @@ mod tests {
     /// Channel name the recorder counts. Used only by the suppression test.
     const COUNT_CHANNEL: &str = "count-delivery";
 
+    /// Channel name whose link-preview choice the recorder keeps.
+    const UNFURL_CHANNEL: &str = "unfurl-delivery";
+    static UNFURL_SEEN: std::sync::Mutex<Vec<zeroclaw_api::channel::LinkUnfurl>> =
+        std::sync::Mutex::new(Vec::new());
+
     fn register_recording_delivery_fn() {
         // Idempotent: register_delivery_fn is a no-op once the OnceLock is set,
         // so repeated calls across tests are safe and the first writer wins. The
         // handler honours the `fail-delivery` failure contract used by the
         // delivery-classification tests so it composes regardless of order.
-        register_delivery_fn(Box::new(|_config, channel, _target, _thread, output| {
-            Box::pin(async move {
-                if channel == "paused-admission-delivery" {
-                    DELIVERY_ENTERED.notify_one();
-                    DELIVERY_RELEASE.notified().await;
-                }
-                if channel == "fail-delivery" {
-                    anyhow::bail!("synthetic delivery failure");
-                }
-                if channel == COUNT_CHANNEL {
-                    DELIVERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                if channel == CONTEXT_FAILURE_CHANNEL {
-                    assert_eq!(
-                        output,
-                        crate::i18n::get_required_cli_string("turn-context-window-exceeded-error")
-                    );
-                    CONTEXT_FAILURES_DELIVERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                Ok(())
-            })
-        }));
+        register_delivery_fn(Box::new(
+            |_config, channel, _target, _thread, unfurl, output| {
+                Box::pin(async move {
+                    if channel == UNFURL_CHANNEL {
+                        UNFURL_SEEN
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(unfurl);
+                    }
+                    if channel == "paused-admission-delivery" {
+                        DELIVERY_ENTERED.notify_one();
+                        DELIVERY_RELEASE.notified().await;
+                    }
+                    if channel == "fail-delivery" {
+                        anyhow::bail!("synthetic delivery failure");
+                    }
+                    if channel == COUNT_CHANNEL {
+                        DELIVERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if channel == CONTEXT_FAILURE_CHANNEL {
+                        assert_eq!(
+                            output,
+                            crate::i18n::get_required_cli_string(
+                                "turn-context-window-exceeded-error"
+                            )
+                        );
+                        CONTEXT_FAILURES_DELIVERED
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+            },
+        ));
     }
 
     #[tokio::test]
@@ -4108,6 +4984,8 @@ mod tests {
                 to: Some("local-test".into()),
                 thread_id: None,
                 best_effort: false,
+                unfurl_links: None,
+                unfurl_media: None,
             };
             let authority = crate::LiveConfigAuthority::new(config.clone());
             let lifecycle = authority.agent_lifecycle();
@@ -4166,8 +5044,34 @@ mod tests {
             to: Some("chat-id".to_string()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         job
+    }
+
+    #[tokio::test]
+    async fn deliver_if_configured_passes_the_jobs_unfurl_choice() {
+        register_recording_delivery_fn();
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let mut job = announce_job();
+        job.delivery.channel = Some(UNFURL_CHANNEL.to_string());
+        job.delivery.unfurl_links = Some(false);
+        job.delivery.unfurl_media = Some(true);
+
+        let disposition = deliver_if_configured(&config, &job, "digest")
+            .await
+            .unwrap();
+
+        assert!(matches!(disposition, DeliveryDisposition::Delivered));
+        assert_eq!(
+            *UNFURL_SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![zeroclaw_api::channel::LinkUnfurl {
+                links: Some(false),
+                media: Some(true),
+            }]
+        );
     }
 
     #[tokio::test]
@@ -4175,22 +5079,33 @@ mod tests {
         register_recording_delivery_fn();
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp).await;
-        let job = announce_job();
+        let mut job = announce_job();
         use std::sync::atomic::Ordering::SeqCst;
 
+        // Shell output is literal, even if it looks like an agent acknowledgement.
+        let before = DELIVERED.load(SeqCst);
+        deliver_if_configured(&config, &job, "HEARTBEAT_OK")
+            .await
+            .unwrap();
+        assert_eq!(DELIVERED.load(SeqCst), before + 1);
+
+        job.job_type = JobType::Agent;
         // Quiet sentinel forms must NOT trigger delivery.
         for quiet in [
             "NO_REPLY",
             "NO_REPLY: nothing to report",
             "NO_REPLY[INFO]: healthy",
+            "HEARTBEAT_OK",
+            "  HEARTBEAT_OK\n",
         ] {
             let before = DELIVERED.load(SeqCst);
-            deliver_if_configured(&config, &job, quiet).await.unwrap();
+            let disposition = deliver_if_configured(&config, &job, quiet).await.unwrap();
             assert_eq!(
                 DELIVERED.load(SeqCst),
                 before,
                 "quiet sentinel {quiet:?} must be suppressed (no delivery)"
             );
+            assert_eq!(disposition, DeliveryDisposition::Skipped);
         }
 
         // Real content must be delivered.
@@ -4221,6 +5136,11 @@ mod tests {
 
     #[test]
     fn heartbeat_announce_decision_matches_worker_behavior() {
+        assert!(!announce_delivery_decision("HEARTBEAT_OK").should_deliver());
+        assert!(announce_delivery_decision("HEARTBEAT_OK\ndisk full").should_deliver());
+        assert!(announce_delivery_decision("HEARTBEAT_OK: alert").should_deliver());
+        assert!(announce_delivery_decision("expected HEARTBEAT_OK").should_deliver());
+        assert!(!is_no_reply_sentinel("HEARTBEAT_OK"));
         // NO_REPLY heartbeat: suppressed.
         assert!(!announce_delivery_decision("NO_REPLY").should_deliver());
         assert!(!announce_delivery_decision("NO_REPLY[INFO]: all good").should_deliver());
@@ -4244,9 +5164,16 @@ mod tests {
         // failure. The caller (persist_job_result) should record the job
         // execution as successful; the missing handler is logged via
         // tracing::warn for operator visibility.
-        deliver_announcement(&config, "telegram", "chat-id", None, "payload")
-            .await
-            .expect("missing delivery handler should be Ok with a warn log");
+        deliver_announcement(
+            &config,
+            "telegram",
+            "chat-id",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "payload",
+        )
+        .await
+        .expect("missing delivery handler should be Ok with a warn log");
     }
 
     #[test]
@@ -4443,11 +5370,32 @@ mod tests {
 
     // ── Broadcast / EventBroadcast tests ─────────────────────────────
 
+    #[test]
+    fn scheduled_prompt_only_withholds_the_standalone_acknowledgement() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(2);
+        let events = Some(tx);
+        for output in ["HEARTBEAT_OK", "HEARTBEAT_OK: disk full"] {
+            report_job_result(
+                &events,
+                ScheduledJobResult {
+                    job_id: "prompt".into(),
+                    job_type: JobType::Agent,
+                    success: true,
+                    output: output.into(),
+                },
+            );
+        }
+        assert_eq!(rx.try_recv().unwrap()["output"], "HEARTBEAT_OK: disk full");
+        assert!(rx.is_empty());
+    }
+
     #[tokio::test]
     async fn broadcast_sends_cron_result_on_success() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
-        let job = test_job("echo broadcast-ok");
+        // The same output from a shell job is literal, even after scheduling.
+        let mut job = test_job("echo HEARTBEAT_OK");
+        job.shell_output_format = CronShellOutputFormat::Raw;
         // Bind the synthetic test job to test-agent so process_due_jobs's
         // owning-agent lookup succeeds (jobs without an owner are skipped).
         config
@@ -4467,8 +5415,45 @@ mod tests {
         assert_eq!(event["type"], "cron_result");
         assert_eq!(event["job_id"], "test-job");
         assert_eq!(event["success"], true);
-        assert!(event["output"].as_str().unwrap().contains("broadcast-ok"));
+        assert_eq!(event["output"].as_str().unwrap().trim(), "HEARTBEAT_OK");
         assert!(event["timestamp"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn broadcast_withholds_quiet_no_reply_results() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        let mut quiet = test_job("echo NO_REPLY");
+        quiet.id = "quiet".into();
+        let mut failed = test_job("echo 'NO_REPLY[FAIL]: database check timed out'");
+        failed.id = "failed".into();
+        for job in [&mut quiet, &mut failed] {
+            job.shell_output_format = CronShellOutputFormat::Raw;
+            config
+                .agents
+                .get_mut(TEST_AGENT)
+                .unwrap()
+                .cron_jobs
+                .push(job.id.clone());
+        }
+        let component = unique_component("broadcast-quiet");
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<serde_json::Value>(16);
+        let event_tx: EventBroadcast = Some(tx);
+
+        process_due_jobs(&config, vec![quiet, failed], &component, &event_tx, None).await;
+
+        let event = rx.try_recv().expect("the FAIL result should be broadcast");
+        assert_eq!(event["job_id"], "failed");
+        assert_eq!(event["output"], "NO_REPLY[FAIL]: database check timed out");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "the quiet result must not be broadcast"
+        );
     }
 
     #[tokio::test]

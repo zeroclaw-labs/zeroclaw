@@ -1,4 +1,4 @@
-//! Fuzz the enrollment CSR parser (A7/A12): `sign_csr` parses an attacker-supplied
+//! Fuzz the enrollment CSR parser: `sign_csr` parses an attacker-supplied
 //! PKCS#10 CSR. It must never panic on arbitrary input; it either rejects the CSR
 //! or issues a leaf, and a CSR is fuzzed against a fixed real CA (we are testing
 //! the parser, not the CA).

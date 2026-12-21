@@ -62,6 +62,7 @@ impl ToolArtifact {
 /// provider-reported figure).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub enum TokenCountSource {
     /// Count comes from provider-reported usage.
     Provider,
@@ -81,6 +82,15 @@ impl TokenCountSource {
             TokenCountSource::Calibrated => "calibrated",
         }
     }
+}
+
+/// The cost-limit period a [`TurnEvent::BudgetWarning`] refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum BudgetWarningPeriod {
+    Day,
+    Month,
 }
 
 #[non_exhaustive]
@@ -112,6 +122,13 @@ pub enum TurnEvent {
         /// `None` for ordinary tools.
         artifact: Option<ToolArtifact>,
     },
+    /// Temporary file contents for an admitted local client. Never project this
+    /// event into ordinary tool output, logs, or persisted conversation history.
+    LocalFileDiff {
+        /// Correlation ID of the successful file-write result.
+        id: String,
+        diff: crate::local_file_diff::LocalFileDiff,
+    },
     Plan {
         entries: Vec<PlanEntry>,
     },
@@ -123,6 +140,15 @@ pub enum TurnEvent {
         /// Synthesised by `crate::approval::summarize_args`; never the raw
         /// `args` value.
         arguments_summary: String,
+        /// The call's structured arguments with secret-looking keys redacted,
+        /// so the approver can see every value before answering. Only the
+        /// gateway WebSocket approval channel fills it today. The same viewer
+        /// gets a `ToolCall` event with the args only if the call is approved
+        /// and runs; for a denied or timed-out call this is the only full
+        /// view. `None` when the arguments are too large or the surface does
+        /// not send them. Values can hold untrusted text the model copied in,
+        /// so a client renders them as text, never as markup.
+        arguments: Option<serde_json::Value>,
         /// How long the channel will wait before auto-denying.
         timeout_secs: u64,
     },
@@ -156,6 +182,17 @@ pub enum TurnEvent {
         /// the trim is announced. Wire and observer adapters deliberately
         /// ignore this field; it is never serialized as a turn event.
         retained_context: Option<RetainedContextSnapshot>,
+    },
+    /// Recorded spend has reached `cost.warn_at_percent` of a shared daily or
+    /// monthly limit. Non-blocking: the turn continues. Emitted at most once
+    /// per turn, before the first provider call that sees the warning.
+    BudgetWarning {
+        /// Spend recorded in `period` before this turn's next call.
+        current_usd: f64,
+        /// Configured limit for `period`.
+        limit_usd: f64,
+        /// Which limit is near.
+        period: BudgetWarningPeriod,
     },
     /// Per-LLM-call token usage and cost; a turn may emit several, one per
     /// model call. `None` means "unavailable for this call", not zero.
@@ -227,6 +264,47 @@ pub enum TurnEvent {
         /// `None` means either the provider reported a real count (use
         /// `input_tokens`) or no estimate could be formed.
         estimated_input_tokens: Option<u64>,
+    },
+    /// A tool call made by a foreground delegate sub-agent, forwarded to the
+    /// parent turn so a client can show what a running child is doing.
+    ///
+    /// Live only: it is never written to history or the turn checkpoint, and
+    /// it carries summaries, not the child's full arguments or output.
+    DelegateActivity(DelegateActivity),
+}
+
+/// One child tool call start or finish, attributed to the parent's delegate
+/// call. See [`TurnEvent::DelegateActivity`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub struct DelegateActivity {
+    /// The parent turn's `delegate` tool call this activity belongs to.
+    pub parent_tool_call_id: String,
+    /// The delegate agent that made the call.
+    pub agent: String,
+    /// Nesting below the parent's delegate call: 0 for its direct child,
+    /// 1 for a child of that child, and so on.
+    pub depth: u32,
+    /// The child's own tool call id, shared by its start and finish.
+    pub tool_call_id: String,
+    pub tool_name: String,
+    #[serde(flatten)]
+    pub phase: DelegateActivityPhase,
+}
+
+/// Whether a [`DelegateActivity`] reports a call starting or finishing.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum DelegateActivityPhase {
+    Started {
+        /// Secret-redacted, bounded summary of the call's arguments.
+        arguments_summary: String,
+    },
+    Finished {
+        success: bool,
+        /// Bounded, credential-scrubbed preview of the call's output.
+        output_preview: String,
     },
 }
 

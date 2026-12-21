@@ -14,14 +14,14 @@ import {
   Users,
 } from "lucide-react";
 import {
-  type ModelsResponse,
   type QuickstartError,
-  type QuickstartFieldDescriptor,
+  type QuickstartFieldsResult,
   type QuickstartState,
   type QuickstartStep,
   getCatalogModels,
   getPersonalityTemplates,
   getQuickstartState,
+  previewCatalogModels,
   quickstartApply,
   quickstartDismiss,
   quickstartFields,
@@ -102,6 +102,7 @@ export default function Quickstart() {
   const navigate = useNavigate();
   const [form, setForm] = useState<FormState>(DEFAULT_FORM);
   const [busy, setBusy] = useState(false);
+  const [applyFailed, setApplyFailed] = useState(false);
   const [errors, setErrors] = useState<QuickstartError[]>([]);
   const [state, setState] = useState<QuickstartState | null>(null);
   const runIdRef = useRef<string>(
@@ -160,8 +161,9 @@ export default function Quickstart() {
     const runtimeProfile = runtimeValueForSubmit(form.runtime);
     if (!runtimeProfile) return;
     setBusy(true);
+    setApplyFailed(false);
     setErrors([]);
-    const res = await quickstartApply({
+    const submission = {
       model_provider: { mode: "fresh", value: form.provider! },
       risk_profile: { mode: "fresh", value: form.risk!.preset_name },
       runtime_profile: {
@@ -188,14 +190,20 @@ export default function Quickstart() {
         personality_file: null,
         personality_files: form.personalityFiles,
       },
-    });
-    setBusy(false);
-    if (res.kind === "errors") {
-      setErrors(res.errors);
-      return;
+    };
+    try {
+      const res = await quickstartApply(submission);
+      if (res.kind === "errors") {
+        setErrors(res.errors);
+        return;
+      }
+      submittedRef.current = true;
+      navigate(`/agent/${encodeURIComponent(res.agent.alias)}`);
+    } catch {
+      setApplyFailed(true);
+    } finally {
+      setBusy(false);
     }
-    submittedRef.current = true;
-    navigate(`/agent/${encodeURIComponent(res.agent.alias)}`);
   };
 
   const providerDone = form.provider !== null;
@@ -449,6 +457,14 @@ export default function Quickstart() {
         />
       </Section>
 
+      {applyFailed && (
+        <p
+          role="alert"
+          className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 text-sm text-status-error"
+        >
+          {t("quickstart.create_failed")}
+        </p>
+      )}
       {errors.length > 0 && (
         <ul className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 space-y-1 text-sm text-status-error">
           {errors.map((e, i) => (
@@ -698,15 +714,15 @@ function ProviderForm({
   // knows nothing about which keys exist; whatever the daemon emits
   // in `quickstart/fields` gets a corresponding `<input>` here.
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
-  const [catalog, setCatalog] = useState<ModelsResponse | null>(null);
-  const [descriptors, setDescriptors] = useState<QuickstartFieldDescriptor[]>(
-    [],
+  const [catalog, setCatalog] = useState<{ key: string; models: string[] } | null>(null);
+  const [fieldShape, setFieldShape] = useState<(QuickstartFieldsResult & { type: string }) | null>(
+    null,
   );
+  const descriptors = fieldShape?.fields ?? [];
 
   useEffect(() => {
     if (!type) {
-      setCatalog(null);
-      setDescriptors([]);
+      setFieldShape(null);
       setFieldValues({});
       return;
     }
@@ -718,7 +734,7 @@ function ProviderForm({
           type_key: type,
         });
         if (!cancelled) {
-          setDescriptors(f.fields);
+          setFieldShape({ ...f, type });
           // Reset the buffer to an empty value per descriptor so the
           // ghost-text placeholder (descriptor.default) is what the
           // user sees until they type. Enum rows are different: the
@@ -735,21 +751,47 @@ function ProviderForm({
         }
       } catch {
         if (!cancelled) {
-          setDescriptors([]);
+          setFieldShape(null);
           setFieldValues({});
         }
-      }
-      try {
-        const r = await getCatalogModels(type);
-        if (!cancelled) setCatalog(r);
-      } catch {
-        if (!cancelled) setCatalog(null);
       }
     })();
     return () => {
       cancelled = true;
     };
   }, [type]);
+
+  const uri = fieldShape?.type === type && fieldShape.supports_catalog_uri
+    ? (fieldValues.uri ?? "").trim()
+    : "";
+  const catalogAlias = uri ? alias.trim() : "";
+  const catalogKey = JSON.stringify([type, catalogAlias, uri]);
+
+  useEffect(() => {
+    if (!type) return;
+    const controller = new AbortController();
+    const fetchCatalog = async () => {
+      try {
+        const response = uri
+          ? await previewCatalogModels(type, catalogAlias, uri, controller.signal)
+          : await getCatalogModels(type);
+        if (!controller.signal.aborted) {
+          setCatalog({ key: catalogKey, models: response.live ? response.models : [] });
+        }
+      } catch {
+        if (!controller.signal.aborted) setCatalog(null);
+      }
+    };
+
+    // Wait for endpoint typing to settle. The ordinary provider catalog can
+    // load while the field metadata is still in flight.
+    const timer = uri ? window.setTimeout(() => void fetchCatalog(), 350) : undefined;
+    if (timer === undefined) void fetchCatalog();
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [type, catalogAlias, uri, catalogKey]);
 
   const isLocal = useMemo(
     () =>
@@ -814,7 +856,7 @@ function ProviderForm({
           placeholder={type ? t("quickstart.model_placeholder") : ""}
         />
         <datalist id="qs-model-catalog">
-          {catalog?.live &&
+          {catalog?.key === catalogKey &&
             catalog.models.map((m) => <option key={m} value={m} />)}
         </datalist>
       </label>

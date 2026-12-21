@@ -12,7 +12,7 @@ but "which surface owns this data, and how long does it live?"
 
 | Surface | Owner | Durability | What reviewers should check |
 | --- | --- | --- | --- |
-| Long-term memory | `zeroclaw-memory` behind `Arc<dyn Memory>` | Backend-specific: SQLite/Postgres/Lucid/Qdrant/shared stores, or per-agent Markdown files | Stores and recalls must stay agent-scoped. A tool result, log line, or session row is not long-term memory unless a memory write happened. |
+| Long-term memory | `zeroclaw-memory` behind `Arc<dyn Memory>` | Backend-specific: SQLite/Postgres/Qdrant/shared stores, or per-agent Markdown files | Stores and recalls must stay agent-scoped. A tool result, log line, or session row is not long-term memory unless a memory write happened. |
 | Relationship memory | `knowledge` tool and knowledge graph | Graph backend, when enabled | Capture is explicit. Enabling the graph does not automatically ingest conversations, files, or channel data. |
 | Session history | `zeroclaw-infra` session backends, ACP store, and live RPC/session maps | Chat/ACP history can persist; live RPC handles are process-local | History preserves conversation continuity. It is not the canonical store for user preferences, config, or files. |
 | Current prompt context | Agent loop prompt assembly | Ephemeral provider request | Recalled memory, hardware RAG, current input, system prompt, skills, and tool results may be sent to the provider. This does not make them durable. |
@@ -86,7 +86,19 @@ dispatcher converts those results into provider messages for the next model
 call, while streaming clients can receive correlated `ToolCall` and
 `ToolResult` events during the turn.
 
-Tool result payloads are easy to over-preserve. Reviewers should check:
+Tool result payloads require explicit privacy provenance as well as size limits.
+
+The typed `ToolResultMessage.session_prompt_tool_result` flag carries the host's
+executed-result privacy provenance through Agent history and request replay.
+It is independent of the original provider-selected tool name, which a hook may
+have changed before execution. Native reconstruction restores the host result
+key; text reconstruction restores the private-result carrier marker. Provider
+content remains intact while non-provider exports mask the result. Ordinary
+Rust struct literals set the flag to `false`; absent serialized fields default
+to `false` and ordinary serialized results omit it. Chat replay conversions
+preserve the flag. This adds no ACP prompt-tool capability.
+
+Reviewers should check:
 
 - maximum result size, including `max_tool_result_chars`;
 - whether truncation preserves structured envelopes and image markers;
@@ -107,6 +119,12 @@ provider-visible history, persisted session history, a memory backend row, a
 file artifact, a receipt, or a log event.
 
 ## Files and media
+
+Successful `file_write` results preserve the target's existence and byte size observed before the write, together with the byte count written. Previous contents are omitted from ordinary results, model messages, observers, receipts, checkpoints and restored history. The observation is bound to the authorized parent directory but is not an atomic snapshot of the inode replaced by a concurrent external writer.
+
+Trusted local native ZeroCode connections can receive temporary execution-time diffs through a separate connection-only notification. Capture requires an effective native `file_read` tool with no exclusion or outstanding read approval, workspace containment and readable-path authorization. It uses a no-follow read through the bound parent directory and skips unreadable files, binary or control-containing text, listed credential filenames and key extensions, Unix files with multiple hard links, and either text over 16 KiB or 1,024 lines. This capture is a read that does not count toward the `file_read` rate limit and emits no observer or audit read event. Failed capture does not fail an authorized write. The per-invocation collector publishes only after a successful replacement and never enters ordinary tool output or event-bus persistence. Before sending `TurnEvent::LocalFileDiff`, the runtime drops the entire pair if `scrub_credentials` changes either the previous or written text. ZeroCode then uses the labelled content preview instead of showing a partially redacted diff. Delivery checks current authority under a short lease and drops private evidence if the bounded writer queue is full. Direct ACP, remote RPC, gateway and channel adapters do not receive this evidence.
+
+The local client reader places private pairs in a separate inbox with the same five-minute lifetime, a limit of 64 KiB and 16 pairs per session, and at most 16 sessions. Its generic notification ring carries only opaque tokens. The reader clears pending payloads on expiry, quiesce, disconnect and shutdown. The owning pane consumes each token once and preserves the original deadline. ZeroCode holds each pair by its completed live entry occurrence for five minutes, with limits of 64 KiB and 16 pairs per session and eight sessions per pane. Expiry, disconnect, history replacement and disposal clear the private snapshots and derived rendering, selection and copy caches. The filename exclusions do not detect secrets in arbitrary readable files. Explicit copies, terminal scrollback, screen captures and operating-system memory remain outside this automatic lifetime; memory is not cryptographically erased. Eligible writes show red removed lines and green added lines with a temporary-local-view caption. An overwrite without private evidence has a prominent overwrite heading and a supplied-content preview labelled `diff unavailable`; creation and unknown calls retain `Content preview · not a diff`. ACP does not emit an input-only creation diff. Restored transcripts use the retained result, never the current filesystem. Older results cannot establish whether a target existed before the write.
 
 File contents and media bytes are payloads, not memories. The filesystem owner
 is the per-agent workspace policy described in
