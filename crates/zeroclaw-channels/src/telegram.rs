@@ -2451,8 +2451,9 @@ pub struct TelegramChannel {
     /// Resolves voice peers from canonical config at call-time.
     /// See AGENTS.md "Single Source Of Truth" — no cache.
     voice_peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
-    pending_voice:
-        Arc<std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>>,
+    /// Canonical owner of speculative audio for each distinct draft. Removing
+    /// a draft transfers finalization ownership or cancels its worker on drop.
+    voice_drafts: Mutex<HashMap<MultiDraftKey, crate::tts::SpeechJob>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
     #[cfg(test)]
@@ -4142,7 +4143,7 @@ impl TelegramChannel {
             tts_manager: None,
             voice_chats: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             voice_peer_resolver: Arc::new(Vec::new) as Arc<dyn Fn() -> Vec<String> + Send + Sync>,
-            pending_voice: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            voice_drafts: Mutex::new(HashMap::new()),
             proxy_url: None,
             #[cfg(test)]
             fixture_http_client: None,
@@ -4756,7 +4757,7 @@ impl TelegramChannel {
                 // No draft to finalize: deliver voice for the final text only,
                 // matching the non-multi-message finalize path.
                 if !suppress_voice {
-                    self.try_queue_voice_reply(recipient, &text, true, false);
+                    self.try_queue_voice_reply(recipient, &text, Some(message_id), false);
                 }
                 return Ok(());
             };
@@ -4769,7 +4770,7 @@ impl TelegramChannel {
             let mut drafts = self.multi_message_drafts.lock();
             let Some(draft) = drafts.remove(&key) else {
                 if !suppress_voice {
-                    self.try_queue_voice_reply(recipient, &text, true, false);
+                    self.try_queue_voice_reply(recipient, &text, Some(message_id), false);
                 }
                 return Ok(());
             };
@@ -4954,10 +4955,23 @@ impl TelegramChannel {
         // never overtaken by an immediate TTS reply (send_via modality="text"
         // still suppresses it entirely).
         if !suppress_voice {
-            self.try_queue_voice_reply(recipient, &text, true, false);
+            self.try_queue_voice_reply(recipient, &text, Some(message_id), false);
         }
 
         Ok(())
+    }
+
+    /// Bound requests to a local test fixture.
+    #[cfg(test)]
+    pub(crate) fn with_fixture_timeout(mut self, timeout: Duration) -> Self {
+        self.fixture_http_client = Some(
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(timeout)
+                .build()
+                .unwrap(),
+        );
+        self
     }
 
     /// Override the Telegram Bot API base URL.
@@ -5835,180 +5849,186 @@ impl TelegramChannel {
             || self.destination_is_voice_peer(recipient)
     }
 
-    fn try_queue_voice_reply(&self, recipient: &str, content: &str, immediate: bool, force: bool) {
-        if (!force && !self.is_voice_chat(recipient)) || self.tts_manager.is_none() {
+    fn discard_voice_draft(&self, recipient: &str, draft_id: &str) {
+        self.voice_drafts
+            .lock()
+            .remove(&Self::multi_draft_key(recipient, draft_id));
+    }
+
+    fn try_queue_voice_reply(
+        &self,
+        recipient: &str,
+        content: &str,
+        draft_id: Option<&str>,
+        force: bool,
+    ) {
+        // Take ownership before every exit path, including policy suppression
+        // and empty/unspeakable final text, so speculation cannot outlive a turn.
+        let job = draft_id.and_then(|id| {
+            self.voice_drafts
+                .lock()
+                .remove(&Self::multi_draft_key(recipient, id))
+        });
+        self.queue_voice_reply(recipient, content, job, force);
+    }
+
+    fn queue_voice_reply(
+        &self,
+        recipient: &str,
+        content: &str,
+        job: Option<crate::tts::SpeechJob>,
+        force: bool,
+    ) {
+        if !force && !self.is_voice_chat(recipient) {
             return;
         }
-
-        // Only queue substantive natural-language replies for voice.
-        // Skip tool outputs: URLs, JSON, code blocks, errors, short status.
+        let Some(tts_manager) = self.tts_manager.clone() else {
+            return;
+        };
         if let Some(reason) = crate::util::voice_reply_skip_reason(content) {
-            // Stable literal per the logging contract: the classification and
-            // per-event measurements ride solely in `attributes` above.
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
-                    .with_attrs(::serde_json::json!({
-                        "recipient": recipient,
-                        "reason": reason,
-                        "content_len": content.len(),
-                        "immediate": immediate,
-                    })),
+                    .with_attrs(
+                        ::serde_json::json!({"reason": reason, "content_len": content.len()})
+                    ),
                 "voice reply skipped"
             );
             return;
         }
-
+        let had_prepared_job = job.is_some();
+        let job = job.unwrap_or_else(|| crate::tts::SpeechJob::start(tts_manager.clone()));
+        let text = content.to_owned();
         let (chat_id, thread_id) = Self::parse_reply_target(recipient);
+        let recipient = recipient.to_owned();
         let voice_chats = self.voice_chats.clone();
         let voice_peer_resolver = self.voice_peer_resolver.clone();
         let api_base = self.api_base.clone();
         let bot_token = self.bot_token.clone();
-        let Some(tts_manager) = self.tts_manager.clone() else {
-            return;
-        };
-
-        if immediate {
-            // Finalize path: text is already the final answer — no debounce.
-            let text = content.to_string();
-            let recipient = recipient.to_string();
-            let proxy_url = self.proxy_url.clone();
-            zeroclaw_spawn::spawn!(async move {
-                let is_config_voice_peer = voice_peer_resolver().contains(&recipient);
-                if !is_config_voice_peer && let Ok(mut vc) = voice_chats.lock() {
-                    vc.remove(&recipient);
-                }
-                match Self::synthesize_and_send_voice(
-                    &api_base,
-                    &bot_token,
-                    proxy_url.as_deref(),
-                    &chat_id,
-                    thread_id.as_deref(),
-                    &text,
-                    &tts_manager,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        ::zeroclaw_log::record!(
-                            INFO,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            ),
-                            &format!("voice reply sent ({} chars)", text.len())
-                        );
-                    }
-                    Err(e) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&format!("{}", e))})),
-                            "TTS voice reply failed"
-                        );
-                    }
-                }
-            });
-            return;
-        }
-
-        // Send path: debounce to coalesce multi-part tool-chain responses.
-        if let Ok(mut pv) = self.pending_voice.lock() {
-            pv.insert(
-                recipient.to_string(),
-                (content.to_string(), std::time::Instant::now()),
-            );
-        }
-
-        let pending = self.pending_voice.clone();
-        let recipient = recipient.to_string();
         let proxy_url = self.proxy_url.clone();
         zeroclaw_spawn::spawn!(async move {
-            // Wait 10 seconds — long enough for the agent to finish its
-            // full tool chain and send the final answer.
-            tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
-
-            // Atomic check-and-remove: only one task gets the value
-            let to_voice = pending.lock().ok().and_then(|mut pv| {
-                if let Some((_, ts)) = pv.get(&recipient)
-                    && ts.elapsed().as_secs() >= 8
-                {
-                    return pv.remove(&recipient).map(|(text, _)| text);
+            let mut result = job.finish(&text).await;
+            if had_prepared_job && let Err(error) = &result {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&error.to_string())})),
+                    "Speculative TTS failed; synthesizing approved final response"
+                );
+                // At most one fresh final attempt, using the approved text only.
+                // Failed speculative clips never become a partial voice upload.
+                result = crate::tts::SpeechJob::start(tts_manager.clone())
+                    .finish(&text)
+                    .await;
+            }
+            match result {
+                Ok(parts) => {
+                    Self::deliver_voice_parts(
+                        &api_base,
+                        &bot_token,
+                        proxy_url.as_deref(),
+                        &chat_id,
+                        thread_id.as_deref(),
+                        &recipient,
+                        &voice_chats,
+                        &voice_peer_resolver,
+                        parts,
+                        &tts_manager,
+                    )
+                    .await
                 }
-                None
-            });
-
-            if let Some(text) = to_voice {
-                let is_config_voice_peer = voice_peer_resolver().contains(&recipient);
-                if !is_config_voice_peer && let Ok(mut vc) = voice_chats.lock() {
-                    vc.remove(&recipient);
-                }
-                match Self::synthesize_and_send_voice(
-                    &api_base,
-                    &bot_token,
-                    proxy_url.as_deref(),
-                    &chat_id,
-                    thread_id.as_deref(),
-                    &text,
-                    &tts_manager,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        ::zeroclaw_log::record!(
-                            INFO,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            ),
-                            &format!("voice reply sent ({} chars)", text.len())
-                        );
-                    }
-                    Err(e) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&format!("{}", e))})),
-                            "TTS voice reply failed"
-                        );
-                    }
+                Err(error) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&error.to_string())})),
+                        "TTS voice reply failed"
+                    );
                 }
             }
         });
     }
 
-    /// Synthesize text to speech and send as a Telegram voice note (static version for spawned tasks).
-    async fn synthesize_and_send_voice(
+    /// Discard the ephemeral voice-chat registration and upload one turn's
+    /// audio as a single voice note, logging the outcome.
+    async fn deliver_voice_parts(
         api_base: &str,
         bot_token: &str,
         proxy_url: Option<&str>,
         chat_id: &str,
         thread_id: Option<&str>,
-        text: &str,
-        tts_manager: &zeroclaw_providers::tts::TtsManager,
-    ) -> anyhow::Result<()> {
-        let audio_bytes = tts_manager.synthesize_opus(text).await?;
-        let audio_len = audio_bytes.len();
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_attrs(::serde_json::json!({"audio_len": audio_len})),
-            "synthesized bytes of audio"
-        );
-
-        if audio_bytes.is_empty() {
-            anyhow::bail!("TTS returned empty audio");
+        recipient: &str,
+        voice_chats: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        voice_peer_resolver: &Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+        parts: Vec<Vec<u8>>,
+        tts_manager: &crate::tts::TtsManager,
+    ) {
+        if parts.is_empty() {
+            return;
         }
 
-        // synthesize_opus already transcodes to OGG/Opus via ffmpeg internally
+        // A one-off voice note must not leave the chat stuck in voice-reply
+        // mode; only a configured voice peer keeps the registration.
+        let is_config_voice_peer = voice_peer_resolver().iter().any(|p| p == recipient);
+        if !is_config_voice_peer && let Ok(mut vc) = voice_chats.lock() {
+            vc.remove(recipient);
+        }
+
+        let segment_count = parts.len();
+        match Self::send_voice_parts(
+            api_base,
+            bot_token,
+            proxy_url,
+            chat_id,
+            thread_id,
+            parts,
+            tts_manager,
+        )
+        .await
+        {
+            Ok(audio_len) => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "audio_len": audio_len,
+                            "segments": segment_count,
+                        })),
+                    "voice reply sent"
+                );
+            }
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&format!("{}", e))})),
+                    "TTS voice reply failed"
+                );
+            }
+        }
+    }
+
+    /// Concatenate a turn's ordered audio parts into one OGG/Opus container and
+    /// upload it as a Telegram voice note. Returns the uploaded byte length.
+    async fn send_voice_parts(
+        api_base: &str,
+        bot_token: &str,
+        proxy_url: Option<&str>,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        parts: Vec<Vec<u8>>,
+        tts_manager: &crate::tts::TtsManager,
+    ) -> anyhow::Result<usize> {
+        // Re-mux, not byte concatenation: each part is a complete container.
+        let audio_bytes = crate::tts::speech::concat_parts_to_opus(
+            &parts,
+            tts_manager.agent_output_format().unwrap_or("wav"),
+        )
+        .await?;
+        let audio_len = audio_bytes.len();
+        anyhow::ensure!(!audio_bytes.is_empty(), "TTS returned empty audio");
+
         let (method, field, filename, mime) = telegram_audio_send_spec("opus")?;
 
         let url = format!("{api_base}/bot{bot_token}/{method}");
@@ -6036,14 +6056,7 @@ impl TelegramChannel {
             let body = resp.text_without_token(bot_token).await.unwrap_or_default();
             anyhow::bail!("{method} failed: status={status}, body={body}");
         }
-
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_attrs(::serde_json::json!({"audio_len": audio_len})),
-            "sent voice note ( bytes)"
-        );
-        Ok(())
+        Ok(audio_len)
     }
 
     async fn classify_edit_message_response(
@@ -10213,6 +10226,33 @@ impl Channel for TelegramChannel {
         }
     }
 
+    async fn prepare_voice_draft(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        force_voice: bool,
+    ) -> anyhow::Result<()> {
+        if (!force_voice && !self.is_voice_chat(recipient))
+            || text.is_empty()
+            || crate::util::voice_reply_skip_reason(text)
+                .is_some_and(|reason| reason != "too_short")
+        {
+            self.discard_voice_draft(recipient, message_id);
+            return Ok(());
+        }
+        let Some(manager) = self.tts_manager.clone() else {
+            return Ok(());
+        };
+        let key = Self::multi_draft_key(recipient, message_id);
+        let mut drafts = self.voice_drafts.lock();
+        drafts
+            .entry(key)
+            .or_insert_with(|| crate::tts::SpeechJob::start(manager))
+            .update(text);
+        Ok(())
+    }
+
     async fn update_draft(
         &self,
         recipient: &str,
@@ -10424,6 +10464,7 @@ impl Channel for TelegramChannel {
         message_id: &str,
         text: &str,
     ) -> anyhow::Result<()> {
+        self.discard_voice_draft(recipient, message_id);
         if self.stream_mode != StreamMode::MultiMessage
             || !Self::is_multi_message_synthetic_draft(message_id)
         {
@@ -10477,10 +10518,17 @@ impl Channel for TelegramChannel {
         text: &str,
         suppress_voice: bool,
     ) -> anyhow::Result<()> {
+        if suppress_voice {
+            self.discard_voice_draft(recipient, message_id);
+        }
         if self.stream_mode == StreamMode::MultiMessage {
-            return self
+            let result = self
                 .finalize_multi_message_draft(recipient, message_id, text, suppress_voice)
                 .await;
+            if result.is_err() {
+                self.discard_voice_draft(recipient, message_id);
+            }
+            return result;
         }
 
         let text = &strip_tool_call_tags(text);
@@ -10489,7 +10537,7 @@ impl Channel for TelegramChannel {
         // Queue TTS voice reply — immediate mode since text is already final.
         // Skipped when suppress_voice is set (explicit text-only routing override).
         if !suppress_voice {
-            self.try_queue_voice_reply(recipient, text, true, false);
+            self.try_queue_voice_reply(recipient, text, Some(message_id), false);
         }
 
         // Clean up rate-limit tracking for this chat
@@ -10742,7 +10790,34 @@ impl Channel for TelegramChannel {
         }
     }
 
+    fn supports_voice_draft_finalization(&self) -> bool {
+        true
+    }
+
+    async fn finalize_draft_with_modality(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        suppress_voice: bool,
+        force_voice: bool,
+    ) -> anyhow::Result<()> {
+        if suppress_voice || !force_voice {
+            return self
+                .finalize_draft(recipient, message_id, text, suppress_voice)
+                .await;
+        }
+        let job = self
+            .voice_drafts
+            .lock()
+            .remove(&Self::multi_draft_key(recipient, message_id));
+        crate::util::cancel_draft_best_effort(self, recipient, message_id).await;
+        self.queue_voice_reply(recipient, &strip_tool_call_tags(text), job, true);
+        Ok(())
+    }
+
     async fn cancel_draft(&self, recipient: &str, message_id: &str) -> anyhow::Result<()> {
+        self.discard_voice_draft(recipient, message_id);
         let (chat_id, _) = Self::parse_reply_target(recipient);
         self.last_draft_edit.lock().remove(&chat_id);
 
@@ -10808,7 +10883,7 @@ impl Channel for TelegramChannel {
         // Voice chat mode: queue a voice note. Suppressed messages (errors,
         // system notices) are never voiced.
         if !message.suppress_voice {
-            self.try_queue_voice_reply(&message.recipient, &content, false, message.force_voice);
+            self.try_queue_voice_reply(&message.recipient, &content, None, message.force_voice);
         }
 
         // Voice-only peers (or explicit force_voice): the voice note is the sole
@@ -11436,10 +11511,18 @@ impl TelegramChannel {
         let tap_instruction = i18n::get_required_cli_string("channel-approval-tap-instruction");
         let btn_approve = i18n::get_required_cli_string("channel-approval-btn-approve");
         let btn_deny = i18n::get_required_cli_string("channel-approval-btn-deny");
-        let btn_always = i18n::get_required_cli_string("channel-approval-btn-always");
+        let strict_session_prompt_approval =
+            zeroclaw_api::is_strict_session_prompt_approval(request);
 
         let tool = Self::escape_html(&request.tool_name);
         let args = Self::escape_html(&request.arguments_summary);
+        // An escaped HTML body still permits automatic mention entities. A
+        // preformatted span displays proposed content without interpreting it.
+        let args = if strict_session_prompt_approval {
+            format!("<pre>{args}</pre>")
+        } else {
+            args
+        };
         // Back-to-back cards from one message are otherwise indistinguishable
         // before the operator taps, so say which call this is.
         let position = Self::escape_html(&crate::util::approval_position_line(
@@ -11452,11 +11535,16 @@ impl TelegramChannel {
              {args}\n\n\
              {tap_instruction}",
         );
+        // Confirmation must remain complete; do not split or truncate it to
+        // fit a transport that cannot display the exact proposed content.
+        if strict_session_prompt_approval && text.chars().count() > TELEGRAM_MAX_MESSAGE_LENGTH {
+            return Ok(None);
+        }
 
         // Single source of truth: this list drives both the rendered buttons
         // and the offered_actions recorded on the pending entry, so the
         // resolver can never accept an action the card did not present.
-        let approval_choices = [
+        let mut approval_choices = vec![
             (
                 ChannelApprovalResponse::Approve,
                 format!("✅ {btn_approve}"),
@@ -11467,12 +11555,15 @@ impl TelegramChannel {
                 format!("❌ {btn_deny}"),
                 "deny",
             ),
-            (
+        ];
+        if !strict_session_prompt_approval {
+            let btn_always = i18n::get_required_cli_string("channel-approval-btn-always");
+            approval_choices.push((
                 ChannelApprovalResponse::AlwaysApprove,
                 format!("✅✅ {btn_always}"),
                 "always",
-            ),
-        ];
+            ));
+        }
         let keyboard: Vec<serde_json::Value> = approval_choices
             .iter()
             .map(|(_, label, action)| {
@@ -11492,6 +11583,9 @@ impl TelegramChannel {
             "parse_mode": "HTML",
             "reply_markup": reply_markup,
         });
+        if strict_session_prompt_approval {
+            body["link_preview_options"] = serde_json::json!({"is_disabled": true});
+        }
         if let Some(tid) = thread_id {
             body["message_thread_id"] = serde_json::Value::String(tid.to_string());
         }
@@ -11507,10 +11601,11 @@ impl TelegramChannel {
                 tool_name: request.tool_name.clone(),
                 offered_actions: Some(
                     approval_choices
-                        .iter()
-                        .map(|(action, _, _)| action.clone())
+                        .into_iter()
+                        .map(|(action, _, _)| action)
                         .collect(),
                 ),
+                strict_session_prompt_approval,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -11530,10 +11625,13 @@ impl TelegramChannel {
                 Ok(r) if r.status().is_success() => Ok(()),
                 Ok(r) => {
                     let status = r.status();
-                    let err = r
-                        .text_without_token(&self.bot_token)
-                        .await
-                        .unwrap_or_default();
+                    let err = if strict_session_prompt_approval {
+                        "strict confirmation response redacted".to_string()
+                    } else {
+                        r.text_without_token(&self.bot_token)
+                            .await
+                            .unwrap_or_default()
+                    };
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -11558,6 +11656,18 @@ impl TelegramChannel {
                         "text": plain_text,
                         "reply_markup": reply_markup,
                     });
+                    if strict_session_prompt_approval {
+                        plain_body["link_preview_options"] =
+                            serde_json::json!({"is_disabled": true});
+                        // Keep the HTML failure fallback literal too. Explicit
+                        // pre entities exclude auto-detected mentions/links;
+                        // Telegram measures their ranges in UTF-16 code units.
+                        plain_body["entities"] = serde_json::json!([{
+                            "type": "pre",
+                            "offset": 0,
+                            "length": plain_text.encode_utf16().count(),
+                        }]);
+                    }
                     if let Some(tid) = thread_id {
                         plain_body["message_thread_id"] =
                             serde_json::Value::String(tid.to_string());
@@ -11574,10 +11684,13 @@ impl TelegramChannel {
                         Ok(r) if r.status().is_success() => Ok(()),
                         Ok(r) => {
                             let status = r.status();
-                            let err = r
-                                .text_without_token(&self.bot_token)
-                                .await
-                                .unwrap_or_default();
+                            let err = if strict_session_prompt_approval {
+                                "strict confirmation response redacted".to_string()
+                            } else {
+                                r.text_without_token(&self.bot_token)
+                                    .await
+                                    .unwrap_or_default()
+                            };
                             anyhow::bail!(
                                 "Telegram sendMessage (approval) failed ({status}): {err}"
                             );
@@ -11670,6 +11783,188 @@ mod tests {
     use super::*;
     use zeroclaw_config::schema::{Config, TelegramConfig};
     use zeroclaw_runtime::LiveConfigAuthority;
+
+    #[tokio::test]
+    async fn strict_approval_delivery_disables_previews_and_preserves_ordinary_cards() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        for fallback in [false, true] {
+            for strict in [false, true] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path_regex(r"/bot[^/]+/sendMessage$"))
+                    .respond_with(move |request: &Request| {
+                        let body: serde_json::Value = request.body_json().expect("request JSON");
+                        if fallback && body.get("parse_mode").is_some() {
+                            ResponseTemplate::new(400).set_body_string("synthetic HTML rejection")
+                        } else {
+                            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                                "ok": true, "result": {"message_id": 55}
+                            }))
+                        }
+                    })
+                    .expect(if fallback { 2 } else { 1 })
+                    .mount(&server)
+                    .await;
+                let channel = TelegramChannel::new(
+                    "fake-token".into(),
+                    "telegram_test_alias",
+                    Arc::new(Vec::new),
+                    false,
+                )
+                .with_mock_api_base(server.uri());
+                let mut request = zeroclaw_api::channel::ChannelApprovalRequest {
+                    tool_name: if strict {
+                        "session_prompt_set"
+                    } else {
+                        "shell"
+                    }
+                    .into(),
+                    arguments_summary: "[FILE:report.txt] <b>literal</b> & https://example.invalid @synthetic_user 😀"
+                        .into(),
+                    raw_arguments: None,
+                    position: None,
+                    strict_session_prompt_approval: strict,
+                };
+                let response = channel
+                    .request_approval_attributed_with_timeout(
+                        "12345:7",
+                        &request,
+                        Duration::from_millis(100),
+                    )
+                    .await
+                    .expect("approval delivery")
+                    .expect("timeout decision");
+                assert_eq!(
+                    response.source,
+                    zeroclaw_api::channel::ApprovalSource::TimedOut
+                );
+                assert!(channel.pending_approvals.lock().await.is_empty());
+                let calls = server.received_requests().await.expect("HTTP requests");
+                assert_eq!(calls.len(), if fallback { 2 } else { 1 });
+                for call in &calls {
+                    let body: serde_json::Value = call.body_json().expect("message body");
+                    assert_eq!(body["message_thread_id"], "7");
+                    assert!(
+                        body["text"]
+                            .as_str()
+                            .expect("text")
+                            .contains("[FILE:report.txt]")
+                    );
+                    if strict {
+                        assert_eq!(body["link_preview_options"]["is_disabled"], true);
+                        let text = body["text"].as_str().expect("preview text");
+                        if body.get("parse_mode").is_some() {
+                            assert!(text.contains(&format!(
+                                "<pre>{}</pre>",
+                                TelegramChannel::escape_html(&request.arguments_summary)
+                            )));
+                        } else {
+                            assert!(text.contains(&request.arguments_summary));
+                            assert_eq!(
+                                body["entities"],
+                                serde_json::json!([{
+                                    "type": "pre", "offset": 0,
+                                    "length": text.encode_utf16().count()
+                                }])
+                            );
+                            assert_ne!(text.encode_utf16().count(), text.chars().count());
+                        }
+                    } else {
+                        assert!(body.get("link_preview_options").is_none());
+                        assert!(body.get("entities").is_none());
+                        assert!(
+                            !body["text"]
+                                .as_str()
+                                .expect("ordinary text")
+                                .contains("<pre>")
+                        );
+                    }
+                    assert_eq!(
+                        body["reply_markup"]["inline_keyboard"][0]
+                            .as_array()
+                            .expect("buttons")
+                            .len(),
+                        if strict { 2 } else { 3 }
+                    );
+                    if body.get("parse_mode").is_some() {
+                        assert!(
+                            body["text"]
+                                .as_str()
+                                .expect("HTML text")
+                                .contains("&lt;b&gt;literal&lt;/b&gt;")
+                        );
+                    } else {
+                        assert!(
+                            body["text"]
+                                .as_str()
+                                .expect("plain text")
+                                .contains("<b>literal</b>")
+                        );
+                    }
+                }
+                if strict {
+                    request.arguments_summary = "x".repeat(TELEGRAM_MAX_MESSAGE_LENGTH);
+                    assert!(
+                        channel
+                            .request_approval_attributed_with_timeout(
+                                "12345:7",
+                                &request,
+                                Duration::from_millis(100),
+                            )
+                            .await
+                            .expect("oversized denial")
+                            .is_none()
+                    );
+                    assert!(channel.pending_approvals.lock().await.is_empty());
+                    assert_eq!(
+                        server
+                            .received_requests()
+                            .await
+                            .expect("HTTP requests")
+                            .len(),
+                        calls.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Failed HTML and fallback sends must not leak the preview or leave a live token.
+    #[tokio::test]
+    async fn strict_approval_failure_removes_pending_without_echoing_content() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("PRIVATE-PREVIEW"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(Vec::new),
+            false,
+        )
+        .with_mock_api_base(server.uri());
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "PRIVATE-PREVIEW".into(),
+            raw_arguments: None,
+            position: None,
+            strict_session_prompt_approval: true,
+        };
+        let error = channel
+            .request_approval_attributed_with_timeout("12345", &request, Duration::from_secs(5))
+            .await
+            .expect_err("both sends denied");
+        assert!(!error.to_string().contains("PRIVATE-PREVIEW"));
+        assert!(channel.pending_approvals.lock().await.is_empty());
+    }
 
     const TELEGRAM_MOCK_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -13032,6 +13327,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
         let mut leaks = Vec::new();
 
@@ -13301,6 +13597,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
         let mut leaks = Vec::new();
         let mut redacted_results = 0usize;
@@ -15886,6 +16183,7 @@ mod tests {
             arguments_summary: "expr=1+1".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let result = ch.request_approval("123", &request).await.unwrap();
@@ -15951,6 +16249,7 @@ mod tests {
             arguments_summary: "expr=1+1".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let started = std::time::Instant::now();
@@ -20181,7 +20480,7 @@ mod tests {
     /// for a route that can never apply: `revoke` observes the reclaimed
     /// registration as `AlreadyApplied`, and the closed queue downgrades
     /// the answer to `unavailable` with the picker cohort restored.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     #[expect(
         clippy::await_holding_lock,
         reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
@@ -22338,6 +22637,7 @@ mod tests {
                 destination: "-100200300".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -22370,6 +22670,7 @@ mod tests {
                 destination: "-100200300:42".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -22667,6 +22968,7 @@ mod tests {
                 sender: tx,
                 destination: "777".to_string(),
                 tool_name: "shell".to_string(),
+                strict_session_prompt_approval: false,
                 offered_actions: None,
             },
         );
@@ -22705,6 +23007,7 @@ mod tests {
                 sender: tx,
                 destination: "777".to_string(),
                 tool_name: "shell".to_string(),
+                strict_session_prompt_approval: false,
                 offered_actions: None,
             },
         );
@@ -26940,6 +27243,7 @@ mod tests {
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
@@ -27716,6 +28020,7 @@ mod tests {
                     destination: "-2001".to_string(),
                     tool_name: format!("tool-{i}"),
                     offered_actions: None,
+                    strict_session_prompt_approval: false,
                 },
             );
             approval_receivers.push((i, receiver));
@@ -32188,6 +32493,7 @@ mod tests {
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -32244,6 +32550,7 @@ mod tests {
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
         assert_eq!(
@@ -32358,6 +32665,7 @@ mod tests {
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
         let (message_tx, mut message_rx) = tokio::sync::mpsc::channel(1);
@@ -32472,6 +32780,7 @@ mod tests {
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -32742,6 +33051,7 @@ mod tests {
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -32900,6 +33210,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
         let attributed = ch
             .request_approval_attributed("12345", &request)
@@ -32976,6 +33287,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
         let attributed = ch
             .request_approval_attributed_with_timeout("12345", &request, Duration::from_millis(100))
@@ -33026,6 +33338,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
         let waiter = {
             let ch = Arc::clone(&ch);
@@ -33097,6 +33410,7 @@ mod tests {
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
         // the callback claims the entry first and its response is already in
@@ -33129,6 +33443,7 @@ mod tests {
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
                 offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -33174,6 +33489,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
         let mut waiter = Box::pin(ch.request_approval_attributed("12345", &request));
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -33236,6 +33552,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         // No one resolves the pending oneshot — the short timeout above lets
@@ -33311,6 +33628,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let requester = Arc::clone(&ch);
@@ -33397,6 +33715,7 @@ mod tests {
             arguments_summary: summary.clone(),
             raw_arguments: None,
             position: Some(zeroclaw_api::channel::ApprovalPosition { index: 2, total: 3 }),
+            strict_session_prompt_approval: false,
         };
 
         // Nothing resolves the pending oneshot; the short timeout returns a
@@ -33488,6 +33807,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: Some(zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 }),
+            strict_session_prompt_approval: false,
         };
 
         let _ = ch.request_approval("12345", &request).await;

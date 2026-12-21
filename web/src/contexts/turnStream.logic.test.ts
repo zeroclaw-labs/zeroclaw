@@ -211,6 +211,7 @@ test('captured thinking takes precedence over pending thinking', () => {
 test('request-refusing codes leave the running turn going', () => {
   assert.equal(errorEndsTurn('CAPABILITY_MISSING'), false);
   assert.equal(errorEndsTurn('INVALID_JSON'), false);
+  assert.equal(errorEndsTurn('APPROVAL_ACTION_UNAVAILABLE'), false);
   // A steering message refused mid-turn never ends the turn that refused it.
   assert.equal(errorEndsTurn('STEERING_QUEUE_FULL'), false);
   assert.equal(errorEndsTurn('STEERING_CLOSED'), false);
@@ -238,4 +239,3 @@ test('a refused steering message mid-turn keeps the streamed reasoning', () => {
     thinking: 'The pipeline is still running',
   });
 });
-
