@@ -116,7 +116,7 @@ pub(crate) async fn download_registry_plugin(
     registry_url: &str,
     source: &str,
     cache_data_dir: Option<&Path>,
-) -> Result<DownloadedPlugin> {
+) -> Result<(DownloadedPlugin, String)> {
     RegistryClient::new(RegistryTimeouts::default())?
         .download_plugin(registry_url, source, cache_data_dir)
         .await
@@ -202,14 +202,15 @@ impl RegistryClient {
         registry_url: &str,
         source: &str,
         cache_data_dir: Option<&Path>,
-    ) -> Result<DownloadedPlugin> {
+    ) -> Result<(DownloadedPlugin, String)> {
         let index = self.fetch_index(registry_url).await?;
         if let Some(data_dir) = cache_data_dir {
             write_cached_registry_collection(data_dir, &index)?;
         }
         let spec = parse_plugin_spec(source)?;
         let entry = resolve_registry_entry(&index, &spec)?;
-        self.download_entry(entry.entry).await
+        let downloaded = self.download_entry(entry.entry).await?;
+        Ok((downloaded, entry.origin.to_owned()))
     }
 
     pub(crate) async fn fetch_index(&self, registry_url: &str) -> Result<RegistryCollection> {
@@ -684,9 +685,10 @@ capabilities = ["tool"]
             ResponseTemplate::new(200).set_body_bytes(sample_archive()),
         )
         .await;
-        let downloaded = download_registry_plugin(&selected, "sample", None)
+        let (downloaded, origin) = download_registry_plugin(&selected, "sample", None)
             .await
             .unwrap();
+        assert_eq!(origin, a_url);
         assert_eq!(downloaded.manifest().version, "0.1.0");
         assert!(b.received_requests().await.unwrap().is_empty());
     }
@@ -1067,11 +1069,12 @@ capabilities = ["tool"]
         let data_dir = tempfile::tempdir().unwrap();
         let registry_url = format!("{}/registry.json", server.uri());
 
-        let downloaded =
+        let (downloaded, origin) =
             download_registry_plugin(&registry_url, "sample@0.1.0", Some(data_dir.path()))
                 .await
                 .unwrap();
 
+        assert_eq!(origin, registry_url);
         assert_eq!(downloaded.manifest().name, "sample");
         let cached = zeroclaw::plugins::registry::read_cached_registry_index(data_dir.path())
             .unwrap()

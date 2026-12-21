@@ -287,6 +287,37 @@ async fn multi_registry_update_requires_explicit_origin_after_original_publisher
 }
 
 #[tokio::test]
+async fn refused_install_points_at_the_resolved_origin_in_a_registry_list() {
+    let server = MockServer::start().await;
+    let archive = package_archive(&manifest("2.0.0", ""), &std::fs::read(fixture()).unwrap());
+    serve_registry(&server, "2.0.0", archive, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/empty.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"plugins":[]})))
+        .mount(&server)
+        .await;
+    let empty = format!("{}/empty.json", server.uri());
+    let origin = format!("{}/registry.json", server.uri());
+    let selection = serde_json::to_string(&[&empty, &origin]).unwrap();
+    let config_dir = config_dir_with_installed_fixture();
+    let before = installed_manifest(config_dir.path());
+    let output = run_plugin_with_registries(config_dir.path(), &selection, &["install", PACKAGE]);
+    let text = combined(&output);
+    assert!(!output.status.success(), "{text}");
+    let command = text
+        .lines()
+        .find(|line| line.contains("plugin update"))
+        .expect("update hint");
+    assert!(
+        command.contains("--registry") && command.contains(&origin),
+        "{command}"
+    );
+    assert!(!command.contains(&empty), "{command}");
+    assert_eq!(installed_manifest(config_dir.path()), before);
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn approval_from_environment_selected_origin_pins_that_origin_in_the_real_cli_command() {
     let a = MockServer::start().await;
     let archive = package_archive(

@@ -14905,7 +14905,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "Resolving plugin from registry..."
                         )
                     );
-                    let downloaded = plugin_registry::download_registry_plugin(
+                    let (downloaded, origin) = plugin_registry::download_registry_plugin(
                         &registry_url,
                         &source,
                         Some(&config.data_dir),
@@ -14921,7 +14921,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             egress_command_config_dir(&config),
                             crate::plugins::update::UpdateSource::Registry {
                                 version: pinned.as_deref(),
-                                registry: registry.as_deref(),
+                                registry: Some(&origin),
                             },
                         )
                     })?;

@@ -227,12 +227,11 @@ pub(crate) enum RowExit {
 /// so before the registry is contacted and offers nothing to pick.
 pub(crate) async fn open_row(config: &Config, row: &mut PluginsRow) -> anyhow::Result<RowExit> {
     let registry = RegistryClient::new(RegistryTimeouts::default())?;
-    let registry_url = crate::plugin_registry::registry_url(None)?;
     Box::pin(open_row_with(
         config,
         row,
         &registry,
-        &registry_url,
+        || crate::plugin_registry::registry_url(None),
         &mut TerminalPrompter,
     ))
     .await
@@ -242,7 +241,7 @@ async fn open_row_with<P: QuickstartPrompter>(
     config: &Config,
     row: &mut PluginsRow,
     registry: &RegistryClient,
-    registry_url: &str,
+    registry_url: impl Fn() -> anyhow::Result<String>,
     prompter: &mut P,
 ) -> anyhow::Result<RowExit> {
     if let Some(line) = unreadable_plugins_section_line(config) {
@@ -252,7 +251,11 @@ async fn open_row_with<P: QuickstartPrompter>(
         return Ok(RowExit::Done);
     }
     let index = loop {
-        match registry.fetch_index(registry_url).await {
+        let fetched = match registry_url() {
+            Ok(url) => registry.fetch_index(&url).await,
+            Err(error) => Err(error),
+        };
+        match fetched {
             Ok(index) => break index,
             Err(error) => {
                 prompter.say(&registry_unavailable_line(&error));
@@ -5249,7 +5252,7 @@ capabilities = ["tool"]
                 &workspace.config,
                 &mut row,
                 &registry,
-                &registry_url,
+                || Ok(registry_url.clone()),
                 &mut prompter,
             )
             .await
@@ -6991,7 +6994,7 @@ enum = ["", "auto"]
             &workspace.config,
             &mut row,
             &registry,
-            &selected,
+            || Ok(selected.clone()),
             &mut prompter,
         )
         .await
@@ -7051,7 +7054,7 @@ enum = ["", "auto"]
             &workspace.config,
             &mut row,
             &registry,
-            &selected,
+            || Ok(selected.clone()),
             &mut prompter,
         )
         .await
@@ -7083,7 +7086,7 @@ enum = ["", "auto"]
             &workspace.config,
             &mut row,
             &registry,
-            &registry_url,
+            || Ok(registry_url.clone()),
             &mut prompter,
         )
         .await
@@ -7107,6 +7110,30 @@ enum = ["", "auto"]
     }
 
     #[tokio::test]
+    async fn invalid_registry_settings_offer_retry_then_continue_without_plugins() {
+        let workspace = Workspace::new();
+        let registry = RegistryClient::new(RegistryTimeouts::default()).expect("client");
+        let mut row = PluginsRow::default();
+        let mut prompter =
+            ScriptedPrompter::new([Answer::Select(Some(0)), Answer::Select(Some(1))]);
+
+        let exit = open_row_with(
+            &workspace.config,
+            &mut row,
+            &registry,
+            || crate::plugin_registry::registry_url(Some("invalid")),
+            &mut prompter,
+        )
+        .await
+        .expect("a registry selection error must not end Quickstart");
+
+        prompter.assert_done();
+        assert_eq!(exit, RowExit::Done);
+        assert!(row.visited() && row.selected.is_empty());
+        assert_eq!(prompter.said.len(), 2);
+    }
+
+    #[tokio::test]
     async fn an_unreachable_registry_offers_retry_then_continues_without_plugins() {
         let server = MockServer::start().await;
         serve_index(&server, ResponseTemplate::new(500), 2).await;
@@ -7121,7 +7148,7 @@ enum = ["", "auto"]
             &workspace.config,
             &mut row,
             &registry,
-            &registry_url,
+            || Ok(registry_url.clone()),
             &mut prompter,
         )
         .await
