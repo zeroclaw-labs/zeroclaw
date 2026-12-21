@@ -81,6 +81,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "channel.lark",
     "channel.matrix",
     "channel.mattermost",
+    "channel.zulip",
     "channel.nextcloud_talk",
     "channel.qq",
     "channel.signal",
@@ -342,6 +343,18 @@ pub struct Config {
     #[nested]
     #[group = "Agent"]
     pub pacing: PacingConfig,
+
+    /// Operator policy for approving mutations to persistent session prompts.
+    /// Default: `required`. A risk-profile override may replace the global
+    /// value with either `required` or `disabled`; agents cannot select this
+    /// policy for themselves.
+    /// `disabled` is unsuitable where untrusted model or user input can create
+    /// attachments without the operator accepting that risk. Ordinary
+    /// auto-approval or full autonomy may then permit persistent writes without
+    /// an operator seeing the proposed content.
+    #[serde(default)]
+    #[group = "Agent"]
+    pub session_prompt_approval: SessionPromptApproval,
 
     /// Skills loading and community repository behavior (`[skills]`).
     #[serde(default)]
@@ -2921,6 +2934,18 @@ pub struct LowRefusalModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+/// Canonical Hopscotch OpenAI-compatible API base URL.
+pub const HOPSCOTCH_DEFAULT_URL: &str = "https://api.hopscotchlabs.ai/v1";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.hopscotch"]
+pub struct HopscotchModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Obscurify.ai ──
 
 #[derive(
@@ -4315,6 +4340,7 @@ impl_default_family_endpoint! {
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
     LowRefusalModelProviderConfig,
+    HopscotchModelProviderConfig,
     ObscurifyModelProviderConfig,
     InferenceNetModelProviderConfig,
     MartllmModelProviderConfig,
@@ -5076,6 +5102,20 @@ impl Config {
         self.risk_profiles.get(profile_alias)
     }
 
+    /// Resolve the operator-selected session-prompt approval policy for an
+    /// agent. A profile override is deliberately narrower than the global
+    /// setting and cannot be chosen by the model during a turn.
+    #[must_use]
+    pub fn session_prompt_approval_for_agent(
+        &self,
+        agent_alias: Option<&str>,
+    ) -> SessionPromptApproval {
+        agent_alias
+            .and_then(|alias| self.risk_profile_for_agent(alias))
+            .and_then(|profile| profile.session_prompt_approval)
+            .unwrap_or(self.session_prompt_approval)
+    }
+
     /// Resolve the delegate targets `caller_alias` may reach:
     /// same-profile peers when `delegate_same_risk_profile` is set, unioned
     /// with the explicit `delegates` roster, minus the caller. Single
@@ -5808,6 +5848,41 @@ impl Config {
                     "agents",
                 ));
             }
+        }
+    }
+
+    /// One warning per declared cron job that sets `delivery.unfurl_links` or
+    /// `delivery.unfurl_media` for a channel other than Slack. Only Slack reads
+    /// them, so the setting would have no effect, and saying so here reaches
+    /// the operator once instead of on every run.
+    fn collect_cron_unfurl_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        let mut ids: Vec<&String> = self.cron.keys().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(delivery) = self.cron[id].delivery.as_ref() else {
+                continue;
+            };
+            if delivery.unfurl_links.is_none() && delivery.unfurl_media.is_none() {
+                continue;
+            }
+            let Some(channel) = delivery.channel.as_deref() else {
+                continue;
+            };
+            let channel_type = channel.split_once('.').map_or(channel, |(kind, _)| kind);
+            if channel_type.eq_ignore_ascii_case("slack") {
+                continue;
+            }
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                "cron_delivery_unfurl_ignored",
+                format!(
+                    "cron job `{id}` sets unfurl_links or unfurl_media for channel `{channel}`; \
+                     only Slack reads them, so they have no effect there."
+                ),
+                format!("cron.{id}.delivery"),
+            ));
         }
     }
 
@@ -10154,7 +10229,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "perplexity" (requires API key), or "deepseek" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), "deepseek" (requires API key), or "contextdev" (keyless, rate limited). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -10226,6 +10301,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub sofya_api_key: Option<String>,
+    /// SearchApi API key (required if search_provider is `"searchapi"`). Obtain at <https://www.searchapi.io>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub searchapi_api_key: Option<String>,
     /// Perplexity Search API key (required if search_provider is `"perplexity"`). Obtain at <https://console.perplexity.ai>.
     #[serde(default)]
     #[secret]
@@ -10285,6 +10366,7 @@ impl Default for WebSearchConfig {
             autom_api_key: None,
             autom_engine: None,
             sofya_api_key: None,
+            searchapi_api_key: None,
             perplexity_api_key: None,
             deepseek_api_key: None,
             searxng_instance_url: None,
@@ -13892,7 +13974,7 @@ pub struct MemoryConfig {
     /// disable persistence entirely.
     #[serde(default = "default_memory_backend")]
     pub backend: String,
-    /// Auto-save what *you* tell ZeroClaw into memory as conversation history — the agent's own replies are not saved. Turn off if you want memory to only hold things you explicitly record via the memory tool.
+    /// Auto-save each conversation turn into memory: what *you* tell ZeroClaw is kept as conversation history, and after each turn a model call summarises your message and the agent's reply into a daily note and may record durable facts. Messages under 20 characters are skipped. Turn off if you want memory to only hold things you explicitly record via the memory tool.
     #[serde(default = "default_auto_save")]
     pub auto_save: bool,
     /// Run the periodic hygiene pass that archives stale daily/session files and enforces retention windows. Leave on unless you want to manage cleanup yourself.
@@ -16267,6 +16349,19 @@ pub struct RiskProfileConfig {
     pub auto_approve: Vec<String>,
     /// Tools that always require approval in this profile.
     pub always_ask: Vec<String>,
+    /// Characters of each tool argument a channel approval prompt shows before
+    /// cutting it off with `…`. Default: 80. Accepted range: 1 to
+    /// [`MAX_APPROVAL_PREVIEW_CHARS`].
+    pub approval_preview_chars: usize,
+    /// Override the global persistent-session-prompt approval policy for
+    /// agents assigned to this profile. Omitted means inherit the global
+    /// `session_prompt_approval` setting.
+    /// `disabled` is unsuitable where untrusted model or user input can create
+    /// attachments without the operator accepting that risk. Ordinary
+    /// auto-approval or full autonomy may then permit persistent writes without
+    /// an operator seeing the proposed content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_prompt_approval: Option<SessionPromptApproval>,
     /// Extra directory roots the agent may access.
     #[serde(alias = "allowed_path", alias = "allowed_paths")]
     pub allowed_roots: Vec<String>,
@@ -16345,6 +16440,14 @@ pub struct RiskProfileConfig {
     pub sandbox_image: Option<String>,
 }
 
+/// Default for [`RiskProfileConfig::approval_preview_chars`].
+pub const DEFAULT_APPROVAL_PREVIEW_CHARS: usize = 80;
+
+/// Upper bound for [`RiskProfileConfig::approval_preview_chars`]. Channels
+/// refuse messages over their size limit, and a refused approval prompt is a
+/// denial.
+pub const MAX_APPROVAL_PREVIEW_CHARS: usize = 500;
+
 impl Default for RiskProfileConfig {
     fn default() -> Self {
         Self {
@@ -16357,6 +16460,8 @@ impl Default for RiskProfileConfig {
             shell_env_passthrough: vec![],
             auto_approve: default_auto_approve(),
             always_ask: default_always_ask(),
+            approval_preview_chars: DEFAULT_APPROVAL_PREVIEW_CHARS,
+            session_prompt_approval: None,
             allowed_roots: Vec::new(),
             delegation_policy: DelegationPolicy::default(),
             approval_route: None,
@@ -16370,6 +16475,25 @@ impl Default for RiskProfileConfig {
             sandbox_image: None,
         }
     }
+}
+
+/// Whether each persistent-session-prompt mutation requires a one-time,
+/// content-bound operator approval. The default is deliberately fail-closed.
+/// `disabled` is unsuitable where untrusted model or user input can create
+/// attachments without the operator accepting that risk. Ordinary auto-approval
+/// or full autonomy may then permit persistent writes without an operator seeing
+/// the proposed content.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum SessionPromptApproval {
+    /// Require one exact operator approval for every set or delete operation.
+    #[default]
+    Required,
+    /// Disable only the special session-prompt gate; ordinary tool policy remains active.
+    Disabled,
 }
 
 /// Named runtime/LLM execution profile (`[runtime_profiles.<alias>]`).
@@ -16883,7 +17007,9 @@ pub struct SchedulerConfig {
     /// Maximum number of persisted scheduled tasks per polling cycle.
     #[serde(default = "default_scheduler_max_tasks")]
     pub max_tasks: usize,
-    /// Maximum tasks executed in parallel within a single polling cycle.
+    /// Maximum jobs the scheduler runs at once. The limit holds across
+    /// polling cycles: polling continues while jobs run, and a cycle starts
+    /// due jobs only in free slots, so one long job holds one slot.
     #[serde(default = "default_scheduler_max_concurrent")]
     pub max_concurrent: usize,
     /// Run all overdue jobs at scheduler startup. Default: `true`.
@@ -17338,6 +17464,19 @@ pub struct DeliveryConfigDecl {
     /// Best-effort delivery. Default: `true`.
     #[serde(default = "default_true")]
     pub best_effort: bool,
+    /// Slack only: whether Slack previews web pages linked in this job's
+    /// messages, sent as `chat.postMessage`'s `unfurl_links`. Set this and
+    /// `unfurl_media` to `false` to turn previews off. Unset leaves Slack's
+    /// default. Other channels ignore it, and validation warns when a job sets
+    /// it for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfurl_links: Option<bool>,
+    /// Slack only: whether Slack previews media linked in this job's
+    /// messages, sent as `chat.postMessage`'s `unfurl_media`. Unset leaves
+    /// Slack's default. Other channels ignore it, and validation warns when a
+    /// job sets it for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfurl_media: Option<bool>,
 }
 
 impl Default for DeliveryConfigDecl {
@@ -17348,6 +17487,8 @@ impl Default for DeliveryConfigDecl {
             to: None,
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         }
     }
 }
@@ -17638,6 +17779,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub mattermost: HashMap<String, MattermostConfig>,
+    /// Zulip bot channel instances (`[channels.zulip.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub zulip: HashMap<String, ZulipConfig>,
     /// Webhook channel instances (`[channels.webhook.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17823,6 +17968,10 @@ pub struct ChannelsConfig {
     /// SQLite provides FTS5 search, metadata tracking, and TTL cleanup.
     #[serde(default = "default_session_backend")]
     pub session_backend: String,
+    /// Enable session-scoped persistent prompt attachments. Requires the SQLite
+    /// session backend. Default: `false`.
+    #[serde(default = "default_false")]
+    pub session_prompts_enabled: bool,
     /// Auto-archive stale sessions older than this many hours. `0` disables. Default: `0`.
     #[serde(default)]
     pub session_ttl_hours: u32,
@@ -17883,6 +18032,13 @@ impl ChannelsConfig {
                 name: "Mattermost",
                 desc: "connect to your bot",
                 configured: !self.mattermost.is_empty(),
+            },
+            ChannelInfo {
+                kind: "zulip",
+                config_key: "zulip",
+                name: "Zulip",
+                desc: "connect your bot",
+                configured: !self.zulip.is_empty(),
             },
             ChannelInfo {
                 kind: "imessage",
@@ -18150,6 +18306,7 @@ impl ChannelsConfig {
             "discord" => excluded!(discord),
             "slack" => excluded!(slack),
             "mattermost" => excluded!(mattermost),
+            "zulip" => excluded!(zulip),
             "webhook" => excluded!(webhook),
             "imessage" => excluded!(imessage),
             "matrix" => excluded!(matrix),
@@ -18195,6 +18352,7 @@ impl ChannelsConfig {
             || self.discord.values().any(|c| c.enabled)
             || self.slack.values().any(|c| c.enabled)
             || self.mattermost.values().any(|c| c.enabled)
+            || self.zulip.values().any(|c| c.enabled)
             || self.webhook.values().any(|c| c.enabled)
             || self.imessage.values().any(|c| c.enabled)
             || self.matrix.values().any(|c| c.enabled)
@@ -18234,12 +18392,13 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
             ("slack", !self.slack.is_empty(), true),
             ("mattermost", !self.mattermost.is_empty(), true),
+            ("zulip", !self.zulip.is_empty(), true),
             ("webhook", !self.webhook.is_empty(), true),
             ("imessage", !self.imessage.is_empty(), true),
             ("matrix", !self.matrix.is_empty(), true),
@@ -18337,6 +18496,7 @@ impl Default for ChannelsConfig {
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
             matrix: HashMap::new(),
@@ -18378,6 +18538,7 @@ impl Default for ChannelsConfig {
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
+            session_prompts_enabled: false,
             session_ttl_hours: 0,
             debounce_ms: 0,
             restricted_channels_allow_detached_work: false,
@@ -18833,6 +18994,16 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub rich_messages: bool,
+    /// Echo the transcript of each voice note back to the sender as a plain
+    /// text message in the same chat or topic, before the agent replies.
+    ///
+    /// Lets the sender catch a mis-heard word without waiting for the answer.
+    /// The echo is a direct notice: it never enters the message the agent
+    /// sees and is never spoken back. Requires `[transcription]` to be
+    /// enabled. Default: `false`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub send_transcript: bool,
     /// When `true` (default), group-chat sessions key on the sender, so
     /// distinct members of the same group (or forum topic) each get an
     /// isolated conversation context (matches the existing behavior). When
@@ -18900,7 +19071,8 @@ pub struct TelegramConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -18928,6 +19100,7 @@ impl Default for TelegramConfig {
             trusted_dm_users: Vec::new(),
             unauthorized_message: None,
             rich_messages: false,
+            send_transcript: false,
             per_user_session: true,
             passive_group_context: false,
             ack_reactions: None,
@@ -19165,7 +19338,8 @@ pub struct DiscordConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -19346,7 +19520,8 @@ pub struct SlackConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -19550,7 +19725,8 @@ pub struct MattermostConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
     /// Seconds to wait for operator approval on `always_ask` tools before
@@ -19613,6 +19789,111 @@ impl ChannelConfig for MattermostConfig {
     }
 }
 
+/// Zulip bot channel configuration.
+///
+/// `Default` is implemented below rather than derived, for the same reason as
+/// [`MattermostConfig`]: a derived `approval_timeout_secs` of `0` would deny
+/// every approval.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.zulip"]
+pub struct ZulipConfig {
+    /// Whether this channel is active. The runtime only loads channels whose
+    /// `enabled = true`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub enabled: bool,
+    /// Zulip server URL (e.g. `"https://zulip.example.com"`).
+    #[tab(Connection)]
+    #[serde(default)]
+    pub site: String,
+    /// Bot email (Settings → Bots).
+    #[tab(Connection)]
+    #[serde(default)]
+    pub email: String,
+    /// Bot API key.
+    #[secret]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default)]
+    pub api_key: String,
+    /// PEM file with an extra root CA to trust for `site`, for servers behind
+    /// a private certificate authority. Added to the built-in web PKI roots.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub tls_ca_cert_path: Option<String>,
+    /// Numeric stream IDs to listen on. Empty = every stream the bot is
+    /// subscribed to.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub stream_ids: Vec<String>,
+    /// In streams, respond only when mentioned. DMs always bypass this filter.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub mention_only: Option<bool>,
+    /// Whether this alias answers direct messages (default true). Set false when
+    /// several aliases share one bot, each bound to its own streams.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub dm_enabled: Option<bool>,
+    /// Topic name prefixes (e.g. `"agent:"`) whose topics belong to the agent:
+    /// there every message counts as addressed to the bot, without a mention.
+    /// Case-insensitive; the ✔ mark Zulip adds to resolved topics is ignored.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub agent_topic_prefixes: Vec<String>,
+    /// Per-channel proxy URL; overrides the global `[proxy]` setting.
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Tools excluded from this channel's tool spec.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+    /// Per-(channel, recipient) outbound pacing floor in seconds.
+    #[serde(default)]
+    pub reply_min_interval_secs: u64,
+    /// Per-(channel, recipient) outbound pacing queue depth.
+    #[serde(default)]
+    pub reply_queue_depth_max: u16,
+    /// Seconds to wait for operator approval before auto-denying.
+    #[tab(Behavior)]
+    #[serde(default = "default_channel_approval_timeout_secs")]
+    pub approval_timeout_secs: u64,
+}
+
+impl Default for ZulipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            site: String::new(),
+            email: String::new(),
+            api_key: String::new(),
+            tls_ca_cert_path: None,
+            stream_ids: Vec::new(),
+            mention_only: None,
+            dm_enabled: None,
+            agent_topic_prefixes: Vec::new(),
+            proxy_url: None,
+            excluded_tools: Vec::new(),
+            reply_min_interval_secs: 0,
+            reply_queue_depth_max: 0,
+            approval_timeout_secs: default_channel_approval_timeout_secs(),
+        }
+    }
+}
+
+impl ChannelConfig for ZulipConfig {
+    fn name() -> &'static str {
+        "Zulip"
+    }
+    fn desc() -> &'static str {
+        "connect your bot"
+    }
+}
+
 /// Webhook channel configuration.
 ///
 /// Receives messages via HTTP POST and sends replies to a configurable outbound URL.
@@ -19671,7 +19952,8 @@ pub struct WebhookConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 
@@ -19729,7 +20011,8 @@ pub struct IMessageConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -19924,7 +20207,8 @@ pub struct MatrixConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -20098,7 +20382,8 @@ pub struct SignalConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -20439,7 +20724,8 @@ pub struct WhatsAppConfig {
     /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
     /// and this value is `0`, the pacing wrapper substitutes
     /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
-    /// newest send is dropped and a `WARN` is logged.
+    /// newest send is dropped, a `WARN` is logged, and the send returns an
+    /// error so the caller is never told a dropped message was delivered.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
 }
@@ -20476,6 +20762,7 @@ impl_reply_pacing!(
     DiscordConfig,
     SlackConfig,
     MattermostConfig,
+    ZulipConfig,
     WebhookConfig,
     IMessageConfig,
     MatrixConfig,
@@ -23500,6 +23787,7 @@ impl Default for Config {
             scheduler: SchedulerConfig::default(),
             eval: crate::scattered_types::EvalHarnessConfig::default(),
             pacing: PacingConfig::default(),
+            session_prompt_approval: SessionPromptApproval::default(),
             skills: SkillsConfig::default(),
             pipeline: PipelineConfig::default(),
             heartbeat: HeartbeatConfig::default(),
@@ -26080,6 +26368,7 @@ impl Config {
         self.collect_knowledge_bundles_ignored_warnings(&mut warnings);
         self.collect_verifiable_intent_warnings(&mut warnings);
         self.collect_cron_claim_warnings(&mut warnings);
+        self.collect_cron_unfurl_warnings(&mut warnings);
         self.collect_compiled_out_tool_warnings(&mut warnings);
         self.collect_removed_tool_warnings(&mut warnings);
         self.collect_dead_delegate_grant_warnings(&mut warnings);
@@ -26700,6 +26989,7 @@ impl Config {
             .chain(rows("discord", &c.discord))
             .chain(rows("slack", &c.slack))
             .chain(rows("mattermost", &c.mattermost))
+            .chain(rows("zulip", &c.zulip))
             .chain(rows("webhook", &c.webhook))
             .chain(rows("imessage", &c.imessage))
             .chain(rows("matrix", &c.matrix))
@@ -26860,6 +27150,17 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         validate_memory_rerank_config(&self.memory)?;
         self.cost.rates.validate()?;
+
+        if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
+            anyhow::bail!(
+                "channels.session_prompts_enabled requires channels.session_backend = \"sqlite\""
+            );
+        }
+        if self.channels.session_prompts_enabled && !self.channels.session_persistence {
+            anyhow::bail!(
+                "channels.session_prompts_enabled requires channels.session_persistence = true"
+            );
+        }
 
         for (family, alias, provider) in self.providers.transcription.compatible_endpoints() {
             if provider
@@ -27619,6 +27920,14 @@ impl Config {
                         "risk_profiles.{profile_alias}.shell_env_passthrough[{i}] is invalid ({env_name}); expected [A-Za-z_][A-Za-z0-9_]*"
                     );
                 }
+            }
+            if !(1..=MAX_APPROVAL_PREVIEW_CHARS).contains(&profile.approval_preview_chars) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("risk_profiles.{profile_alias}.approval_preview_chars"),
+                    "risk_profiles.{profile_alias}.approval_preview_chars must be between 1 and {MAX_APPROVAL_PREVIEW_CHARS}, got {}",
+                    profile.approval_preview_chars
+                );
             }
             // `deny_all_tools` is the explicit deny-all gate; `allowed_tools = []`
             // stays legacy-unrestricted. Combining the flag with a non-empty
@@ -29360,7 +29669,7 @@ impl Config {
     /// a file gets exactly one create and must then reload or use
     /// `force_save()`; `force_save()` is the explicit overwrite path.
     pub async fn save(&self) -> Result<()> {
-        self.save_impl(false, &[]).await.map(|_| ())
+        self.save_impl(false, &[], |_, _| Ok(())).await.map(|_| ())
     }
 
     /// Same as `save()`, but skips the loaded-provenance guard. Only for
@@ -29372,12 +29681,15 @@ impl Config {
     /// A bare filename such as `config.toml` is refused if its runtime-resolved
     /// destination already exists.
     pub async fn force_save(&self) -> Result<()> {
-        self.save_impl(true, &[]).await.map(|_| ())
+        self.save_impl(true, &[], |_, _| Ok(())).await.map(|_| ())
     }
 
-    /// `annotations` are comments to write with the save; see
-    /// [`Self::save_dirty_with_comments`].
-    async fn save_impl(&self, force: bool, annotations: &[(String, String)]) -> Result<PathBuf> {
+    async fn save_impl(
+        &self,
+        force: bool,
+        annotations: &[(String, String)],
+        validate: impl FnOnce(Option<&str>, &str) -> Result<()>,
+    ) -> Result<PathBuf> {
         // Encrypt secrets before serialization
         let mut config_to_save = self.clone();
         // Stamp the current schema version on every write. The in-memory
@@ -29554,6 +29866,7 @@ impl Config {
         // post-processor runs.
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
+        validate(target_exists.then_some(existing.as_str()), &toml_str)?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_retirements_saved(&retired);
         // Report the path actually written so `save_dirty`'s create
@@ -29586,6 +29899,24 @@ impl Config {
         &mut self,
         annotations: &[(String, String)],
     ) -> Result<()> {
+        self.save_dirty_with_validation(annotations, |_, _| Ok(()))
+            .await
+    }
+
+    /// Incremental save with a caller's validation of the actual persisted
+    /// documents. The callback receives the original file (or `None` for a
+    /// new file) and the final TOML after env/secret masking, encryption and
+    /// dirty-path merging, including any comment annotations. It runs before the atomic writer creates a temp
+    /// file or backup. Refusal leaves the file and dirty set unchanged.
+    ///
+    /// This uses the same materialization as `save_dirty`, including its
+    /// missing-file full-save fallback; it does not preview and rebuild the
+    /// candidate. An empty dirty set does not invoke the callback.
+    pub async fn save_dirty_with_validation(
+        &mut self,
+        annotations: &[(String, String)],
+        validate: impl FnOnce(Option<&str>, &str) -> Result<()>,
+    ) -> Result<()> {
         if self.dirty_paths.is_empty() {
             return crate::comment_writer::apply_comments(&self.config_path, annotations)
                 .await
@@ -29594,7 +29925,7 @@ impl Config {
 
         let config_path = self.resolve_config_path_for_save().await?;
         if !config_path.exists() {
-            return match self.save_impl(false, annotations).await {
+            return match self.save_impl(false, annotations, validate).await {
                 Ok(written) => {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
@@ -29613,6 +29944,9 @@ impl Config {
             )
         })?;
         let mut migrated = Vec::new();
+        // The file as it stood, kept for `validate` when the structural
+        // migration below replaces `existing` with its rewrite.
+        let mut original = None;
         if prepare_on_disk_config_for_save(&config_path, &existing).await?
             == OnDiskConfig::NeedsStructuralMigration
         {
@@ -29626,7 +29960,7 @@ impl Config {
             if let Some((rewritten, notices)) =
                 crate::migration::migrate_file_with_notices(&existing)?
             {
-                existing = rewritten;
+                original = Some(std::mem::replace(&mut existing, rewritten));
                 migrated = notices;
             }
         }
@@ -29730,6 +30064,7 @@ impl Config {
 
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
+        validate(Some(original.as_deref().unwrap_or(&existing)), &toml_str)?;
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
@@ -36377,11 +36712,14 @@ enabled = true
         for name in [
             "keenable",
             "Keenable",
+            "contextdev",
+            "Context.dev",
             "perplexity",
             " ddg ",
             "default",
             "",
             "sofya",
+            "searchapi",
         ] {
             config.web_search.search_provider = name.into();
             config
@@ -38943,6 +39281,7 @@ auto_save = true
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
+            session_prompt_approval: SessionPromptApproval::Required,
             providers: {
                 let mut p = crate::providers::Providers::default();
                 p.models.openrouter.insert(
@@ -39051,11 +39390,13 @@ auto_save = true
                         reply_queue_depth_max: 0,
 
                         rich_messages: false,
+                        send_transcript: false,
                     },
                 )]),
                 discord: HashMap::new(),
                 slack: HashMap::new(),
                 mattermost: HashMap::new(),
+                zulip: HashMap::new(),
                 webhook: HashMap::new(),
                 imessage: HashMap::new(),
                 matrix: HashMap::new(),
@@ -39097,6 +39438,7 @@ auto_save = true
                 provider_fallback_footer: ProviderFallbackFooter::default(),
                 session_persistence: true,
                 session_backend: default_session_backend(),
+                session_prompts_enabled: false,
                 session_ttl_hours: 0,
                 debounce_ms: 0,
                 restricted_channels_allow_detached_work: false,
@@ -39327,6 +39669,32 @@ auto_approve = ["my_custom_tool", "another_tool"]
         assert!(defaults.contains(&"tool_search".to_string()));
     }
 
+    #[test]
+    async fn session_prompt_approval_defaults_to_required_and_honors_profile_override() {
+        let raw = r#"
+session_prompt_approval = "required"
+
+[agents.architect]
+risk_profile = "trusted"
+
+[risk_profiles.trusted]
+session_prompt_approval = "disabled"
+"#;
+        let parsed = parse_test_config(raw);
+        assert_eq!(
+            parsed.session_prompt_approval,
+            SessionPromptApproval::Required
+        );
+        assert_eq!(
+            parsed.session_prompt_approval_for_agent(Some("architect")),
+            SessionPromptApproval::Disabled
+        );
+        assert_eq!(
+            parsed.session_prompt_approval_for_agent(Some("unknown")),
+            SessionPromptApproval::Required
+        );
+    }
+
     /// Security guard: the full `browser` automation tool drives a real
     /// Chrome/Chromium session that may already be logged in, so it must
     /// never be silently auto-approved — a prompt-injected message would
@@ -39429,6 +39797,46 @@ allowed_tools = []
             profile.effective_allowed_tools(),
             Some(vec!["shell".into()])
         );
+    }
+
+    #[test]
+    async fn risk_profile_approval_preview_chars_defaults_and_parses() {
+        assert_eq!(
+            RiskProfileConfig::default().approval_preview_chars,
+            DEFAULT_APPROVAL_PREVIEW_CHARS
+        );
+        assert_eq!(DEFAULT_APPROVAL_PREVIEW_CHARS, 80);
+
+        let raw = r#"
+default_temperature = 0.7
+
+[risk_profiles.default]
+approval_preview_chars = 400
+"#;
+        let parsed = parse_test_config(raw);
+        assert_eq!(parsed.risk_profiles["default"].approval_preview_chars, 400);
+        parsed
+            .validate()
+            .expect("an in-range approval_preview_chars must validate");
+    }
+
+    /// A summary longer than a channel's message limit fails the send, and a
+    /// failed approval send is a deny, so the length is bounded on both ends.
+    #[test]
+    async fn risk_profile_approval_preview_chars_out_of_range_is_rejected() {
+        for value in [0, MAX_APPROVAL_PREVIEW_CHARS + 1] {
+            let raw = format!(
+                "default_temperature = 0.7\n\n[risk_profiles.default]\napproval_preview_chars = {value}\n"
+            );
+            let err = parse_test_config(&raw)
+                .validate()
+                .expect_err("an out-of-range approval_preview_chars must be rejected");
+            assert!(
+                err.to_string()
+                    .contains("risk_profiles.default.approval_preview_chars"),
+                "error must name the offending path, got: {err}"
+            );
+        }
     }
 
     /// `deny_all_tools = true` is the explicit deny-all representation and is
@@ -40228,6 +40636,66 @@ default_temperature = 0.7
     }
 
     #[tokio::test]
+    async fn save_dirty_with_validation_checks_the_exact_masked_and_merged_document() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("config.toml");
+        let original = format!(
+            "schema_version = {}\n[users.me]\nuid = 1000\n[users.bob]\nuid = 3000\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        let mut config: Config = toml::from_str(&original).unwrap();
+        config.config_path = path.clone();
+        config.users.get_mut("me").unwrap().uid = Some(2000);
+        config
+            .pre_override_snapshots
+            .insert("users.me.uid".into(), "1000".into());
+        config.set_prop_persistent("users.me.uid", "2000").unwrap();
+        config.set_prop_persistent("gateway.port", "43112").unwrap();
+
+        // The writer merges only dirty paths into the current file. A
+        // validation of the staged Config would see the stale bob uid and
+        // the effective me uid; neither is what this save will persist.
+        let existing = original.replace("3000", "5000") + "\n# preserved disk comment\n";
+        fs::write(&path, &existing).await.unwrap();
+        let annotations = [("gateway.port".to_string(), "updated port".to_string())];
+        let mut checked = String::new();
+        let error = config
+            .save_dirty_with_validation(&annotations, |before, candidate| {
+                assert_eq!(before, Some(existing.as_str()));
+                let saved: Config = toml::from_str(candidate).unwrap();
+                assert_eq!(saved.users["me"].uid, Some(1000));
+                assert_eq!(saved.users["bob"].uid, Some(5000));
+                assert_eq!(saved.gateway.port, 43112);
+                assert!(candidate.contains("# preserved disk comment"));
+                assert!(candidate.contains("# updated port"));
+                checked = candidate.to_owned();
+                anyhow::bail!("test validation refusal")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "test validation refusal");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), existing);
+        assert!(!path.with_extension("toml.bak").exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(config.dirty_paths.len(), 2);
+
+        config
+            .save_dirty_with_validation(&annotations, |_, candidate| {
+                assert_eq!(candidate, checked);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), checked);
+        assert!(config.dirty_paths.is_empty());
+        assert_eq!(
+            config.users["me"].uid,
+            Some(2000),
+            "saving does not change the effective config"
+        );
+    }
+
+    #[tokio::test]
     async fn backup_directory_sync_failure_propagates_before_replacing_config() {
         let dir = std::env::temp_dir().join(format!(
             "zeroclaw_test_backup_dir_sync_fail_{}",
@@ -40676,6 +41144,7 @@ default_temperature = 0.7
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
+            session_prompt_approval: SessionPromptApproval::Required,
             providers,
             model_routes: Vec::new(),
             embedding_routes: Vec::new(),
@@ -41266,6 +41735,7 @@ default_temperature = 0.7
             debounce_ms: None,
 
             rich_messages: false,
+            send_transcript: false,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: TelegramConfig = serde_json::from_str(&json).unwrap();
@@ -41311,6 +41781,16 @@ stream_mode = "single_message"
         let enabled: TelegramConfig =
             serde_json::from_str(r#"{"bot_token":"t","rich_messages":true}"#).unwrap();
         assert!(enabled.rich_messages);
+    }
+
+    #[test]
+    async fn telegram_config_send_transcript_defaults_off_and_parses_true() {
+        let parsed: TelegramConfig = serde_json::from_str(r#"{"bot_token":"t"}"#).unwrap();
+        assert!(!parsed.send_transcript);
+        assert!(!TelegramConfig::default().send_transcript);
+        let enabled: TelegramConfig =
+            serde_json::from_str(r#"{"bot_token":"t","send_transcript":true}"#).unwrap();
+        assert!(enabled.send_transcript);
     }
 
     #[test]
@@ -41665,6 +42145,7 @@ access_token = "tok"
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::from([(
                 "default".to_string(),
@@ -41744,6 +42225,7 @@ access_token = "tok"
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
+            session_prompts_enabled: false,
             session_ttl_hours: 0,
             debounce_ms: 0,
             restricted_channels_allow_detached_work: false,
@@ -42345,6 +42827,7 @@ allowed_numbers = ["+1", "+2"]
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
             matrix: HashMap::new(),
@@ -42416,6 +42899,7 @@ allowed_numbers = ["+1", "+2"]
             provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
+            session_prompts_enabled: false,
             session_ttl_hours: 0,
             debounce_ms: 0,
             restricted_channels_allow_detached_work: false,
@@ -42432,6 +42916,35 @@ allowed_numbers = ["+1", "+2"]
     async fn channels_default_has_no_whatsapp() {
         let c = ChannelsConfig::default();
         assert!(c.whatsapp.is_empty());
+    }
+
+    #[test]
+    async fn session_prompts_are_disabled_by_default() {
+        assert!(!ChannelsConfig::default().session_prompts_enabled);
+    }
+
+    #[test]
+    async fn validate_rejects_session_prompts_with_jsonl_backend() {
+        for backend in ["jsonl", "SQLite", "unsupported"] {
+            let mut config = Config::default();
+            config.channels.session_prompts_enabled = true;
+            config.channels.session_backend = backend.to_string();
+
+            let error = config.validate().expect_err("only SQLite must be accepted");
+            assert!(error.to_string().contains("session_prompts_enabled"));
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_session_prompts_without_session_persistence() {
+        let mut config = Config::default();
+        config.channels.session_prompts_enabled = true;
+        config.channels.session_persistence = false;
+
+        let error = config
+            .validate()
+            .expect_err("disabled session persistence must be rejected");
+        assert!(error.to_string().contains("session_persistence"));
     }
 
     #[test]
@@ -48948,6 +49461,44 @@ group_policy = "disabled"
     }
 
     #[test]
+    async fn collect_warnings_flags_unfurl_on_a_non_slack_cron_delivery() {
+        let config: Config = toml::from_str(
+            r#"
+[cron.digest]
+job_type = "agent"
+prompt = "summarize"
+schedule = { kind = "cron", expr = "0 * * * *" }
+delivery = { mode = "announce", channel = "telegram.ops", to = "1", unfurl_links = false }
+
+[cron.slack-digest]
+job_type = "agent"
+prompt = "summarize"
+schedule = { kind = "cron", expr = "0 * * * *" }
+delivery = { mode = "announce", channel = "slack.default", to = "U1", unfurl_media = false }
+
+[cron.plain]
+job_type = "agent"
+prompt = "summarize"
+schedule = { kind = "cron", expr = "0 * * * *" }
+delivery = { mode = "announce", channel = "telegram.ops", to = "1" }
+"#,
+        )
+        .expect("cron decls parse");
+
+        let unfurl: Vec<_> = config
+            .collect_warnings()
+            .into_iter()
+            .filter(|w| w.code == "cron_delivery_unfurl_ignored")
+            .collect();
+        assert_eq!(
+            unfurl.len(),
+            1,
+            "only the telegram job that sets unfurl warns"
+        );
+        assert_eq!(unfurl[0].path, "cron.digest.delivery");
+    }
+
+    #[test]
     async fn collect_warnings_flags_wire_api_on_fixed_protocol_family() {
         let mut config = Config::default();
         suppress_semantic_memory_warning(&mut config);
@@ -49587,6 +50138,7 @@ high_entropy_tokens = false
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
 
@@ -52478,6 +53030,39 @@ channel = "notion"
         );
     }
 
+    /// An incremental save hands its validation the file as it stood on
+    /// disk, not the structural migration's rewrite that the save edits.
+    #[test]
+    async fn save_dirty_with_validation_sees_a_v2_file_as_it_stood() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, V2_FILE_WITH_STRUCTURAL_INPUTS).unwrap();
+        let mut config = crate::migration::migrate_to_current(V2_FILE_WITH_STRUCTURAL_INPUTS)
+            .expect("the V2 file loads, migrated in memory");
+        config.config_path = config_path.clone();
+        config.mark_dirty("observability.backend");
+
+        let mut seen = None;
+        config
+            .save_dirty_with_validation(&[], |before, candidate| {
+                seen = Some((before.map(str::to_owned), candidate.to_owned()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (before, candidate) = seen.expect("an incremental save validates");
+        assert_eq!(before.as_deref(), Some(V2_FILE_WITH_STRUCTURAL_INPUTS));
+        assert_eq!(candidate, std::fs::read_to_string(&config_path).unwrap());
+        assert_eq!(
+            crate::migration::migrate_to_current(&candidate)
+                .expect("the candidate reloads")
+                .schema_version,
+            crate::migration::CURRENT_SCHEMA_VERSION,
+            "the candidate is the migrated rewrite; got:\n{candidate}"
+        );
+    }
+
     /// Older files with channel allowlists and no `[peer_groups]` of the
     /// current shape: the load derives the groups through the migration chain
     /// and the daemon leaves the file as it is. The V2 file also holds a group
@@ -54141,6 +54726,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
         let email = crate::scattered_types::EmailConfig::default().prop_fields();
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
+        assert_description(&email, ".html_image_domains", "reduced to its alt text");
         assert_description(&email, ".quote_original", "quotes the message it answers");
 
         let model_provider = ModelProviderConfig::default().prop_fields();

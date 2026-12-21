@@ -961,6 +961,8 @@ mod tests {
         }
         assert!(channel.is_match("telegram.work"));
         assert!(channel.is_match("dingtalk"));
+        assert!(channel.is_match("zulip"));
+        assert!(channel.is_match("zulip.work"));
     }
 
     #[tokio::test]
