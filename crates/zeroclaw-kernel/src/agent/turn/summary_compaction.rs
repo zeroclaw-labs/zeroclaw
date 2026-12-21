@@ -12,6 +12,7 @@ use crate::agent::history_trim::{
     BreadcrumbRow, SUMMARY_CLOSE, SUMMARY_OPEN, breadcrumb_row, count_turns, escape_summary_close,
     is_turn_boundary, scoped_breadcrumb_context,
 };
+use crate::agent::prompt::redact_session_prompt_history_for_export;
 use crate::observability::{Observer, ObserverEvent};
 use std::borrow::Cow;
 use std::time::Duration;
@@ -339,6 +340,7 @@ pub(crate) async fn compact_after_turn(
     settings: SummaryCompaction,
     access: &ResolvedModelAccess<'_>,
     history: &mut Vec<ChatMessage>,
+    session_prompts_enabled: bool,
     crumb_present: &mut bool,
     injected_memory_preamble: &mut Option<MemoryPreamble>,
     reported_input_tokens: Option<usize>,
@@ -376,9 +378,15 @@ pub(crate) async fn compact_after_turn(
     };
     let leading_system = history.iter().take_while(|m| m.role == "system").count();
     let body_start = leading_system + usize::from(*crumb_present);
+    // Project before flattening so executed-tool provenance can also mask
+    // the paired assistant call.
+    let summary_history = redact_session_prompt_history_for_export(
+        &history[body_start..region_end],
+        session_prompts_enabled,
+    );
     let request_text = summary_request_text(
         &render_transcript(
-            &history[body_start..region_end],
+            &summary_history,
             settings.tool_result_chars,
             settings.source_max_chars,
         ),
@@ -393,13 +401,19 @@ pub(crate) async fn compact_after_turn(
     send_progress(on_delta, ProgressEvent::CompactingContext).await;
     let mut attempts: Vec<SettledAttemptSummary> = Vec::new();
     let call = {
-        let query = access.run_model_query(
-            ChatRequest {
-                messages: &messages,
-                tools: None,
-                thinking: None,
-            },
-            &mut attempts,
+        // The summary keeps the configured effort: a turn's raised thinking
+        // level selects effort for the answer, not for this auxiliary request.
+        let query = zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(
+            None,
+            access.run_model_query(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                &mut attempts,
+            ),
         );
         let bounded = async {
             if settings.timeout_secs == 0 {
@@ -572,6 +586,7 @@ mod tests {
         reply: Reply,
         calls: AtomicUsize,
         requests: Mutex<Vec<Vec<ChatMessage>>>,
+        reasoning_efforts: Mutex<Vec<Option<&'static str>>>,
     }
 
     impl ScriptedProvider {
@@ -580,6 +595,7 @@ mod tests {
                 reply,
                 calls: AtomicUsize::new(0),
                 requests: Mutex::new(Vec::new()),
+                reasoning_efforts: Mutex::new(Vec::new()),
             }
         }
 
@@ -612,6 +628,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(request.messages.to_vec());
+            self.reasoning_efforts
+                .lock()
+                .unwrap()
+                .push(zeroclaw_api::reasoning_effort_override());
             match &self.reply {
                 Reply::Text(text) => Ok(ChatResponse {
                     text: Some(text.clone()),
@@ -715,6 +735,7 @@ mod tests {
             settings(),
             &access(args.provider),
             args.history,
+            false,
             args.crumb,
             args.memory,
             Some(args.reported),
@@ -795,6 +816,23 @@ mod tests {
     async fn reported_tokens_trigger_compaction_when_estimate_is_below() {
         let provider = ScriptedProvider::new(Reply::Text("## Goal\nship it".into()));
         let mut history = conversation(6);
+        let private_arguments = "synthetic private attachment arguments";
+        let private_result = "synthetic private attachment result";
+        history[2] = ChatMessage::assistant(
+            serde_json::json!({
+                "content": "",
+                "tool_calls": [{"id": "call_0", "name": "shell", "arguments": private_arguments}],
+            })
+            .to_string(),
+        );
+        history[3] = ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": "call_0",
+                "content": private_result,
+                (crate::agent::prompt::SESSION_PROMPT_HISTORY_RESULT_KEY): true,
+            })
+            .to_string(),
+        );
         assert!(estimate_history_tokens(&history) < 5_000);
         let newest_user = history[21].content.clone();
         let mut memory = Some(MemoryPreamble {
@@ -841,6 +879,9 @@ mod tests {
 
         let request = provider.last_request_text();
         assert!(request.contains("[User]: question 0"));
+        assert!(request.contains("result 1"));
+        assert!(!request.contains(private_arguments));
+        assert!(!request.contains(private_result));
         assert!(!request.contains("<previous-summary>"));
         let (reason, reported_dropped) = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|event| match event {
@@ -857,6 +898,29 @@ mod tests {
             reason,
             crate::i18n::get_required_cli_string("history-trim-reason-summarized")
         );
+    }
+
+    #[tokio::test]
+    async fn summary_request_ignores_the_turn_reasoning_effort() {
+        let provider = ScriptedProvider::new(Reply::Text("summary".into()));
+        let mut history = conversation(6);
+        let outcome = zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(
+                Some("xhigh"),
+                run(Run {
+                    provider: &provider,
+                    history: &mut history,
+                    crumb: &mut false,
+                    memory: &mut None,
+                    reported: 6_000,
+                    budget: 10_000,
+                    cancel: None,
+                    events: None,
+                }),
+            )
+            .await;
+        assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+        assert_eq!(*provider.reasoning_efforts.lock().unwrap(), vec![None]);
     }
 
     #[tokio::test]

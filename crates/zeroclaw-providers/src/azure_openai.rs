@@ -417,54 +417,62 @@ impl AzureOpenAiModelProvider {
         })
     }
 
-    /// Return the configured `reasoning_effort` when the model accepts it
-    /// (GPT-5.x / o-series), otherwise `None`.  Mirrors the compatible
-    /// provider's `reasoning_effort_for_model` so Azure parity is maintained.
-    fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
-        let effort = self.reasoning_effort.as_ref()?;
-        let id = model
-            .rsplit('/')
-            .next()
-            .unwrap_or(model)
-            .to_ascii_lowercase();
-        // gpt-5*-chat-latest are non-reasoning router models; they reject
-        // reasoning_effort, so exclude them the same way compatible.rs does.
-        let is_gpt5_chat_latest = id.starts_with("gpt-5") && id.ends_with("-chat-latest");
-        let is_reasoning_model = id == "o1"
-            || id.starts_with("o1-")
-            || id == "o3"
-            || id.starts_with("o3-")
-            || id == "o4"
-            || id.starts_with("o4-")
-            || (id.starts_with("gpt-5") && !is_gpt5_chat_latest);
-        is_reasoning_model.then(|| effort.clone())
+    /// The `reasoning_effort` to send for `model`: this turn's effort fitted
+    /// to the model, else the configured one, and only when the model
+    /// accepts it (GPT-5.x / o-series). Mirrors the compatible provider's
+    /// `reasoning_effort_for_model` so Azure parity is maintained.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        if !super::is_openai_reasoning_model(model) {
+            return None;
+        }
+        turn_effort
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort).to_string())
+            .or_else(|| self.reasoning_effort.clone())
     }
 
     async fn send_native_chat_request(
         &self,
         mut headers: HeaderMap,
         request: &mut NativeChatRequest,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<reqwest::Response> {
         let tools_count = request.tools.as_ref().map_or(0, Vec::len);
-        let client = self.http_client()?;
         let mut auth_retried = false;
+        let mut previous_error = None;
         loop {
-            let response = client
+            let client = match budget {
+                Some(_) => crate::bounded::timeout_client(
+                    "model_provider.azure_openai",
+                    self.timeout_secs,
+                )?,
+                None => self.http_client()?,
+            };
+            let request_builder = client
                 .post(self.chat_completions_url())
                 .headers(headers.clone())
-                .json(request)
-                .send()
-                .await?;
+                .json(request);
+            let response =
+                crate::bounded::send(request_builder, budget, previous_error.take()).await?;
             if response.status().is_success() {
                 return Ok(response);
             }
 
             let status = response.status();
-            if !auth_retried
-                && let Some(fresh) = self.refresh_rejected_auth(status, &headers).await?
-            {
+            if !auth_retried && self.invalidate_rejected_auth(status, &headers) {
+                let error =
+                    Self::identity_http_error(status, response.error_for_status_ref().err(), "");
+                if let Some(budget) = budget
+                    && budget.ensure_available().is_err()
+                {
+                    return Err(crate::bounded::exhausted(error));
+                }
                 auth_retried = true;
-                headers = fresh;
+                previous_error = Some(error);
+                headers = self.auth_headers().await?;
                 continue;
             }
             let http_error = response.error_for_status_ref().err();
@@ -483,6 +491,10 @@ impl AzureOpenAiModelProvider {
                 && request.reasoning_effort.as_deref() != Some("none")
                 && super::rejects_tools_with_reasoning_effort(status, &body)
             {
+                previous_error = Some(match &self.auth {
+                    Auth::ApiKey(_) => super::api_error_from_parts("Azure OpenAI", status, &body),
+                    Auth::Identity(_) => Self::identity_http_error(status, http_error, &body),
+                });
                 request.reasoning_effort = Some("none".to_string());
                 ::zeroclaw_log::record!(
                     WARN,
@@ -694,22 +706,78 @@ impl AzureOpenAiModelProvider {
     }
 
     /// Azure can revoke a token before it expires. On a 401, drop the rejected
-    /// token and return fresh headers for one retry. `None` means do not retry.
-    async fn refresh_rejected_auth(
-        &self,
-        status: reqwest::StatusCode,
-        headers: &HeaderMap,
-    ) -> anyhow::Result<Option<HeaderMap>> {
+    /// token so that an allowed retry or later generation can acquire a fresh one.
+    fn invalidate_rejected_auth(&self, status: reqwest::StatusCode, headers: &HeaderMap) -> bool {
         let Auth::Identity(cache) = &self.auth else {
-            return Ok(None);
+            return false;
         };
         if status != reqwest::StatusCode::UNAUTHORIZED {
-            return Ok(None);
+            return false;
         }
         if let Some(rejected) = headers.get(AUTHORIZATION) {
             cache.invalidate(rejected);
         }
-        Ok(Some(self.auth_headers().await?))
+        true
+    }
+}
+
+impl AzureOpenAiModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let headers = self.auth_headers().await?;
+
+        let tools = Self::convert_tools(request.tools);
+        let mut native_request = NativeChatRequest {
+            messages: Self::convert_messages(request.messages),
+            temperature,
+            // Omit tool_choice when the tool list is empty — Azure (and
+            // spec-compliant validators) reject tool_choice without a
+            // non-empty tools field (HTTP 400).
+            tool_choice: tools
+                .as_ref()
+                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
+            tools,
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
+            completion_limit: self.completion_limit(),
+        };
+
+        let response = self
+            .send_native_chat_request(headers, &mut native_request, budget)
+            .await?;
+
+        let native_response: NativeChatResponse = response.json().await?;
+        let usage = native_response.usage.map(|u| TokenUsage {
+            input_tokens: u.prompt_tokens,
+            output_tokens: u.completion_tokens,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
+        });
+        let message = native_response
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message)
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "azure_openai: empty choices in response"
+                );
+                anyhow::Error::msg("No response from Azure OpenAI")
+            })?;
+        let mut result = Self::parse_native_response(message);
+        result.usage = usage;
+        Ok(result)
     }
 }
 
@@ -776,7 +844,8 @@ impl ModelProvider for AzureOpenAiModelProvider {
         let request = ChatRequest {
             messages,
             temperature,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
         };
 
@@ -789,11 +858,8 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .send()
         };
         let mut response = send(headers.clone()).await?;
-        if let Some(fresh) = self
-            .refresh_rejected_auth(response.status(), &headers)
-            .await?
-        {
-            response = send(fresh).await?;
+        if self.invalidate_rejected_auth(response.status(), &headers) {
+            response = send(self.auth_headers().await?).await?;
         }
 
         if !response.status().is_success() {
@@ -835,51 +901,19 @@ impl ModelProvider for AzureOpenAiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let headers = self.auth_headers().await?;
+        self.chat_inner(request, model, temperature, None).await
+    }
 
-        let tools = Self::convert_tools(request.tools);
-        let mut native_request = NativeChatRequest {
-            messages: Self::convert_messages(request.messages),
-            temperature,
-            // Omit tool_choice when the tool list is empty — Azure (and
-            // spec-compliant validators) reject tool_choice without a
-            // non-empty tools field (HTTP 400).
-            tool_choice: tools
-                .as_ref()
-                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
-            tools,
-            reasoning_effort: self.reasoning_effort_for_model(model),
-            completion_limit: self.completion_limit(),
-        };
-
-        let response = self
-            .send_native_chat_request(headers, &mut native_request)
-            .await?;
-
-        let native_response: NativeChatResponse = response.json().await?;
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "azure_openai: empty choices in response"
-                );
-                anyhow::Error::msg("No response from Azure OpenAI")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     async fn chat_with_tools(
@@ -911,12 +945,13 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools: native_tools,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
         };
 
         let response = self
-            .send_native_chat_request(headers, &mut native_request)
+            .send_native_chat_request(headers, &mut native_request, None)
             .await?;
 
         let native_response: NativeChatResponse = response.json().await?;
@@ -1121,6 +1156,7 @@ auth_method = "managed_identity"
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-4o",
@@ -1222,14 +1258,37 @@ auth_method = "managed_identity"
             .build();
 
         assert_eq!(
-            p.reasoning_effort_for_model("gpt-5"),
+            p.reasoning_effort_for_model("gpt-5", None),
             Some("high".to_string()),
             "eligible models keep the operator-selected effort"
         );
         assert_eq!(
-            p.reasoning_effort_for_model("gpt-5-chat-latest"),
+            p.reasoning_effort_for_model("gpt-5-chat-latest", None),
             None,
             "ineligible router models still omit reasoning_effort"
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_for_model_prefers_turn_effort() {
+        let p = AzureOpenAiModelProvider::builder("test")
+            .resource_name("resource")
+            .deployment_name("deployment")
+            .credential(Some("key"))
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+
+        assert_eq!(
+            p.reasoning_effort_for_model("gpt-5", Some("high")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            p.reasoning_effort_for_model("o4-mini", Some("xhigh")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            p.reasoning_effort_for_model("gpt-5-chat-latest", Some("high")),
+            None
         );
     }
 
@@ -1295,35 +1354,41 @@ auth_method = "managed_identity"
             serde_json::json!({"type": "object", "properties": {}}),
         )];
 
-        let response = provider
-            .chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: Some(&tools),
-                    thinking: None,
-                },
-                "gpt-5",
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.text.as_deref(), Some("ok"));
+        for thinking_level in [None, Some(zeroclaw_api::model_provider::ThinkingLevel::Low)] {
+            let response = provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: Some(&tools),
+                        thinking_level,
+                        thinking: None,
+                    },
+                    "gpt-5",
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.text.as_deref(), Some("ok"));
+        }
 
         let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 2, "fallback must retry exactly once");
+        assert_eq!(bodies.len(), 4, "each call must retry exactly once");
         assert_eq!(
-            bodies[0]
-                .get("reasoning_effort")
-                .and_then(serde_json::Value::as_str),
-            Some("high")
+            bodies[0], bodies[2],
+            "profile level must not change the initial Azure request"
         );
         assert_eq!(
-            bodies[1]
-                .get("reasoning_effort")
-                .and_then(serde_json::Value::as_str),
-            Some("none")
+            bodies[1], bodies[3],
+            "profile level must not change the Azure retry"
         );
-        assert!(bodies.iter().all(|body| body.get("tools").is_some()));
+        assert_eq!(bodies[0]["reasoning_effort"], "high");
+        assert!(bodies[0].get("tools").is_some());
+        let mut expected_retry = bodies[0].clone();
+        expected_retry["reasoning_effort"] = serde_json::json!("none");
+        assert_eq!(
+            bodies[1], expected_retry,
+            "retry changes only reasoning effort"
+        );
         server.abort();
     }
 
@@ -1399,6 +1464,7 @@ auth_method = "managed_identity"
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -1485,6 +1551,7 @@ auth_method = "managed_identity"
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -1572,6 +1639,7 @@ auth_method = "managed_identity"
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -1630,6 +1698,13 @@ auth_method = "managed_identity"
                     return (StatusCode::TOO_MANY_REQUESTS, "synthetic-private-error")
                         .into_response();
                 }
+                if body["messages"][0]["content"] == "redirect" {
+                    return (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/redirected")],
+                    )
+                        .into_response();
+                }
                 let observed = json!({
                     "key": headers.get("api-key").and_then(|v| v.to_str().ok()),
                     "authorization": headers.get("authorization").and_then(|v| v.to_str().ok()),
@@ -1671,9 +1746,21 @@ auth_method = "managed_identity"
             let tool = provider
                 .chat_with_tools(&messages, &tools, "gpt-4o", None)
                 .await?;
+            let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+            let bounded = provider
+                .chat_with_attempt_budget(
+                    ProviderChatRequest::new(&messages),
+                    "gpt-4o",
+                    None,
+                    zeroclaw_api::model_provider::ToolRoundPolicy::Single,
+                    &budget,
+                )
+                .await?;
+            assert_eq!(budget.remaining(), 0);
             for (response, has_tools) in [
                 (plain.as_str(), false),
                 (tool.text.as_deref().unwrap(), true),
+                (bounded.text.as_deref().unwrap(), false),
             ] {
                 assert_eq!(
                     serde_json::from_str::<Value>(response)?,
@@ -1692,6 +1779,32 @@ auth_method = "managed_identity"
                     Some(StatusCode::TOO_MANY_REQUESTS)
                 );
                 assert!(!format!("{error:#}").contains("synthetic-private-error"));
+
+                let messages = [ChatMessage::user("redirect")];
+                let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(2);
+                let bounded_error = provider
+                    .chat_with_attempt_budget(
+                        ProviderChatRequest::new(&messages),
+                        "gpt-4o",
+                        None,
+                        zeroclaw_api::model_provider::ToolRoundPolicy::Single,
+                        &budget,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(budget.remaining(), 1);
+                let plain_error = provider
+                    .chat_with_system(None, "redirect", "gpt-4o", None)
+                    .await
+                    .unwrap_err();
+                for error in [plain_error, bounded_error] {
+                    assert_eq!(
+                        error
+                            .downcast_ref::<crate::reliable::ProviderHttpError>()
+                            .map(crate::reliable::ProviderHttpError::status),
+                        Some(StatusCode::TEMPORARY_REDIRECT.as_u16())
+                    );
+                }
             }
         }
         Ok(())
@@ -1712,7 +1825,11 @@ auth_method = "managed_identity"
             atomic::{AtomicUsize, Ordering},
         };
 
-        struct CountingSource(AtomicUsize);
+        use zeroclaw_api::model_provider::{
+            GenerationAttemptBudget, GenerationAttemptBudgetExhausted, ToolRoundPolicy,
+        };
+
+        struct CountingSource(Arc<AtomicUsize>);
 
         #[async_trait]
         impl identity::TokenSource for CountingSource {
@@ -1748,7 +1865,8 @@ auth_method = "managed_identity"
                             .parse::<u32>()
                             .is_ok_and(|n| n % 2 == 1);
                         if revoked || body["messages"][0]["content"] == "always" {
-                            return StatusCode::UNAUTHORIZED.into_response();
+                            return (StatusCode::UNAUTHORIZED, "synthetic-private-error")
+                                .into_response();
                         }
                         Json(json!({"choices": [{"message": {"content": bearer}}]})).into_response()
                     },
@@ -1762,8 +1880,9 @@ auth_method = "managed_identity"
             .resource_name("resource")
             .deployment_name("deployment")
             .build();
+        let token_fetches = Arc::new(AtomicUsize::new(0));
         provider.auth = Auth::Identity(identity::TokenCache::new(Box::new(CountingSource(
-            AtomicUsize::new(0),
+            Arc::clone(&token_fetches),
         ))));
         provider.base_url.clone_from(&base_url);
 
@@ -1782,6 +1901,48 @@ auth_method = "managed_identity"
             .await?;
         assert_eq!(tool.text.as_deref(), Some("Bearer synthetic-token-4"));
         assert_eq!(requests.swap(0, Ordering::Relaxed), 2);
+
+        if let Auth::Identity(cache) = &provider.auth {
+            cache.invalidate(&HeaderValue::from_static("Bearer synthetic-token-4"));
+        }
+        let messages = [ChatMessage::user("hello")];
+        let request = ProviderChatRequest::new(&messages);
+        let exhausted = GenerationAttemptBudget::new(1);
+        let error = provider
+            .chat_with_attempt_budget(request, "gpt-4o", None, ToolRoundPolicy::Single, &exhausted)
+            .await
+            .unwrap_err();
+        assert!(error.is::<GenerationAttemptBudgetExhausted>());
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                == Some(StatusCode::UNAUTHORIZED)
+        }));
+        assert!(!format!("{error:#}").contains("synthetic-private-error"));
+        assert_eq!(exhausted.remaining(), 0);
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(token_fetches.load(Ordering::Relaxed), 5);
+
+        // The rejected token was invalidated even when the budget could not fund a retry.
+        let budget = GenerationAttemptBudget::new(1);
+        let next = provider
+            .chat_with_attempt_budget(request, "gpt-4o", None, ToolRoundPolicy::Single, &budget)
+            .await?;
+        assert_eq!(next.text.as_deref(), Some("Bearer synthetic-token-6"));
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(budget.remaining(), 0);
+
+        if let Auth::Identity(cache) = &provider.auth {
+            cache.invalidate(&HeaderValue::from_static("Bearer synthetic-token-6"));
+        }
+        let budget = GenerationAttemptBudget::new(2);
+        let bounded = provider
+            .chat_with_attempt_budget(request, "gpt-4o", None, ToolRoundPolicy::Single, &budget)
+            .await?;
+        assert_eq!(bounded.text.as_deref(), Some("Bearer synthetic-token-8"));
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(budget.remaining(), 0);
 
         let error = provider
             .chat_with_system(None, "always", "gpt-4o", None)
@@ -2111,6 +2272,7 @@ auth_method = "managed_identity"
                         ProviderChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "gpt-4o",
@@ -2248,5 +2410,100 @@ auth_method = "managed_identity"
                 .is_some_and(reqwest::Error::is_timeout),
             "expected request timeout, got {error:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn azure_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::CHAT_OK),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = AzureOpenAiModelProvider::builder("fixture")
+            .resource_name("fixture")
+            .deployment_name("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
+    }
+
+    #[tokio::test]
+    async fn denied_identity_reasoning_retry_retains_status_without_private_response_body() {
+        struct TestTokenSource;
+
+        #[async_trait]
+        impl identity::TokenSource for TestTokenSource {
+            async fn fetch(&self) -> anyhow::Result<identity::AccessToken> {
+                identity::AccessToken::new("synthetic-token", chrono::Utc::now().timestamp() + 3600)
+            }
+        }
+
+        let server = fixture::server(vec![fixture::Reply::json(
+            400,
+            r#"{"error":{"message":"Function tools with reasoning effort are not supported: synthetic-private-error"}}"#,
+        )])
+        .await;
+        let mut provider = AzureOpenAiModelProvider::builder("fixture")
+            .resource_name("fixture")
+            .deployment_name("fixture")
+            .reasoning_effort(Some("high".into()))
+            .build();
+        provider.auth = Auth::Identity(identity::TokenCache::new(Box::new(TestTokenSource)));
+        let tools = [ToolSpec::new(
+            "lookup",
+            "Look up a value",
+            serde_json::json!({"type": "object"}),
+        )];
+        let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+        let error =
+            fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, Some(&tools)))
+                .await
+                .unwrap_err();
+        assert!(error.is::<crate::traits::GenerationAttemptBudgetExhausted>());
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                == Some(reqwest::StatusCode::BAD_REQUEST)
+        }));
+        assert!(!format!("{error:#}").contains("synthetic-private-error"));
+        assert_eq!(server.requests.lock().len(), 1);
+        assert_eq!(budget.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn denied_internal_retry_preserves_the_provider_cause() {
+        let server = fixture::server(vec![fixture::Reply::json(
+            400,
+            r#"{"error":{"message":"Function tools with reasoning effort are not supported"}}"#,
+        )])
+        .await;
+        let provider = AzureOpenAiModelProvider::builder("fixture")
+            .resource_name("fixture")
+            .deployment_name("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        let budget = crate::traits::GenerationAttemptBudget::new(1);
+        let tools = [zeroclaw_api::tool::ToolSpec::new(
+            "fixture",
+            "fixture",
+            serde_json::json!({"type":"object"}),
+        )];
+        let error =
+            fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, Some(&tools)))
+                .await
+                .unwrap_err();
+        assert!(
+            error.is::<crate::traits::GenerationAttemptBudgetExhausted>(),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("reasoning effort"));
+        assert_eq!(server.requests.lock().len(), 1);
     }
 }

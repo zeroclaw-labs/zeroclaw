@@ -118,7 +118,7 @@ export class HttpError extends Error {
  * the behaviour that depends on the code.
  */
 export type ConfigApiCode = components["schemas"]["ConfigApiCode"];
-export type PluginCatalogEntry = components["schemas"]["PluginCatalogEntry"];
+export type PluginCatalogEntry = components["schemas"]["OriginPluginCatalogEntry"];
 export type PluginCatalogIssue = components["schemas"]["PluginCatalogIssue"];
 export type PluginsResponse = components["schemas"]["PluginsResponse"];
 export const ConfigApiCodes = {
@@ -144,18 +144,18 @@ interface RawResult {
 const inFlightGets = new Map<string, Promise<RawResult>>();
 
 /**
- * Drop any in-flight coalesced GET for `path` and its query variants so the
- * next caller performs a fresh request. Callers already awaiting the shared
- * request still receive its payload; a read started after a mutation cannot
+ * Drop any in-flight coalesced GET for `path` so the next caller performs a
+ * fresh request. Callers already awaiting the shared request still receive
+ * its payload; the point is that a read started after a mutation can never
  * attach to a request that began before it and report pre-mutation state as
  * the newest result. Mutating endpoints call this for the listings they
  * affect.
  */
-function invalidateInFlightGet(path: string): void {
+function invalidateInFlightGet(path: string, includeQueries = false): void {
   const url = `${apiOrigin}${basePath}${path}`;
   for (const key of [...inFlightGets.keys()]) {
     const requestUrl = key.slice(key.indexOf(" ") + 1);
-    if (requestUrl === url || requestUrl.startsWith(`${url}?`)) {
+    if (requestUrl === url || (includeQueries && requestUrl.startsWith(`${url}?`))) {
       inFlightGets.delete(key);
     }
   }
@@ -691,7 +691,8 @@ export async function patchConfig(
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
   });
-  invalidateInFlightGet("/api/config/list");
+  // A post-save property list must not join a GET that started before commit.
+  if (result.saved) invalidateInFlightGet("/api/config/list", true);
   // Config structure changed: notify listeners (e.g. the ⌘K search index)
   // so they can invalidate caches. Decoupled via a browser event to avoid a
   // circular import (configSearch.ts imports from this module).
@@ -1348,6 +1349,35 @@ export interface MapKeyResponse {
   key: string;
   /** false for idempotent re-add on Map kinds; true on first creation. */
   created: boolean;
+}
+
+export type HttpCredentialKind = "user_password" | "api_key";
+export type HttpCredentialRow = {
+  name: string;
+  origin: string;
+  kind: HttpCredentialKind;
+  header?: "bearer" | "x_api_key" | null;
+  http_use_allowed: boolean;
+  revision: string;
+};
+type HttpCredentialAuth =
+  | { kind: "user_password"; username: string; password: string }
+  | { kind: "api_key"; value: string; header: "bearer" | "x_api_key" };
+
+const httpCredentialsPath = "/api/config/http-credentials";
+
+export function listHttpCredentials() {
+  return apiFetch<{ encryption_enabled: boolean; credentials: HttpCredentialRow[]; unavailable_credentials?: string[] }>(
+    httpCredentialsPath,
+  );
+}
+
+export function changeHttpCredential(mutation:
+  | { name: string; operation: "create" | "replace"; credential: { origin: string; auth: HttpCredentialAuth } }
+  | { name: string; operation: "replace"; permissions: { expected_revision: string; http_use_allowed: boolean } }
+  | { name: string; operation: "delete" }
+) {
+  return apiFetch<void>(httpCredentialsPath, { method: "POST", body: JSON.stringify(mutation) });
 }
 
 export interface PluginTlsCredential {

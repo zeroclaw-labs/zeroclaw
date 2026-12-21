@@ -109,7 +109,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -329,7 +329,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: clippy
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -430,7 +430,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: clippy
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -471,7 +471,7 @@ jobs:
           bash scripts/ci/windows_test_scope.test.sh
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - name: Select required Windows jobs
         id: select
         shell: bash
@@ -512,7 +512,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -578,7 +578,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -659,7 +659,7 @@ jobs:
         run: ./scripts/ci/windows_prebuilt.test.ps1
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -713,7 +713,9 @@ jobs:
   # Split out of the Windows build leg so the recovery harness compiles in
   # parallel with `cargo check` and voice-wake instead of after them. The three
   # compiles share nothing (check metadata cannot feed a test-profile build), so
-  # running them serially made the Windows leg the most common pacing job.
+  # running them serially made the Windows leg the most common pacing job. The
+  # same test build also runs the named-pipe server identity checks, which only
+  # Windows can exercise.
   # Recovery-filter invariant and retirement condition: README.md bespoke CI gate registry.
   windows-task-owner-recovery:
     name: Test Windows task-owner recovery
@@ -725,7 +727,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
       # Keep a recovery cache on this runner; do not assume the GitHub build
       # cache's Rust environment hash matches. Only successful master pushes seed
@@ -738,7 +740,7 @@ jobs:
       - name: Ensure web/dist placeholder exists
         shell: bash
         run: mkdir -p web/dist && touch web/dist/.gitkeep
-      - name: Test Windows task-owner recovery
+      - name: Test Windows task-owner recovery and pipe-server identity
         shell: bash
         run: |
           set -euo pipefail
@@ -750,6 +752,22 @@ jobs:
             --target x86_64-pc-windows-msvc \
             control_plane::boot::tests::recovery_retains_live_foreign_process_then_reclaims_after_exit -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-owner-recovery.log"
           grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-owner-recovery.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::job_object::tests::a_confined_parent_takes_its_tree_down_when_killed -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-process-tree.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-process-tree.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::job_object::tests::a_breakaway_child_survives_its_parent -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-process-tree-breakaway.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-process-tree-breakaway.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::pipe_server::tests::the_server_of_a_pipe_this_process_serves_is_this_process -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-pipe-server-pid.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-pipe-server-pid.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::pipe_server::tests::this_process_runs_as_this_user -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-pipe-server-account.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-pipe-server-account.log"
 
   check:
     name: Check (${{ matrix.name }})
@@ -786,7 +804,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -874,7 +892,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         if: steps.changed.outputs.run == 'true'
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - name: Install plugin fixture target
         if: steps.changed.outputs.run == 'true' && matrix.features == 'plugins-wasm-cranelift'
         run: rustup target add wasm32-wasip2
@@ -1276,9 +1294,9 @@ jobs:
           expected = ['tools::r5_namespace_tests::late_tool_search_real_guest_metadata_preflight', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_registry_owner', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_delegate_retirement', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_pipeline_retirement', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_skill_direct_retirement', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_skill_pipeline_retirement', 'tools::r5_namespace_tests::late_tool_search_mcp_search_select_activation', 'tools::r5_namespace_tests::late_tool_search_builtin_only_views', 'tools::r5_namespace_tests::late_tool_search_builtin_only_schema_selection', 'tools::r5_namespace_tests::late_tool_search_no_host_disabled_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_connect_disabled_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_ungranted_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_eager_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_listing_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_empty_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_filtered_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_empty_builtin_catalog_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_helper_denied_keeps_no_guest_recovery', 'tools::r5_namespace_tests::late_tool_search_caller_principal_context', 'tools::r5_namespace_tests::late_tool_search_recovery_cannot_reintroduce_guest', 'tools::r5_namespace_tests::late_tool_search_shared_registry_no_reconnect', 'tools::r5_namespace_tests::late_tool_search_minimal_full_compiled_semantics', 'tools::r5_namespace_tests::late_tool_search_registration_order_and_hidden_specs']
           prefix = 'tools::r5_namespace_tests::late_tool_search'
           manifest = workspace / 'crates/zeroclaw-plugins/tests/fixtures/tool-fixture/Cargo.toml'
-          cargo_version = checked(['cargo', '+1.98.0', '-Vv'])
-          rust_version = checked(['rustc', '+1.98.0', '-vV'])
-          installed = checked(['rustup', 'target', 'list', '--installed', '--toolchain', '1.98.0'])
+          cargo_version = checked(['cargo', '+1.100.1', '-Vv'])
+          rust_version = checked(['rustc', '+1.100.1', '-vV'])
+          installed = checked(['rustup', 'target', 'list', '--installed', '--toolchain', '1.100.1'])
           if 'wasm32-wasip2' not in installed.splitlines():
               raise RuntimeError('required installed wasm32-wasip2 target absent')
           head = checked(['git', 'rev-parse', 'HEAD'])
@@ -1295,7 +1313,7 @@ jobs:
           for kind, flags in [('default', []), ('namespace', ['--features', 'namespace-tool-search'])]:
               target = root / f'{kind}-target'
               target.mkdir(mode=0o700)
-              argv = ['cargo', '+1.98.0', 'build', '--locked', '--manifest-path', str(manifest),
+              argv = ['cargo', '+1.100.1', 'build', '--locked', '--manifest-path', str(manifest),
                       '--package', 'zeroclaw-tool-plugin-fixture', '--target', 'wasm32-wasip2',
                       '--target-dir', str(target)] + flags
               checked(argv)
@@ -1315,7 +1333,7 @@ jobs:
                      'cargo_version': cargo_version, 'rust_version': rust_version,
                      'inputs': input_rows, 'commands': commands, 'components': components}
           for tool in ['cargo', 'rustc']:
-              path = Path(checked(['rustup', 'which', '--toolchain', '1.98.0', tool])).resolve(strict=True)
+              path = Path(checked(['rustup', 'which', '--toolchain', '1.100.1', tool])).resolve(strict=True)
               receipt[f'{tool}_binary'] = digest(path, 512 * 1024 * 1024)
           receipt_path = root / 'fixture-receipt.json'
           exclusive_json(receipt_path, receipt)
@@ -1524,7 +1542,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: i686-unknown-linux-gnu
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -1555,7 +1573,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -1611,7 +1629,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -1702,15 +1720,21 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-lark --lib lark::"
           - name: Matrix
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-matrix --lib matrix::"
+          - name: WhatsApp gateway
+            command: "cargo nextest run --locked -p zeroclaw-gateway --features channel-whatsapp-cloud --lib whatsapp_"
+          - name: XMPP
+            command: "cargo clippy --locked -p zeroclaw-channels --no-default-features --features channel-xmpp --lib -- -D warnings && cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-xmpp --lib xmpp:: xmpp_omemo:: xmpp_delivery:: build_channel_by_id_xmpp_ native_ingress_ compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: MQTT
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-mqtt --lib orchestrator::mqtt"
           - name: QQ
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+          - name: Zulip
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-zulip --lib zulip:: deliver_announcement_routes_zulip_to_zulip_arm deliver_announcement_sends_to_the_zulip_alias_site deliver_announcement_rejects_disabled_zulip_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: ./.github/actions/rust-cache
         with:
@@ -1731,6 +1755,18 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      - name: Install XMPP boundary fixture dependencies
+        if: matrix.name == 'XMPP'
+        run: bash scripts/ci/apt_install.sh prosody openssl python3-venv
+      - name: Exercise native XMPP encrypted listener and shared dispatcher
+        if: matrix.name == 'XMPP'
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/xmpp-peer"
+          "$RUNNER_TEMP/xmpp-peer/bin/pip" install -r crates/zeroclaw-channels/tests/xmpp_native/requirements.txt
+          "$RUNNER_TEMP/xmpp-peer/bin/python" crates/zeroclaw-channels/tests/xmpp_native/managed_server.py --output "$RUNNER_TEMP/native-xmpp-result.json"
 
 
   # The SaaS and coding-CLI tools are out of Cargo `default`, so `test` no
@@ -1749,7 +1785,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         with:
           use-blacksmith: 'true'
@@ -1802,7 +1838,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: clippy
           # The CLI-only set enables plugins-wasm, whose tests build the tool fixture for this target.
           targets: wasm32-wasip2
@@ -1856,7 +1892,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -1941,7 +1977,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -1972,7 +2008,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         id: rust-cache
         with:
@@ -2005,7 +2041,7 @@ jobs:
           fetch-depth: 2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         id: rust-cache
         with:
@@ -2214,7 +2250,7 @@ jobs:
         run: bash scripts/ci/install_gateway_selection_test.sh
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -2248,7 +2284,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         with:
           use-blacksmith: 'false'
