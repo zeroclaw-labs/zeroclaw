@@ -1499,16 +1499,13 @@ mod tests {
     }
 
     #[test]
-    fn prompt_budget_cap_schema_default_is_finite() {
-        // The resolved-runtime default is what an unconfigured profile's
-        // agent.resolved carries; a zero default silently disables the cap
-        // (the incident), so it must stay a finite, generous bound.
-        let default = zeroclaw_config::schema::ResolvedRuntime::default();
-        assert!(
-            default.max_system_prompt_chars > 0,
-            "default max_system_prompt_chars must bound prompt growth, got {}",
-            default.max_system_prompt_chars
-        );
+    fn prompt_budget_cap_default_preserves_the_full_prompt() {
+        // An omitted character limit must preserve required session context
+        // even when the XML tool descriptions alone exceed 50,000 characters.
+        let runtime = zeroclaw_config::schema::ResolvedRuntime::default();
+        let prompt = format!("{}\n\nRequired session prompt", "x".repeat(62_574));
+        let finalized = finalize_system_prompt(prompt, runtime.max_system_prompt_chars);
+        assert!(finalized.ends_with("Required session prompt"));
     }
 
     #[test]
