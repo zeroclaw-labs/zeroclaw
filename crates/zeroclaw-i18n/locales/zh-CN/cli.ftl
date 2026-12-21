@@ -447,6 +447,7 @@ channel-discord-component-expired = 此按钮或菜单已过期或已被使用�
 channel-discord-approval-recorded = 您的决定已记录。
 channel-discord-delivery-failure-note-one = （注意：我无法传送 {$count} 个文件。）
 channel-discord-delivery-failure-note-many = （注意：我无法传送 {$count} 个文件。）
+channel-discord-thread-fallback-name = 对话
 channel-discord-command-sent = 已发送 `{ $command }`。
 command-clear-description = 清除此对话会话
 command-new-description = 开始新的对话会话

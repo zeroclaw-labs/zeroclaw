@@ -446,6 +446,7 @@ channel-discord-component-expired = このボタンまたはメニューは期�
 channel-discord-approval-recorded = あなたの決定が記録されました。
 channel-discord-delivery-failure-note-one = （注意：{$count}個のファイルを配信できませんでした。）
 channel-discord-delivery-failure-note-many = （注意：{$count}個のファイルを配信できませんでした。）
+channel-discord-thread-fallback-name = 会話
 channel-discord-command-sent = `{ $command }` を送信しました。
 command-clear-description = この会話セッションをクリア
 command-new-description = 新しい会話セッションを開始

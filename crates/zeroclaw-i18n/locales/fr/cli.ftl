@@ -451,6 +451,7 @@ channel-discord-component-expired = Ce bouton ou ce menu a expiré ou a déjà �
 channel-discord-approval-recorded = Votre décision a été enregistrée.
 channel-discord-delivery-failure-note-one = (note : je n'ai pas pu livrer {$count} fichier.)
 channel-discord-delivery-failure-note-many = (note : je n'ai pas pu livrer {$count} fichiers.)
+channel-discord-thread-fallback-name = Discussion
 channel-discord-command-sent = Envoyé : `{ $command }`.
 command-clear-description = Effacer cette session de conversation
 command-new-description = Démarrer une nouvelle session de conversation
