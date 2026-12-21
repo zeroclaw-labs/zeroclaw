@@ -422,6 +422,13 @@ pub enum PlanPersistenceStatus {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PlanPersistenceState {
+    pub operation: PlanPersistenceOperation,
+    pub status: PlanPersistenceStatus,
+}
+
 /// Wire mirror of the daemon's `TurnCompletionOutcome`. Decoded straight from
 /// the `outcome` field; an unrecognised or absent value maps to `Completed` so
 /// a turn never appears stuck.
@@ -5498,6 +5505,11 @@ pub struct SessionStateResult {
     /// compatibility with older daemons that do not expose plan state.
     #[serde(default)]
     pub plan: Option<Vec<crate::wire::PlanEntry>>,
+    /// Active ACP TodoWrite plan-persistence failure state for the live
+    /// session, or `None` when durable plan storage is healthy or omitted by
+    /// older daemons.
+    #[serde(default)]
+    pub plan_persistence: Option<PlanPersistenceState>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -7943,6 +7955,34 @@ mod plan_parse_tests {
                 status: PlanPersistenceStatus::Unavailable,
             }) if session_id == "sess-2"
         ));
+    }
+
+    #[test]
+    fn parses_session_state_with_optional_plan_persistence() {
+        let healthy: SessionStateResult = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-2",
+            "state": "idle"
+        }))
+        .unwrap();
+        assert_eq!(healthy.plan_persistence, None);
+
+        let failed: SessionStateResult = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-2",
+            "state": "running",
+            "turn_id": "turn-1",
+            "plan_persistence": {
+                "operation": "write",
+                "status": "unavailable"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            failed.plan_persistence,
+            Some(PlanPersistenceState {
+                operation: PlanPersistenceOperation::Write,
+                status: PlanPersistenceStatus::Unavailable,
+            })
+        );
     }
 
     #[test]

@@ -2813,6 +2813,22 @@
         ],
         "type": "string"
       },
+      "PlanPersistenceState": {
+        "description": "Active ACP plan-persistence failure state projected on `session/state`.\nOmitted when durable plan storage is healthy or no failure is active for\nthe live session.",
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/PlanPersistenceOperation"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PlanPersistenceStatus"
+          }
+        },
+        "required": [
+          "operation",
+          "status"
+        ],
+        "type": "object"
+      },
       "PlanPersistenceStatus": {
         "description": "Stable status reported when ACP plan persistence is unavailable.",
         "enum": [
@@ -3969,6 +3985,17 @@
               "array",
               "null"
             ]
+          },
+          "plan_persistence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlanPersistenceState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active ACP TodoWrite plan-persistence failure state for the live\nsession. Omitted when durable plan storage is healthy or no failure\nis active, so clients resynchronizing after notification loss can\nrecover or clear failure notices without a new RPC method."
           },
           "session_id": {
             "type": "string"
