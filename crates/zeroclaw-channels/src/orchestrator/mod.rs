@@ -15167,7 +15167,8 @@ fn build_channel_by_id(
                 .with_workspace_dir(workspace_dir)
                 .with_per_user_session(tg.per_user_session)
                 .with_approval_timeout_secs(tg.approval_timeout_secs)
-                .with_rich_messages(tg.rich_messages),
+                .with_rich_messages(tg.rich_messages)
+                .with_send_transcript(tg.send_transcript),
             ))
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -16860,7 +16861,8 @@ fn collect_configured_channels_with_authority(
                     .with_tool_command_specs(tool_specs.to_vec())
                     .with_per_user_session(tg.per_user_session)
                     .with_approval_timeout_secs(tg.approval_timeout_secs)
-                    .with_rich_messages(tg.rich_messages),
+                    .with_rich_messages(tg.rich_messages)
+                    .with_send_transcript(tg.send_transcript),
                 ),
                 tg,
             ),
@@ -61970,6 +61972,7 @@ This is an example JSON object for profile settings."#;
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
@@ -62008,6 +62011,7 @@ This is an example JSON object for profile settings."#;
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         config

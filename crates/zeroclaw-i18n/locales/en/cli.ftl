@@ -1911,6 +1911,7 @@ channel-telegram-voice-drop-file-unavailable = ⚠️ Audio message skipped: the
 channel-telegram-voice-drop-empty-transcript = ⚠️ Audio message skipped: nothing could be recognized in the recording. Please try again with a clearer recording.
 channel-telegram-voice-drop-transcription-rejected = ⚠️ Audio message skipped: the transcription service could not process this recording - it may be too long or in an unsupported format. Please try a shorter recording or a different format.
 channel-telegram-voice-drop-retries-exhausted = ⚠️ Audio message skipped: attempts to retrieve or transcribe this recording kept failing. Please try sending it again in a moment.
+channel-telegram-voice-transcript = Transcript: { $transcript }
 channel-discord-approval-btn-allow-once = Allow once
 channel-discord-approval-btn-allow-session = Allow this session
 channel-discord-approval-btn-allow-always = Always allow
