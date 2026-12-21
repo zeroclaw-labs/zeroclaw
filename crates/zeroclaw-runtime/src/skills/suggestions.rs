@@ -74,6 +74,7 @@ pub(crate) fn render_missing_skill_install_suggestion(
     workspace_dir: &Path,
     extra_registries: &[zeroclaw_config::schema::ExternalRegistry],
     enabled: bool,
+    is_channel_available: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     if !enabled || prompt.trim().is_empty() {
         return None;
@@ -92,7 +93,8 @@ pub(crate) fn render_missing_skill_install_suggestion(
 
     #[cfg(feature = "plugins-wasm")]
     {
-        let catalog = load_cached_installable_plugin_capabilities(workspace_dir);
+        let catalog =
+            load_cached_installable_plugin_capabilities(workspace_dir, is_channel_available);
         suggest_missing_skill_install(
             prompt,
             installed_skills,
@@ -103,7 +105,10 @@ pub(crate) fn render_missing_skill_install_suggestion(
     }
 
     #[cfg(not(feature = "plugins-wasm"))]
-    None
+    {
+        let _ = is_channel_available;
+        None
+    }
 }
 
 fn suggest_missing_skill_install(
@@ -275,15 +280,21 @@ fn load_markdown_skill_package_metadata(
 #[cfg(feature = "plugins-wasm")]
 fn load_cached_installable_plugin_capabilities(
     workspace_dir: &Path,
+    is_channel_available: &dyn Fn(&str) -> bool,
 ) -> Vec<InstallableSkillCapability> {
     let selection = std::env::var(zeroclaw_plugins::registry::REGISTRY_URL_ENV).ok();
-    load_cached_installable_plugin_capabilities_for_selection(workspace_dir, selection.as_deref())
+    load_cached_installable_plugin_capabilities_for_selection(
+        workspace_dir,
+        selection.as_deref(),
+        is_channel_available,
+    )
 }
 
 #[cfg(feature = "plugins-wasm")]
 fn load_cached_installable_plugin_capabilities_for_selection(
     workspace_dir: &Path,
     selection: Option<&str>,
+    is_channel_available: &dyn Fn(&str) -> bool,
 ) -> Vec<InstallableSkillCapability> {
     let index = match read_cached_registry_collection(workspace_dir) {
         Ok(Some(index)) => index,
@@ -306,6 +317,11 @@ fn load_cached_installable_plugin_capabilities_for_selection(
     index
         .entries()
         .into_iter()
+        // A transport is not evidence that a same-named tool or a mixed
+        // package is installed. Filter before matching so later candidates win.
+        .filter(|entry| {
+            entry.capabilities.as_slice() != ["channel"] || !is_channel_available(&entry.name)
+        })
         .map(|entry| {
             let description = entry.description.clone().unwrap_or_default();
             InstallableSkillCapability {
@@ -491,13 +507,20 @@ mod tests {
             .unwrap();
         for selection in [None, Some("  "), Some("https://a.invalid/index")] {
             assert!(
-                load_cached_installable_plugin_capabilities_for_selection(dir.path(), selection)
-                    .is_empty()
+                load_cached_installable_plugin_capabilities_for_selection(
+                    dir.path(),
+                    selection,
+                    &|_| false
+                )
+                .is_empty()
             );
         }
         let selected = serde_json::to_string(&catalog_data.sources()).unwrap();
-        let catalog =
-            load_cached_installable_plugin_capabilities_for_selection(dir.path(), Some(&selected));
+        let catalog = load_cached_installable_plugin_capabilities_for_selection(
+            dir.path(),
+            Some(&selected),
+            &|_| false,
+        );
         assert_eq!(catalog.len(), 2);
         let public = suggest_missing_skill_install("use personal calendar", &[], &[], &catalog)
             .unwrap()
@@ -531,6 +554,7 @@ mod tests {
         let catalog = load_cached_installable_plugin_capabilities_for_selection(
             dir.path(),
             data.registries[0].registry_url.as_deref(),
+            &|_| false,
         );
         assert_eq!(catalog.len(), 1);
         assert_eq!(catalog[0].name, "calendar");
@@ -668,6 +692,7 @@ mod tests {
             dir.path(),
             &[],
             false,
+            &|_| false,
         );
 
         assert!(suggestion.is_none());
@@ -717,6 +742,7 @@ tags = ["scheduling"]
             dir.path(),
             &[],
             true,
+            &|_| false,
         )
         .expect("cached registry metadata should render a suggestion");
         assert!(suggestion.contains("calendar"));
@@ -863,6 +889,7 @@ aliases = ["team calendar"]
             dir.path(),
             &[],
             true,
+            &|_| false,
         )
         .expect("cached plugin registry metadata should suggest plugin installation");
 
@@ -917,6 +944,7 @@ aliases = ["team calendar"]
             dir.path(),
             &[],
             true,
+            &|_| false,
         )
         .expect("skill registry metadata should suggest installation first");
 
@@ -956,6 +984,7 @@ aliases = ["team calendar"]
             dir.path(),
             &[],
             true,
+            &|_| false,
         );
 
         assert!(suggestion.is_none());
@@ -976,6 +1005,7 @@ aliases = ["team calendar"]
             dir.path(),
             &[],
             false,
+            &|_| false,
         );
 
         assert!(suggestion.is_none());
