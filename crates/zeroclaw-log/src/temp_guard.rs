@@ -9,10 +9,11 @@
 //! Two rules make that possible:
 //!
 //! * **Own namespace.** Temp files live in a staging directory of their own,
-//!   `<log dir>/.zeroclaw-log-staging/`, under names that carry the full file
-//!   name of the log they belong to. Nothing else writes there, so the sweep
-//!   never has to guess whether a name in the log directory is ours, and the
-//!   entries the log readers list (`list_archives`) do not grow with leftovers.
+//!   `<log dir>/.zeroclaw-log-staging/`, under names derived from the full
+//!   name of the log they belong to (using a digest for long names). Nothing
+//!   else writes there, so the sweep never has to guess whether a name in the
+//!   log directory is ours, and the entries the log readers list
+//!   (`list_archives`) do not grow with leftovers.
 //! * **Ownership by possession.** The producer holds an advisory lock
 //!   (`File::try_lock`) on the temp file from its creation until the rename or
 //!   the cleanup. The sweep removes only a file it can lock itself, so a lock
@@ -22,13 +23,14 @@
 //! both: it does not stop anything from deleting the file, it only tells a
 //! sweep that follows the rule that somebody is using it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 /// Name of the staging directory inside the log directory.
 pub(crate) const STAGING_DIR_NAME: &str = ".zeroclaw-log-staging";
@@ -47,10 +49,12 @@ impl TempKind {
     /// a new kind is recognized by adding it here and to [`TempKind::infix`].
     const ALL: [Self; 2] = [Self::Trim, Self::Migrate];
 
-    fn infix(self) -> &'static str {
-        match self {
-            Self::Trim => "tmp",
-            Self::Migrate => "migrate",
+    fn infix(self, hashed: bool) -> &'static str {
+        match (self, hashed) {
+            (Self::Trim, false) => "tmp",
+            (Self::Migrate, false) => "migrate",
+            (Self::Trim, true) => "tmp-sha256",
+            (Self::Migrate, true) => "migrate-sha256",
         }
     }
 }
@@ -68,38 +72,65 @@ pub(crate) fn staging_dir(active: &Path) -> PathBuf {
     log_dir_of(active).join(STAGING_DIR_NAME)
 }
 
-/// Path of a staged temp file for `active`:
-/// `<log dir>/.zeroclaw-log-staging/<file name>.<kind>.<pid>.<nanos>`, where
-/// `<file name>` is the whole name of the active file, extension included.
-/// Using the whole name (and not the stem that `Path::with_extension` leaves)
-/// keeps `x.jsonl` and `x.log` from sharing a namespace. Every writer builds
-/// its name here, so the name has a single definition.
+/// Leave room for the longest plain suffix, `.migrate.<u32>.<i64>` (40
+/// bytes including separators and a possible sign), in a 255-byte file name.
+/// A stable, fixed-size digest also avoids counting UTF-16 code units separately
+/// when staging valid Unicode names on Windows.
+const MAX_PLAIN_NAME_BYTES: usize = 215;
+
+fn long_name_digest(name: &OsStr) -> Option<String> {
+    let bytes = name.as_encoded_bytes();
+    (bytes.len() > MAX_PLAIN_NAME_BYTES).then(|| format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Path of a staged temp file for `active` in its staging directory. Short
+/// names retain `<file name>.<kind>.<pid>.<nanos>`. Long names instead use
+/// `<sha256>.<kind>-sha256.<pid>.<nanos>`, hashing the whole basename, extension
+/// included. The distinct kinds prevent a short basename that equals a digest
+/// from sharing the digest's namespace. The exclusive create still protects
+/// existing temps even if attempts have the same name, pid and timestamp.
 pub(crate) fn staged_temp_path(active: &Path, kind: TempKind, now_nanos: i64) -> PathBuf {
-    let mut name: OsString = active.file_name().map(OsString::from).unwrap_or_default();
+    let file_name = active.file_name().unwrap_or_default();
+    let digest = long_name_digest(file_name);
+    let mut name = digest
+        .as_deref()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from(file_name));
     name.push(format!(
         ".{}.{}.{}",
-        kind.infix(),
+        kind.infix(digest.is_some()),
         std::process::id(),
         now_nanos
     ));
     staging_dir(active).join(name)
 }
 
-/// Recognize a name built by [`staged_temp_path`] and return the creation time
-/// in it, in nanoseconds since the Unix epoch as the writer read its clock.
-/// `active_file_name` is the whole file name of the active log.
-///
-/// Only the exact shape `<file name>.<kind>.<digits>.<digits>` matches: no
-/// prefix matching, no extra segments, ASCII digits only (`str::parse` alone
-/// would accept a leading `+`), and values that do not fit `u32`/`i64` do not
-/// match. A reader that deletes what it recognizes relies on this being strict.
-///
-/// The process id and the kind take part in the match but are not returned:
-/// the reader judges a name by its time alone.
-pub(crate) fn parse_staged_temp(active_file_name: &str, file_name: &str) -> Option<i64> {
-    let rest = file_name
-        .strip_prefix(active_file_name)?
-        .strip_prefix('.')?;
+/// Recognizes the exact staging namespace of one log. Compute the digest once
+/// per sweep rather than once per directory entry. Also recognize the original
+/// plain shape for long names if a previous writer managed to create one.
+pub(crate) struct StagedTempMatcher<'a> {
+    active_file_name: &'a str,
+    digest: Option<String>,
+}
+
+impl<'a> StagedTempMatcher<'a> {
+    pub(crate) fn new(active_file_name: &'a str) -> Self {
+        Self {
+            active_file_name,
+            digest: long_name_digest(OsStr::new(active_file_name)),
+        }
+    }
+
+    pub(crate) fn parse(&self, file_name: &str) -> Option<i64> {
+        parse_staged_name(self.active_file_name, file_name, false)
+            .or_else(|| parse_staged_name(self.digest.as_deref()?, file_name, true))
+    }
+}
+
+/// Return the creation time only for the exact namespace, known kind and two
+/// ASCII-digit fields. No prefix matching, extra segments or overflowed values.
+fn parse_staged_name(prefix: &str, file_name: &str, hashed: bool) -> Option<i64> {
+    let rest = file_name.strip_prefix(prefix)?.strip_prefix('.')?;
     let mut parts = rest.split('.');
     let kind_part = parts.next()?;
     let pid_part = parts.next()?;
@@ -109,9 +140,14 @@ pub(crate) fn parse_staged_temp(active_file_name: &str, file_name: &str) -> Opti
     }
     TempKind::ALL
         .into_iter()
-        .find(|kind| kind.infix() == kind_part)?;
+        .find(|kind| kind.infix(hashed) == kind_part)?;
     ascii_digits(pid_part)?.parse::<u32>().ok()?;
     ascii_digits(nanos_part)?.parse().ok()
+}
+
+#[cfg(test)]
+pub(crate) fn parse_staged_temp(active_file_name: &str, file_name: &str) -> Option<i64> {
+    StagedTempMatcher::new(active_file_name).parse(file_name)
 }
 
 fn ascii_digits(part: &str) -> Option<&str> {
@@ -459,6 +495,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_long_basename_uses_a_bounded_strict_namespace() {
+        let short = "x".repeat(MAX_PLAIN_NAME_BYTES);
+        let long = format!("{short}x");
+        let plain = staged_temp_path(Path::new(&short), TempKind::Migrate, i64::MAX);
+        let hashed = staged_temp_path(Path::new(&long), TempKind::Migrate, i64::MAX);
+        let hashed_name = file_name(&hashed);
+        assert!(file_name(&plain).starts_with(&format!("{short}.migrate.")));
+        assert!(file_name(&plain).len() <= 255);
+        assert!(hashed_name.len() <= 255);
+        assert_eq!(parse_staged_temp(&long, hashed_name), Some(i64::MAX));
+        assert_eq!(parse_staged_temp(&short, hashed_name), None);
+        assert_eq!(parse_staged_temp(&long, &format!("{hashed_name}.1")), None);
+        // Earlier writers could still create this plain shape for some long
+        // basenames. Keep recognizing it, but never one for another log.
+        assert_eq!(
+            parse_staged_temp(&long, &format!("{long}.tmp.1.2")),
+            Some(2)
+        );
+        assert_eq!(parse_staged_temp(&short, &format!("{long}.tmp.1.2")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_non_utf8_filenames_can_create_distinct_staged_files() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut bytes = vec![b'x'; 230];
+        bytes.push(0xff);
+        let path = tmp.path().join(OsString::from_vec(bytes.clone()));
+        bytes.pop();
+        bytes.push(0xfe);
+        let other = tmp.path().join(OsString::from_vec(bytes));
+        // Linux supports non-UTF-8 basenames; other Unix file systems may
+        // reject them. The staging helper itself must preserve byte identity.
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(&path, "log\n").unwrap();
+            fs::write(&other, "other\n").unwrap();
+        }
+        let first = staged_temp_path(&path, TempKind::Trim, 5);
+        let second = staged_temp_path(&other, TempKind::Trim, 5);
+        assert_ne!(first, second);
+        let (file, staged, cleanup) = create_staged_temp(&path, TempKind::Trim, "trim").unwrap();
+        drop(file);
+        assert!(staged.exists());
+        drop(cleanup);
+        assert!(!staged.exists());
     }
 
     #[test]

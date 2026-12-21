@@ -473,6 +473,30 @@ mod tests {
     }
 
     #[test]
+    fn migration_accepts_a_long_filename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("trace.{}", "x".repeat(230));
+        let path = tmp.path().join(&name);
+        write_jsonl(&path, &[LEGACY_ROW]);
+
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        let lines = read_all_lines(&path);
+        let row: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(row["event"]["action"], "agent_end");
+        assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
+        let staged = crate::temp_guard::last_created_temp().unwrap();
+        assert!(
+            crate::temp_guard::parse_staged_temp(
+                &name,
+                staged.file_name().unwrap().to_str().unwrap()
+            )
+            .is_some()
+        );
+        assert!(!staged.exists());
+    }
+
+    #[test]
     fn the_migrations_real_temp_name_is_one_the_sweep_recognizes() {
         // The sweep can only remove what it can name. The name the migration
         // really creates is what the sweep keys on, so it is checked here.

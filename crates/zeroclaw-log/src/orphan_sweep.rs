@@ -12,8 +12,8 @@
 //!   file there is out of reach whatever its name, including the
 //!   `<stem>.tmp.<pid>.<nanos>` and `<stem>.migrate.<pid>.<nanos>` files that
 //!   earlier versions left next to the log: nothing proves they are ours.
-//! * **Only the names of this log**, `<file name>.<kind>.<pid>.<nanos>`, and
-//!   only regular files (never links or directories).
+//! * **Only the names of this log**, using its full basename or a digest of
+//!   that basename, and only regular files (never links or directories).
 //! * **Only what has no owner.** A producer holds a lock on its temp file until
 //!   it renames or removes it. The sweep takes the same lock and deletes only a
 //!   file it obtains it on, holding it while it removes. A lock it cannot take
@@ -66,7 +66,7 @@ use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata};
 
 use crate::temp_guard::{
-    STAGING_DIR_NAME, log_dir_of, parse_staged_temp, staging_dir, try_lock_file,
+    STAGING_DIR_NAME, StagedTempMatcher, log_dir_of, staging_dir, try_lock_file,
 };
 
 /// A temp file younger than this may belong to a producer that has not locked
@@ -205,6 +205,7 @@ fn sweep_with_pause(
         .file_name()
         .and_then(|name| name.to_str())
         .with_context(|| format!("log path {} has no UTF-8 file name", active.display()))?;
+    let matcher = StagedTempMatcher::new(log_name);
     let staging_path = staging_dir(active);
     let top = match Dir::open_ambient_dir(dir, ambient_authority()) {
         Ok(top) => top,
@@ -253,7 +254,7 @@ fn sweep_with_pause(
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        let Some(stamp_nanos) = parse_staged_temp(log_name, name) else {
+        let Some(stamp_nanos) = matcher.parse(name) else {
             continue;
         };
         // `DirEntry::file_type` does not follow links, so a link or directory
@@ -590,6 +591,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::temp_guard::parse_staged_temp;
     use crate::test_support::{CapturedWarnings, set_modified};
 
     /// A fixed "now" (2027-01-15 UTC), so ages are exact. A file's real
@@ -700,6 +702,56 @@ mod tests {
         assert_eq!(fs::read(&active).unwrap(), b"{\"n\":1}\n");
         assert_eq!(report.oldest_age, Some(age));
         assert_eq!(report.newest_age, Some(age));
+    }
+
+    #[test]
+    fn long_filename_sweep_leaves_other_logs_and_raw_names_alone() {
+        use crate::temp_guard::{TempKind, staged_temp_path};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("trace.{}", "x".repeat(230));
+        let active = tmp.path().join(&name);
+        let sibling = tmp.path().join(format!("trace.{}y", "x".repeat(229)));
+        fs::write(&active, "active\n").unwrap();
+        fs::write(&sibling, "sibling\n").unwrap();
+        fs::create_dir(staging_of(tmp.path())).unwrap();
+        let old = nanos_ago(ORPHAN_MIN_AGE * 2);
+        let trim = staged_temp_path(&active, TempKind::Trim, old);
+        let migration = staged_temp_path(&active, TempKind::Migrate, old);
+        let other = staged_temp_path(&sibling, TempKind::Trim, old);
+        // A log whose basename equals the compact digest cannot claim the
+        // hashed staging namespace as its ordinary staging namespace.
+        let compact_name = trim.file_name().unwrap().to_str().unwrap();
+        let digest = compact_name.split('.').next().unwrap();
+        let raw_log = tmp.path().join(digest);
+        fs::write(&raw_log, "raw\n").unwrap();
+        let raw = staged_temp_path(&raw_log, TempKind::Trim, old);
+        for path in [&trim, &migration, &other, &raw] {
+            fs::write(path, "orphan\n").unwrap();
+            set_modified(path, modified_at(old));
+        }
+        let legacy = tmp.path().join(format!("trace.tmp.1.{old}"));
+        fs::write(&legacy, "legacy\n").unwrap();
+        set_modified(&legacy, modified_at(old));
+
+        let raw_report = sweep_orphans(&raw_log, NOW, ORPHAN_MIN_AGE, &NO_PAUSE).unwrap();
+        assert_eq!(raw_report.deleted, 1);
+        assert!(!raw.exists());
+        assert!(trim.exists());
+        assert!(migration.exists());
+        fs::write(&raw, "orphan\n").unwrap();
+        set_modified(&raw, modified_at(old));
+
+        let report = sweep_orphans(&active, NOW, ORPHAN_MIN_AGE, &NO_PAUSE).unwrap();
+
+        assert_eq!(report.deleted, 2);
+        assert!(!trim.exists());
+        assert!(!migration.exists());
+        assert!(other.exists());
+        assert!(raw.exists());
+        assert!(legacy.exists());
+        assert_eq!(fs::read_to_string(&active).unwrap(), "active\n");
+        assert_eq!(fs::read_to_string(&sibling).unwrap(), "sibling\n");
     }
 
     #[test]

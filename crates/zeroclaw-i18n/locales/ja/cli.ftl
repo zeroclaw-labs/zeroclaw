@@ -1497,6 +1497,13 @@ tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent: 不明な model
 tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent: model_hint はサブエージェントのモデルを選択しますが、このエージェントのリスクプロファイルではモデルの切り替え (model_switch) が許可されていません。このエージェント自身のモデルで実行するには省略してください。
 tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent: model_hint はサブエージェントのモデルを選択しますが、このエージェントではモデルの切り替え (model_switch) に承認が必要であり、サブエージェントの起動ではその承認を与えられません。このエージェント自身のモデルで実行するには省略してください。
 
+cli-plugin-registry-command-unavailable = コピー用のインストールコマンドはありません。元のレジストリ URL を別途指定してください。レジストリ ID は URL ではありません。
+cli-quickstart-plugins-load-check-command-unavailable = {$name} はインストールされませんでした。このホストでの読み込みに失敗しました: {$error}。コピー用の再試行コマンドはありません。
+cli-plugin-command-unavailable = コピー用のコマンドはありません。対象の取得元に対応する元の引数を個別に指定してください。
+cli-plugin-displaced-command-unavailable = 更新が中断され、{$name} は元の場所にありません。コピー用の復旧コマンドはありません。
+cli-plugin-not-installed-command-unavailable = {$name} はインストールされていません。コピー用のインストールコマンドはありません。
+cli-plugin-interrupted-command-unavailable = {$name} を更新できませんでした: {$error}。以前のバージョンは {$preserved} に保持されています。コピー用の復旧コマンドはありません。
+
 session-prompt-approval-description = この永続セッション指示の変更を一度だけ承認してください。この承認は記憶できません。
 session-prompt-approval-domain = SQLite のチャットセッション指示
 session-prompt-approval-denied = セッション指示の変更は実行されませんでした: { $reason }

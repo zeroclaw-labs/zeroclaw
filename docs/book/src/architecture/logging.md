@@ -368,7 +368,7 @@ The active file is the source of truth for the entry count. The worker reads it 
 
 ## Orphaned temp files are swept when the writer starts
 
-The rolling trim and the schema migration each copy the log into a temp file and rename it over the active file. The temp file lives in a staging directory of its own, `.zeroclaw-log-staging`, inside the directory of the active log, and is named `<file name>.tmp.<pid>.<nanos>` (trim) or `<file name>.migrate.<pid>.<nanos>` (migration), where `<file name>` is the whole name of the active file, extension included. The directory is created the first time a trim or migration needs it and created with mode `0o700` on Unix; the writer never removes it.
+The rolling trim and the schema migration each copy the log into a temp file and rename it over the active file. The temp file lives in a staging directory of its own, `.zeroclaw-log-staging`, inside the directory of the active log, and is named `<file name>.tmp.<pid>.<nanos>` (trim) or `<file name>.migrate.<pid>.<nanos>` (migration), where `<file name>` is the whole name of the active file, extension included. For long names, the writer instead uses `<sha256>.tmp-sha256.<pid>.<nanos>` or `<sha256>.migrate-sha256.<pid>.<nanos>`, where `<sha256>` is the hexadecimal SHA-256 digest of the whole basename. This bounds the filename and keeps it distinct from ordinary names. The directory is created the first time a trim or migration needs it and created with mode `0o700` on Unix; the writer never removes it.
 
 A failure before the rename removes the temp file, but nothing runs when the process is killed, loses power, or panics in a build that aborts on panic, so the file stays on disk.
 
@@ -376,7 +376,7 @@ Each temp file is owned by lock, not by its name. The trim or migration takes an
 
 Each time the writer starts under any policy except `none`, which includes a config reload that restarts it, a background thread named `zeroclaw-log-sweep` opens the staging directory, without following a link, and removes the leftovers. It never lists the log directory. It removes an entry only when all of these hold:
 
-- The name is exactly `<file name>.tmp.<pid>.<nanos>` or `<file name>.migrate.<pid>.<nanos>` for the active file. `<pid>` is ASCII digits that fit in a `u32` and `<nanos>` is ASCII digits that fit in an `i64`.
+- The name exactly matches one of the trim or migration shapes above for the active file, including its digest form for long names. `<pid>` is ASCII digits that fit in a `u32` and `<nanos>` is ASCII digits that fit in an `i64`.
 - It is a regular file. A symlink or a directory with such a name is left alone.
 - The creation time in `<nanos>` is at least 30 minutes old, which spares a trim or migration that started more recently. A name stamped in the future, or with a time of `0`, is kept, because its age cannot be trusted.
 - The file was last modified at least 30 minutes ago. This is read only for entries whose name already looks old. A file whose modification time was set back by hand, for instance with `touch -d` or `cp -p`, is judged by that time. A modification time in the future, or one that cannot be read, keeps the file.

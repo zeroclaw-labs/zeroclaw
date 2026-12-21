@@ -3768,6 +3768,24 @@ mod tests {
     }
 
     #[test]
+    fn rolling_trim_accepts_a_long_filename() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = trim_state(tmp.path(), 2);
+        let name = format!("trace.{}", "x".repeat(230));
+        let path = tmp.path().join(&name);
+        Arc::get_mut(&mut state).unwrap().policy.path = path.clone();
+        write_numbered_lines(&path, 5);
+
+        trim_to_last_entries(&state).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"n\":3}\n{\"n\":4}\n");
+        let staged = crate::temp_guard::last_created_temp().unwrap();
+        assert!(parse_staged_temp(&name, staged.file_name().unwrap().to_str().unwrap()).is_some());
+        assert!(!staged.exists());
+    }
+
+    #[test]
     fn the_trims_real_temp_name_is_one_the_sweep_recognizes() {
         // The sweep can only remove what it can name. If the trim ever builds
         // its temp name some other way, an orphan it leaves would be invisible
