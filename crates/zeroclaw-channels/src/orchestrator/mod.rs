@@ -3420,8 +3420,9 @@ async fn maybe_apply_runtime_config_update(ctx: &ChannelRuntimeContext) -> Resul
         }
     }
 
-    let (next_config, next_defaults) =
+    let (mut next_config, next_defaults) =
         load_runtime_config_and_defaults(&config_path, ctx.agent_alias.as_str()).await?;
+    next_config.data_dir.clone_from(&ctx.prompt_config.data_dir);
     let next_config = Arc::new(next_config);
     let next_options = zeroclaw_providers::options_for_provider_ref(
         next_config.as_ref(),
@@ -27164,6 +27165,57 @@ temperature = 0.3
         assert_eq!(route_b.model_provider, "anthropic.default");
         assert_eq!(route_b.model, "startup-b");
         assert!(!runtime_defaults_snapshot(&agent_b).hot);
+    }
+
+    #[tokio::test]
+    async fn channel_runtime_reload_preserves_resolved_data_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_dir = tmp.path().join("config");
+        let data_dir = tmp.path().join("instance-data");
+        tokio::fs::create_dir(&config_dir).await.unwrap();
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/messages"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        tokio::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                r#"
+schema_version = 4
+
+[agents.agent_a]
+model_provider = "anthropic.hot"
+
+[providers.models.anthropic.hot]
+model = "hot-model"
+api_key = "test-key"
+uri = "{}"
+"#,
+                server.uri()
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut context = channel_runtime_context_for_defaults_test(
+            &config_dir,
+            "agent_a",
+            "anthropic.default",
+            "startup-model",
+        );
+        Arc::make_mut(&mut context.prompt_config)
+            .data_dir
+            .clone_from(&data_dir);
+
+        maybe_apply_runtime_config_update(&context).await.unwrap();
+
+        let snapshot = runtime_defaults_snapshot(&context);
+        assert!(snapshot.hot);
+        assert_eq!(snapshot.defaults.model, "hot-model");
+        assert_eq!(snapshot.config.data_dir, data_dir);
     }
 
     #[tokio::test]
