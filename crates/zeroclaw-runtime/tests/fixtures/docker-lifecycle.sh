@@ -22,6 +22,15 @@ case "$1" in
         while [ -f "$state/defer-create" ]; do /bin/sleep 0.02; done
         /bin/mkdir "$state/$name"
         printf '%s' "$name" > "$state/created"
+        if [ -f "$state/emit-before-cleanup" ]; then
+            echo partial-output
+            echo partial-diagnostic >&2
+        fi
+        if [ -f "$state/succeed-summary" ]; then
+            /bin/rmdir "$state/$name"
+            echo 'test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s'
+            exit 0
+        fi
         if [ -f "$state/succeed" ]; then
             /bin/rmdir "$state/$name"
             echo completed

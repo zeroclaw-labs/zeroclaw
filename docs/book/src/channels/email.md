@@ -87,6 +87,20 @@ email alias is enabled).
 
 ### Outlook / Office 365
 
+Office 365 accepts SMTP submissions on `smtp.office365.com:587` with STARTTLS only, not on port 465. Set:
+
+```toml
+[channels.email.<alias>]
+imap_host = "outlook.office365.com"
+imap_port = 993
+smtp_host = "smtp.office365.com"
+from_address = "bot@example.invalid" # Replace with the sending mailbox.
+smtp_port = 587
+smtp_starttls = true
+```
+
+With `smtp_starttls = true` the connection starts in plain text and must be upgraded with STARTTLS before any credentials are sent; if the server refuses the upgrade, the send fails. It takes precedence over `smtp_tls`. SMTP signs in with the password (or `smtp_username` / `smtp_password`), so SMTP AUTH must be enabled for the mailbox; the `oauth2` block applies to IMAP only.
+
 `password` (and `smtp_password`) are secrets:
 
 {{#secret-config channels.email.<alias>.password}}
@@ -140,6 +154,17 @@ Agent replies are sent as `multipart/alternative` with both a plain-text and an 
 To send plain text only (no HTML part, for clients or setups that prefer it), set the channel's `html_body` field to `false`.
 
 When attachments are present the body alternatives are wrapped in an outer `multipart/mixed`.
+
+The HTML part is built from Markdown structure only, because the agent's text can be steered by the mail it answers:
+
+- Raw HTML inside the Markdown is not sent as markup: inline tags are dropped (their text stays), `<br>` becomes a line break, and a raw HTML block is shown as text.
+- Images are kept only when they are inline attachments (`cid:`) or `https` URLs on `html_image_domains`; any other image is reduced to its alt text. A remote image is fetched by the reader's mail client, so an arbitrary one could carry data out in its URL.
+- Links are kept for `http`, `https`, `mailto` and `tel` targets only.
+
+```toml
+[channels.email.assistant]
+html_image_domains = ["example.com"]   # also covers www.example.com
+```
 
 ## Attachment handling
 

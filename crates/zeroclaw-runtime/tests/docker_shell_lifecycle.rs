@@ -255,16 +255,40 @@ mod without_daemon {
     async fn cleanup_failure_reports_that_the_container_may_still_be_running() {
         let fixture = DockerFixture::new();
         fixture.touch("fail-cleanup");
+        fixture.touch("emit-before-cleanup");
         let result = fixture
             .tool(1)
             .execute(json!({"command": "sleep 75"}))
             .await
             .unwrap();
         assert!(!result.success);
+        assert_eq!(result.output.trim(), "partial-output");
         let error = result.error.unwrap();
+        assert!(error.contains("partial-diagnostic"), "{error}");
         assert!(error.contains("may still be running"), "{error}");
         assert!(error.contains("daemon unavailable"), "{error}");
         assert!(!error.contains("was killed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn timeout_preserves_partial_output_after_confirmed_removal() {
+        let fixture = DockerFixture::new();
+        fixture.touch("emit-before-cleanup");
+        let result = fixture
+            .tool(1)
+            .execute(json!({"command": "sleep 75"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(result.output.trim(), "partial-output");
+        assert!(result.output.data().is_none());
+        let error = result.error.unwrap();
+        assert!(
+            error.contains("timed out after 1s and was killed"),
+            "{error}"
+        );
+        assert!(error.contains("partial-diagnostic"), "{error}");
+        fixture.assert_removed().await;
     }
 
     #[tokio::test]
@@ -373,6 +397,30 @@ mod without_daemon {
         assert!(result.success, "{result:?}");
         assert_eq!(result.output.trim(), "completed");
         assert_eq!(result.error.as_deref().unwrap_or_default().trim(), "notice");
+        assert!(!fixture.0.path().join("cleanup-target").exists());
+        let name = std::fs::read_to_string(fixture.0.path().join("created")).unwrap();
+        assert!(!fixture.0.path().join(name).exists());
+    }
+
+    #[tokio::test]
+    async fn successful_runtime_command_preserves_structured_test_summary() {
+        let fixture = DockerFixture::new();
+        fixture.touch("succeed-summary");
+        let result = fixture
+            .tool(5)
+            .execute(json!({"command": "cargo test"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{result:?}");
+        assert!(result.output.contains("test result: ok. 4 passed"));
+        let data = result
+            .output
+            .data()
+            .expect("completed runner output must be structured");
+        assert_eq!(data["test_summary"]["runner"], "cargo test");
+        assert_eq!(data["test_summary"]["passed"], 4);
+        assert_eq!(data["test_summary"]["failed"], 0);
+        assert_eq!(data["test_summary"]["ignored"], 1);
         assert!(!fixture.0.path().join("cleanup-target").exists());
         let name = std::fs::read_to_string(fixture.0.path().join("created")).unwrap();
         assert!(!fixture.0.path().join(name).exists());
