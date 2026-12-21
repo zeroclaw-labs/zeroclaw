@@ -1314,14 +1314,6 @@ pub struct RpcDispatcher {
     /// [`Self::spawn_handle`] clone; each token is a child of
     /// `connection_cancel`, so teardown ends them all.
     subscriptions: Arc<parking_lot::Mutex<std::collections::HashMap<String, CancellationToken>>>,
-    /// Active ACP plan-persistence failure operation per session on this
-    /// connection. Serves both consecutive write-failure deduplication and
-    /// `session/state` projection so resynchronizing clients can recover or
-    /// clear failure notices after notification loss. Cleared on a subsequent
-    /// successful durable load or write, or when the session is closed, killed,
-    /// evicted, or deleted on this connection.
-    plan_persistence_failures:
-        Arc<parking_lot::Mutex<std::collections::HashMap<String, PlanPersistenceOperation>>>,
     /// Chunked uploads this connection has begun and not yet committed.
     /// Owned by the connection: dropped, with their staged bytes, when it
     /// closes.
@@ -1465,7 +1457,6 @@ impl RpcDispatcher {
             connection_activity: None,
             prompt_tasks: Vec::new(),
             subscriptions: Arc::default(),
-            plan_persistence_failures: Arc::default(),
             uploads: std::sync::Mutex::default(),
             initialize_deadline: None,
             peer_cert_fingerprint: None,
@@ -3449,7 +3440,6 @@ impl RpcDispatcher {
             connection_activity: self.connection_activity.clone(),
             prompt_tasks: Vec::new(),
             subscriptions: Arc::clone(&self.subscriptions),
-            plan_persistence_failures: Arc::clone(&self.plan_persistence_failures),
             // Prompt handles never serve upload methods; staging stays with
             // the connection's own dispatcher.
             uploads: std::sync::Mutex::default(),
@@ -5331,6 +5321,54 @@ impl RpcDispatcher {
         Ok(())
     }
 
+    async fn replay_session_plan_persistence_failure(
+        &self,
+        session_id: &str,
+        method: Method,
+        expected_agent: &Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>,
+        expected_generation: u64,
+    ) -> Result<(), JsonRpcError> {
+        let has_failure = self
+            .ctx
+            .sessions
+            .with_session_effect(session_id, |session| {
+                let session = session.ok_or_else(|| self.stale_session_incarnation_error())?;
+                if session.generation != expected_generation
+                    || !Arc::ptr_eq(&session.agent, expected_agent)
+                {
+                    return Err(self.stale_session_incarnation_error());
+                }
+                Ok(session.plan_persistence_failure.is_some())
+            })
+            .await?;
+        if has_failure && let Some(permit) = self.rpc.reserve_frame().await {
+            self.ctx
+                .sessions
+                .with_session_effect(session_id, |session| {
+                    let session = session.ok_or_else(|| self.stale_session_incarnation_error())?;
+                    if session.generation != expected_generation
+                        || !Arc::ptr_eq(&session.agent, expected_agent)
+                        || (self.access_policy == RpcAccessPolicy::RemoteSessionOwner
+                            && session.owner_tui_id() != self.tui_id.as_deref())
+                    {
+                        return Err(self.stale_session_incarnation_error());
+                    }
+                    // Map identity and current config/principal leases remain
+                    // held through synchronous enqueue, after the last await.
+                    let _authority = self.live_effect_lease(method, session)?;
+                    if let Some(operation) = session.plan_persistence_failure
+                        && let Some(notification) =
+                            plan_persistence_notification(session_id, operation)
+                    {
+                        permit.send(notification);
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn finish_existing_session_resume(
         &self,
         session_id: String,
@@ -5344,6 +5382,13 @@ impl RpcDispatcher {
         drop(admission);
         if matches!(chat_mode, crate::rpc::types::ChatMode::Acp) {
             self.replay_session_plan(
+                &session_id,
+                Method::SessionNew,
+                &existing.agent,
+                existing.generation,
+            )
+            .await?;
+            self.replay_session_plan_persistence_failure(
                 &session_id,
                 Method::SessionNew,
                 &existing.agent,
@@ -6445,6 +6490,8 @@ impl RpcDispatcher {
 
         if let Some(mut candidate) = unpublished {
             candidate.plan = plan;
+            candidate.plan_persistence_failure =
+                plan_persistence_failure.as_ref().map(|f| f.operation);
             self.ctx
                 .sessions
                 .publish_prepared_authorized(
@@ -6468,6 +6515,13 @@ impl RpcDispatcher {
         let published_generation = self
             .session_generation_for_agent(&session_id, &candidate_agent)
             .await?;
+        record_plan_load_outcome(
+            &self.ctx.sessions,
+            &session_id,
+            published_generation,
+            plan_persistence_failure.as_ref(),
+        )
+        .await;
         drop(config_generation_guard);
         self.forward_seed_event(&session_id, seed_event).await;
         self.replay_session_plan(
@@ -6477,11 +6531,6 @@ impl RpcDispatcher {
             published_generation,
         )
         .await?;
-        record_plan_load_outcome(
-            &self.plan_persistence_failures,
-            &session_id,
-            plan_persistence_failure.as_ref(),
-        );
         if let Some(failure) = plan_persistence_failure {
             log_plan_persistence_failure(&session_id, &failure);
             if let Some(notification) =
@@ -6809,9 +6858,6 @@ impl RpcDispatcher {
             .session_queue
             .invalidate(&req.session_id)
             .await;
-        self.plan_persistence_failures
-            .lock()
-            .remove(&req.session_id);
         if let Some(ref hooks) = self.ctx.hooks {
             hooks.fire_session_end(&req.session_id, "rpc").await;
         }
@@ -7085,7 +7131,6 @@ impl RpcDispatcher {
         let killed = durable_kill.unwrap_or(false) || live_killed;
         if killed {
             self.ctx.sessions.session_queue.invalidate(sid).await;
-            self.plan_persistence_failures.lock().remove(sid);
             if let Some(ref hooks) = self.ctx.hooks {
                 hooks.fire_session_end(sid, "rpc").await;
             }
@@ -7488,6 +7533,7 @@ impl RpcDispatcher {
             .with_owner(self.tui_id.clone())
             .with_owner_principal(durable_owner);
         session.plan = plan;
+        session.plan_persistence_failure = plan_persistence_failure.as_ref().map(|f| f.operation);
         let published_agent = Arc::clone(&session.agent);
 
         if try_lock_failed {
@@ -7571,11 +7617,6 @@ impl RpcDispatcher {
         self.forward_seed_event(sid, seed_event).await;
         self.replay_session_plan(sid, method, &published_agent, published_generation)
             .await?;
-        record_plan_load_outcome(
-            &self.plan_persistence_failures,
-            sid,
-            plan_persistence_failure.as_ref(),
-        );
         if let Some(failure) = plan_persistence_failure {
             log_plan_persistence_failure(sid, &failure);
             if let Some(notification) = plan_persistence_notification(sid, failure.operation) {
@@ -8231,7 +8272,7 @@ impl RpcDispatcher {
                         rpc_err(SESSION_BUSY, "provider update in progress; retry shortly")
                     }
                 })?;
-            let checked = self
+            let (session_generation, checked) = self
                 .ctx
                 .sessions
                 .with_session_effect(sid, |session| {
@@ -8241,18 +8282,24 @@ impl RpcDispatcher {
                     if self.access_policy == RpcAccessPolicy::RemoteSessionOwner {
                         self.ensure_session_agent_channel_access(&agent_guard)?;
                     }
-                    self.with_live_effect(Method::SessionPrompt, session, |_| ())?;
-                    Ok(session.admit_provider_turn(sid, &mut agent_guard))
+                    let session_generation =
+                        self.with_live_effect(Method::SessionPrompt, session, |_| {
+                            session.generation
+                        })?;
+                    Ok((
+                        session_generation,
+                        session.admit_provider_turn(sid, &mut agent_guard),
+                    ))
                 })
                 .await?;
             agent_guard.pin_stream_generation();
             let (_, model_provider, model) = agent_guard.attribution_fields();
             drop(admission);
             drop(agent_guard);
-            Ok((agent, model_provider, model, checked))
+            Ok((agent, model_provider, model, session_generation, checked))
         }
         .await;
-        let (agent, model_provider, model, provider_turn) = match admitted {
+        let (agent, model_provider, model, session_generation, provider_turn) = match admitted {
             Ok(turn) => turn,
             Err(denied) => {
                 return Err(self
@@ -8379,7 +8426,6 @@ impl RpcDispatcher {
         // the latest TodoWrite plan (store-then-emit) before the plan
         // notification goes out. See `persist_plan_if_any`.
         let sessions_for_plan = self.ctx.sessions.clone();
-        let plan_persistence_failures = Arc::clone(&self.plan_persistence_failures);
         let checkpoint_turn_id_for_events = checkpoint_turn_id.clone();
         let checkpoint_error_for_events = Arc::clone(&checkpoint_error);
         let checkpoint_cancel = cancel.clone();
@@ -8502,7 +8548,6 @@ impl RpcDispatcher {
                 let sid = sid_owned.clone();
                 let acp_token_store = acp_token_store.clone();
                 let sessions_for_plan = sessions_for_plan.clone();
-                let plan_persistence_failures = Arc::clone(&plan_persistence_failures);
                 let checkpoint_turn_id = checkpoint_turn_id_for_events.clone();
                 let checkpoint_error = Arc::clone(&checkpoint_error_for_events);
                 let checkpoint_cancel = checkpoint_cancel.clone();
@@ -8541,10 +8586,12 @@ impl RpcDispatcher {
                     )
                     .await;
                     let should_notify = record_plan_write_failure_notice(
-                        &plan_persistence_failures,
+                        &sessions_for_plan,
                         &sid,
+                        session_generation,
                         &plan_outcome,
-                    );
+                    )
+                    .await;
                     if let PlanPersistOutcome::Failed(failure) = plan_outcome {
                         log_plan_persistence_failure(&sid, &failure);
                         if should_notify
@@ -8613,11 +8660,9 @@ impl RpcDispatcher {
                             .await,
                         Ok(true)
                     )
+                    && let Some(hooks) = self.ctx.hooks.as_ref()
                 {
-                    self.plan_persistence_failures.lock().remove(sid);
-                    if let Some(hooks) = self.ctx.hooks.as_ref() {
-                        hooks.fire_session_end(sid, "rpc").await;
-                    }
+                    hooks.fire_session_end(sid, "rpc").await;
                 }
             }
             return Err(self
@@ -8686,13 +8731,11 @@ impl RpcDispatcher {
                             // structurally divergent live generation so the
                             // next prompt must rehydrate that state.
                             self.ctx.sessions.remove(sid).await;
-                            self.plan_persistence_failures.lock().remove(sid);
                         }
                     }
                 }
                 Ok(AcpCheckpointFinish::RecoveryRequired) => {
                     self.ctx.sessions.remove(sid).await;
-                    self.plan_persistence_failures.lock().remove(sid);
                 }
                 Err(detail) => {
                     ::zeroclaw_log::record!(
@@ -8702,11 +8745,10 @@ impl RpcDispatcher {
                             .with_attrs(::serde_json::json!({"session_id": sid, "error": detail})),
                         "Failed to persist ACP turn"
                     );
-                    if self.ctx.sessions.remove(sid).await {
-                        self.plan_persistence_failures.lock().remove(sid);
-                        if let Some(ref hooks) = self.ctx.hooks {
-                            hooks.fire_session_end(sid, "rpc").await;
-                        }
+                    if self.ctx.sessions.remove(sid).await
+                        && let Some(ref hooks) = self.ctx.hooks
+                    {
+                        hooks.fire_session_end(sid, "rpc").await;
                     }
                     outcome = Err(crate::rpc::turn::TurnError::AgentError(format!(
                         "Failed to persist ACP turn: {detail}"
@@ -10709,8 +10751,18 @@ impl RpcDispatcher {
         if self.ctx.sessions.get_agent(&req.session_id).await.is_some() {
             let turn_generation = self.ctx.sessions.inflight_turn_generation(&req.session_id);
             let plan = self.ctx.sessions.get_plan(&req.session_id).await;
-            let plan_persistence =
-                plan_persistence_state_for(&self.plan_persistence_failures, &req.session_id);
+            let plan_persistence = match expected_generation {
+                Some(generation) => self
+                    .ctx
+                    .sessions
+                    .get_plan_persistence_failure(&req.session_id, generation)
+                    .await
+                    .map(|operation| PlanPersistenceState {
+                        operation,
+                        status: PlanPersistenceStatus::Unavailable,
+                    }),
+                None => None,
+            };
             let queued = self
                 .ctx
                 .sessions
@@ -11814,9 +11866,6 @@ impl RpcDispatcher {
                 .invalidate(&req.session_id)
                 .await;
         }
-        self.plan_persistence_failures
-            .lock()
-            .remove(&req.session_id);
         if live_removed && let Some(ref hooks) = self.ctx.hooks {
             hooks.fire_session_end(&req.session_id, "rpc").await;
         }
@@ -17134,58 +17183,49 @@ enum PlanPersistOutcome {
     Failed(PlanPersistenceFailure),
 }
 
-/// Records or clears the active ACP plan-load failure state for a live session
-/// on this connection after session publication.
-fn record_plan_load_outcome(
-    failures: &parking_lot::Mutex<std::collections::HashMap<String, PlanPersistenceOperation>>,
+/// Records or clears the active ACP plan-load failure state on the matching
+/// live session generation.
+async fn record_plan_load_outcome(
+    sessions: &crate::rpc::session::SessionStore,
     session_id: &str,
+    generation: u64,
     failure: Option<&PlanPersistenceFailure>,
 ) {
-    let mut guard = failures.lock();
     if let Some(failure) = failure {
-        guard.insert(session_id.to_string(), failure.operation);
+        let _ = sessions
+            .set_plan_persistence_failure(session_id, generation, failure.operation)
+            .await;
     } else {
-        guard.remove(session_id);
+        let _ = sessions
+            .clear_plan_persistence_failure(session_id, generation)
+            .await;
     }
 }
 
-/// Projects the active ACP plan-persistence failure state for `session/state`.
-fn plan_persistence_state_for(
-    failures: &parking_lot::Mutex<std::collections::HashMap<String, PlanPersistenceOperation>>,
+/// Updates active ACP plan-persistence failure state on the matching live
+/// session generation and deduplicates consecutive durable plan-write failure
+/// notices. Returns `true` when entering a write-failure episode for that
+/// generation (from healthy or from a prior load failure); any intervening
+/// successful durable write clears the state so a later failure notifies again
+/// and `session/state` omits it.
+async fn record_plan_write_failure_notice(
+    sessions: &crate::rpc::session::SessionStore,
     session_id: &str,
-) -> Option<PlanPersistenceState> {
-    failures
-        .lock()
-        .get(session_id)
-        .copied()
-        .map(|operation| PlanPersistenceState {
-            operation,
-            status: PlanPersistenceStatus::Unavailable,
-        })
-}
-
-/// Tracks active ACP plan-persistence failure state and deduplicates
-/// consecutive durable plan-write failure notices per session on the
-/// connection. Returns `true` when entering a write-failure episode (from
-/// healthy or from a prior load failure); any intervening successful durable
-/// write clears the state so a later failure notifies again and
-/// `session/state` omits it.
-fn record_plan_write_failure_notice(
-    failures: &parking_lot::Mutex<std::collections::HashMap<String, PlanPersistenceOperation>>,
-    session_id: &str,
+    generation: u64,
     outcome: &PlanPersistOutcome,
 ) -> bool {
     match outcome {
         PlanPersistOutcome::Skipped => false,
         PlanPersistOutcome::Persisted => {
-            failures.lock().remove(session_id);
+            let _ = sessions
+                .clear_plan_persistence_failure(session_id, generation)
+                .await;
             false
         }
         PlanPersistOutcome::Failed(failure) => {
-            let previous = failures
-                .lock()
-                .insert(session_id.to_string(), failure.operation);
-            previous != Some(failure.operation)
+            sessions
+                .set_plan_persistence_failure(session_id, generation, failure.operation)
+                .await
         }
     }
 }
@@ -35665,7 +35705,30 @@ mod tests {
         let sid = "durable-plan-dedup";
         let other_sid = "durable-plan-dedup-other";
         let sessions = store_with_one_session(sid).await;
-        let notified = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let make_rpc_session = || {
+            let agent = crate::agent::agent::Agent::builder()
+                .model_provider(Box::new(DummyModelProvider))
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![],
+                ))
+                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+                .observer(Arc::new(crate::observability::noop::NoopObserver))
+                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+                .workspace_dir(std::env::temp_dir())
+                .build()
+                .expect("minimal Agent should build");
+            crate::rpc::session::RpcSession::new(
+                agent,
+                "test-agent",
+                std::env::temp_dir().to_str().unwrap(),
+                crate::rpc::types::ChatMode::Acp,
+            )
+        };
+        let sid_gen1 = sessions.get_generation(sid).await.unwrap();
+        let other_gen = sessions
+            .insert(other_sid.to_string(), make_rpc_session())
+            .await
+            .unwrap();
 
         let tmp = tempfile::TempDir::new().unwrap();
         let acp =
@@ -35690,12 +35753,12 @@ mod tests {
         // First write failure notifies.
         let outcome = persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 1")).await;
         assert!(matches!(outcome, PlanPersistOutcome::Failed(_)));
-        assert!(record_plan_write_failure_notice(&notified, sid, &outcome));
+        assert!(record_plan_write_failure_notice(&sessions, sid, sid_gen1, &outcome).await);
 
         // Consecutive write failure is deduplicated.
         let outcome = persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 2")).await;
         assert!(matches!(outcome, PlanPersistOutcome::Failed(_)));
-        assert!(!record_plan_write_failure_notice(&notified, sid, &outcome));
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &outcome).await);
 
         // Non-plan events do not notify and do not reset dedup state.
         let skipped = persist_plan_if_any(
@@ -35705,15 +35768,24 @@ mod tests {
             &TurnEvent::Chunk { delta: "x".into() },
         )
         .await;
-        assert!(!record_plan_write_failure_notice(&notified, sid, &skipped));
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &skipped).await);
         let outcome = persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 3")).await;
         assert!(matches!(outcome, PlanPersistOutcome::Failed(_)));
-        assert!(!record_plan_write_failure_notice(&notified, sid, &outcome));
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &outcome).await);
 
         // Another session is tracked independently.
-        assert!(record_plan_write_failure_notice(
-            &notified, other_sid, &outcome
-        ));
+        assert!(record_plan_write_failure_notice(&sessions, other_sid, other_gen, &outcome).await);
+
+        // A newer generation enters a fresh failure episode, and an older
+        // generation cannot overwrite or clear it.
+        assert!(sessions.remove(sid).await);
+        let sid_gen2 = sessions
+            .insert(sid.to_string(), make_rpc_session())
+            .await
+            .unwrap();
+        assert!(sid_gen2 > sid_gen1);
+        assert!(record_plan_write_failure_notice(&sessions, sid, sid_gen2, &outcome).await);
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &outcome).await);
 
         // Storage recovers: durable write succeeds and resets dedup state.
         second
@@ -35722,9 +35794,17 @@ mod tests {
         let recovered =
             persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("recovered")).await;
         assert!(matches!(recovered, PlanPersistOutcome::Persisted));
-        assert!(!record_plan_write_failure_notice(
-            &notified, sid, &recovered
-        ));
+        // Stale older-generation recovery must not clear generation 2.
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen1, &recovered).await);
+        assert_eq!(
+            sessions.get_plan_persistence_failure(sid, sid_gen2).await,
+            Some(PlanPersistenceOperation::Write)
+        );
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen2, &recovered).await);
+        assert_eq!(
+            sessions.get_plan_persistence_failure(sid, sid_gen2).await,
+            None
+        );
 
         // Subsequent failure after recovery notifies again, then deduplicates.
         second
@@ -35733,16 +35813,8 @@ mod tests {
         let failed_again =
             persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("broken again")).await;
         assert!(matches!(failed_again, PlanPersistOutcome::Failed(_)));
-        assert!(record_plan_write_failure_notice(
-            &notified,
-            sid,
-            &failed_again
-        ));
-        assert!(!record_plan_write_failure_notice(
-            &notified,
-            sid,
-            &failed_again
-        ));
+        assert!(record_plan_write_failure_notice(&sessions, sid, sid_gen2, &failed_again).await);
+        assert!(!record_plan_write_failure_notice(&sessions, sid, sid_gen2, &failed_again).await);
     }
 
     #[tokio::test]
@@ -35838,10 +35910,14 @@ mod tests {
             .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
             .unwrap();
 
+        let sid_generation = sessions.get_generation(sid).await.unwrap();
+        let other_generation = sessions.get_generation(other_sid).await.unwrap();
+        let kill_generation = sessions.get_generation(kill_sid).await.unwrap();
+
         let load_err = load_plan_from_acp_store(Arc::clone(&acp), sid.to_string())
             .await
             .expect_err("broken plan_json must fail load");
-        record_plan_load_outcome(&dispatcher.plan_persistence_failures, sid, Some(&load_err));
+        record_plan_load_outcome(&sessions, sid, sid_generation, Some(&load_err)).await;
         let after_load_err = dispatcher
             .handle_session_state(&json!({ "session_id": sid }))
             .await
@@ -35872,18 +35948,14 @@ mod tests {
         // and emits a write-failure notice; consecutive write failures dedup.
         let write_fail_1 =
             persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 1")).await;
-        assert!(record_plan_write_failure_notice(
-            &dispatcher.plan_persistence_failures,
-            sid,
-            &write_fail_1,
-        ));
+        assert!(
+            record_plan_write_failure_notice(&sessions, sid, sid_generation, &write_fail_1).await
+        );
         let write_fail_2 =
             persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 2")).await;
-        assert!(!record_plan_write_failure_notice(
-            &dispatcher.plan_persistence_failures,
-            sid,
-            &write_fail_2,
-        ));
+        assert!(
+            !record_plan_write_failure_notice(&sessions, sid, sid_generation, &write_fail_2).await
+        );
         let after_write_err = dispatcher
             .spawn_handle()
             .handle_session_state(&json!({ "session_id": sid }))
@@ -35901,11 +35973,9 @@ mod tests {
         let persisted =
             persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("recovered")).await;
         assert!(matches!(persisted, PlanPersistOutcome::Persisted));
-        assert!(!record_plan_write_failure_notice(
-            &dispatcher.plan_persistence_failures,
-            sid,
-            &persisted,
-        ));
+        assert!(
+            !record_plan_write_failure_notice(&sessions, sid, sid_generation, &persisted).await
+        );
         let after_recovery = dispatcher
             .handle_session_state(&json!({ "session_id": sid }))
             .await
@@ -35916,7 +35986,7 @@ mod tests {
         );
 
         // Clean load also clears any prior recorded failure for the session.
-        record_plan_load_outcome(&dispatcher.plan_persistence_failures, sid, Some(&load_err));
+        record_plan_load_outcome(&sessions, sid, sid_generation, Some(&load_err)).await;
         assert!(
             dispatcher
                 .handle_session_state(&json!({ "session_id": sid }))
@@ -35925,7 +35995,7 @@ mod tests {
                 .get("plan_persistence")
                 .is_some()
         );
-        record_plan_load_outcome(&dispatcher.plan_persistence_failures, sid, None);
+        record_plan_load_outcome(&sessions, sid, sid_generation, None).await;
         assert!(
             dispatcher
                 .handle_session_state(&json!({ "session_id": sid }))
@@ -35935,55 +36005,328 @@ mod tests {
                 .is_none()
         );
 
-        // Session close, delete, and kill each clear tracked failure state for
-        // only the removed session.
-        for id in [sid, other_sid, kill_sid] {
-            record_plan_load_outcome(&dispatcher.plan_persistence_failures, id, Some(&load_err));
+        // Session close, delete, and kill each retire the live session (and its
+        // failure state) without disturbing remaining sessions.
+        for (id, generation) in [
+            (sid, sid_generation),
+            (other_sid, other_generation),
+            (kill_sid, kill_generation),
+        ] {
+            record_plan_load_outcome(&sessions, id, generation, Some(&load_err)).await;
         }
 
         dispatcher
             .handle_session_close(&json!({ "session_id": sid }))
             .await
             .unwrap();
-        assert!(
-            !dispatcher
-                .plan_persistence_failures
-                .lock()
-                .contains_key(sid)
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(sid, sid_generation)
+                .await,
+            None
         );
-        assert!(
-            dispatcher
-                .plan_persistence_failures
-                .lock()
-                .contains_key(other_sid)
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(other_sid, other_generation)
+                .await,
+            Some(PlanPersistenceOperation::Load)
         );
 
         dispatcher
             .handle_session_delete(&json!({ "session_id": other_sid, "chat_mode": "acp" }))
             .await
             .unwrap();
-        assert!(
-            !dispatcher
-                .plan_persistence_failures
-                .lock()
-                .contains_key(other_sid)
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(other_sid, other_generation)
+                .await,
+            None
         );
-        assert!(
-            dispatcher
-                .plan_persistence_failures
-                .lock()
-                .contains_key(kill_sid)
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(kill_sid, kill_generation)
+                .await,
+            Some(PlanPersistenceOperation::Load)
         );
 
         dispatcher
             .handle_session_kill(&json!({ "session_id": kill_sid }))
             .await
             .unwrap();
+        assert_eq!(
+            sessions
+                .get_plan_persistence_failure(kill_sid, kill_generation)
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_failure_survives_reconnect_and_stays_generation_and_store_scoped() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let (dispatcher_1, sessions, _, acp) = make_persistence_test_dispatcher(config, tmp.path());
+        let ctx = Arc::clone(&dispatcher_1.ctx);
+        let sid = "reconnect-plan-persistence";
+
+        // Connection 1 opens a live ACP session.
+        dispatcher_1
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        let gen1 = sessions.get_generation(sid).await.unwrap();
+
+        // Break durable plan storage and record a write failure on connection 1.
+        let db_path = tmp.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let make_plan = |content: &str| {
+            vec![PlanEntry {
+                content: content.to_string(),
+                status: PlanStatus::InProgress,
+                priority: PlanPriority::High,
+                active_form: None,
+            }]
+        };
+        let unsaved_entries = make_plan("Unsaved across reconnect");
+        let write_fail = persist_plan_if_any(
+            &sessions,
+            Some(&acp),
+            sid,
+            &TurnEvent::Plan {
+                entries: unsaved_entries.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(write_fail, PlanPersistOutcome::Failed(_)));
+        assert!(record_plan_write_failure_notice(&sessions, sid, gen1, &write_fail).await);
+
+        // Drop connection 1 while the live session and its unsaved plan survive.
+        drop(dispatcher_1);
+
+        // Connection 2 connects against the same RpcContext / Arc<SessionStore>.
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher_2 =
+            RpcDispatcher::new(Arc::clone(&ctx), tx2, "test-peer-reconnect-2".into());
+        dispatcher_2.set_authenticated_for_test();
+
+        // 1. `session/state` on connection 2 preserves `plan_persistence`.
+        let state_after_reconnect = dispatcher_2
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert_eq!(
+            state_after_reconnect["plan_persistence"],
+            json!({ "operation": "write", "status": "unavailable" })
+        );
+        assert_eq!(
+            state_after_reconnect["plan"][0]["content"],
+            "Unsaved across reconnect"
+        );
+
+        // 2. Live ACP resume (`finish_existing_session_resume`) replays both the
+        //    unsaved plan and the active `PlanPersistence` warning to connection 2.
+        dispatcher_2
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        let mut resumed_updates = Vec::new();
+        while let Ok(frame) = rx2.try_recv() {
+            resumed_updates.push(serde_json::from_str::<Value>(&frame).unwrap());
+        }
         assert!(
-            !dispatcher
-                .plan_persistence_failures
-                .lock()
-                .contains_key(kill_sid)
+            resumed_updates.iter().any(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan"
+                    && frame["params"]["entries"][0]["content"] == "Unsaved across reconnect"
+            }),
+            "live resume must replay the in-memory plan: {resumed_updates:?}"
+        );
+        let plan_persistence_frames: Vec<_> = resumed_updates
+            .iter()
+            .filter(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan_persistence"
+            })
+            .collect();
+        assert_eq!(
+            plan_persistence_frames.len(),
+            1,
+            "live resume must replay one plan_persistence notice: {resumed_updates:?}"
+        );
+        assert_eq!(plan_persistence_frames[0]["params"]["session_id"], sid);
+        assert_eq!(plan_persistence_frames[0]["params"]["operation"], "write");
+        assert_eq!(
+            plan_persistence_frames[0]["params"]["status"],
+            "unavailable"
+        );
+
+        // A consecutive write failure before recovery stays deduplicated on the
+        // live session while `session/state` continues reporting the failure.
+        assert!(!record_plan_write_failure_notice(&sessions, sid, gen1, &write_fail).await);
+
+        // 3. Another independent `Arc<SessionStore>` using the exact same
+        //    `(session_id, generation)` remains completely isolated.
+        let other_tmp = tempfile::TempDir::new().unwrap();
+        let other_config = make_acp_test_config(&other_tmp);
+        let (other_dispatcher, other_sessions, _, _) =
+            make_persistence_test_dispatcher(other_config, other_tmp.path());
+        other_dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            other_sessions.get_generation(sid).await.unwrap(),
+            gen1,
+            "second SessionStore should independently start at the same generation"
+        );
+        let isolated_state = other_dispatcher
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert!(
+            isolated_state.get("plan_persistence").is_none(),
+            "different Arc<SessionStore> must not observe another store's failures: {isolated_state}"
+        );
+
+        // 4. Subsequent durable write recovery clears `plan_persistence` across
+        //    `session/state` and future live resumes.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        let recovered = persist_plan_if_any(
+            &sessions,
+            Some(&acp),
+            sid,
+            &TurnEvent::Plan {
+                entries: make_plan("Saved after recovery"),
+            },
+        )
+        .await;
+        assert!(matches!(recovered, PlanPersistOutcome::Persisted));
+        assert!(!record_plan_write_failure_notice(&sessions, sid, gen1, &recovered).await);
+        let state_after_recovery = dispatcher_2
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert!(
+            state_after_recovery.get("plan_persistence").is_none(),
+            "recovered session/state must omit plan_persistence: {state_after_recovery}"
+        );
+
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher_3 =
+            RpcDispatcher::new(Arc::clone(&ctx), tx3, "test-peer-reconnect-3".into());
+        dispatcher_3.set_authenticated_for_test();
+        dispatcher_3
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        let mut recovered_updates = Vec::new();
+        while let Ok(frame) = rx3.try_recv() {
+            recovered_updates.push(serde_json::from_str::<Value>(&frame).unwrap());
+        }
+        assert!(
+            recovered_updates.iter().any(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan"
+                    && frame["params"]["entries"][0]["content"] == "Saved after recovery"
+            }),
+            "live resume after recovery still replays the plan: {recovered_updates:?}"
+        );
+        assert!(
+            !recovered_updates.iter().any(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan_persistence"
+            }),
+            "live resume after recovery must not emit stale plan_persistence: {recovered_updates:?}"
+        );
+
+        // 5. Session retirement (e.g. background orphan reap followed by recreate
+        //    under the same session_id without going through close/kill/delete)
+        //    drops the prior failure with the retired RpcSession and ignores
+        //    stale older-generation writes.
+        assert!(record_plan_write_failure_notice(&sessions, sid, gen1, &write_fail).await);
+        assert!(sessions.remove(sid).await);
+        let fresh_agent = crate::agent::agent::Agent::builder()
+            .model_provider(Box::new(DummyModelProvider))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+            .observer(Arc::new(crate::observability::noop::NoopObserver))
+            .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+            .workspace_dir(tmp.path().join("workspace"))
+            .agent_alias("test-agent".to_string())
+            .build()
+            .expect("test agent should build");
+        let fresh_session = crate::rpc::session::RpcSession::new(
+            fresh_agent,
+            "test-agent",
+            tmp.path().join("workspace").to_str().unwrap(),
+            crate::rpc::types::ChatMode::Acp,
+        );
+        sessions
+            .insert(sid.to_string(), fresh_session)
+            .await
+            .unwrap();
+        let gen2 = sessions.get_generation(sid).await.unwrap();
+        assert!(gen2 > gen1, "recreated session must advance generation");
+
+        let state_new_gen = dispatcher_3
+            .handle_session_state(&json!({ "session_id": sid }))
+            .await
+            .unwrap();
+        assert!(
+            state_new_gen.get("plan_persistence").is_none(),
+            "stale generation failure must not project onto new generation: {state_new_gen}"
+        );
+
+        // Stale older-generation write must be ignored and must not taint gen2.
+        assert!(!record_plan_write_failure_notice(&sessions, sid, gen1, &write_fail).await);
+        let (tx4, mut rx4) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher_4 =
+            RpcDispatcher::new(Arc::clone(&ctx), tx4, "test-peer-reconnect-4".into());
+        dispatcher_4.set_authenticated_for_test();
+        dispatcher_4
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": sid,
+                "chat_mode": "acp",
+            }))
+            .await
+            .unwrap();
+        let mut new_gen_updates = Vec::new();
+        while let Ok(frame) = rx4.try_recv() {
+            new_gen_updates.push(serde_json::from_str::<Value>(&frame).unwrap());
+        }
+        assert!(
+            !new_gen_updates.iter().any(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "plan_persistence"
+            }),
+            "live resume on new generation must ignore stale older-generation failure: {new_gen_updates:?}"
         );
     }
 
