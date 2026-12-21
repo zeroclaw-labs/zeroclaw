@@ -1949,7 +1949,8 @@ cron-agent-job-failed = The scheduled task could not be completed. Please try ag
 # Principal-owned delegation
 delegate-owned-background-unavailable = Background delegation and task management are unavailable in principal-owned sessions until task results enforce principal ownership. Use synchronous delegation instead.
 
-# Atomic RPC configuration batches
+# RPC configuration changes
+rpc-config-agent-delete-active-sessions = agents.{ $alias }: cannot delete agent with { $count } active RPC session(s); close those sessions first
 rpc-config-set-many-empty = config/set-many requires at least one entry in `sets`
 rpc-config-set-many-limit = config/set-many accepts at most { $limit } entries in `sets`; got { $count }
 rpc-config-set-many-entry-rejected = config/set-many entry { $index } (`{ $prop }`) rejected; nothing was saved: { $reason }

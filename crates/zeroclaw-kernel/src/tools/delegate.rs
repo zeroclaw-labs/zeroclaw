@@ -1800,7 +1800,7 @@ impl DelegateTool {
     /// The knowledge tool bound to the target agent's identity. Like the
     /// memory tools, a bounded delegate's knowledge captures and reads belong
     /// to the agent it runs as, never to the delegating parent.
-    fn knowledge_tool_for_target(
+    async fn knowledge_tool_for_target(
         &self,
         config: Option<&Config>,
         agent_name: &str,
@@ -1808,10 +1808,13 @@ impl DelegateTool {
         let config = config.or(self.root_config.as_deref()).ok_or_else(|| {
             anyhow::Error::msg("knowledge for a delegate target requires a config snapshot")
         })?;
-        let graph = zeroclaw_memory::knowledge_graph::KnowledgeGraph::new(
-            &config.knowledge.resolved_db_path(),
-            config.knowledge.max_nodes,
-        )?;
+        // Opening even a current graph can wait on a SQLite writer.
+        let db_path = config.knowledge.resolved_db_path();
+        let max_nodes = config.knowledge.max_nodes;
+        let graph = tokio::task::spawn_blocking(move || {
+            zeroclaw_memory::knowledge_graph::KnowledgeGraph::new(&db_path, max_nodes)
+        })
+        .await??;
         let scope =
             crate::tools::knowledge_scope_for_agent(config, self.live_config.as_ref(), agent_name);
         Ok(Arc::new(
@@ -5658,7 +5661,10 @@ impl DelegateTool {
                     return Ok(Self::bounded_tools_refusal(agent_name));
                 }
                 let target_knowledge = if inherits_knowledge {
-                    match self.knowledge_tool_for_target(target_config, agent_name) {
+                    match self
+                        .knowledge_tool_for_target(target_config, agent_name)
+                        .await
+                    {
                         Ok(tool) => Some(tool),
                         Err(e) => {
                             return Ok(ToolResult {

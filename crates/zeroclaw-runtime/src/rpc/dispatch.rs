@@ -13794,8 +13794,9 @@ impl RpcDispatcher {
             if active > 0 {
                 return Err(rpc_err(
                     INVALID_PARAMS,
-                    format!(
-                        "agents.{alias}: cannot delete agent with {active} active RPC session(s); close those sessions first"
+                    crate::i18n::get_required_cli_string_with_args(
+                        "rpc-config-agent-delete-active-sessions",
+                        &[("alias", &alias), ("count", &active.to_string())],
                     ),
                 ));
             }
@@ -47522,7 +47523,8 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, INVALID_PARAMS);
-        assert!(error.message.contains("RPC session"));
+        assert!(error.message.contains("idle_agent"));
+        assert!(error.message.contains('1'));
         assert!(
             dispatcher
                 .ctx
