@@ -1502,6 +1502,13 @@ tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent : model_hint inc
 tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent : model_hint choisit le modèle du sous-agent, et le profil de risque de cet agent ne l’autorise pas à changer de modèle (model_switch) ; omettez-le pour utiliser le modèle propre à cet agent.
 tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent : model_hint choisit le modèle du sous-agent, et changer de modèle exige une approbation pour cet agent (model_switch), que le lancement d’un sous-agent ne peut pas accorder ; omettez-le pour utiliser le modèle propre à cet agent.
 
+cli-plugin-registry-command-unavailable = Aucune commande d’installation prête à copier n’est disponible. Indiquez séparément l’URL d’origine du registre ; l’identifiant n’est pas une URL.
+cli-quickstart-plugins-load-check-command-unavailable = {$name} n’a pas été installé : son chargement sur cet hôte a échoué : {$error}. Aucune commande prête à copier pour réessayer.
+cli-plugin-command-unavailable = Aucune commande prête à copier. Fournissez séparément les arguments d’origine pour la source voulue.
+cli-plugin-displaced-command-unavailable = Une mise à jour interrompue a déplacé {$name}. Aucune commande de récupération prête à copier.
+cli-plugin-not-installed-command-unavailable = {$name} n’est pas installé. Aucune commande d’installation prête à copier.
+cli-plugin-interrupted-command-unavailable = Impossible de mettre à jour {$name} : {$error}. La version précédente est conservée dans {$preserved}. Aucune commande de récupération prête à copier.
+
 session-prompt-approval-description = Approuvez cette modification des instructions persistantes de session une seule fois. Cette approbation ne peut pas être mémorisée.
 session-prompt-approval-domain = instructions de session de discussion dans SQLite
 session-prompt-approval-denied = Modification des instructions de session non exécutée : { $reason }
