@@ -2309,6 +2309,7 @@ mod tests {
             zeroclaw_config::schema::OpenAITtsProviderConfig {
                 base: zeroclaw_config::schema::TtsProviderConfig {
                     api_key: Some("sk-test".to_string()),
+                    model: Some("tts-1".to_string()),
                     ..Default::default()
                 },
             },

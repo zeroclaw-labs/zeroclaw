@@ -64743,6 +64743,7 @@ Done."#;
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("fixture".into()),
+                    model: Some("tts-1".into()),
                     uri: Some(format!("{}/speech", server.uri())),
                     response_format: Some("wav".into()),
                     ..Default::default()

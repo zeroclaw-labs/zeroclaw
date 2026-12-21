@@ -16305,6 +16305,7 @@ mod tests {
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
                     uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
                     voice: Some("alloy".to_string()),
                     ..TtsProviderConfig::default()
@@ -16423,6 +16424,7 @@ mod tests {
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
                     uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
                     voice: Some("alloy".to_string()),
                     ..TtsProviderConfig::default()
@@ -16549,6 +16551,7 @@ mod tests {
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
                     uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
                     voice: Some("alloy".to_string()),
                     ..TtsProviderConfig::default()
@@ -17122,6 +17125,7 @@ mod tests {
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
                     uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
                     voice: Some("alloy".to_string()),
                     ..TtsProviderConfig::default()

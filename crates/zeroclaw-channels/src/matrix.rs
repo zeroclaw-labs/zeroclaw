@@ -6846,6 +6846,7 @@ mod tests {
                 OpenAITtsProviderConfig {
                     base: TtsProviderConfig {
                         api_key: Some("test-key".to_string()),
+                        model: Some("tts-1".to_string()),
                         uri: Some(uri),
                         response_format: Some("opus".to_string()),
                         ..TtsProviderConfig::default()
