@@ -62,7 +62,6 @@ pub(super) trait TokenSource: Send + Sync {
 }
 
 pub(super) struct TokenCache {
-    alias: String,
     source: Box<dyn TokenSource>,
     cached: StdMutex<Option<AccessToken>>,
     // One fetch at a time. Callers whose cached token has not expired never wait on it.
@@ -70,9 +69,8 @@ pub(super) struct TokenCache {
 }
 
 impl TokenCache {
-    pub(super) fn new(alias: &str, source: Box<dyn TokenSource>) -> Self {
+    pub(super) fn new(source: Box<dyn TokenSource>) -> Self {
         Self {
-            alias: alias.to_string(),
             source,
             cached: StdMutex::new(None),
             refresh: Mutex::new(()),
@@ -91,7 +89,7 @@ impl TokenCache {
             .map(|token| token.header.clone())
     }
 
-    pub(super) async fn header(&self) -> Result<HeaderValue> {
+    pub(super) async fn header(&self, alias: &str) -> Result<HeaderValue> {
         let fresh = |token: &AccessToken, now: i64| now < token.refresh_at.min(token.expires_at);
         if let Some(header) = self.cached_header(fresh) {
             return Ok(header);
@@ -127,7 +125,7 @@ impl TokenCache {
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"alias": &self.alias})),
+                            .with_attrs(::serde_json::json!({"alias": alias})),
                         "Azure token refresh failed transiently, using cached token"
                     );
                     return Ok(token.header.clone());
