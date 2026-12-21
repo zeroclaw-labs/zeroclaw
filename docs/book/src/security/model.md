@@ -57,6 +57,8 @@ Beyond the workspace, `forbidden_paths` has platform-specific defaults:
   point the workspace and tools at another directory, or narrow those entries in
   `security.forbidden_paths`, if an agent has to use either tree.
 
+On Windows, cron checks the text of path arguments without resolving their targets. With `workspace_only = false`, the default drive rules may miss rooted paths that omit the drive letter and paths in the Windows device namespace. Use fully qualified drive paths in scheduled commands.
+
 Absolute allow and forbidden entries use component-prefix specificity: the
 most specific matching entry wins, with forbidden winning an equal-depth tie.
 This lets a nested forbidden subtree block part of the workspace or an allowed
