@@ -7598,34 +7598,72 @@ impl SecurityPolicy {
             });
         }
 
-        // Allowed roots: every child root must be admitted by the PARENT's
-        // effective policy at that root, in the tier's access mode (rw roots
-        // need parent read and write, read-only roots parent read, write-only
-        // roots parent write). A child of `/srv/app` under a parent granting
-        // `/srv` accepts; a child of `/srv` under a parent granting
-        // `/srv/app` does not, so the child can narrow scope but not widen it.
+        // Allowed roots, checked twice per child root:
         //
-        // Asking the canonical guard, rather than comparing tier shapes,
-        // covers grants that appear in no tier (the parent's implicit
-        // workspace grant) and refuses roots that a parent tier contains but
-        // the parent denies: with parent `allow_read = ["."]` and
-        // `deny_read = ["private"]`, a child adding
-        // `allow_read = ["private/public"]` would otherwise override the
-        // denial it retained through its deeper allow.
+        // 1. Shape: the root must lie inside a parent root of a tier with at
+        //    least that access, or be admitted by the parent's effective
+        //    policy (which covers grants that appear in no tier, such as the
+        //    implicit workspace grant). Tier roots are forwarded to OS sandbox
+        //    backends as extra roots, where the deny side does not apply, so
+        //    a child may narrow its roots (`/srv/app` under a parent `/srv`)
+        //    but never list one outside the parent's.
+        // 2. Effective access: where the child admits the root (read for read
+        //    tiers, write for write tiers), the parent must admit it too.
+        //    Containment alone would accept a child root inside a subtree the
+        //    parent denies: with parent `allow_read = ["."]` and
+        //    `deny_read = ["private"]`, a child adding
+        //    `allow_read = ["private/public"]` would override the denial it
+        //    retained. A listed root the child does not admit grants nothing
+        //    at the application layer, so an unchanged child whose own denial
+        //    covers a listed root (`allow_read = [".", "public"]` with
+        //    `deny_read = ["."]`) still matches its parent.
+        //
+        // Deeper grants under a root are separate roots checked at their own
+        // paths, and the forbidden-path walk below keeps every parent denial
+        // in the child.
+        let in_parent_rw =
+            |root: &Path| parent.allowed_roots.iter().any(|p| path_contains(p, root));
+        let in_parent_ro = |root: &Path| {
+            in_parent_rw(root)
+                || parent
+                    .allowed_roots_read_only
+                    .iter()
+                    .any(|p| path_contains(p, root))
+        };
+        let in_parent_wo = |root: &Path| {
+            in_parent_rw(root)
+                || parent
+                    .allowed_roots_write_only
+                    .iter()
+                    .any(|p| path_contains(p, root))
+        };
+        let exceeds_read = |root: &Path| {
+            self.is_resolved_path_readable(root) && !parent.is_resolved_path_readable(root)
+        };
+        let exceeds_write = |root: &Path| {
+            self.is_resolved_path_allowed(root) && !parent.is_resolved_path_allowed(root)
+        };
         for root in &self.allowed_roots {
             let parent_grants_rw =
                 parent.is_resolved_path_allowed(root) && parent.is_resolved_path_readable(root);
-            if !parent_grants_rw {
+            if (!in_parent_rw(root) && !parent_grants_rw)
+                || exceeds_read(root)
+                || exceeds_write(root)
+            {
                 return Err(EscalationViolation::ReadWriteRootNotInParent { path: root.clone() });
             }
         }
         for root in &self.allowed_roots_read_only {
-            if !parent.is_resolved_path_readable(root) {
+            if (!in_parent_ro(root) && !parent.is_resolved_path_readable(root))
+                || exceeds_read(root)
+            {
                 return Err(EscalationViolation::ReadOnlyRootNotInParent { path: root.clone() });
             }
         }
         for root in &self.allowed_roots_write_only {
-            if !parent.is_resolved_path_allowed(root) {
+            if (!in_parent_wo(root) && !parent.is_resolved_path_allowed(root))
+                || exceeds_write(root)
+            {
                 return Err(EscalationViolation::WriteOnlyRootNotInParent { path: root.clone() });
             }
         }
@@ -15292,6 +15330,27 @@ mod tests {
             ),
             "unexpected violation: {err:?}"
         );
+    }
+
+    #[test]
+    fn ensure_no_escalation_accepts_an_unchanged_child_whose_listed_root_is_denied() {
+        // Parent and child both list `.` but deny it, keeping only the deeper
+        // `public` subtree readable. The child adds nothing, so it must be
+        // accepted even though the parent does not admit the listed `.` root.
+        let workspace = tempfile::TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("public")).unwrap();
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_read = Some(vec![".".into(), "public".into()]);
+        profile.sandbox_policy.deny_read = Some(vec![".".into()]);
+        let parent = SecurityPolicy::from_risk_profile(&profile, &root);
+        let child = SecurityPolicy::from_risk_profile(&profile, &root);
+
+        assert!(!parent.is_resolved_path_readable(&root.join("other.txt")));
+        assert!(parent.is_resolved_path_readable(&root.join("public/file.txt")));
+        child
+            .ensure_no_escalation_beyond(&parent)
+            .expect("an unchanged child must be accepted");
     }
 
     #[test]

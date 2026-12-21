@@ -439,15 +439,15 @@ impl ContentSearchTool {
             });
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if null_paths {
             Ok(filter_rg_output_by_policy(
-                &stdout,
+                &output.stdout,
                 output_mode,
+                resolved_canon,
                 &self.security,
             ))
         } else {
-            Ok(stdout)
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
     }
 }
@@ -872,53 +872,80 @@ fn build_grep_command(
 }
 
 /// Keep only the ripgrep output that belongs to files the canonical read
-/// policy admits. `raw` comes from `rg --null`, so every path ends at its
-/// first NUL. Lines are rewritten to the ordinary `path:N:text` /
-/// `path-N-text` / `path:count` form for `format_rg_output`. A line whose
-/// path cannot be read exactly is dropped, so the filter fails closed.
-fn filter_rg_output_by_policy(raw: &str, output_mode: &str, security: &SecurityPolicy) -> String {
-    let mut admitted: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    let mut admits = |path: &str| -> bool {
-        *admitted
-            .entry(path.to_string())
-            .or_insert_with(|| security.is_resolved_path_readable(Path::new(path)))
+/// policy admits. `raw` is the exact stdout of `rg --null`: every record
+/// starts with a pathname terminated by NUL (pathnames cannot contain NUL but
+/// can contain newlines), so records are parsed as bytes from the NUL, never
+/// by splitting lines first. A record is kept only when its pathname is valid
+/// UTF-8, lies under `search_root`, names an existing file and is readable
+/// under the policy; anything else is dropped, so the filter fails closed.
+/// Kept records are rewritten to the ordinary `path:N:text` /
+/// `path-N-text` / `path:count` form for `format_rg_output`.
+fn filter_rg_output_by_policy(
+    raw: &[u8],
+    output_mode: &str,
+    search_root: &Path,
+    security: &SecurityPolicy,
+) -> String {
+    let mut admitted: std::collections::HashMap<Vec<u8>, Option<String>> =
+        std::collections::HashMap::new();
+    let mut admit = |path: &[u8]| -> Option<String> {
+        admitted
+            .entry(path.to_vec())
+            .or_insert_with(|| {
+                let text = std::str::from_utf8(path).ok()?;
+                let candidate = Path::new(text);
+                let is_file = std::fs::symlink_metadata(candidate)
+                    .map(|meta| meta.is_file())
+                    .unwrap_or(false);
+                (candidate.is_absolute()
+                    && candidate.starts_with(search_root)
+                    && is_file
+                    && security.is_resolved_path_readable(candidate))
+                .then(|| text.to_string())
+            })
+            .clone()
     };
 
-    if output_mode == "files_with_matches" {
-        return raw
-            .split('\0')
-            .map(|p| p.trim_start_matches('\n'))
-            .filter(|p| !p.is_empty() && admits(p))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-
     let mut out: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        if line == "--" {
-            // Context group separator: keep it only between kept groups.
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if output_mode != "files_with_matches" && rest.starts_with(b"--\n") {
+            // Context group separator. Pathnames are absolute, so a record
+            // never starts with `--`.
             if out.last().is_some_and(|last| last != "--") {
-                out.push(line.to_string());
+                out.push("--".to_string());
+            }
+            rest = &rest[3..];
+            continue;
+        }
+        let Some(nul) = rest.iter().position(|b| *b == 0) else {
+            break;
+        };
+        let path = &rest[..nul];
+        rest = &rest[nul + 1..];
+        if output_mode == "files_with_matches" {
+            if let Some(path) = admit(path) {
+                out.push(path);
             }
             continue;
         }
-        let Some((path, rest)) = line.split_once('\0') else {
+        let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+        let tail = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = rest.get(end + 1..).unwrap_or_default();
+        let Some(path) = admit(path) else {
             continue;
         };
-        if !admits(path) {
-            continue;
-        }
         if output_mode == "count" {
-            out.push(format!("{path}:{rest}"));
+            out.push(format!("{path}:{tail}"));
             continue;
         }
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let separator = match rest.as_bytes().get(digits) {
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        let separator = match tail.as_bytes().get(digits) {
             Some(b':') => ':',
             Some(b'-') => '-',
             _ => continue,
         };
-        out.push(format!("{path}{separator}{rest}"));
+        out.push(format!("{path}{separator}{tail}"));
     }
     if out.last().is_some_and(|last| last == "--") {
         out.pop();
@@ -1853,25 +1880,46 @@ mod tests {
         let content =
             format!("{denied}\x001:needle\n--\n{allowed}\x001-b\n{allowed}\x002:needle\n");
         assert_eq!(
-            filter_rg_output_by_policy(&content, "content", &security),
+            filter_rg_output_by_policy(content.as_bytes(), "content", &root, &security),
             format!("{allowed}-1-b\n{allowed}:2:needle")
         );
 
         let files = format!("{denied}\x00{allowed}\x00");
         assert_eq!(
-            filter_rg_output_by_policy(&files, "files_with_matches", &security),
+            filter_rg_output_by_policy(files.as_bytes(), "files_with_matches", &root, &security),
             allowed
         );
 
         let count = format!("{denied}\x001\n{allowed}\x001\n");
         assert_eq!(
-            filter_rg_output_by_policy(&count, "count", &security),
+            filter_rg_output_by_policy(count.as_bytes(), "count", &root, &security),
             format!("{allowed}:1")
         );
 
         // A line without the NUL path terminator is dropped, not guessed.
         assert_eq!(
-            filter_rg_output_by_policy(&format!("{denied}:1:needle\n"), "content", &security),
+            filter_rg_output_by_policy(
+                format!("{denied}:1:needle\n").as_bytes(),
+                "content",
+                &root,
+                &security
+            ),
+            ""
+        );
+
+        // A denied pathname containing a newline followed by an allowed-looking
+        // suffix is judged as the whole pathname, not the suffix.
+        let crafted = format!("{}/private/a\n{allowed}\x001:needle\n", root.display());
+        assert_eq!(
+            filter_rg_output_by_policy(crafted.as_bytes(), "content", &root, &security),
+            ""
+        );
+
+        // A pathname that is not valid UTF-8 is dropped rather than repaired.
+        let mut invalid = root.join("x").display().to_string().into_bytes();
+        invalid.extend_from_slice(b"\xff\x001:needle\n");
+        assert_eq!(
+            filter_rg_output_by_policy(&invalid, "content", &root, &security),
             ""
         );
     }
