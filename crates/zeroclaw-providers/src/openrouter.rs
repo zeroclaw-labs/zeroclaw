@@ -27,6 +27,9 @@ pub struct OpenRouterModelProvider {
     credential: Option<String>,
     timeout_secs: u64,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     extra_body: Option<serde_json::Value>,
     tool_result_image_policy: ToolResultImagePolicy,
     #[cfg(test)]
@@ -49,6 +52,12 @@ struct ChatRequest {
     messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
 }
@@ -111,6 +120,12 @@ struct NativeChatRequest {
     messages: Vec<NativeMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<NativeToolSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,6 +235,9 @@ pub struct OpenRouterBuilder {
     credential: Option<String>,
     timeout_secs: Option<u64>,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     extra_body: Option<serde_json::Value>,
     tool_result_image_policy: ToolResultImagePolicy,
     #[cfg(test)]
@@ -252,6 +270,21 @@ impl OpenRouterBuilder {
         self
     }
 
+    pub fn top_p(mut self, top_p: Option<f64>) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    pub fn top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    pub fn min_p(mut self, min_p: Option<f64>) -> Self {
+        self.min_p = min_p;
+        self
+    }
+
     /// Set extra JSON parameters to merge into every API request body.
     /// Keys in `extra` are inserted at the top level of the serialized
     /// request, overriding any existing keys with the same name.
@@ -280,6 +313,9 @@ impl OpenRouterBuilder {
                 .timeout_secs
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
             max_tokens: self.max_tokens,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             extra_body: self.extra_body,
             tool_result_image_policy: self.tool_result_image_policy,
             #[cfg(test)]
@@ -299,6 +335,9 @@ impl OpenRouterModelProvider {
             credential: None,
             timeout_secs: None,
             max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             extra_body: None,
             tool_result_image_policy: ToolResultImagePolicy::default(),
             #[cfg(test)]
@@ -596,6 +635,9 @@ impl OpenRouterModelProvider {
             model: model.to_string(),
             messages,
             temperature,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens,
         }
     }
@@ -851,13 +893,16 @@ impl ModelProvider for OpenRouterModelProvider {
             )
         })?;
 
-        let request = Self::build_chat_with_system_request(
+        let mut request = Self::build_chat_with_system_request(
             system_prompt,
             message,
             model,
             temperature,
             self.max_tokens,
         );
+        request.top_p = self.top_p;
+        request.top_k = self.top_k;
+        request.min_p = self.min_p;
 
         let body = self.merge_extra_body(&request)?;
         let response = self
@@ -921,6 +966,9 @@ impl ModelProvider for OpenRouterModelProvider {
             model: model.to_string(),
             messages: Self::convert_messages_with_policy(messages, self.tool_result_image_policy),
             temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             tools: None,
             tool_choice: None,
             max_tokens: self.max_tokens,
@@ -993,6 +1041,9 @@ impl ModelProvider for OpenRouterModelProvider {
                 self.tool_result_image_policy,
             ),
             temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             tool_choice: tools
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
@@ -1096,6 +1147,9 @@ impl ModelProvider for OpenRouterModelProvider {
                 self.tool_result_image_policy,
             ),
             temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             tool_choice: tools
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
@@ -1234,6 +1288,9 @@ impl ModelProvider for OpenRouterModelProvider {
             model: model.to_string(),
             messages: native_messages,
             temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             tool_choice: native_tools
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
@@ -1367,6 +1424,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -1408,6 +1466,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -1488,6 +1547,7 @@ data: [DONE]
         let request = crate::traits::ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let mut stream = provider.stream_chat(
@@ -1597,6 +1657,9 @@ data: [DONE]
             model: "anthropic/claude-haiku-4-5".into(),
             messages: vec![],
             temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             tools: None,
             tool_choice: None,
             max_tokens: None,
@@ -1612,6 +1675,9 @@ data: [DONE]
             model: "anthropic/claude-haiku-4-5".into(),
             messages: vec![],
             temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             tools: None,
             tool_choice: None,
             max_tokens: None,
@@ -1709,6 +1775,7 @@ data: [DONE]
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -1833,6 +1900,7 @@ data: [DONE]
                         messages: &history,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test/model",
                     Some(0.0),
@@ -2664,6 +2732,9 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
@@ -2682,6 +2753,9 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
@@ -2700,6 +2774,9 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
@@ -2723,12 +2800,40 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
         let merged = model_provider.merge_extra_body(&request).unwrap();
         let obj = merged.as_object().unwrap();
         assert_eq!(obj.get("temperature").unwrap(), 0.9);
+    }
+
+    #[test]
+    fn sampling_params_serialize_and_allow_extra_body_override() {
+        let model_provider = OpenRouterModelProvider::builder("test")
+            .credential(Some("key"))
+            .top_p(Some(0.9))
+            .top_k(Some(40))
+            .min_p(Some(0.05))
+            .extra_body(serde_json::json!({"top_p": 0.7}))
+            .build();
+        let request = ChatRequest {
+            model: "test-model".into(),
+            messages: vec![],
+            temperature: Some(0.5),
+            top_p: model_provider.top_p,
+            top_k: model_provider.top_k,
+            min_p: model_provider.min_p,
+            max_tokens: None,
+        };
+
+        let merged = model_provider.merge_extra_body(&request).unwrap();
+        assert_eq!(merged["top_p"], serde_json::json!(0.7));
+        assert_eq!(merged["top_k"], serde_json::json!(40));
+        assert_eq!(merged["min_p"], serde_json::json!(0.05));
     }
 
     #[test]
@@ -2741,6 +2846,9 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
@@ -2762,6 +2870,9 @@ data: [DONE]
             model: "anthropic/claude-sonnet-4".into(),
             messages: vec![],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             tools: None,
             tool_choice: None,
             max_tokens: None,
@@ -2794,6 +2905,7 @@ data: [DONE]
             ChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "anthropic/claude-haiku-4-5",
