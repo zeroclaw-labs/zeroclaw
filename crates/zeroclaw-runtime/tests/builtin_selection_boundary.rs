@@ -20,6 +20,15 @@ fn fixture(tmp: &TempDir) -> Config {
     };
     config.memory.backend = "none".into();
     config.plugins.enabled = false;
+    // `git_forge` is registered only when a git channel is enabled, and this
+    // fixture pins the full builtin surface, so give it one.
+    config.channels.git.insert(
+        "boundary".into(),
+        zeroclaw_config::schema::GitConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    );
     config
         .agents
         .insert("boundary".into(), AliasedAgentConfig::default());
@@ -56,6 +65,7 @@ async fn assemble_context(
     exclude_memory: bool,
     acp_delivery: bool,
 ) -> ScopedAssembled {
+    zeroclaw_runtime::install_default_ports();
     let workspace = tmp.path().join("workspace");
     let security = Arc::new(SecurityPolicy {
         workspace_dir: workspace.clone(),
@@ -169,6 +179,56 @@ async fn selected_calculator_executes_through_the_scoped_registry() {
     assert!(result.output.contains("42"), "{result:?}");
 }
 
+// Attachment opt-in does not widen minimal, while a named prompt tool must
+// not depend on selecting the ordinary session-list/history family.
+#[tokio::test]
+async fn prompt_tools_compose_selection_with_chat_prerequisites() {
+    let tmp = TempDir::new().unwrap();
+    let mut config = fixture(&tmp);
+    config.channels.session_prompts_enabled = true;
+    config.channels.session_persistence = true;
+    config.channels.session_backend = "sqlite".into();
+    config.tools.optional.clear();
+    let minimal = assemble(&tmp, &config, None, None, None).await;
+    assert_eq!(names(&minimal).len(), CORE_TOOL_NAMES.len());
+    assert!(!config.data_dir.exists());
+
+    for selected in zeroclaw_api::SESSION_PROMPT_TOOL_NAMES {
+        config.tools.optional = vec![selected.into()];
+        let assembled = assemble(&tmp, &config, None, None, None).await;
+        let mut expected: BTreeSet<String> =
+            CORE_TOOL_NAMES.iter().map(|name| (*name).into()).collect();
+        expected.insert(selected.into());
+        assert_eq!(names(&assembled), expected);
+        let denied = assemble(&tmp, &config, Some(vec!["shell".into()]), None, None).await;
+        assert_eq!(names(&denied), BTreeSet::from(["shell".to_string()]));
+    }
+}
+
+// Naming a prompt tool is availability selection, not a feature/persistence
+// override. Invalid prerequisites must not create its backing session store.
+#[tokio::test]
+async fn named_prompt_tools_do_not_bypass_prerequisites() {
+    for (enabled, persistence, backend) in [
+        (false, true, "sqlite"),
+        (true, false, "sqlite"),
+        (true, true, "jsonl"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let mut config = fixture(&tmp);
+        config.channels.session_prompts_enabled = enabled;
+        config.channels.session_persistence = persistence;
+        config.channels.session_backend = backend.into();
+        config.tools.optional = zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).into())
+            .collect();
+        let assembled = assemble(&tmp, &config, None, None, None).await;
+        assert_eq!(names(&assembled).len(), CORE_TOOL_NAMES.len());
+        assert!(!config.data_dir.exists());
+    }
+}
+
 #[tokio::test]
 async fn selection_never_expands_agent_or_caller_permission() {
     let tmp = TempDir::new().unwrap();
@@ -213,8 +273,11 @@ async fn selected_knowledge_still_requires_its_canonical_enabled_setting() {
 }
 
 // Exact historical Chat fixture from accepted 080b/d6074ef1 (no configured
-// optional integrations); the five native adapters omitted there are restored
-// only when tools-external is compiled. This is a fixture, not a universal count.
+// optional integrations), less `read_skill`: in the default `full` prompt mode
+// it is registered only for a skill that loads on demand, and the built-in
+// skills are off unless a runtime profile turns them on. The five native
+// adapters omitted there are restored only when tools-external is compiled.
+// This is a fixture, not a universal count.
 fn full_chat_fixture_names() -> BTreeSet<String> {
     let mut names: BTreeSet<_> = [
         "TodoWrite",
@@ -240,6 +303,7 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "glob_search",
         "http_request",
         "image_info",
+        "read_image",
         "llm_task",
         "memory_export",
         "memory_forget",
@@ -251,7 +315,6 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "poll",
         "proxy_config",
         "reaction",
-        "read_skill",
         "schedule",
         "send_message_to_peer",
         "send_via",
